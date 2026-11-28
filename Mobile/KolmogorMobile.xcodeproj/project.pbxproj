@@ -35,6 +35,7 @@
 		010EBBE86BDB3A7C1E81D030 /* WorkspaceSignIn.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceSignIn.swift; sourceTree = "<group>"; };
 		383603E64FEBE85C29DE1272 /* Kolmogor.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = Kolmogor.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		7A47C9D935362A6E32D7C865 /* WorkspaceUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceUITests.swift; sourceTree = "<group>"; };
+		8CDE43FF3DADA8D02C8ECD4E /* Version.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Version.xcconfig; sourceTree = "<group>"; };
 		8D0A17FEBC775DB852F13EDA /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		98A12D83879BD44A39FA644E /* KolmogorUITests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = KolmogorUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		9F7A94A4ACCE5E73D4353ABE /* KolmogorApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KolmogorApp.swift; sourceTree = "<group>"; };
@@ -85,10 +86,20 @@
 			isa = PBXGroup;
 			children = (
 				A2E643015BA825B0994E1755 /* Kolmogor */,
+				EA11E605EFAE8AC3A797B0A0 /* Mobile */,
 				82EA71C46F532D3EF791CC73 /* Tests */,
 				5E28204B16A89DF79C618E9F /* UITests */,
 				5B5BDA107802C2690857C6E1 /* Products */,
 			);
+			sourceTree = "<group>";
+		};
+		EA11E605EFAE8AC3A797B0A0 /* Mobile */ = {
+			isa = PBXGroup;
+			children = (
+				8CDE43FF3DADA8D02C8ECD4E /* Version.xcconfig */,
+			);
+			name = Mobile;
+			path = .;
 			sourceTree = "<group>";
 		};
 /* End PBXGroup section */
@@ -265,16 +276,15 @@
 		};
 		40586D4A93CD376940B1B4AE /* Release */ = {
 			isa = XCBuildConfiguration;
+			baseConfigurationReference = 8CDE43FF3DADA8D02C8ECD4E /* Version.xcconfig */;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
-				CURRENT_PROJECT_VERSION = 2;
 				INFOPLIST_FILE = Kolmogor/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.ahmedelamin.Kolmogor;
 				SDKROOT = iphoneos;
 				TARGETED_DEVICE_FAMILY = "1,2";
@@ -283,16 +293,15 @@
 		};
 		B48E2373B5CEA61CB24632EA /* Debug */ = {
 			isa = XCBuildConfiguration;
+			baseConfigurationReference = 8CDE43FF3DADA8D02C8ECD4E /* Version.xcconfig */;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
-				CURRENT_PROJECT_VERSION = 2;
 				INFOPLIST_FILE = Kolmogor/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.ahmedelamin.Kolmogor;
 				SDKROOT = iphoneos;
 				TARGETED_DEVICE_FAMILY = "1,2";

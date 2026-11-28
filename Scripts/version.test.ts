@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { alphaBuild, bumpVersion, checkVersion, isAppVersion, isBuildNumber, nextVersion, parseVersionConfig, releaseBase } from "./version";
+import { alphaBuild, bumpVersion, checkVersion, iosVersion, isAppVersion, isBuildNumber, nextVersion, parseVersionConfig, releaseBase, verifyIOSArchive } from "./version";
 
 const directories: string[] = [];
 afterEach(async () => { for (const path of directories.splice(0)) await rm(path, { recursive: true, force: true }); });
@@ -20,6 +20,40 @@ test("Apple app version is exactly three canonical numeric components", () => {
   expect(isAppVersion("1.10.123")).toBe(true); expect(isAppVersion("0.1.0")).toBe(true);
   for (const invalid of ["1.2", "01.2.3", "1.02.3", "1.2.03", "1.2.3-preview.1", "1.2.3+41", "1.2.3.4", "1.2.3\n", "4294967296.0.0", 1]) expect(isAppVersion(invalid)).toBe(false);
   for (const invalid of ["0", "01", "1.0", "10000", 1]) expect(isBuildNumber(invalid)).toBe(false);
+});
+
+test("iOS uses the same bump rules and advances its own TestFlight build", async () => {
+  const root = await fixture();
+  await mkdir(join(root, "Mobile"));
+  await writeFile(join(root, "Mobile/Version.xcconfig"), "MARKETING_VERSION = 0.1.0\nCURRENT_PROJECT_VERSION = 2\n");
+  const mac = await checkVersion(root);
+  for (const [kind, version, build] of [
+    ["minor", "0.2.0", "3"], ["patch", "0.2.1", "4"], ["build", "0.2.1", "5"], ["major", "1.0.0", "6"],
+  ] as const) {
+    expect(await iosVersion(root, kind)).toEqual({version, build});
+    expect(await iosVersion(root)).toEqual({version, build});
+  }
+  expect(await checkVersion(root)).toEqual(mac);
+  await bumpVersion(root, "patch");
+  expect(await iosVersion(root)).toEqual({version: "1.0.0", build: "6"});
+});
+
+test.skipIf(process.platform !== "darwin")("iOS upload validation checks both the archive and built app", async () => {
+  const root = await fixture(), archive = join(root, "release.xcarchive");
+  const app = join(archive, "Products/Applications/Kolmogor.app");
+  await mkdir(app, {recursive: true});
+  await mkdir(join(root, "Mobile"));
+  await writeFile(join(root, "Mobile/Version.xcconfig"), "MARKETING_VERSION = 0.2.0\nCURRENT_PROJECT_VERSION = 3\n");
+  const fields = {CFBundleIdentifier:"com.ahmedelamin.Kolmogor", CFBundleShortVersionString:"0.2.0", CFBundleVersion:"3"};
+  const manifest = join(archive, "Info.plist"), bundle = join(app, "Info.plist");
+  await writeFile(manifest, JSON.stringify({ApplicationProperties: fields}));
+  await writeFile(bundle, JSON.stringify({...fields, CFBundleSupportedPlatforms:["iPhoneOS"]}));
+  expect(await verifyIOSArchive(root, archive)).toEqual({version:"0.2.0",build:"3"});
+  await writeFile(manifest, JSON.stringify({ApplicationProperties:{...fields, CFBundleVersion:"2"}}));
+  await expect(verifyIOSArchive(root, archive)).rejects.toThrow("CFBundleVersion");
+  await writeFile(manifest, JSON.stringify({ApplicationProperties: fields}));
+  await writeFile(bundle, JSON.stringify({...fields, CFBundleShortVersionString:"0.1.0"}));
+  await expect(verifyIOSArchive(root, archive)).rejects.toThrow("CFBundleShortVersionString");
 });
 
 test("release labels follow SemVer and retain the numeric app version", () => {
