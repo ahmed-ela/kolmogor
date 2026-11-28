@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import net from 'node:net';
+import {createServer} from 'node:http';
 import { Duplex } from 'node:stream';
 import { chromium } from 'playwright-core';
 import { workspaceAccount } from '../browser-account.cjs';
@@ -15,11 +16,20 @@ await once(reservation, 'listening');
 const port = reservation.address().port;
 await new Promise((resolve) => reservation.close(resolve));
 const origin = 'http://127.0.0.1:' + port;
+const chooser = createServer((req,res) => {
+  const state = new URL(req.url,'http://localhost').searchParams.get('state');
+  const callback = origin + '/oauth/callback?code=work&amp;state=' + encodeURIComponent(state);
+  res.writeHead(200,{'Content-Type':'text/html'});
+  res.end('<h1>Choose an account</h1><a href="'+callback+'">work@example.invalid</a>');
+});
+chooser.listen(0,'127.0.0.1');
+await once(chooser,'listening');
+const chooserOrigin = 'http://oauth.localhost:' + chooser.address().port;
 const accounts = new Accounts(':memory:');
 const providers = { codex: 'disconnected', claude: 'disconnected', antigravity: 'disconnected', chrome: 'ready' };
 const starts = [];
 const primary = workspaceFor('fixture'), viewers = [], authorizations = [];
-let second;
+let second, showGoogleChooser = false;
 const firstChunk = Promise.withResolvers();
 const lastChunk = Promise.withResolvers();
 let sendCount = 0, push;
@@ -29,10 +39,10 @@ const server = accountServer({
   origin,
   accounts,
   google: {
-    url: ({ state }) => origin + '/oauth/callback?code=fixture&state=' + state,
-    verify: async (_, tx) => ({
-      sub: 'fixture',
-      email: 'owner@example.invalid',
+    url: ({ state }) => (showGoogleChooser ? chooserOrigin + '/?state=' : origin + '/oauth/callback?code=fixture&state=') + state,
+    verify: async (code, tx) => ({
+      sub: code,
+      email: code === 'fixture' ? 'owner@example.invalid' : 'work@example.invalid',
       email_verified: true,
       nonce: tx.nonce,
     }),
@@ -130,6 +140,7 @@ try {
     executablePath:
       process.env.CHROME_BIN || (process.platform === 'darwin' ? macChrome : '/usr/bin/google-chrome'),
     headless: true,
+    args:['--host-resolver-rules=MAP oauth.localhost 127.0.0.1'],
   });
   const page = await browser.newPage({ viewport: { width:390, height:720 }, isMobile:true, hasTouch:true });
   async function fits(target) {
@@ -142,7 +153,7 @@ try {
       bounds.y >= -1 && bounds.y + bounds.height <= view.h + 1, JSON.stringify({target:await target.getAttribute('id'),bounds,view}));
   }
   await page.route('**/*', async (route) => {
-    if (new URL(route.request().url()).origin === origin) await route.continue();
+    if ([origin,chooserOrigin].includes(new URL(route.request().url()).origin)) await route.continue();
     else await route.abort();
   });
   await page.goto(origin);
@@ -285,9 +296,15 @@ try {
   await page.locator('#close-view').click();
   const settings = page.getByRole('button',{name:'Settings',exact:true});
   await settings.click();
-  await page.getByLabel('New account name').fill('Work');
-  await page.getByRole('button',{name:'Add account',exact:true}).click();
-  await page.waitForFunction(()=>document.querySelector('#connection-profile').selectedOptions[0]?.textContent === 'Work');
+  showGoogleChooser = true;
+  await page.getByRole('link',{name:'Connect another Google account'}).click();
+  assert.equal(new URL(page.url()).origin,chooserOrigin);
+  await page.getByRole('heading',{name:'Choose an account'}).waitFor();
+  await page.getByRole('link',{name:'work@example.invalid'}).click();
+  await page.getByText('Connected work@example.invalid',{exact:true}).waitFor();
+  showGoogleChooser = false;
+  await connections.click();
+  await page.getByRole('combobox',{name:'Connection account',exact:true}).selectOption({label:'work@example.invalid'});
   await page.getByRole('button',{name:'Open browser',exact:true}).click();
   await page.locator('#screen canvas').waitFor({state:'attached'});
   await page.waitForFunction(() => !!document.querySelector('#screen canvas'));
@@ -301,19 +318,19 @@ try {
   await settings.click();
   const preferred=page.getByLabel('Account for new chats');
   assert.equal(await preferred.inputValue(),'primary');
-  await preferred.selectOption({label:'Work'});
+  await preferred.selectOption({label:'work@example.invalid'});
   await page.getByText('Account for new chats saved.').waitFor();
   await chats.click(); await newChat.click();
   await page.getByLabel('Model',{exact:true}).selectOption('secondary-model');
   const accountPicker = page.getByLabel('Provider account',{exact:true});
   await accountPicker.selectOption({label:'Primary'});
   await picker.selectOption('fixture-a');
-  await accountPicker.selectOption({label:'Work'});
+  await accountPicker.selectOption({label:'work@example.invalid'});
   await picker.selectOption('secondary-model');
   await input.fill('Confirm second profile'); await send.click();
   await page.getByText('Account two replied',{exact:true}).waitFor();
   await page.reload();
-  await page.getByText('Account · Work',{exact:true}).waitFor();
+  await page.getByText('Account · work@example.invalid',{exact:true}).waitFor();
   await back.click();
   await page.getByRole('button',{name:'Remember the fixture'}).click();
   await page.getByText('Account · Primary',{exact:true}).waitFor();
@@ -383,6 +400,8 @@ try {
   console.log('Verified that Chrome reuses the Google tab, preserves an active challenge, and checks the signed-in account menu.');
 } finally {
   await browser?.close();
+  chooser.closeAllConnections();
+  await new Promise(resolve=>chooser.close(resolve));
   server.closeAllConnections();
   await new Promise((resolve) => server.close(resolve));
   accounts.db.close();

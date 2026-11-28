@@ -68,7 +68,7 @@
           <header class="screen-heading"><h1 id="connections-title" tabindex="-1">Connections</h1></header>
           <div class="settings-content">
             <button id="connect" class="primary">Connect all accounts</button>
-            <label id="connection-account" hidden>Account<select id="connection-profile"></select></label>
+            <label id="connection-account" hidden>Account<select id="connection-profile" aria-label="Connection account"></select></label>
             <p id="status" role="status"></p>
             <p id="provider-health" role="status">Checking connections…</p>
             <ul id="providers" aria-label="Providers"></ul>
@@ -102,12 +102,8 @@
             <label for="default-profile">Account for new chats</label>
             <select id="default-profile" disabled></select>
             <button type="button" id="manage-profile" disabled>Manage connections</button>
-            <form id="add-profile">
-              <label for="profile-name">New account name</label>
-              <input id="profile-name" placeholder="e.g. Work" maxlength="60" required />
-              <button type="submit">Add account</button>
-            </form>
-            <p>Each account has its own Chrome and provider sign-ins. Existing chats keep their account.</p>
+            <a id="connect-google" class="primary" hidden>Connect another Google account</a>
+            <p>Choose an account for each new chat. Manage its provider sign-ins in Connections.</p>
             <p id="profile-status" role="status"></p>
           </div>
         </section>

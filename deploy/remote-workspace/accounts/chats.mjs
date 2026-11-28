@@ -112,17 +112,18 @@ export class WorkspaceChats {
       throw new ChatError(400, 'Enter a message of up to 8 KB.');
     if (model !== undefined && (typeof model !== 'string' || !modelID.test(model)))
       throw new ChatError(400, 'Choose a valid model.');
+    const old = this.db.prepare(`
+      SELECT t.chat,t.request,t.fingerprint,c.profile FROM workspace_turns t
+      JOIN workspace_chats c ON c.owner=t.owner AND c.id=t.chat
+      WHERE t.owner=? AND t.request=?`).get(owner, request);
+    // Resolve an implicit retry against its original chat, even if the default changed.
+    if (profile === null) throw new ChatError(400, 'Choose a valid account profile.');
+    const account = profile ?? (old ? old.profile ?? primaryProfile
+      : target ? this.profileForChat(owner,target) : this.profiles.list(owner).selected);
+    this.profiles.namespace(owner,account);
     const payload = model === undefined ? [target, prompt] : [target, prompt, model];
-    if (profile !== undefined) {
-      this.profiles.namespace(owner,profile);
-      if (profile !== primaryProfile) payload.push({profile});
-    }
-    const fingerprint = createHash('sha256')
-      .update(JSON.stringify(payload))
-      .digest('hex');
-    const old = this.db
-      .prepare('SELECT chat,request,fingerprint FROM workspace_turns WHERE owner=? AND request=?')
-      .get(owner, request);
+    if (account !== primaryProfile) payload.push({profile:account});
+    const fingerprint = createHash('sha256').update(JSON.stringify(payload)).digest('hex');
     if (old) {
       if (old.fingerprint !== fingerprint)
         throw new ChatError(409, 'This send identifier already belongs to another message.');
@@ -152,7 +153,7 @@ export class WorkspaceChats {
       )
         throw new ChatError(429, 'Two replies are already running in this workspace.');
       if (!chat) {
-        chat = { id: randomUUID(), provider_thread: null, profile: profile ?? this.profiles.list(owner).selected };
+        chat = { id: randomUUID(), provider_thread: null, profile: account };
         const title = Array.from(prompt.trim().replace(/\s+/gu, ' ')).slice(0, 80).join('');
         this.db
           .prepare('INSERT INTO workspace_chats(id,owner,title,updated,profile) VALUES(?,?,?,0,?)')

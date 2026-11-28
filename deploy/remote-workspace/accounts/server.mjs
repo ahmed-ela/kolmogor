@@ -3,7 +3,7 @@ import { isIP } from 'node:net';
 import { readFileSync } from 'node:fs';
 import { pipeline } from 'node:stream';
 import { WebSocketServer, createWebSocketStream } from 'ws';
-import { workspaceFor } from './identity.mjs';
+import { digest, linkMarker, verifiedIdentity, workspaceFor } from './identity.mjs';
 import { ProfileError, primaryProfile } from './profiles.mjs';
 import { WorkspaceChats, ChatError, chatRoute } from './chats.mjs';
 import { WorkspaceError } from './broker-client.mjs';
@@ -113,6 +113,13 @@ export function accountServer({ origin, accounts, google, broker, admit = () => 
         res.writeHead(200, { 'Content-Type': type + '; charset=utf-8' });
         return res.end(bytes);
       }
+      const marker = jar.get(prefix + 'connect');
+      const linkRequested = Boolean(token && marker && marker === linkMarker(token));
+      const linked = (owner, identity) => {
+        const profile = chats.profiles.connectGoogle(workspaceFor(owner.subject),identity);
+        res.setHeader('Set-Cookie',[cookie('connect','',0),cookie('login','',0)]);
+        return redirect('/?connected=' + profile);
+      };
       if (req.method === 'GET' && path === '/auth/google') {
         const challenge = url.searchParams.get('challenge') || '';
         if (challenge && !/^[A-Za-z0-9_-]{43}$/.test(challenge))
@@ -121,16 +128,30 @@ export function accountServer({ origin, accounts, google, broker, admit = () => 
           res.setHeader('Retry-After', '300');
           return fail(429, 'Too many sign-in attempts. Try again in a few minutes.');
         }
-        const tx = accounts.begin(challenge);
+        const linking = url.searchParams.get('connect') === '1';
+        if (linking && (challenge || !currentUser(token) || !linkRequested))
+          return fail(403,'Open Settings and tap Connect another Google account again.');
+        const tx = accounts.begin(challenge,linking ? digest(token) : null);
         res.setHeader('Set-Cookie', cookie('login', tx.browser, 600));
         return redirect(google.url(tx));
       }
       if (req.method === 'GET' && path === '/oauth/callback') {
         const tx = accounts.claim(url.searchParams.get('state'), jar.get(prefix + 'login'));
+        if (tx?.linkSession && !url.searchParams.get('code') && currentUser(token) && linkRequested && tx.linkSession === digest(token)) {
+          res.setHeader('Set-Cookie',[cookie('connect','',0),cookie('login','',0)]);
+          return redirect('/?settings=accounts');
+        }
         if (!tx || !url.searchParams.get('code'))
           return fail(401, 'Sign-in expired or was canceled. Start again in Kolmogor.');
         const claims = await google.verify(url.searchParams.get('code'), tx);
-        if (!admit(claims)) return fail(403, 'This Google account is outside the workspace pilot.');
+        if (tx.linkSession) {
+          const owner = currentUser(token);
+          if (!owner || !linkRequested || tx.linkSession !== digest(token)) return fail(403,'Your original workspace session is required.');
+          return linked(owner,verifiedIdentity(claims,tx));
+        }
+        // The native app proves its verifier in its private web view. Only there can
+        // we distinguish adding a provider identity from signing into a workspace.
+        if (!tx.appChallenge && !admit(claims)) return fail(403, 'This Google account is outside the workspace pilot.');
         const signed = accounts.identify(claims, tx);
         if (signed.ticket) {
           res.setHeader('Set-Cookie', cookie('login', '', 0));
@@ -142,10 +163,21 @@ export function accountServer({ origin, accounts, google, broker, admit = () => 
       if (post && path === '/auth/redeem') {
         // Native POST navigation has no web Origin. A website must also possess the app's verifier.
         if (req.headers.origin && req.headers.origin !== origin) return fail(403, 'Unexpected origin.');
-        const form = await body(req),
-          session = accounts.redeem(form.ticket, form.verifier);
-        if (!session) return fail(401, 'This sign-in has expired. Please start again.');
-        res.setHeader('Set-Cookie', sessionCookie(session));
+        const form = await body(req);
+        const identity = accounts.takeProof(form.ticket,form.verifier);
+        if (!identity) return fail(401, 'This sign-in has expired. Please start again.');
+        const owner = currentUser(token);
+        if (marker) {
+          res.setHeader('Set-Cookie',cookie('connect','',0));
+          if (!owner || !linkRequested || req.headers.origin !== origin)
+            return fail(403, 'Your original workspace session is required.');
+          return linked(owner,identity);
+        }
+        if (owner && owner.subject !== identity.subject)
+          return fail(409,'Use Connect another Google account in Settings to add this account.');
+        if (!admit({sub:identity.subject,email:identity.email,email_verified:true}))
+          return fail(403,'This Google account is outside the workspace pilot.');
+        res.setHeader('Set-Cookie', sessionCookie(accounts.startSession(identity)));
         return redirect('/');
       }
       if (post && req.headers.origin !== origin) return fail(403, 'Unexpected origin.');
@@ -156,7 +188,7 @@ export function accountServer({ origin, accounts, google, broker, admit = () => 
       const profiles = chats.profiles;
       const connectionWorkspace = () => profiles.namespace(workspace,url.searchParams.get('profile') ?? primaryProfile);
       if (path === '/api/profiles') {
-        if (req.method === 'GET') return json(200,profiles.list(workspace));
+        if (req.method === 'GET') return json(200,{...profiles.list(workspace),connectMarker:linkMarker(token)});
         if (post) return json(201,profiles.add(workspace,(await body(req)).label));
       }
       if (post && path === '/api/profiles/select') return json(200,profiles.select(workspace,(await body(req)).profile));
@@ -191,7 +223,7 @@ export function accountServer({ origin, accounts, google, broker, admit = () => 
         return await chatRoute({ chats, workspace, req, res, url, json, authorized: () => Boolean(currentUser(token)) });
       if (post && path === '/auth/logout') {
         accounts.logout(token);
-        res.setHeader('Set-Cookie', cookie('session', '', 0));
+        res.setHeader('Set-Cookie',[cookie('session','',0),cookie('connect','',0)]);
         return json(200, { signedOut: true });
       }
       if (post && path === '/api/workspace') return json(200, await broker.call(connectionWorkspace(), 'ensure'));

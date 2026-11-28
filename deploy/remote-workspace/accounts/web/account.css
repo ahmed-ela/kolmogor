@@ -132,8 +132,8 @@ a, .text-button { color: var(--accent); }
 #chat-send { width: 44px; height: 44px; flex: none; padding: 0; border-radius: 50%; color: var(--page); background: var(--ink); }
 #chat-send:disabled { color: var(--secondary); background: transparent; }
 .settings-content { padding: 0 var(--pad) 24px; }
-#add-profile { display: grid; gap: 8px; margin-top: 16px; }
-#add-profile input, #default-profile, #chat-profile { max-width: 100%; min-height: 44px; font: inherit; }
+#connect-google { display: inline-flex; align-items: center; margin-block: 12px; }
+#connection-profile, #default-profile, #chat-profile { max-width: 100%; min-height: 44px; font: inherit; }
 #connection-profile, #thread-profile { color: var(--secondary); }
 #provider-health, #status, #instructions p, #identity { color: var(--secondary); overflow-wrap: anywhere; }
 #provider-health, #status { margin-top: 12px; }

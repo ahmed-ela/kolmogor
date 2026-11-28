@@ -118,7 +118,7 @@ test('changing the default preserves account routing, approvals and file ownersh
   await tick();
   db.prepare('UPDATE workspace_chats SET profile=NULL WHERE id=?').run(old.id);
   chats.profiles.select('alice',p.id);
-  const key=randomUUID(), fresh=chats.send('alice',null,key,'open',model,p.id);
+  const key=randomUUID(), fresh=chats.send('alice',null,key,'open',model);
   await tick();
   assert.equal(chats.profileForChat('alice',old.id),'primary');
   assert.deepEqual(routes,['alice',ns]);
@@ -127,6 +127,7 @@ test('changing the default preserves account routing, approvals and file ownersh
   assert.equal(chats.actions.decide('bob',fresh.id,key,approval.id,true),false);
   assert.equal(chats.actions.decide('alice',fresh.id,key,approval.id,true),true);
   await tick();
+  assert.deepEqual(chats.send('alice',null,key,'open',model),fresh);
   assert.deepEqual(chats.send('alice',null,key,'open',model,p.id),fresh);
   assert.throws(()=>chats.send('alice',null,key,'open',model,'primary'),{status:409});
   assert.throws(()=>chats.send('bob',null,randomUUID(),'open',model,p.id),{status:404});

@@ -5,6 +5,15 @@ import { OAuth2Client } from 'google-auth-library';
 export const opaque = () => randomBytes(32).toString('base64url');
 export const digest = (value) => createHash('sha256').update(value).digest('base64url');
 const minute = 60_000;
+// A click marker can authorize account linking only alongside its original HttpOnly session.
+export const linkMarker = token => token && digest('kolmogor/google-link/v1' + String.fromCharCode(0) + token);
+
+export function verifiedIdentity({sub,email,email_verified,nonce}, login) {
+  if (typeof email !== 'string' || !email || email_verified !== true || nonce !== login.nonce)
+    throw Error('Google identity could not be verified');
+  workspaceFor(sub);
+  return {subject:sub,email};
+}
 const validChallenge = (value) => typeof value === 'string' && /^[A-Za-z0-9_-]{43}$/.test(value);
 
 export function workspaceFor(subject) {
@@ -31,13 +40,18 @@ export class Accounts {
         challenge TEXT NOT NULL, expires INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, subject TEXT NOT NULL REFERENCES users,
         expires INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS google_link_logins(state TEXT PRIMARY KEY REFERENCES logins(state) ON DELETE CASCADE,
+        sessionHash TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS identity_proofs(ticket TEXT PRIMARY KEY, challenge TEXT NOT NULL,
+        subject TEXT NOT NULL, email TEXT NOT NULL, expires INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS session_expiry ON sessions(expires);`);
+
   }
   cleanup() {
-    for (const table of ['logins', 'grants', 'sessions'])
+    for (const table of ['logins', 'grants', 'sessions', 'identity_proofs'])
       this.db.prepare('DELETE FROM ' + table + ' WHERE expires<=?').run(this.now());
   }
-  begin(challenge = '') {
+  begin(challenge = '', linkSession = null) {
     if (challenge !== '' && !validChallenge(challenge)) throw Error('Invalid app challenge');
     this.cleanup();
     if (this.db.prepare('SELECT count(*) AS n FROM logins').get().n >= 512)
@@ -46,37 +60,44 @@ export class Accounts {
       browser = opaque(),
       verifier = opaque(),
       nonce = opaque();
-    this.db
-      .prepare('INSERT INTO logins VALUES(?,?,?,?,?,?)')
-      .run(digest(state), digest(browser), verifier, nonce, challenge, this.now() + 10 * minute);
+    const stateHash = digest(state);
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db.prepare('INSERT INTO logins VALUES(?,?,?,?,?,?)')
+        .run(stateHash,digest(browser),verifier,nonce,challenge,this.now()+10*minute);
+      if (linkSession) this.db.prepare('INSERT INTO google_link_logins VALUES(?,?)').run(stateHash,linkSession);
+      this.db.exec('COMMIT');
+    } catch (error) { this.db.exec('ROLLBACK'); throw error; }
     return { state, browser, verifier, nonce };
   }
   claim(state, browser) {
     if (!validChallenge(state) || !validChallenge(browser)) return undefined;
-    return this.db
-      .prepare('DELETE FROM logins WHERE state=? AND browser=? AND expires>? RETURNING *')
-      .get(digest(state), digest(browser), this.now());
+    const stateHash = digest(state);
+    const link = this.db.prepare('SELECT sessionHash FROM google_link_logins WHERE state=?').get(stateHash);
+    const row = this.db.prepare('DELETE FROM logins WHERE state=? AND browser=? AND expires>? RETURNING *')
+      .get(stateHash,digest(browser),this.now());
+    return row && {...row,linkSession:link?.sessionHash};
   }
-  identify({ sub, email, email_verified, nonce }, login) {
-    if (!sub || typeof email !== 'string' || !email || email_verified !== true || nonce !== login.nonce)
-      throw Error('Google identity could not be verified');
-    workspaceFor(sub);
-    this.db
-      .prepare('INSERT INTO users VALUES(?,?) ON CONFLICT(subject) DO UPDATE SET email=excluded.email')
-      .run(sub, email);
-    if (!login.appChallenge) return { session: this.session(sub) };
+  identify(claims, login) {
+    const identity = verifiedIdentity(claims,login);
+    if (!login.appChallenge) return {session:this.startSession(identity)};
     const ticket = opaque();
-    this.db
-      .prepare('INSERT INTO grants VALUES(?,?,?,?)')
-      .run(digest(ticket), sub, login.appChallenge, this.now() + minute);
-    return { ticket };
+    this.db.prepare('INSERT INTO identity_proofs VALUES(?,?,?,?,?)')
+      .run(digest(ticket),login.appChallenge,identity.subject,identity.email,this.now()+minute);
+    return {ticket};
   }
-  redeem(ticket, verifier) {
+  takeProof(ticket, verifier) {
     if (!validChallenge(ticket) || !validChallenge(verifier)) return undefined;
-    const row = this.db
-      .prepare('DELETE FROM grants WHERE ticket=? AND challenge=? AND expires>? RETURNING subject')
-      .get(digest(ticket), digest(verifier), this.now());
-    return row && this.session(row.subject);
+    const args = [digest(ticket),digest(verifier),this.now()];
+    const proof = this.db.prepare('DELETE FROM identity_proofs WHERE ticket=? AND challenge=? AND expires>? RETURNING subject,email').get(...args);
+    if (proof) return proof;
+    // A native callback can straddle a rolling server update.
+    const prior = this.db.prepare('DELETE FROM grants WHERE ticket=? AND challenge=? AND expires>? RETURNING subject').get(...args);
+    return prior && this.db.prepare('SELECT subject,email FROM users WHERE subject=?').get(prior.subject);
+  }
+  startSession({subject,email}) {
+    this.db.prepare('INSERT INTO users VALUES(?,?) ON CONFLICT(subject) DO UPDATE SET email=excluded.email').run(subject,email);
+    return this.session(subject);
   }
   session(subject) {
     const token = opaque();

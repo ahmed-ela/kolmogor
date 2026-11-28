@@ -271,3 +271,54 @@ test('only the workspace owner can manage, view, or use a provider account', asy
     assert.equal(calls.at(-1)[0],target);
   }
 });
+
+test('the installed native Google chooser can link a non-pilot identity without granting it a workspace session',async t => {
+  const {request,sign,session}=await fixture(t);
+  const alice=session(await sign('alice')),bob=session(await sign('bob'));
+  const get=(path,cookie)=>request(path,{headers:{cookie}});
+  const marker=JSON.parse((await get('/api/profiles',alice)).body).connectMarker;
+  const withMarker=cookie=>cookie+'; __Host-kg_connect='+marker;
+  const proof=async()=>{
+    const verifier=opaque(), response=await sign('excluded',digest(verifier));
+    return {verifier,ticket:new URL(response.headers.location).searchParams.get('ticket')};
+  };
+  const redeem=(form,cookie)=>request('/auth/redeem',{method:'POST',headers:{origin,...(cookie && {cookie})},data:new URLSearchParams(form).toString()});
+  assert.equal((await redeem(await proof())).status,403);
+  assert.equal((await redeem(await proof(),alice)).status,409);
+  assert.equal((await redeem(await proof(),withMarker(bob))).status,403);
+  assert.equal((await get('/auth/google?connect=1',alice)).status,403);
+  const challenge=await proof();
+  assert.equal((await redeem({...challenge,verifier:opaque()},withMarker(alice))).status,401);
+  const linked=await redeem(challenge,withMarker(alice));
+  assert.equal(linked.status,303);
+  assert.match(linked.headers.location,/^\/\?connected=[a-f\d-]{36}$/);
+  assert.ok(linked.headers['set-cookie'].every(value=>!value.startsWith('__Host-kg_session=')));
+  assert.equal((await redeem(challenge,withMarker(alice))).status,401);
+  assert.equal((await redeem(await proof(),withMarker(alice))).headers.location,linked.headers.location);
+  const profiles=JSON.parse((await get('/api/profiles',alice)).body);
+  assert.deepEqual(profiles.profiles.map(row=>row.label),['Primary','excluded@example.invalid']);
+  assert.equal(profiles.selected,'primary');
+  assert.equal(JSON.parse((await get('/api/me',alice)).body).email,'alice@example.invalid');
+  assert.equal(JSON.parse((await get('/api/profiles',bob)).body).profiles.length,1);
+  assert.equal((await sign('excluded')).status,403);
+});
+
+test('ordinary browser linking requires the initiating session at the callback',async t=>{
+  const {request,sign,session}=await fixture(t);
+  const alice=session(await sign('alice')),bob=session(await sign('bob'));
+  const read=(path,cookie)=>request(path,{headers:{cookie}});
+  const marker=JSON.parse((await read('/api/profiles',alice)).body).connectMarker;
+  const connect='; __Host-kg_connect='+marker;
+  const begin=async()=>{
+    const login=await read('/auth/google?connect=1',alice+connect);
+    const state=new URL(login.headers.location).searchParams.get('state');
+    return {path:'/oauth/callback?code=excluded&state='+state,login:'; '+login.headers['set-cookie'][0].split(';')[0]};
+  };
+  let attempt=await begin();
+  assert.equal((await read(attempt.path,bob+connect+attempt.login)).status,403);
+  attempt=await begin();
+  assert.equal((await read(attempt.path,alice+attempt.login)).status,403);
+  attempt=await begin();
+  assert.equal((await read(attempt.path,alice+connect+attempt.login)).status,303);
+  assert.equal(JSON.parse((await read('/api/profiles',alice)).body).profiles.length,2);
+});

@@ -199,13 +199,17 @@ access.onchange = async () => {
   await loadAccess();
 };
 const defaultProfile = $('#default-profile'), managedProfile = $('#connection-profile');
-let profilesRequest = 0;
+let profilesRequest = 0, connectMarker;
 async function loadProfiles() {
   const request = ++profilesRequest;
   const data = await api('/api/profiles');
   if (request !== profilesRequest) return;
   for (const picker of [defaultProfile, managedProfile])
     picker.replaceChildren(...data.profiles.map(({id,label}) => new Option(label,id)));
+  connectMarker = data.connectMarker;
+  const link = $('#connect-google');
+  link.href = '/auth/google?connect=1';
+  link.hidden = false;
   defaultProfile.value = data.selected;
   managedProfile.value = profile;
   defaultProfile.disabled = false;
@@ -231,19 +235,12 @@ $('#manage-profile').onclick = () => {
   resetConnections(defaultProfile.value);
   showSection('connections');
 };
-$('#add-profile').onsubmit = async event => {
-  event.preventDefault();
-  const button = $('#add-profile button');
-  if (button.disabled) return;
-  button.disabled = true;
-  try {
-    const {id} = await api('/api/profiles','POST',{label:$('#profile-name').value});
-    $('#profile-name').value = '';
-    $('#profile-status').textContent = '';
-    resetConnections(id);
-    showSection('connections');
-  } catch (err) { profileError(err); }
-  finally { button.disabled = false; }
+// The native host follows this tap using its existing system Google sign-in flow.
+$('#connect-google').onclick = event => {
+  if (!event.isTrusted || !connectMarker) { event.preventDefault(); return; }
+  const secure = location.protocol === 'https:';
+  const name = (secure ? '__Host-kg_' : 'kg_local_') + 'connect';
+  document.cookie = name + '=' + connectMarker + '; Path=/; SameSite=Lax; Max-Age=600' + (secure ? '; Secure' : '');
 };
 $('#profile-authorize').onclick = () => busy($('#profile-authorize'), async () => {
   const current = epoch, provider = active;
@@ -325,6 +322,19 @@ try {
   $('#logout').hidden = !me.email;
   if (me.email) {
     openChats(me.email);
+    const params = new URL(location.href).searchParams;
+    const connected = params.get('connected');
+    if (connected || params.get('settings') === 'accounts') {
+      // Return to account settings even if this device last had a chat open.
+      document.querySelector('#all-chats:not([hidden])')?.click();
+      history.replaceState(null,'','/');
+      showSection('settings');
+      if (connected) {
+        const data = await api('/api/profiles');
+        const account = data.profiles.find(row => row.id === connected);
+        if (account) $('#profile-status').textContent = 'Connected ' + (connected === 'primary' ? me.email : account.label);
+      }
+    }
     timer = setInterval(checkConnections, 5000);
     await api('/api/workspace', 'POST');
   }
