@@ -1,0 +1,8 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: terminal-isolation}
+spec:
+  podSelector: {matchLabels: {app: workspace-terminal}}
+  policyTypes: [Ingress, Egress]
+  ingress: []
+  egress: []

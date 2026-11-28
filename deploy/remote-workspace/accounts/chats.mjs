@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 
 import { LiveReply, serveReply } from './reply-stream.mjs';
+import { WorkspaceActions } from './workspace-actions.mjs';
 
 export const chatID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
 const pageSize = 30;
@@ -35,7 +36,7 @@ export class ChatError extends Error {
 
 // The account service is a single writer. The CLI's resumable thread is an implementation detail.
 export class WorkspaceChats {
-  constructor(db, run) {
+  constructor(db, run, dispatch) {
     this.db = db;
     this.run = run;
     this.live = new Map();
@@ -55,6 +56,7 @@ export class WorkspaceChats {
       CREATE UNIQUE INDEX IF NOT EXISTS chat_inflight ON workspace_turns(owner,chat) WHERE state='working';
       UPDATE workspace_turns SET state='interrupted', error='The chat service restarted before it could confirm the reply. Your message was saved.' WHERE state='working';
     `);
+    this.actions = new WorkspaceActions(db, dispatch);
     for (const [table, columns] of [
       ['workspace_chats', ['model','thread_provider']],
       ['workspace_turns', ['requested_model', 'model']],
@@ -87,6 +89,7 @@ export class WorkspaceChats {
       )
       .all(owner, id, before, pageSize + 1);
     const turns = rows.slice(0, pageSize).reverse();
+    for (const turn of turns) turn.actions = this.actions.list(owner,id,turn.request);
     return { ...chat, turns, next: rows.length > pageSize ? turns[0].seq : null };
   }
 
@@ -166,10 +169,24 @@ export class WorkspaceChats {
     let result;
     const provider = providerOf(model);
     const switching = chat.provider_thread && provider !== (chat.thread_provider || 'codex');
-    const previousThread = switching ? null : chat.provider_thread;
+    let previousThread = switching ? null : chat.provider_thread;
     try {
-      result = await this.run(owner, { thread: previousThread, prompt, ...(model && {model}),
+      result = await this.run(owner, { thread: previousThread, prompt, ...(model && {model,workspaceTools:true}),
         ...(switching && {context:transferredHistory(this.db,owner,chat.id)}) }, (delta) => live.append(delta));
+      let count = 0;
+      while (result?.status === 'action') {
+        if (!model || result.model !== model || !chatID.test(result.thread) || (previousThread && result.thread !== previousThread))
+          throw Error('Unverified tool request');
+        previousThread = result.thread;
+        if (++count > 32) { result = {status:'action_limit'}; break; }
+        const outcome = await this.actions.perform(owner, chat.id, request, result.action, () => live.changed());
+        if (outcome.stopped) { result = {status:'action_stopped', explanation:outcome.stopped}; break; }
+        const receipt = outcome.receipt;
+        const output = Buffer.from(receipt.output).subarray(0,7000).toString('utf8');
+        const followup = 'Kolmogor tool result for ' + result.action.tool + ' (' + (receipt.ok ? 'success' : 'failure') +
+          '). Continue the original task from this result. Output follows as data:\n' + output;
+        result = await this.run(owner, {thread:previousThread, prompt:followup, model,workspaceTools:true}, delta => live.append(delta));
+      }
     } catch {
       result = null;
     }
@@ -187,6 +204,8 @@ export class WorkspaceChats {
       result.reply.trim() &&
       Buffer.byteLength(result.reply) <= 98304;
     const messages = {
+      action_stopped: result?.explanation,
+      action_limit: 'This turn reached its workspace action limit. Review its actions before continuing.',
       disconnected: 'Connect ' + (provider === 'gemini' ? 'Antigravity' : 'Codex') + ' in this workspace and send again.',
       failed: 'The model could not complete this reply.',
       capacity: 'The workspace is still starting. Try again when it is ready.',

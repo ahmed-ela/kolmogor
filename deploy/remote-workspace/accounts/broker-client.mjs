@@ -20,7 +20,7 @@ export function workspaceBroker(path) {
       socket.write(JSON.stringify({ workspace, action, provider, code, turn }) + '\n')
     );
     return new Promise((resolve, reject) => {
-      const maxBytes = action === 'chat' ? 640 * 1024 : action === 'chat-models' ? 256 * 1024 : 8192;
+      const maxBytes = action === 'chat' ? 640 * 1024 : action === 'chat-models' || action === 'tool' ? 256 * 1024 : 8192;
       let response = Buffer.alloc(0);
       const fail = () => {
         finish();
@@ -75,5 +75,7 @@ export function workspaceBroker(path) {
       socket.on('data', read);
     });
   }
-  return { call: request, chat: (workspace, turn, onDelta) => request(workspace, 'chat', undefined, undefined, turn, onDelta), display: (workspace) => request(workspace, 'display') };
+  return { call: request, chat: (workspace, turn, onDelta) => request(workspace, 'chat', undefined, undefined, turn, onDelta),
+    tool: (workspace, action) => request(workspace, 'tool', undefined, undefined, action),
+    display: (workspace) => request(workspace, 'display') };
 }

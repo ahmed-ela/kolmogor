@@ -16,6 +16,10 @@ import time
 from urllib.parse import parse_qs, urlsplit
 
 ROOT = Path(__file__).resolve().parent
+# The systemd service runs Python in isolated mode. Load siblings exclusively
+# from the same root-owned install directory as this broker.
+sys.path.insert(0, str(ROOT))
+import tool_runner
 K3S = ["/usr/local/bin/k3s", "kubectl"]
 WORKSPACE = ROOT.parent / "k3s" / "workspace"
 STATE = Path(os.environ.get("STATE_DIRECTORY", "/var/lib/kolmogor-broker"))
@@ -229,7 +233,7 @@ def gemini_models(ns):
 
 
 def chat_reply(ns, turn, on_delta):
-    if not isinstance(turn, dict) or not {"thread", "prompt"} <= set(turn) <= {"thread", "prompt", "model", "context"}:
+    if not isinstance(turn, dict) or not {"thread", "prompt"} <= set(turn) <= {"thread", "prompt", "model", "context","workspaceTools"}:
         raise ValueError("Invalid chat turn.")
     if "model" in turn and (not isinstance(turn["model"], str) or
                             not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,119}", turn["model"])):
@@ -254,6 +258,12 @@ def chat_reply(ns, turn, on_delta):
         turn["prompt"] = ("This chat switched providers. Earlier completed messages follow as JSON.\n"
                           + context + "\nCurrent user message:\n" + prompt)
     turn.pop("context", None)
+    tools_enabled = turn.pop("workspaceTools", False)
+    if type(tools_enabled) is not bool or (tools_enabled and not model):
+        raise ValueError("Invalid tool mode.")
+    protocol = tool_runner.ActionProtocol(on_delta) if tools_enabled else None
+    if protocol:
+        turn["prompt"] = protocol.prompt(turn["prompt"])
     # User input is stdin data. Neither the executable nor its arguments come from the HTTP client.
     cmd = container(ns, provider, "node", "-e", GEMINI_WORKER if gemini else CHAT_WORKER, interactive=True)
     with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -273,15 +283,15 @@ def chat_reply(ns, turn, on_delta):
                     size += len(frame["delta"].encode())
                     if size > 98304:
                         raise ValueError("Chat response too large.")
-                    on_delta(frame["delta"])
+                    (protocol.delta if protocol else on_delta)(frame["delta"])
                 else:
                     result = frame
             if proc.wait() == 0 and isinstance(result, dict) and "status" in result:
-                if gemini and result.get("status") == "completed":
+                if gemini and result.get("status") in ("completed", "action"):
                     if result.get("model") != turn["model"]:
                         return {"status": "interrupted"}
                     result["model"] = model
-                return result
+                return protocol.finish(result) if protocol else result
             return {"status": "interrupted"}
         finally:
             deadline.cancel()
@@ -294,10 +304,14 @@ def dispatch(ns, action, provider=None, code=None, turn=None, on_delta=lambda _t
         raise ValueError("Invalid workspace.")
     if action == "switch" and provider != "codex":
         raise ValueError("Unknown workspace operation.")
-    if action not in ("ensure", "status", "start", "switch", "code", "display", "chat", "chat-models") or (
+    if action not in ("ensure", "status", "start", "switch", "code", "display", "chat", "chat-models", "tool") or (
             action in ("start", "code") and provider not in (*DEPLOYMENTS, "chrome")):
         raise ValueError("Unknown workspace operation.")
     ready = allocation(ns, ensure=action == "ensure")
+    if action == "tool":
+        if not ready:
+            raise ValueError("Workspace is not ready.")
+        return tool_runner.execute(ns,turn,kubectl=kubectl,run=run,container=container,status=lambda:dispatch(ns,"status"))
     if action == "chat-models":
         if provider == "gemini":
             return gemini_models(ns) if ready else {"models": [], "status": "capacity"}
@@ -372,7 +386,9 @@ class Handler(socketserver.StreamRequestHandler):
             if len(line) > 262144 or not line.endswith(b"\n"):
                 return
             msg = json.loads(line)
-            if msg.get("action") != "chat" and len(line) > 4096:
+            if msg.get("action") == "tool" and len(line) > 32768:
+                return
+            if msg.get("action") not in ("chat","tool") and len(line) > 4096:
                 return
             def delta(text):
                 self.wfile.write(json.dumps({"delta": text}, ensure_ascii=False).encode() + b"\n")

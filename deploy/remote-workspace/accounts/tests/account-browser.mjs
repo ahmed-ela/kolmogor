@@ -7,6 +7,7 @@ import { chromium } from 'playwright-core';
 import { workspaceAccount } from '../browser-account.cjs';
 import { Accounts } from '../identity.mjs';
 import { accountServer } from '../server.mjs';
+import actions from '../browser-action.cjs';
 
 const reservation = net.createServer();
 reservation.listen(0, '127.0.0.1');
@@ -21,6 +22,7 @@ let codexAccountSwitches = 0;
 const firstChunk = Promise.withResolvers();
 const lastChunk = Promise.withResolvers();
 let sendCount = 0, push;
+let executed = 0;
 
 const server = accountServer({
   origin,
@@ -67,8 +69,19 @@ const server = accountServer({
         message: 'Approve the synthetic connection.',
       };
     },
+    async tool(_owner, action) {
+      assert.deepEqual(action,{tool:'terminal',command:'printf fixture'});
+      executed++;
+      return {ok:true,output:'terminal-receipt-39'};
+    },
     async chat(_owner,{thread,prompt,model,context}, onDelta) {
       const session = '10000000-0000-4000-8000-000000000003';
+      if (prompt === 'Run the approval fixture')
+        return {status:'action',model,thread:session,action:{tool:'terminal',command:'printf fixture'}};
+      if (prompt.startsWith('Kolmogor tool result')) {
+        assert.equal(thread,session); assert.ok(prompt.includes('terminal-receipt-39'));
+        return {status:'completed',model,thread,reply:'Received terminal-receipt-39'};
+      }
       if (prompt === 'A streamed fixture') {
         sendCount++;
         push = onDelta;
@@ -213,6 +226,33 @@ try {
   await page.setViewportSize({width:390,height:720});
   await page.emulateMedia({colorScheme:'light'});
   await back.click();
+  await page.getByRole('button',{name:'Settings',exact:true}).click();
+  const access=page.getByLabel('Workspace access');
+  await page.waitForFunction(()=>!document.querySelector('#workspace-access').disabled);
+  assert.equal(await access.inputValue(),'restricted');
+  const chatsNav=page.getByRole('button',{name:'Chats',exact:true});
+  for (const mode of ['deny','allow','full']) {
+    if (mode === 'full') {
+      await page.getByRole('button',{name:'Settings',exact:true}).click();
+      await access.selectOption('full');
+      await page.getByText('Saved.',{exact:true}).waitFor();
+      await page.reload();
+      await page.getByRole('button',{name:'Settings',exact:true}).click();
+      await page.waitForFunction(()=>!document.querySelector('#workspace-access').disabled);
+      assert.equal(await access.inputValue(),'full');
+    }
+    await chatsNav.click(); await newChat.click();
+    await page.getByLabel('Model',{exact:true}).selectOption('gemini/gemini-fixture');
+    await input.fill('Run the approval fixture'); await send.click();
+    if (mode !== 'full') {
+      await page.getByRole('button',{name:'Deny',exact:true}).waitFor();
+      await page.reload();
+      await page.getByRole('button',{name:mode==='deny'?'Deny':'Allow once',exact:true}).click();
+    }
+    await page.getByText(mode==='deny'?'Action declined. It did not run.':'Received terminal-receipt-39',{exact:true}).waitFor();
+    assert.equal(executed,mode==='deny'?0:mode==='allow'?1:2);
+    await back.click();
+  }
   await connections.click();
   console.log('Verified phone, landscape and desktop layouts, persistent composer, navigation and draft.');
   await page.getByRole('button', { name: 'Connect all accounts' }).click();
@@ -247,6 +287,32 @@ try {
   );
 
   const remoteChrome = await browser.newContext();
+  await remoteChrome.route('https://fixture.example.org/**',route=>route.fulfill({contentType:'text/html',
+    body:'<label>Name<input id="name"></label><button onclick="document.querySelector(\'p\').textContent=document.querySelector(\'input\').value">Apply</button><p>Ready</p>'}));
+  const {browserAction}=actions;
+  const opened=JSON.parse((await browserAction(remoteChrome,{tool:'browser_open',url:'https://fixture.example.org/'})).output);
+  const readPage=async()=>JSON.parse((await browserAction(remoteChrome,{tool:'browser_read',...opened})).output);
+  const snapshot=await readPage();
+  const field=snapshot.controls.find(c=>c.role==='textbox'), apply=snapshot.controls.find(c=>c.label==='Apply');
+  assert.ok(field && apply);
+  assert.ok((await browserAction(remoteChrome,{tool:'browser_fill',...opened,...field,text:'gentian'})).ok);
+  assert.ok((await browserAction(remoteChrome,{tool:'browser_click',...opened,...apply})).ok);
+  assert.ok((await readPage()).text.includes('gentian'));
+  const fixturePage=remoteChrome.pages()[0];
+  await fixturePage.evaluate(() => {
+    const button = document.querySelector('button');
+    button.addEventListener('focus', () => document.querySelector('input').focus(), {once:true});
+    window.addEventListener('keydown', () => { document.querySelector('p').textContent='unexpected key'; });
+  });
+  assert.equal((await browserAction(remoteChrome,{tool:'browser_press',...opened,...apply,key:'Enter'})).ok,false);
+  assert.ok((await readPage()).text.includes('gentian'));
+  await fixturePage.evaluate(() => { document.querySelector('input').value='bound key'; });
+  assert.ok((await browserAction(remoteChrome,{tool:'browser_press',...opened,...apply,key:'Enter'})).ok);
+  assert.ok((await readPage()).text.includes('bound key'));
+  await fixturePage.reload();
+  assert.equal((await browserAction(remoteChrome,{tool:'browser_click',...opened,...apply})).ok,false);
+  await assert.rejects(browserAction(remoteChrome,{tool:'browser_open',url:'https://accounts.kolmogor.com'}));
+  await fixturePage.close();
   await remoteChrome.route('**/*', (route) => route.fulfill({ contentType: 'text/html', body: '<main>Fixture</main>' }));
   const unrelated = await remoteChrome.newPage();
   await unrelated.goto('https://example.invalid/user-work');

@@ -1,0 +1,101 @@
+import { randomUUID } from 'node:crypto';
+
+const names = new Map([
+  ['connections', []], ['terminal', ['command']], ['browser_tabs', []],
+  ['browser_open', ['url']], ['browser_read', ['tab','url']],
+  ['browser_click', ['tab', 'url', 'ref', 'label']],
+  ['browser_fill', ['tab', 'url', 'ref', 'label', 'text']],
+  ['browser_press', ['tab', 'url', 'ref', 'label', 'key']],
+]);
+
+function valid(action) {
+  if (!action || !Object.hasOwn(action, 'tool') || !names.has(action.tool)) return false;
+  const fields = names.get(action.tool);
+  if (Object.keys(action).length !== fields.length + 1) return false;
+  return fields.every(key => Object.hasOwn(action, key) && typeof action[key] === 'string' &&
+    (key === 'label' || key === 'text' || action[key].trim()) &&
+    !/[\u0000-\u0008\u000b-\u001f\u007f\u202a-\u202e\u2066-\u2069]/u.test(action[key]) &&
+    Buffer.byteLength(action[key]) <= 4096);
+}
+
+export class WorkspaceActions {
+  constructor(db, dispatch, timeout = 300_000) {
+    this.db = db;
+    this.dispatch = dispatch;
+    this.timeout = timeout;
+    this.pending = new Map();
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS workspace_access (
+        owner TEXT PRIMARY KEY, mode TEXT NOT NULL CHECK(mode IN ('restricted','full'))
+      );
+      CREATE TABLE IF NOT EXISTS workspace_actions (
+        id TEXT PRIMARY KEY, owner TEXT NOT NULL, request TEXT NOT NULL, action TEXT NOT NULL,
+        state TEXT NOT NULL, FOREIGN KEY(owner,request) REFERENCES workspace_turns(owner,request)
+      );
+      CREATE INDEX IF NOT EXISTS actions_by_turn ON workspace_actions(owner,request);
+      UPDATE workspace_actions SET state='expired' WHERE state='pending';
+      UPDATE workspace_actions SET state='unconfirmed' WHERE state='running';
+    `);
+  }
+
+  mode(owner) {
+    return this.db.prepare('SELECT mode FROM workspace_access WHERE owner=?').get(owner)?.mode ?? 'restricted';
+  }
+
+  setMode(owner, mode) {
+    if (!['restricted','full'].includes(mode)) return false;
+    this.db.prepare('INSERT INTO workspace_access VALUES(?,?) ON CONFLICT(owner) DO UPDATE SET mode=excluded.mode').run(owner,mode);
+    return true;
+  }
+
+  list(owner, chat, request) {
+    return this.db.prepare(`SELECT a.id,a.action,a.state FROM workspace_actions a JOIN workspace_turns t
+      ON t.owner=a.owner AND t.request=a.request WHERE a.owner=? AND t.chat=? AND a.request=? ORDER BY a.rowid`)
+      .all(owner,chat,request).map(a => ({...a,action:JSON.parse(a.action)}));
+  }
+
+  decide(owner, chat, request, id, allow) {
+    const item = this.pending.get(id);
+    if (!item || item.owner !== owner || item.chat !== chat || item.request !== request) return false;
+    this.pending.delete(id);
+    item.resolve(allow);
+    return true;
+  }
+
+  async perform(owner, chat, request, action, notify) {
+    if (!valid(action)) throw Error('Invalid workspace action');
+    const id = randomUUID();
+    const restricted = this.mode(owner) === 'restricted';
+    this.db.prepare('INSERT INTO workspace_actions(id,owner,request,action,state) VALUES(?,?,?,?,?)')
+      .run(id,owner,request,JSON.stringify(action),restricted ? 'pending' : 'running');
+    const update = state => this.db.prepare('UPDATE workspace_actions SET state=? WHERE id=?').run(state,id);
+    if (restricted) {
+      let timer;
+      const decision = await new Promise(resolve => {
+        this.pending.set(id, {owner,chat,request,resolve});
+        timer = setTimeout(() => { this.pending.delete(id); resolve(null); },this.timeout);
+        notify();
+      });
+      clearTimeout(timer);
+      if (decision !== true) {
+        update(decision === false ? 'denied' : 'expired');
+        notify();
+        return {stopped: decision === false ? 'Action declined. It did not run.' : 'Approval expired. The action did not run.'};
+      }
+      update('running');
+    }
+    notify();
+    try {
+      const result = await this.dispatch(owner, action);
+      if (!result || typeof result.ok !== 'boolean' || typeof result.output !== 'string') throw Error('Invalid action receipt');
+      update(result.ok ? 'completed' : 'failed');
+      return {receipt: result};
+    } catch {
+      update('unconfirmed');
+      return {stopped:'Kolmogor could not confirm the outcome of this action. Check the workspace before trying again.'};
+    } finally {
+      notify();
+    }
+  }
+}
+

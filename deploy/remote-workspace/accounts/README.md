@@ -24,7 +24,27 @@ When upgrading an existing workspace, apply the updated Codex pod manifest befor
 
 The workspace picker groups models by provider. Codex lists every selectable model for the remote Codex login and shows its plan. To use another subscription, open **Connections → Codex CLI → Switch account** and authorize the new login on OpenAI’s device page. Gemini lists the Google models and reasoning levels available through the workspace’s Antigravity CLI connection.
 
-Within a provider, the next message resumes the bound CLI session. Switching providers starts a new provider session in the same Kolmogor chat and includes recent completed exchanges from that chat. Transfers are limited to 32 KiB and 64 exchanges. The transfer marks omitted or shortened history, while the complete transcript stays in SQLite. Gemini checks the selected model and effort in its ACP session before dispatch and runs with a conversation-only agent. Completed replies retain their model and reopening restores the last successful choice.
+Within a provider, the next message resumes the bound CLI session. Switching providers starts a new provider session in the same Kolmogor chat and includes recent completed exchanges from that chat. Transfers are limited to 32 KiB and 64 exchanges. The transfer marks omitted or shortened history, while the complete transcript stays in SQLite. Gemini checks the selected model and effort in its ACP session before dispatch. Completed replies retain their model and reopening restores the last successful choice.
+
+### Workspace access
+
+In **Settings → Workspace access**, **Restricted** asks for approval on each action.
+**Full Access** runs actions automatically in that user's workspace. This preference
+is stored in SQLite and shared by the user's devices. Both Codex and Gemini can read
+connection statuses, run Bash commands, and list, open, read and interact with
+ordinary web pages in workspace Chrome.
+
+The account service binds each decision to the owner, chat, turn and complete action.
+Pending approvals survive closing and reopening a client. They expire after five
+minutes or a service restart. An uncertain result stops the turn. Changing to Full
+Access still requires an explicit decision on an already-pending action.
+
+Each shell action gets a disposable non-root Kubernetes Job with the user's
+`/workspace` volume, a read-only root filesystem, no network access or mounted
+provider credentials, and a 60-second deadline. Files persist across commands.
+Browser actions run in the workspace's existing headed Chrome. Controls are
+identified by tab, document, accessibility label and node. The viewer,
+OAuth flows and Kolmogor's own account controls remain under the user's control.
 
 The broker exposes fixed chat and model-list operations. The phone can supply message text, an optional model ID and a request ID. Only the service chooses the provider thread and only the broker chooses the executable and pod. A retry with the same request ID returns the original receipt. An interrupted service records an unconfirmed send and never automatically resubmits it. The pilot runs a single account-service writer. Moving to multiple account-service replicas requires coordinated dispatch/recovery and shared storage.
 

@@ -35,7 +35,8 @@ async function body(req) {
 }
 
 export function accountServer({ origin, accounts, google, broker, admit = () => true }) {
-  const chats = new WorkspaceChats(accounts.db, (owner, turn, onDelta) => broker.chat(owner, turn, onDelta));
+  const chats = new WorkspaceChats(accounts.db, (owner, turn, onDelta) => broker.chat(owner, turn, onDelta),
+    (owner, action) => broker.tool(owner, action));
   const base = new URL(origin),
     local = base.protocol === 'http:' && base.hostname === '127.0.0.1';
   if (base.origin !== origin || (!local && base.protocol !== 'https:'))
@@ -151,6 +152,18 @@ export function accountServer({ origin, accounts, google, broker, admit = () => 
       if (req.method === 'GET' && path === '/api/me') return json(200, { email: user?.email ?? null });
       if (!user) return fail(401, 'Sign in to Kolmogor first.');
       const workspace = workspaceFor(user.subject);
+      if (path === '/api/settings/access') {
+        if (post && !chats.actions.setMode(workspace,(await body(req)).mode)) return fail(400,'Choose an access mode.');
+        if (!post && req.method !== 'GET') return fail(405,'Unsupported method.');
+        return json(200,{mode:chats.actions.mode(workspace)});
+      }
+      const decision = /^\/api\/chats\/([a-f0-9-]{36})\/turns\/([a-f0-9-]{36})\/actions\/([a-f0-9-]{36})$/.exec(path);
+      if (post && decision) {
+        const choice = (await body(req)).decision;
+        if (!['allow','deny'].includes(choice)) return fail(400,'Choose Allow or Deny.');
+        return chats.actions.decide(workspace,...decision.slice(1),choice === 'allow')
+          ? json(200,{received:true}) : fail(409,'This action is no longer awaiting your approval.');
+      }
       if (req.method === 'GET' && path === '/api/chats/models') {
         const sources = ['codex','gemini'];
         const catalogs = await Promise.allSettled(sources.map(p => broker.call(workspace,'chat-models',p)));

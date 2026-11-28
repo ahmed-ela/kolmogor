@@ -157,18 +157,35 @@ function checkConnections() {
   if (!document.hidden && !$('#connections').hidden)
     refresh().catch((err) => { $('#provider-health').textContent = err.message; });
 }
-function showSection(chats) {
-  $('#chats').hidden = !chats;
-  $('#connections').hidden = chats;
-  for (const [button, current] of [[$('#nav-chats'), chats], [$('#nav-connections'), !chats]]) {
+const access = $('#workspace-access');
+async function loadAccess() {
+  access.disabled = true;
+  try {
+    access.value = (await api('/api/settings/access')).mode;
+    access.disabled = false;
+  } catch (err) { $('#access-status').textContent = err.message; }
+}
+access.onchange = async () => {
+  access.disabled = true;
+  try {
+    const saved = await api('/api/settings/access','POST',{mode:access.value});
+    access.value = saved.mode;
+    $('#access-status').textContent = 'Saved.';
+  } catch (err) { $('#access-status').textContent = err.message; }
+  await loadAccess();
+};
+function showSection(name) {
+  for (const section of ['chats','connections','settings']) {
+    const current = name === section, button = $('#nav-' + section);
+    $('#' + section).hidden = !current;
     if (current) button.setAttribute('aria-current', 'page');
     else button.removeAttribute('aria-current');
   }
-  $(chats ? '#chat-heading' : '#connections-title').focus({ preventScroll: true });
-  if (!chats) checkConnections();
+  $(name === 'chats' ? '#chat-heading' : '#' + name + '-title').focus({ preventScroll: true });
+  if (name === 'connections') checkConnections();
+  if (name === 'settings') void loadAccess();
 }
-$('#nav-chats').onclick = () => showSection(true);
-$('#nav-connections').onclick = () => showSection(false);
+for (const name of ['chats','connections','settings']) $('#nav-' + name).onclick = () => showSection(name);
 
 // WebKit can resize only the visual viewport when the software keyboard opens.
 function fitWindow() {

@@ -122,11 +122,13 @@ export function openChats(account) {
     const events = new EventSource('/api/chats/' + selected + '/turns/' + request + '/events');
     streamRequest = request;
     source = events;
+    events.addEventListener('actions', () => { if (source === events) requestActionRefresh(); });
     for (const type of ['snapshot', 'delta']) {
       events.addEventListener(type, (event) => {
         if (source !== events) return;
         const text = JSON.parse(event.data);
         preview = type === 'snapshot' ? text : preview + text;
+        if (type === 'snapshot') requestActionRefresh();
         paint ??= requestAnimationFrame(showPreview);
       });
     }
@@ -249,6 +251,37 @@ export function openChats(account) {
     };
     for (const turn of turns) {
       line('You', turn.prompt);
+      for (const item of turn.actions || []) {
+        const a = item.action;
+        const card = document.createElement('li');
+        card.className = 'action-card';
+        const title = document.createElement('strong'), details = document.createElement('pre');
+        title.textContent = a.tool.replaceAll('_',' ') + ' · ' + (item.state === 'pending' ? 'Approval needed' : item.state);
+        details.textContent = a.tool === 'terminal' ? a.command : a.tool === 'connections' ? 'Read provider connection statuses' :
+          Object.entries(a).filter(([k])=>k !== 'tool').map(([k,v])=>k + ': ' + v).join('\n') || 'List workspace browser tabs';
+        card.append(title,details);
+        if (item.state === 'pending') {
+          const buttons = document.createElement('div'), error = document.createElement('p');
+          const chat = selected;
+          for (const choice of ['Allow once','Deny']) {
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.textContent = choice;
+            button.onclick = async () => {
+              for (const b of buttons.children) b.disabled = true;
+              try {
+                const response = await fetch('/api/chats/' + chat + '/turns/' + turn.request + '/actions/' + item.id,
+                  {method:'POST',body:new URLSearchParams({decision:choice === 'Deny' ? 'deny' : 'allow'})});
+                if (!response.ok) throw Error((await response.json()).error);
+              } catch (err) { error.textContent = err.message; for (const b of buttons.children) b.disabled = false; }
+              if (selected === chat) void refresh();
+            };
+            buttons.append(button);
+          }
+          card.append(buttons,error);
+        }
+        messages.push(card);
+      }
       if (turn.state === 'completed') {
         const label = turn.model && (turn.requestedModel && turn.requestedModel !== turn.model
           ? turn.model + ' (requested ' + turn.requestedModel + ')' : turn.model.replace(/^gemini\//,''));
@@ -265,18 +298,26 @@ export function openChats(account) {
     working = turns.at(-1)?.state === 'working';
     $('messages').replaceChildren(...messages);
     $('older-turns').hidden = !next;
-    $('chat-status').textContent = working ? sourceName(turns.at(-1).requestedModel) + ' is replying…' : '';
+    const latest = turns.at(-1);
+    $('chat-status').textContent = !working ? '' : latest.actions?.at(-1)?.state === 'pending'
+      ? 'Waiting for your approval' : sourceName(latest.requestedModel) + ' is replying…';
     controls();
     if (older) scroller.scrollTop = scroller.scrollHeight - anchor;
     else if (jumpToEnd) scroller.scrollTop = scroller.scrollHeight;
     followReply = false;
   }
 
+  let actionRefreshPending = false;
+  function requestActionRefresh() {
+    actionRefreshPending = true;
+    if (!busyRead && !sending) void refresh();
+  }
   async function refresh(older = false) {
     if (selected === '' || busyRead || sending || (older && !next)) return;
     const epoch = generation,
       before = older ? '?before=' + next : '';
     busyRead = true;
+    actionRefreshPending = false;
     try {
       const page = await api((selected ? '/' + selected : '') + before);
       if (epoch !== generation) return;
@@ -297,7 +338,7 @@ export function openChats(account) {
       for (const row of incoming) {
         const id = idOf(row),
           prior = cache.get(id);
-        if (!prior || (selected ? prior.state !== row.state : prior.updated !== row.updated))
+        if (!prior || (selected ? prior.state !== row.state || JSON.stringify(prior.actions) !== JSON.stringify(row.actions) : prior.updated !== row.updated))
           changed = true;
         cache.set(id, row);
       }
@@ -325,7 +366,10 @@ export function openChats(account) {
       }
       $('chat-status').textContent = err.message;
     } finally {
-      if (generation === epoch) busyRead = false;
+      if (generation === epoch) {
+        busyRead = false;
+        if (actionRefreshPending) void refresh();
+      }
     }
   }
 
