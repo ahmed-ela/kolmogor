@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { pipeline } from 'node:stream';
 import { WebSocketServer, createWebSocketStream } from 'ws';
 import { digest, linkMarker, verifiedIdentity, workspaceFor } from './identity.mjs';
-import { ProfileError, primaryProfile } from './profiles.mjs';
+import { ProfileError, primaryProfile, chatProviders } from './profiles.mjs';
 import { WorkspaceChats, ChatError, chatRoute } from './chats.mjs';
 import { WorkspaceError } from './broker-client.mjs';
 
@@ -188,10 +188,16 @@ export function accountServer({ origin, accounts, google, broker, admit = () => 
       const profiles = chats.profiles;
       const connectionWorkspace = () => profiles.namespace(workspace,url.searchParams.get('profile') ?? primaryProfile);
       if (path === '/api/profiles') {
-        if (req.method === 'GET') return json(200,{...profiles.list(workspace),connectMarker:linkMarker(token)});
-        if (post) return json(201,profiles.add(workspace,(await body(req)).label));
+        if (req.method === 'GET') return json(200,{...profiles.list(workspace,url.searchParams.get('provider') ?? undefined),connectMarker:linkMarker(token)});
+        if (post) {
+          const form = await body(req);
+          return json(201, form.provider === undefined ? profiles.add(workspace,form.label) : profiles.addProvider(workspace,form.provider,form.email));
+        }
       }
-      if (post && path === '/api/profiles/select') return json(200,profiles.select(workspace,(await body(req)).profile));
+      if (post && path === '/api/profiles/select') {
+        const form = await body(req);
+        return json(200,profiles.select(workspace,form.profile,form.provider));
+      }
       if (path === '/api/settings/access') {
         if (post && !chats.actions.setMode(workspace,(await body(req)).mode)) return fail(400,'Choose an access mode.');
         if (!post && req.method !== 'GET') return fail(405,'Unsupported method.');
@@ -205,19 +211,31 @@ export function accountServer({ origin, accounts, google, broker, admit = () => 
           ? json(200,{received:true}) : fail(409,'This action is no longer awaiting your approval.');
       }
       if (req.method === 'GET' && path === '/api/chats/models') {
-        const {profiles: choices, selected} = profiles.list(workspace);
+        const provider = url.searchParams.get('provider') ?? undefined;
+        const {profiles: choices, selected} = profiles.list(workspace,provider);
         const profile = url.searchParams.has('chat') ? chats.profileForChat(workspace,url.searchParams.get('chat'))
           : url.searchParams.get('profile') ?? selected;
         const target = profiles.namespace(workspace,profile);
-        const sources = ['codex','gemini'];
+        const binding = profiles.binding(workspace,profile);
+        if (provider) profiles.forProvider(workspace,profile,provider);
+        const sources = provider ? [provider] : binding ? [binding.provider] : chatProviders;
         const catalogs = await Promise.allSettled(sources.map(p => broker.call(target,'chat-models',p)));
         const models = [], providers = {};
         for (const [i,source] of sources.entries()) {
           const catalog = catalogs[i].value;
           providers[source] = {status:catalog?.status || (catalog?.models?.length ? 'connected' : 'unavailable'), plan:catalog?.plan};
+          const savedEmail = binding?.email ?? (url.searchParams.has('chat') ? chats.confirmedEmail(workspace,url.searchParams.get('chat'),source) : undefined);
+          if (savedEmail && catalog?.models?.length && catalog.account?.toLowerCase() !== savedEmail) {
+            providers[source] = {status:'identity_mismatch'};
+            continue;
+          }
+          if (typeof catalog?.account === 'string') {
+            providers[source].account = catalog.account;
+            if (profile === primaryProfile) profiles.observePrimary(workspace,source,catalog.account);
+          }
           for (const row of catalog?.models || []) models.push({...row,provider:source});
         }
-        return json(200,{models,providers,profile,profiles:choices});
+        return json(200,{models,providers,profile,profileLabel:binding?.email ?? choices.find(p=>p.id===profile)?.label,profiles:choices});
       }
       if (path === '/api/chats' || path.startsWith('/api/chats/'))
         return await chatRoute({ chats, workspace, req, res, url, json, authorized: () => Boolean(currentUser(token)) });
@@ -227,12 +245,26 @@ export function accountServer({ origin, accounts, google, broker, admit = () => 
         return json(200, { signedOut: true });
       }
       if (post && path === '/api/workspace') return json(200, await broker.call(connectionWorkspace(), 'ensure'));
-      if (req.method === 'GET' && path === '/api/connections')
-        return json(200, await broker.call(connectionWorkspace(), 'status'));
+      if (req.method === 'GET' && path === '/api/connections') {
+        const ns = connectionWorkspace();
+        const state = await broker.call(ns,'status');
+        const binding = profiles.binding(workspace,url.searchParams.get('profile') ?? primaryProfile);
+        if (binding && state.providers) {
+          let status = state.providers[binding.provider];
+          if (status === 'connected') {
+            const identity = await broker.call(ns,'identity',binding.provider);
+            if (identity.account?.toLowerCase() !== binding.email) status = 'identity_mismatch';
+          }
+          return json(200,{ready:state.ready,providers:{[binding.provider]:status}});
+        }
+        return json(200,state);
+      }
       const route = /^\/api\/connections\/(codex|claude|antigravity|chrome)\/(start|code|switch|authorize)$/.exec(path);
       if (post && route && providers.has(route[1])) {
-        if (route[2] === 'switch' && route[1] !== 'codex') return fail(404,'Unknown action.');
+        if (route[2] === 'switch' && !['codex','claude'].includes(route[1])) return fail(404,'Unknown action.');
         const form = await body(req);
+        const profile = url.searchParams.get('profile') ?? primaryProfile;
+        profiles.forProvider(workspace,profile,route[1] === 'antigravity' ? 'gemini' : route[1]);
         return json(
           200,
           await broker.call(connectionWorkspace(), route[2], route[1], route[2] === 'code' ? form.code : undefined)

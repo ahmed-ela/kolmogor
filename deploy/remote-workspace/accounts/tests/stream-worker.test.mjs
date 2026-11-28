@@ -5,7 +5,7 @@ import { PassThrough, Writable } from 'node:stream';
 import { randomUUID } from 'node:crypto';
 import worker from '../codex-chat.cjs';
 
-function fakeServer(thread, completed = true, {calls = [], resolved, reroute} = {}) {
+function fakeServer(thread, completed = true, {calls = [], resolved, reroute, email} = {}) {
   const proc = new EventEmitter();
   const turnId = randomUUID();
   const emit = (message) => proc.stdout.write(JSON.stringify(message) + '\n');
@@ -16,7 +16,7 @@ function fakeServer(thread, completed = true, {calls = [], resolved, reroute} = 
       const r = JSON.parse(chunk);
       calls.push(r);
       if (r.id === 1) emit({id:1, result:{}});
-      if (r.method === 'account/read') emit({id:r.id,result:{account:{type:'chatgpt',planType:'pro'}}});
+      if (r.method === 'account/read') emit({id:r.id,result:{account:{type:'chatgpt',planType:'pro',email}}});
       if (r.method === 'model/list') {
         assert.equal(r.params.includeHidden,false);
         emit({id:r.id, result:r.params.cursor
@@ -77,4 +77,18 @@ test('pages the signed-in catalog and validates the same model on resume and on 
   const changed = await run({thread,model:'a',prompt:'hi'},{reroute:'b'});
   assert.equal(changed.model,'b');
   assert.equal(changed.rerouted,true);
+});
+
+test('confirms the selected OpenAI email on the inference connection before opening a thread', async () => {
+  const thread = randomUUID(), calls = [];
+  const invoke = (email,expectedEmail) => worker.reply({thread,prompt:'hi',model:'a',expectedEmail},
+    () => fakeServer(thread,true,{calls,email}),()=>{});
+  for (const reported of [undefined,'other@example.invalid']) {
+    assert.equal((await invoke(reported,'work@example.invalid')).status,'identity_mismatch');
+    assert.ok(!calls.some(r=>r.method==='turn/start' || r.method?.startsWith('thread/')));
+  }
+  const result = await invoke('Work@example.invalid','work@example.invalid');
+  assert.equal(result.status,'completed');
+  assert.equal(result.account,'work@example.invalid');
+  assert.equal(calls.filter(r=>r.method==='turn/start').length,1);
 });

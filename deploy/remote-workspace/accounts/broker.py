@@ -229,6 +229,7 @@ class Login:
 
 
 CHAT_WORKER = (ROOT / "codex-chat.cjs").read_text()
+CLAUDE_WORKER = (ROOT / "claude-chat.cjs").read_text()
 GEMINI_WORKER = (ROOT / "gemini-chat.cjs").read_text()
 THREAD_ID = re.compile(r"[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}")
 
@@ -246,11 +247,13 @@ def gemini_models(ns):
 
 
 def chat_reply(ns, turn, on_delta):
-    if not isinstance(turn, dict) or not {"thread", "prompt"} <= set(turn) <= {"thread", "prompt", "model", "context","workspaceTools"}:
+    if not isinstance(turn, dict) or not {"thread", "prompt"} <= set(turn) <= {"thread", "prompt", "model", "context","workspaceTools","expectedEmail"}:
         raise ValueError("Invalid chat turn.")
     if "model" in turn and (not isinstance(turn["model"], str) or
                             not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,119}", turn["model"])):
         raise ValueError("Invalid chat model.")
+    if "expectedEmail" in turn and (not isinstance(turn["expectedEmail"], str) or len(turn["expectedEmail"]) > 254):
+        raise ValueError("Invalid provider identity.")
     thread, prompt = turn["thread"], turn["prompt"]
     if thread is not None and (not isinstance(thread, str) or not THREAD_ID.fullmatch(thread)):
         raise ValueError("Invalid chat thread.")
@@ -261,12 +264,13 @@ def chat_reply(ns, turn, on_delta):
         raise ValueError("Invalid chat context.")
     model = turn.get("model", "")
     gemini = model.startswith("gemini/")
-    provider = "antigravity" if gemini else "codex"
+    claude = model.startswith("claude/")
+    provider = "antigravity" if gemini else "claude" if claude else "codex"
     if not provider_state(ns, provider):
         return {"status": "disconnected"}
     turn = dict(turn)
-    if gemini:
-        turn["model"] = model.removeprefix("gemini/")
+    if gemini or claude:
+        turn["model"] = model.split("/",1)[1]
     if context:
         turn["prompt"] = ("This chat switched providers. Earlier completed messages follow as JSON.\n"
                           + context + "\nCurrent user message:\n" + prompt)
@@ -278,7 +282,7 @@ def chat_reply(ns, turn, on_delta):
     if protocol:
         turn["prompt"] = protocol.prompt(turn["prompt"])
     # User input is stdin data. Neither the executable nor its arguments come from the HTTP client.
-    cmd = container(ns, provider, "node", "-e", GEMINI_WORKER if gemini else CHAT_WORKER, interactive=True)
+    cmd = container(ns, provider, "node", "-e", GEMINI_WORKER if gemini else CLAUDE_WORKER if claude else CHAT_WORKER, interactive=True)
     with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL) as proc:
         deadline = threading.Timer(125, proc.kill)
@@ -300,7 +304,7 @@ def chat_reply(ns, turn, on_delta):
                 else:
                     result = frame
             if proc.wait() == 0 and isinstance(result, dict) and "status" in result:
-                if gemini and result.get("status") in ("completed", "action"):
+                if (gemini or claude) and result.get("status") in ("completed", "action"):
                     if result.get("model") != turn["model"]:
                         return {"status": "interrupted"}
                     result["model"] = model
@@ -315,9 +319,9 @@ def chat_reply(ns, turn, on_delta):
 def dispatch(ns, action, provider=None, code=None, turn=None, on_delta=lambda _text: None):
     if not isinstance(ns, str) or not NAMESPACE.fullmatch(ns):
         raise ValueError("Invalid workspace.")
-    if (action == "switch" and provider != "codex") or (action == "authorize" and provider not in DEPLOYMENTS):
+    if (action == "switch" and provider not in ("codex", "claude")) or (action == "authorize" and provider not in DEPLOYMENTS):
         raise ValueError("Unknown workspace operation.")
-    if action not in ("ensure", "status", "start", "switch", "code", "authorize", "display", "chat", "chat-models", "tool") or (
+    if action not in ("ensure", "status", "start", "switch", "code", "authorize", "display", "chat", "chat-models", "identity", "tool") or (
             action in ("start", "code") and provider not in (*DEPLOYMENTS, "chrome")):
         raise ValueError("Unknown workspace operation.")
     ready = allocation(ns, ensure=action == "ensure")
@@ -325,6 +329,13 @@ def dispatch(ns, action, provider=None, code=None, turn=None, on_delta=lambda _t
         if not ready:
             raise ValueError("Workspace is not ready.")
         return tool_runner.execute(ns,turn,kubectl=kubectl,run=run,container=container,status=lambda:dispatch(ns,"status"))
+    if action == "identity" or (action == "chat-models" and provider == "claude"):
+        if provider not in ("codex","claude") or not ready or not provider_state(ns,provider):
+            return {"status":"disconnected","models":[]}
+        worker = CLAUDE_WORKER if provider == "claude" else CHAT_WORKER
+        op = "account" if action == "identity" else "models"
+        proc = run(container(ns,provider,"node","-e",worker,interactive=True),data=json.dumps({"operation":op}))
+        return json.loads(proc.stdout)
     if action == "chat-models":
         if provider == "gemini":
             return gemini_models(ns) if ready else {"models": [], "status": "capacity"}

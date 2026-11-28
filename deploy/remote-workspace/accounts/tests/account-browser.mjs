@@ -7,6 +7,7 @@ import { Duplex } from 'node:stream';
 import { chromium } from 'playwright-core';
 import { workspaceAccount } from '../browser-account.cjs';
 import { Accounts, workspaceFor } from '../identity.mjs';
+import { ConnectionProfiles } from '../profiles.mjs';
 import { accountServer } from '../server.mjs';
 import actions from '../browser-action.cjs';
 
@@ -29,6 +30,11 @@ const accounts = new Accounts(':memory:');
 const providers = { codex: 'disconnected', claude: 'disconnected', antigravity: 'disconnected', chrome: 'ready' };
 const starts = [];
 const primary = workspaceFor('fixture'), viewers = [], authorizations = [];
+const connectedSlots = new Map();
+function slot(workspace) {
+  const profiles = new ConnectionProfiles(accounts.db);
+  return accounts.db.prepare('SELECT owner,provider,profile,email FROM provider_accounts').all().find(p=>profiles.namespace(p.owner,p.profile)===workspace);
+}
 let second, showGoogleChooser = false;
 const firstChunk = Promise.withResolvers();
 const lastChunk = Promise.withResolvers();
@@ -49,15 +55,29 @@ const server = accountServer({
   },
   broker: {
     async call(workspace, action, provider, code) {
+      const binding = slot(workspace);
+      if (binding) {
+        const actual = connectedSlots.get(workspace);
+        if (action==='ensure') return {ready:true};
+        if (action==='status') return {ready:true,providers:{[binding.provider]:actual ? 'connected':'disconnected'}};
+        assert.equal(provider,binding.provider);
+        if (action==='identity') return {account:actual};
+        if (action==='start' || action==='switch') {
+          return {url:provider==='codex'?'https://auth.openai.com/codex/device':'https://claude.ai/oauth/authorize',message:'Approve the synthetic account.'};
+        }
+        if (action==='chat-models') return {account:actual,models: actual ? [{id:provider==='codex'?'personal-model':'claude/claude-fixture',name:'Account model'}] : []};
+        throw Error('Unexpected operation');
+      }
       if (workspace !== primary) {
         second ??= workspace;
         assert.equal(workspace, second);
-        if (action === 'chat-models') return {models:provider === 'codex' ? [{id:'secondary-model',name:'Secondary Model'}] : []};
+        if (action === 'chat-models') return {models:provider === 'gemini' ? [{id:'gemini/secondary-model',name:'Secondary Model'}] : []};
         if (action === 'ensure') return {ready:true};
         if (action === 'status') return {ready:true,providers:{codex:'disconnected',claude:'disconnected',antigravity:'disconnected',chrome:'ready'}};
         if (action === 'start' && provider === 'chrome') return {password:'fixture-secondary'};
         if (action === 'authorize') { authorizations.push([workspace,provider]); return {password:'fixture-secondary'}; }
       }
+      if (action === 'chat-models' && provider === 'claude') return {models:[{id:'claude/claude-fixture',name:'Claude Fixture'}]};
       if (action === 'chat-models' && provider === 'gemini') return {models:[{id:'gemini/gemini-fixture',name:'Gemini Fixture'}]};
       if (action === 'chat-models') return {plan:'pro',models:[
         {id:'fixture-a', name:'Fixture A', isDefault:true}, {id:'fixture-b', name:'Fixture B', isDefault:false}
@@ -87,9 +107,13 @@ const server = accountServer({
       executed++;
       return {ok:true,output:'terminal-receipt-39'};
     },
-    async chat(owner,{thread,prompt,model,context}, onDelta) {
+    async chat(owner,{thread,prompt,model,context,expectedEmail}, onDelta) {
+      if (slot(owner)) {
+        assert.equal(expectedEmail,connectedSlots.get(owner));
+        return {status:'completed',thread:thread || crypto.randomUUID(),model,account:expectedEmail,reply:'Reply from '+model};
+      }
       if (prompt === 'Confirm second profile') {
-        assert.equal(owner,second); assert.equal(model,'secondary-model');
+        assert.equal(owner,second); assert.equal(model,'gemini/secondary-model');
         return {status:'completed',thread:crypto.randomUUID(),model,reply:'Account two replied'};
       }
       assert.equal(owner,primary);
@@ -199,7 +223,7 @@ try {
   await page.waitForFunction(() => document.querySelector('#chat-model').value === 'fixture-b');
   assert.deepEqual(await page.locator('.agent-message strong').allTextContents(),['fixture-a','fixture-b']);
   const picker=page.getByRole('combobox',{name:'Model'});
-  assert.deepEqual(await picker.locator('optgroup').evaluateAll(gs=>gs.map(g=>g.label)),['Codex · Pro','Gemini']);
+  assert.deepEqual(await picker.locator('optgroup').evaluateAll(gs=>gs.map(g=>g.label)),['Codex · Pro','Gemini','Claude']);
   await picker.selectOption('gemini/gemini-fixture');
   await input.fill('What does Gemini recall?');
   await send.click();
@@ -262,6 +286,7 @@ try {
       assert.equal(await access.inputValue(),'full');
     }
     await chatsNav.click(); await newChat.click();
+    await page.getByLabel('Chat provider').selectOption('gemini');
     await page.getByLabel('Model',{exact:true}).selectOption('gemini/gemini-fixture');
     await input.fill('Run the approval fixture'); await send.click();
     if (mode !== 'full') {
@@ -296,6 +321,7 @@ try {
   await page.locator('#close-view').click();
   const settings = page.getByRole('button',{name:'Settings',exact:true});
   await settings.click();
+  await page.getByLabel('Provider',{exact:true}).selectOption('gemini');
   showGoogleChooser = true;
   await page.getByRole('link',{name:'Connect another Google account'}).click();
   assert.equal(new URL(page.url()).origin,chooserOrigin);
@@ -321,12 +347,13 @@ try {
   await preferred.selectOption({label:'work@example.invalid'});
   await page.getByText('Account for new chats saved.').waitFor();
   await chats.click(); await newChat.click();
-  await page.getByLabel('Model',{exact:true}).selectOption('secondary-model');
+  await page.getByLabel('Chat provider').selectOption('gemini');
+  await page.getByLabel('Model',{exact:true}).selectOption('gemini/secondary-model');
   const accountPicker = page.getByLabel('Provider account',{exact:true});
   await accountPicker.selectOption({label:'Primary'});
-  await picker.selectOption('fixture-a');
+  await picker.selectOption('gemini/gemini-fixture');
   await accountPicker.selectOption({label:'work@example.invalid'});
-  await picker.selectOption('secondary-model');
+  await picker.selectOption('gemini/secondary-model');
   await input.fill('Confirm second profile'); await send.click();
   await page.getByText('Account two replied',{exact:true}).waitFor();
   await page.reload();
@@ -335,7 +362,34 @@ try {
   await page.getByRole('button',{name:'Remember the fixture'}).click();
   await page.getByText('Account · Primary',{exact:true}).waitFor();
   await picker.selectOption('fixture-b');
-  await back.click(); await connections.click();
+  await back.click();
+  for (const [provider,name,model] of [['codex','OpenAI','personal-model'],['claude','Claude','claude/claude-fixture']]) {
+    await settings.click();
+    await page.getByLabel('Provider',{exact:true}).selectOption(provider);
+    await page.getByRole('button',{name:'Connect another '+name+' account'}).click();
+    await page.getByLabel('Account email').fill('same@example.invalid');
+    await page.getByRole('button',{name:'Continue to sign in'}).click();
+    await page.getByRole('link',{name:'Open sign-in page'}).waitFor();
+    const profiles = new ConnectionProfiles(accounts.db);
+    const id = profiles.list(primary,provider).profiles.find(p=>p.label==='same@example.invalid').id;
+    const namespace = profiles.namespace(primary,id);
+    connectedSlots.set(namespace,'wrong@example.invalid');
+    await chats.click(); await newChat.click();
+    await page.getByLabel('Chat provider').selectOption(provider);
+    await accountPicker.selectOption(id);
+    await picker.getByRole('option',{name:/different account/}).waitFor({state:'attached'});
+    assert.equal(await send.isEnabled(),false);
+    connectedSlots.set(namespace,'same@example.invalid');
+    await page.getByRole('button',{name:'Reload models'}).click();
+    await picker.selectOption(model);
+    await input.fill('hi'); await send.click();
+    await page.getByText('Reply from '+model,{exact:true}).waitFor();
+    await page.reload();
+    await page.getByText('Account · same@example.invalid',{exact:true}).waitFor();
+    await back.click();
+  }
+  assert.equal(connectedSlots.size,2);
+  await connections.click();
   console.log('Verified two scoped browser displays, provider authorization, account-specific catalogs, default selection, reply routing and reopened chat bindings.');
   await page.getByRole('button', { name: 'Sign out' }).click();
   await page.getByRole('link', { name: 'Sign in with Google' }).waitFor();

@@ -4,9 +4,11 @@ In the Mac app, open **Settings → Account → Manage account**. Google signs y
 
 Codex CLI uses OpenAI’s device-code flow. If OpenAI reports that it is disabled, the account owner can enable device-code sign-in in ChatGPT’s Security settings, then return to **Connect**. Claude Code uses its own authorization page. Antigravity CLI opens Google’s personal-account consent flow. Enter the code from Google’s Antigravity confirmation page in the account window. Its worker checks the authenticated model catalog and keeps its credentials in its own persistent home. Remote Chrome opens Google’s sign-in page in the workspace and preserves the current verification step when reopened. Kolmogor shows Chrome as connected after it sees the signed-in Google Account menu.
 
-In the signed-in workspace, **Settings → Connect another Google account** opens Google’s account chooser. Returning from Google adds its verified email to your workspace. Choosing the same Google account again reopens its existing profile. In **Connections**, choose that profile and connect each service you use. **Open sign-in page** uses the device browser. **Sign in with workspace Chrome** opens the provider’s current authorization page in that profile’s private Chrome. Google can offer an account already signed in to the chosen browser. Each provider still requires its own authorization. Adding a Google identity requests only identity and email scopes. It does not grant provider subscriptions or create another workspace login.
+In the signed-in workspace, **Settings → Provider → Gemini → Connect another Google account** opens Google’s account chooser. Returning from Google adds its verified email to your workspace. Choosing the same Google account again reopens its existing profile. In **Connections**, choose that profile and connect each service you use. **Open sign-in page** uses the device browser. **Sign in with workspace Chrome** opens the provider’s current authorization page in that profile’s private Chrome. Google can offer an account already signed in to the chosen browser. Each provider still requires its own authorization. Adding a Google identity requests only identity and email scopes. It does not grant provider subscriptions or create another workspace login.
 
-Choose the default account for new chats in Settings, or choose an account in the new chat composer. A chat keeps its account when reopened, including after a default change. Existing chats and connections start under **Primary**. Each additional provisioned profile consumes one broker allocation and has separate provider homes, Chrome storage and display credentials. The workspace owner shares chat history, access settings, and the terminal tool’s files across their profiles.
+For OpenAI and Claude, choose the provider in **Settings**, tap **Connect another account**, and enter the email you use with that provider. Complete the provider's sign-in in Connections. A profile is ready for chat when the CLI reports that email. The catalog and the sending CLI both check the provider identity. A mismatched login cannot receive a prompt.
+
+A fresh chat offers provider, account, and model selection. Each provider has its own default for new chats. A chat keeps its account when reopened, including after a default change. Existing chats and connections start under **Primary**. Each additional provisioned profile consumes one broker allocation and has separate provider homes, Chrome storage and display credentials. The workspace owner shares chat history, access settings, and the terminal tool’s files across their profiles.
 
 ## Account and workspace boundaries
 
@@ -26,7 +28,7 @@ The workspace streams Codex's answer text from its private app-server transport.
 
 When upgrading an existing workspace, apply the updated Codex pod manifest before starting the new broker. The CLI pod mounts the same account and session volume at an additional path with read-only empty configuration and rules for chat inference. Its normal interactive configuration remains available at the original path.
 
-The workspace picker groups models by provider. Codex lists every selectable model for the remote Codex login and shows its plan. To use another subscription, open **Connections → Codex CLI → Switch account** and authorize the new login on OpenAI’s device page. Gemini lists the Google models and reasoning levels available through the workspace’s Antigravity CLI connection.
+The workspace picker groups models by provider. Codex lists every selectable model for the remote Codex login and shows its plan. To keep two subscriptions available, connect both in Settings and choose the account when starting a chat. Gemini lists the Google models and reasoning levels available through the workspace’s Antigravity CLI connection.
 
 Within a provider, the next message resumes the bound CLI session. Switching providers starts a new provider session in the same Kolmogor chat and includes recent completed exchanges from that chat. Transfers are limited to 32 KiB and 64 exchanges. The transfer marks omitted or shortened history, while the complete transcript stays in SQLite. Gemini checks the selected model and effort in its ACP session before dispatch. Completed replies retain their model and reopening restores the last successful choice.
 
@@ -34,7 +36,7 @@ Within a provider, the next message resumes the bound CLI session. Switching pro
 
 In **Settings → Workspace access**, **Restricted** asks for approval on each action.
 **Full Access** runs actions automatically in that user's workspace. This preference
-is stored in SQLite and shared by the user's devices. Both Codex and Gemini can read
+is stored in SQLite and shared by the user's devices. Codex, Gemini, and Claude can read
 connection statuses, run Bash commands, and list, open, read and interact with
 ordinary web pages in workspace Chrome.
 

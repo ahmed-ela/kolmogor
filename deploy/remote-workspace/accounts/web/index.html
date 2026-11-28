@@ -49,6 +49,9 @@
               <div id="draft-greeting" class="empty" hidden>
                 <svg class="brand" aria-hidden="true"><use href="#i-brand"/></svg>
                 <h2>Kolmogor will take care of it.</h2>
+                <label for="chat-provider">Provider</label>
+                <select id="chat-provider" aria-label="Chat provider"><option value="codex">OpenAI</option><option value="gemini">Gemini</option><option value="claude">Claude</option></select>
+                <label for="chat-profile">Account</label>
                 <select id="chat-profile" aria-label="Provider account" hidden></select>
               </div>
               <p id="thread-profile" hidden></p>
@@ -99,9 +102,17 @@
             <p>Full Access lets your agent run commands and use your workspace browser without asking.</p>
             <p id="access-status" role="status"></p>
             <h2>Provider accounts</h2>
+            <label for="settings-provider">Provider</label>
+            <select id="settings-provider"><option value="codex">OpenAI</option><option value="gemini">Gemini</option><option value="claude">Claude</option></select>
             <label for="default-profile">Account for new chats</label>
             <select id="default-profile" disabled></select>
             <button type="button" id="manage-profile" disabled>Manage connections</button>
+            <button id="add-provider-account" type="button" hidden>Connect another OpenAI account</button>
+            <form id="provider-account-form" hidden>
+              <label for="provider-email">Account email</label>
+              <input id="provider-email" type="email" autocomplete="email" maxlength="254" required>
+              <button type="submit">Continue to sign in</button>
+            </form>
             <a id="connect-google" class="primary" hidden>Connect another Google account</a>
             <p>Choose an account for each new chat. Manage its provider sign-ins in Connections.</p>
             <p id="profile-status" role="status"></p>

@@ -159,3 +159,8 @@ a, .text-button { color: var(--accent); }
   .screen-heading { padding-block: 4px; }
   #draft-greeting { min-height: 0; }
 }
+
+#chat-provider, #settings-provider, #provider-email { max-width: 100%; min-height: 44px; font: inherit; }
+#draft-greeting select { width: min(100%, 21rem); text-overflow: ellipsis; }
+#draft-greeting label { font-size: .85rem; color: var(--secondary); }
+#provider-account-form:not([hidden]) { display: grid; gap: .5rem; }

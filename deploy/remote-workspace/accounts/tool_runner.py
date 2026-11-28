@@ -55,7 +55,7 @@ After each action Kolmogor returns its receipt for you to use in the same chat.
             if self.plain or result.get('rerouted'):
                 raise ValueError('Unverified workspace action.')
             action = json.loads(text[len(self.marker):])
-            return {'status':'action','action':action,'model':result.get('model'),'thread':result.get('thread')}
+            return {'status':'action','action':action,'model':result.get('model'),'thread':result.get('thread'), **({'account':result['account']} if result.get('account') else {})}
         if self.requesting:
             raise ValueError('Unverified workspace reply.')
         return result

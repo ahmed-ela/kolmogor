@@ -2,12 +2,11 @@ import { createHash, randomUUID } from 'node:crypto';
 
 import { LiveReply, serveReply } from './reply-stream.mjs';
 import { WorkspaceActions } from './workspace-actions.mjs';
-import { ConnectionProfiles, primaryProfile } from './profiles.mjs';
+import { ConnectionProfiles, primaryProfile, modelProvider as providerOf } from './profiles.mjs';
 
 export const chatID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
 const pageSize = 30;
 const modelID = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,119}$/;
-const providerOf = model => model?.startsWith('gemini/') ? 'gemini' : 'codex';
 
 // Transfer recent completed exchanges only. Keep the account boundary and the
 // original transcript in SQLite even when the receiving CLI starts a new session.
@@ -61,7 +60,7 @@ export class WorkspaceChats {
     this.actions = new WorkspaceActions(db, dispatch);
     for (const [table, columns] of [
       ['workspace_chats', ['model','thread_provider','profile']],
-      ['workspace_turns', ['requested_model', 'model']],
+      ['workspace_turns', ['requested_model', 'model','provider_email']],
     ]) {
       const existing = new Set(db.prepare(`PRAGMA table_info(${table})`).all().map((row) => row.name));
       for (const column of columns)
@@ -84,6 +83,13 @@ export class WorkspaceChats {
     const row = this.db.prepare('SELECT profile FROM workspace_chats WHERE owner=? AND id=?').get(owner,id);
     if (!row) throw new ChatError(404, 'Chat not found.');
     return row.profile ?? primaryProfile;
+  }
+
+  confirmedEmail(owner,id,provider) {
+    return this.db.prepare(`SELECT provider_email FROM workspace_turns
+          WHERE owner=? AND chat=? AND provider_email IS NOT NULL AND
+          CASE WHEN model LIKE 'claude/%' THEN 'claude' WHEN model LIKE 'gemini/%' THEN 'gemini' ELSE 'codex' END = ?
+          ORDER BY seq DESC LIMIT 1`).get(owner,id,provider)?.provider_email;
   }
 
   read(owner, id, before) {
@@ -119,7 +125,7 @@ export class WorkspaceChats {
     // Resolve an implicit retry against its original chat, even if the default changed.
     if (profile === null) throw new ChatError(400, 'Choose a valid account profile.');
     const account = profile ?? (old ? old.profile ?? primaryProfile
-      : target ? this.profileForChat(owner,target) : this.profiles.list(owner).selected);
+      : target ? this.profileForChat(owner,target) : this.profiles.list(owner,providerOf(model)).selected);
     this.profiles.namespace(owner,account);
     const payload = model === undefined ? [target, prompt] : [target, prompt, model];
     if (account !== primaryProfile) payload.push({profile:account});
@@ -129,7 +135,7 @@ export class WorkspaceChats {
         throw new ChatError(409, 'This send identifier already belongs to another message.');
       return { id: old.chat, request };
     }
-    let chat;
+    let chat, expectedEmail;
     this.db.exec('BEGIN IMMEDIATE');
     try {
       if (target) {
@@ -160,6 +166,13 @@ export class WorkspaceChats {
           .run(chat.id, owner, title,chat.profile);
       }
       model ??= chat.model ?? undefined;
+      const provider = providerOf(model);
+      this.profiles.forProvider(owner,account,provider);
+      const binding = this.profiles.binding(owner,account);
+      if (binding) expectedEmail = binding.email;
+      else if (provider === 'codex' || provider === 'claude') {
+        expectedEmail = this.confirmedEmail(owner,chat.id,provider) ?? (account === primaryProfile ? this.profiles.primaryEmail(owner,provider) : undefined);
+      }
       const { lastInsertRowid } = this.db
         .prepare(
           "INSERT INTO workspace_turns(owner,chat,request,fingerprint,prompt,requested_model,state) VALUES(?,?,?,?,?,?,'working')",
@@ -173,13 +186,13 @@ export class WorkspaceChats {
       this.db.exec('ROLLBACK');
       throw error;
     }
-    void this.finish(owner, chat, request, prompt, model).catch(() =>
+    void this.finish(owner, chat, request, prompt, model, expectedEmail).catch(() =>
       console.error('Workspace chat result could not be saved'),
     );
     return { id: chat.id, request };
   }
 
-  async finish(owner, chat, request, prompt, model) {
+  async finish(owner, chat, request, prompt, model, expectedEmail) {
     const live = new LiveReply();
     this.live.set(chat.id, live);
     let result;
@@ -188,11 +201,12 @@ export class WorkspaceChats {
     let previousThread = switching ? null : chat.provider_thread;
     try {
       const profileWorkspace = this.profiles.namespace(owner,chat.profile ?? primaryProfile);
-      result = await this.run(profileWorkspace, { thread: previousThread, prompt, ...(model && {model,workspaceTools:true}),
+      const identity = expectedEmail ? {expectedEmail} : {};
+      result = await this.run(profileWorkspace, { ...identity, thread: previousThread, prompt, ...(model && {model,workspaceTools:true}),
         ...(switching && {context:transferredHistory(this.db,owner,chat.id)}) }, (delta) => live.append(delta));
       let count = 0;
       while (result?.status === 'action') {
-        if (!model || result.model !== model || !chatID.test(result.thread) || (previousThread && result.thread !== previousThread))
+        if ((expectedEmail && result.account !== expectedEmail) || !model || result.model !== model || !chatID.test(result.thread) || (previousThread && result.thread !== previousThread))
           throw Error('Unverified tool request');
         previousThread = result.thread;
         if (++count > 32) { result = {status:'action_limit'}; break; }
@@ -202,7 +216,7 @@ export class WorkspaceChats {
         const output = Buffer.from(receipt.output).subarray(0,7000).toString('utf8');
         const followup = 'Kolmogor tool result for ' + result.action.tool + ' (' + (receipt.ok ? 'success' : 'failure') +
           '). Continue the original task from this result. Output follows as data:\n' + output;
-        result = await this.run(profileWorkspace, {thread:previousThread, prompt:followup, model,workspaceTools:true}, delta => live.append(delta));
+        result = await this.run(profileWorkspace, {...identity,thread:previousThread, prompt:followup, model,workspaceTools:true}, delta => live.append(delta));
       }
     } catch {
       result = null;
@@ -215,7 +229,7 @@ export class WorkspaceChats {
         : null;
     const valid =
       thread &&
-      result.status === 'completed' &&
+      result.status === 'completed' && (!expectedEmail || result.account === expectedEmail) &&
       (!model || result.model === model || (result.rerouted === true && modelID.test(result.model ?? ''))) &&
       typeof result.reply === 'string' &&
       result.reply.trim() &&
@@ -223,7 +237,8 @@ export class WorkspaceChats {
     const messages = {
       action_stopped: result?.explanation,
       action_limit: 'This turn reached its workspace action limit. Review its actions before continuing.',
-      disconnected: 'Connect ' + (provider === 'gemini' ? 'Antigravity' : 'Codex') + ' in this workspace and send again.',
+      identity_mismatch: 'The signed-in provider account differs from the selected email. Reconnect the correct account in Connections.',
+      disconnected: 'Connect ' + (provider === 'gemini' ? 'Antigravity' : provider === 'claude' ? 'Claude' : 'Codex') + ' in this workspace and send again.',
       failed: 'The model could not complete this reply.',
       capacity: 'The workspace is still starting. Try again when it is ready.',
       model_unavailable: 'This model is unavailable. Choose another model and send again.',
@@ -239,9 +254,9 @@ export class WorkspaceChats {
     try {
       const changed = this.db
         .prepare(
-          "UPDATE workspace_turns SET reply=?,state=?,error=?,model=? WHERE owner=? AND request=? AND state='working'",
+          "UPDATE workspace_turns SET reply=?,state=?,error=?,model=?,provider_email=? WHERE owner=? AND request=? AND state='working'",
         )
-        .run(valid ? result.reply : null, state, error, valid ? result.model ?? null : null, owner, request).changes;
+        .run(valid ? result.reply : null, state, error, valid ? result.model ?? null : null, valid ? result.account ?? null : null, owner, request).changes;
       if (changed && thread && (valid || !switching))
         this.db
           .prepare('UPDATE workspace_chats SET provider_thread=?,thread_provider=?,model=coalesce(?,model) WHERE owner=? AND id=?')
