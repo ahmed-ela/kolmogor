@@ -49,16 +49,19 @@ async function browserAction(context, action) {
   if (new URL(frame.url).origin !== new URL(url).origin || action.url !== url) return result(false,'The page changed. Read the tab list again.');
   if (action.tool === 'browser_read') {
     const {nodes} = await cdp.send('Accessibility.getFullAXTree',{frameId:frame.id});
-    const controls = [], text = [];
+    const document = nodes.find(node => !node.ignored && node.role?.value === 'RootWebArea');
+    const title = document ? label(document) : '';
+    const controls = [], headings = [], text = [];
     let size = 0;
     for (const node of nodes) {
       if (node.ignored) continue;
       const role = node.role?.value, name = label(node);
+      if (role === 'heading' && name && headings.length < 16) headings.push(name);
       if (roles.has(role) && node.backendDOMNodeId && controls.length < 32)
         controls.push({role,label:name,ref:frame.loaderId + '.' + node.backendDOMNodeId});
       else if (role === 'StaticText' && name && size < 1800) { text.push(name); size += name.length; }
     }
-    return result(true,{tab:action.tab,url,controls,text:text.join(' ').slice(0,1800)});
+    return result(true,{tab:action.tab,url,title,headings,text:text.join(' ').slice(0,1800),controls});
   }
   const [document,number] = String(action.ref).split('.');
   if (document !== frame.loaderId || !/^[1-9]\d{0,9}$/.test(number)) return result(false,'The page changed. Read it again.');

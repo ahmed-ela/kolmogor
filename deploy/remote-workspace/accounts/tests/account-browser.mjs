@@ -288,11 +288,15 @@ try {
 
   const remoteChrome = await browser.newContext();
   await remoteChrome.route('https://fixture.example.org/**',route=>route.fulfill({contentType:'text/html',
-    body:'<label>Name<input id="name"></label><button onclick="document.querySelector(\'p\').textContent=document.querySelector(\'input\').value">Apply</button><p>Ready</p>'}));
+    body:'<title>Test document title</title><label>Name<input id="name"></label><button onclick="document.querySelector(\'p\').textContent=document.querySelector(\'input\').value">Apply</button><p>Ready</p>'}));
   const {browserAction}=actions;
   const opened=JSON.parse((await browserAction(remoteChrome,{tool:'browser_open',url:'https://fixture.example.org/'})).output);
   const readPage=async()=>JSON.parse((await browserAction(remoteChrome,{tool:'browser_read',...opened})).output);
   const snapshot=await readPage();
+  assert.equal(snapshot.title,'Test document title');
+  assert.deepEqual(snapshot.headings,[]);
+  await remoteChrome.pages()[0].evaluate(()=>{ const h=document.createElement('h1');h.textContent='Actual heading';document.body.prepend(h); });
+  assert.deepEqual((await readPage()).headings,['Actual heading']);
   const field=snapshot.controls.find(c=>c.role==='textbox'), apply=snapshot.controls.find(c=>c.label==='Apply');
   assert.ok(field && apply);
   assert.ok((await browserAction(remoteChrome,{tool:'browser_fill',...opened,...field,text:'gentian'})).ok);
