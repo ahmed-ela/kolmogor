@@ -303,8 +303,8 @@ try {
   await page.getByRole('link',{name:'work@example.invalid'}).click();
   await page.getByText('Connected work@example.invalid',{exact:true}).waitFor();
   showGoogleChooser = false;
-  await connections.click();
-  await page.getByRole('combobox',{name:'Connection account',exact:true}).selectOption({label:'work@example.invalid'});
+  await page.getByRole('button',{name:'Manage connections'}).click();
+  await page.waitForFunction(()=>document.querySelector('#connection-profile').selectedOptions[0]?.textContent==='work@example.invalid');
   await page.getByRole('button',{name:'Open browser',exact:true}).click();
   await page.locator('#screen canvas').waitFor({state:'attached'});
   await page.waitForFunction(() => !!document.querySelector('#screen canvas'));

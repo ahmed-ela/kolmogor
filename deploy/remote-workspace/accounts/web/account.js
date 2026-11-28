@@ -199,7 +199,7 @@ access.onchange = async () => {
   await loadAccess();
 };
 const defaultProfile = $('#default-profile'), managedProfile = $('#connection-profile');
-let profilesRequest = 0, connectMarker;
+let profilesRequest = 0, connectMarker, managedAccount;
 async function loadProfiles() {
   const request = ++profilesRequest;
   const data = await api('/api/profiles');
@@ -228,11 +228,12 @@ defaultProfile.onchange = async () => {
   try { await loadProfiles(); } catch (err) { profileError(err); }
 };
 managedProfile.onchange = () => {
-  resetConnections(managedProfile.value);
+  managedAccount = managedProfile.value;
+  resetConnections(managedAccount);
   checkConnections();
 };
 $('#manage-profile').onclick = () => {
-  resetConnections(defaultProfile.value);
+  resetConnections(managedAccount ?? defaultProfile.value);
   showSection('connections');
 };
 // The native host follows this tap using its existing system Google sign-in flow.
@@ -332,7 +333,11 @@ try {
       if (connected) {
         const data = await api('/api/profiles');
         const account = data.profiles.find(row => row.id === connected);
-        if (account) $('#profile-status').textContent = 'Connected ' + (connected === 'primary' ? me.email : account.label);
+        if (account) {
+          managedAccount = account.id;
+          resetConnections(account.id);
+          $('#profile-status').textContent = 'Connected ' + (connected === 'primary' ? me.email : account.label);
+        }
       }
     }
     timer = setInterval(checkConnections, 5000);
