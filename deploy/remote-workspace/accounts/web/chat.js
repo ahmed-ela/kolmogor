@@ -48,7 +48,9 @@ export function openChats(account) {
   const drafts = new Map();
   const choices = new Map();
   const picker = $('chat-model');
-  let catalog = [], providers = {}, loadingModels, catalogError = '', storedModel, historyReady = false;
+  const profilePicker = $('chat-profile');
+  let modelRequest = 0, draftProfile, catalogProfile;
+  let catalog = [], providers = {}, catalogError = '', storedModel, historyReady = false;
   function renderPicker() {
     const choice = choices.get(selected) || storedModel || catalog.find((m) => m.isDefault)?.id || catalog[0]?.id;
     const options = [];
@@ -69,23 +71,40 @@ export function openChats(account) {
     controls();
   }
   async function loadModels() {
-    if (loadingModels) return loadingModels;
+    const current = ++modelRequest, chat = selected;
+    const query = new URLSearchParams(chat ? {chat} : draftProfile ? {profile:draftProfile} : {});
+    catalog = [];
+    catalogProfile = undefined;
     catalogError = '';
-    loadingModels = api('/models').then((result) => {
+    renderPicker();
+    try {
+      const result = await api('/models' + (query.size ? '?' + query : ''));
+      if (current !== modelRequest || selected !== chat) return;
+      catalogProfile = result.profile;
       catalog = result.models || [];
       providers = result.providers || {};
+      const choices = result.profiles ?? [];
+      profilePicker.replaceChildren(...choices.map(p => new Option(p.label,p.id)));
+      profilePicker.value = catalogProfile;
+      profilePicker.hidden = chat !== '' || choices.length < 2;
+      const indicator = $('thread-profile');
+      indicator.hidden = !chat || choices.length < 2;
+      indicator.textContent = 'Account · ' + (choices.find(p => p.id === catalogProfile)?.label ?? '');
       if (!catalog.length) catalogError = 'Connect a provider in Connections';
       else if (Object.values(providers).some(p => p.status === 'unavailable')) catalogError = 'Some models are unavailable';
-    }).catch(() => {
-      catalog = [];
+    } catch {
+      if (current !== modelRequest || selected !== chat) return;
       catalogError = 'Models unavailable';
-    }).finally(() => {
-      loadingModels = undefined;
-      renderPicker();
-    });
+    }
     renderPicker();
-    return loadingModels;
   }
+  profilePicker.onchange = () => {
+    if (selected !== '' || sending || (retry && retry.prompt === input.value)) return;
+    retry = undefined;
+    draftProfile = profilePicker.value;
+    choices.delete('');
+    void loadModels();
+  };
   picker.onchange = () => {
     choices.set(selected, picker.value);
     controls();
@@ -162,6 +181,7 @@ export function openChats(account) {
     $('workspace').toggleAttribute('data-thread', visible);
     $('destinations').hidden = visible;
     picker.hidden = !visible;
+    profilePicker.disabled = sending || Boolean(retry && retry.prompt === input.value);
     picker.disabled = !historyReady || !catalog.length || sending || working || Boolean(retry && retry.prompt === input.value);
     $('retry-models').hidden = !visible || !catalogError;
     $('chat-send').disabled = sending || working || !historyReady || !picker.value || !$('chat-input').value.trim();
@@ -178,6 +198,12 @@ export function openChats(account) {
     generation++;
     closeStream();
     selected = id;
+    modelRequest++;
+    catalog = [];
+    catalogProfile = undefined;
+    $('thread-profile').hidden = true;
+    profilePicker.hidden = true;
+    if (id === '' && !drafts.has('')) draftProfile = undefined;
     storedModel = undefined;
     historyReady = id === '';
     if (id) localStorage.setItem(key, id);
@@ -384,7 +410,7 @@ export function openChats(account) {
     event.preventDefault();
     const prompt = $('chat-input').value;
     if ($('chat-send').disabled) return;
-    if (!retry || retry.prompt !== prompt) retry = { prompt, model: picker.value, request: crypto.randomUUID() };
+    if (!retry || retry.prompt !== prompt) retry = { prompt, model: picker.value, profile:catalogProfile, request: crypto.randomUUID() };
     generation++;
     busyRead = false;
     sending = true;
@@ -398,6 +424,11 @@ export function openChats(account) {
       storedModel = retry.model;
       followReply = true;
       selected = result.id;
+      if (!same) {
+        draftProfile = undefined;
+        profilePicker.hidden = true;
+        $('thread-profile').hidden = profilePicker.options.length < 2;
+      }
       localStorage.setItem(key, selected);
       if (!same) rows.clear();
       retry = undefined;

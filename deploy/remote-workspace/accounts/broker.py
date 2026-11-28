@@ -45,7 +45,15 @@ const pw = require(require.resolve('playwright', {paths: ['/opt/workspace-tools'
 (async () => {
   const browser = await pw.chromium.connectOverCDP('http://127.0.0.1:9222');
   try {
-    console.log(JSON.stringify(await workspaceAccount(browser.contexts()[0], process.argv[1])));
+    const context = browser.contexts()[0];
+    if (process.argv[1] === 'authorize') {
+      const url = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+      const page = context.pages().find(p => p.url() === url) ?? await context.newPage();
+      if (page.url() !== url) await page.goto(url, {waitUntil:'commit', timeout:15000});
+      await page.bringToFront();
+    } else {
+      console.log(JSON.stringify(await workspaceAccount(context, process.argv[1])));
+    }
   } finally {
     await browser.close();
   }
@@ -131,6 +139,11 @@ def provider_state(ns, provider):
 def browser_account(ns, action):
     proc = run(container(ns, "chrome", "node", "-e", BROWSER, action))
     return json.loads(proc.stdout) is True
+
+
+def viewer(ns):
+    secret = run(kubectl(ns, "get", "secret", "browser-viewer", "-o", "jsonpath={.data.password}")).stdout
+    return {"password": base64.b64decode(secret).decode()}
 
 
 def sign_in_details(provider, output):
@@ -302,9 +315,9 @@ def chat_reply(ns, turn, on_delta):
 def dispatch(ns, action, provider=None, code=None, turn=None, on_delta=lambda _text: None):
     if not isinstance(ns, str) or not NAMESPACE.fullmatch(ns):
         raise ValueError("Invalid workspace.")
-    if action == "switch" and provider != "codex":
+    if (action == "switch" and provider != "codex") or (action == "authorize" and provider not in DEPLOYMENTS):
         raise ValueError("Unknown workspace operation.")
-    if action not in ("ensure", "status", "start", "switch", "code", "display", "chat", "chat-models", "tool") or (
+    if action not in ("ensure", "status", "start", "switch", "code", "authorize", "display", "chat", "chat-models", "tool") or (
             action in ("start", "code") and provider not in (*DEPLOYMENTS, "chrome")):
         raise ValueError("Unknown workspace operation.")
     ready = allocation(ns, ensure=action == "ensure")
@@ -341,9 +354,16 @@ def dispatch(ns, action, provider=None, code=None, turn=None, on_delta=lambda _t
         if action != "start":
             raise ValueError("Use Chrome’s own sign-in page.")
         browser_account(ns, "start")
-        secret = run(kubectl(ns, "get", "secret", "browser-viewer", "-o", "jsonpath={.data.password}")).stdout
-        return {"password": base64.b64decode(secret).decode()}
+        return viewer(ns)
     key = (ns, provider)
+    if action == "authorize":
+        with LOCK:
+            login = logins.get(key)
+            url = login.details().get("url") if login and login.proc.poll() is None else None
+        if not url:
+            raise ValueError("Start a new sign-in.")
+        run(container(ns, "chrome", "node", "-e", BROWSER, "authorize", interactive=True), data=json.dumps(url))
+        return viewer(ns)
     with LOCK:
         login = logins.get(key)
         if action == "code":

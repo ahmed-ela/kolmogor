@@ -3,7 +3,7 @@ import io
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 path = Path(__file__).resolve().parents[1] / "broker.py"
 module = importlib.util.spec_from_file_location("broker", path)
@@ -12,6 +12,26 @@ module.loader.exec_module(broker)
 
 
 class BrokerTests(unittest.TestCase):
+    def test_profile_authorization_uses_only_the_selected_live_provider_login(self):
+        a, b = "kolmogor-ws-u-" + "a" * 40, "kolmogor-ws-u-" + "b" * 40
+        login = MagicMock()
+        login.proc.poll.return_value = None
+        url = "https://claude.ai/oauth/authorize?fixture"
+        login.details.return_value = {"url": url}
+        with patch.object(broker, "allocation", return_value=True), patch.dict(broker.logins, {(a, "claude"): login}, clear=True), patch.object(broker, "run") as run, patch.object(broker, "viewer", return_value={"password": "fixture"}) as view:
+            for ns, provider in [(a, "codex"), (b, "claude"), (a, "chrome")]:
+                with self.assertRaises(ValueError):
+                    broker.dispatch(ns, "authorize", provider)
+            run.assert_not_called()
+            self.assertEqual(broker.dispatch(a, "authorize", "claude", code="https://ignored.invalid"), {"password": "fixture"})
+            self.assertEqual(run.call_args.kwargs["data"], broker.json.dumps(url))
+            self.assertIn(a, run.call_args.args[0])
+            self.assertNotIn(url, run.call_args.args[0])
+            view.assert_called_once_with(a)
+            login.proc.poll.return_value = 1
+            with self.assertRaises(ValueError):
+                broker.dispatch(a, "authorize", "claude")
+
     def test_namespace_validation_happens_before_any_work(self):
         with patch.object(broker, "allocation") as allocation:
             for ns in ("kolmogor", "kube-system", "kolmogor-ws-u-deadbeef", "", None):

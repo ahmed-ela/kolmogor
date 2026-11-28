@@ -3,6 +3,19 @@ import { openChats } from './chat.js';
 const $ = (selector) => document.querySelector(selector);
 const names = { codex: 'Codex CLI', claude: 'Claude Code', antigravity: 'Antigravity CLI', chrome: 'Chrome' };
 let renderedProviders;
+let profile = 'primary', epoch = 0;
+const scoped = (path) => path + '?profile=' + encodeURIComponent(profile);
+function resetConnections(id) {
+  epoch++;
+  profile = id;
+  loading = false;
+  renderedProviders = undefined;
+  queue = null;
+  clearStep();
+  $('#providers').replaceChildren();
+  $('#status').textContent = '';
+  $('#provider-health').textContent = 'Checking connections…';
+}
 let active,
   display,
   timer,
@@ -41,8 +54,20 @@ function clearStep() {
   $('#instructions').hidden = true;
   $('#instructions input').value = '';
   $('#authorize').removeAttribute('href');
+  $('#profile-authorize').hidden = true;
 }
-async function start(provider, switchAccount = false) {
+async function showDisplay(password, current, provider) {
+  const { view } = await import('/display.js');
+  if (epoch !== current || active !== provider || $('#connections').hidden) return;
+  closeDisplay();
+  $('#viewer').hidden = false;
+  const disconnect = view($('#screen'), password, () => {
+    if (display === disconnect) closeDisplay();
+  }, profile);
+  display = disconnect;
+}
+async function start(provider) {
+  const current = epoch;
   if (active !== provider) clearStep();
   active = provider;
   $('#instructions').hidden = false;
@@ -51,8 +76,9 @@ async function start(provider, switchAccount = false) {
   $('#skip').hidden = !queue;
   $('#instructions form').hidden = true;
   $('#authorize').hidden = true;
-  const data = await api('/api/connections/' + provider + (switchAccount ? '/switch' : '/start'), 'POST');
-  if (active !== provider) return;
+  $('#profile-authorize').hidden = true;
+  const data = await api(scoped('/api/connections/' + provider + '/start'), 'POST');
+  if (current !== epoch || active !== provider) return;
   if (data.connected) {
     clearStep();
     return;
@@ -60,20 +86,14 @@ async function start(provider, switchAccount = false) {
   if (provider === 'chrome') {
     $('#instructions p').textContent =
       'Sign in to Google in your workspace browser. Your session stays on this workspace.';
-    $('#viewer').hidden = false;
-    const { view } = await import('/display.js');
-    if (active !== provider) return;
-    closeDisplay();
-    $('#viewer').hidden = false;
-    display = view($('#screen'), data.password, () => {
-      $('#viewer').hidden = true;
-    });
+    await showDisplay(data.password, current, provider);
     return;
   }
   $('#instructions p').textContent = data.message;
   const link = $('#authorize');
   link.hidden = !data.url;
   if (data.url) link.href = data.url;
+  $('#profile-authorize').hidden = !data.url;
   $('#instructions form').hidden = !(data.acceptsCode && data.url);
   pending = !data.url;
 }
@@ -116,15 +136,14 @@ function renderProviders(providers) {
       provider === 'chrome'
         ? 'Open browser'
         : status === 'connected'
-          ? (provider === 'codex' ? 'Switch account' : 'Check connection')
+          ? 'Check connection'
           : status === 'pending'
             ? 'Continue'
             : 'Connect';
     button.onclick = () =>
       busy(button, async () => {
         queue = null;
-        if (provider === 'codex' && status === 'connected') await start(provider,true);
-        else if (provider !== 'chrome' && status === 'connected') await refresh();
+        if (provider !== 'chrome' && status === 'connected') await refresh();
         else await start(provider);
       });
     label.append(sub);
@@ -137,11 +156,14 @@ function renderProviders(providers) {
 async function refresh() {
   if (loading) return;
   loading = true;
+  const current = epoch;
   try {
-    const state = await api('/api/connections');
+    const allocation = await api(scoped('/api/workspace'), 'POST');
+    if (epoch !== current) return;
+    const state = allocation.ready ? await api(scoped('/api/connections')) : allocation;
+    if (epoch !== current) return;
     if (!state.ready) {
       $('#provider-health').textContent = 'Preparing your private workspace…';
-      await api('/api/workspace', 'POST');
       return;
     }
     $('#provider-health').textContent = '';
@@ -149,8 +171,10 @@ async function refresh() {
     if (queue && (!active || state.providers[active] === 'connected')) await next(state.providers);
     else if (active && state.providers[active] === 'connected' && active !== 'chrome') clearStep();
     else if (active && pending) await start(active);
+  } catch (err) {
+    if (epoch === current) throw err;
   } finally {
-    loading = false;
+    if (epoch === current) loading = false;
   }
 }
 function checkConnections() {
@@ -174,6 +198,58 @@ access.onchange = async () => {
   } catch (err) { $('#access-status').textContent = err.message; }
   await loadAccess();
 };
+const defaultProfile = $('#default-profile'), managedProfile = $('#connection-profile');
+let profilesRequest = 0;
+async function loadProfiles() {
+  const request = ++profilesRequest;
+  const data = await api('/api/profiles');
+  if (request !== profilesRequest) return;
+  for (const picker of [defaultProfile, managedProfile])
+    picker.replaceChildren(...data.profiles.map(({id,label}) => new Option(label,id)));
+  defaultProfile.value = data.selected;
+  managedProfile.value = profile;
+  defaultProfile.disabled = false;
+  $('#manage-profile').disabled = false;
+  $('#connection-account').hidden = data.profiles.length < 2;
+}
+function profileError(err) {
+  $('#profile-status').textContent = err.message;
+}
+defaultProfile.onchange = async () => {
+  defaultProfile.disabled = true;
+  try {
+    await api('/api/profiles/select','POST',{profile:defaultProfile.value});
+    $('#profile-status').textContent = 'Account for new chats saved.';
+  } catch (err) { profileError(err); }
+  try { await loadProfiles(); } catch (err) { profileError(err); }
+};
+managedProfile.onchange = () => {
+  resetConnections(managedProfile.value);
+  checkConnections();
+};
+$('#manage-profile').onclick = () => {
+  resetConnections(defaultProfile.value);
+  showSection('connections');
+};
+$('#add-profile').onsubmit = async event => {
+  event.preventDefault();
+  const button = $('#add-profile button');
+  if (button.disabled) return;
+  button.disabled = true;
+  try {
+    const {id} = await api('/api/profiles','POST',{label:$('#profile-name').value});
+    $('#profile-name').value = '';
+    $('#profile-status').textContent = '';
+    resetConnections(id);
+    showSection('connections');
+  } catch (err) { profileError(err); }
+  finally { button.disabled = false; }
+};
+$('#profile-authorize').onclick = () => busy($('#profile-authorize'), async () => {
+  const current = epoch, provider = active;
+  const data = await api(scoped('/api/connections/' + provider + '/authorize'), 'POST');
+  if (current === epoch && provider === active) await showDisplay(data.password, current, provider);
+});
 function showSection(name) {
   for (const section of ['chats','connections','settings']) {
     const current = name === section, button = $('#nav-' + section);
@@ -182,8 +258,16 @@ function showSection(name) {
     else button.removeAttribute('aria-current');
   }
   $(name === 'chats' ? '#chat-heading' : '#' + name + '-title').focus({ preventScroll: true });
-  if (name === 'connections') checkConnections();
-  if (name === 'settings') void loadAccess();
+  if (name === 'connections') {
+    void loadProfiles().catch(report);
+    checkConnections();
+  } else {
+    resetConnections(profile);
+    if (name === 'settings') {
+      void loadAccess();
+      void loadProfiles().catch(profileError);
+    }
+  }
 }
 for (const name of ['chats','connections','settings']) $('#nav-' + name).onclick = () => showSection(name);
 
@@ -201,14 +285,17 @@ fitWindow();
 $('#close-view').onclick = closeDisplay;
 $('#skip').onclick = () =>
   busy($('#skip'), async () => {
-    const state = await api('/api/connections');
-    await next(state.providers);
+    const current = epoch;
+    const state = await api(scoped('/api/connections'));
+    if (epoch === current) await next(state.providers);
   });
 $('#instructions form').onsubmit = async (e) => {
   e.preventDefault();
   const field = $('#instructions input');
   await busy($('#instructions form button'), async () => {
-    await api('/api/connections/' + active + '/code', 'POST', { code: field.value });
+    const current = epoch, provider = active;
+    await api(scoped('/api/connections/' + provider + '/code'), 'POST', { code: field.value });
+    if (epoch !== current || active !== provider) return;
     field.value = '';
     $('#instructions form').hidden = true;
     $('#instructions p').textContent = 'Checking the provider connection…';
@@ -226,7 +313,6 @@ $('#connect').onclick = () =>
     clearStep();
     queue = Object.keys(names);
     $('#status').textContent = 'Checking your connections…';
-    await api('/api/workspace', 'POST');
     await refresh();
   });
 try {

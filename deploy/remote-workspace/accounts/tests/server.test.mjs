@@ -241,3 +241,33 @@ test('only the owner can subscribe to a turn and sign-out stops further preview 
   assert.equal(leaked,'');
   finish.resolve();
 });
+test('only the workspace owner can manage, view, or use a provider account', async t => {
+  const {request,sign,session,calls}=await fixture(t);
+  const alice=session(await sign('alice')), bob=session(await sign('bob'));
+  const post=(path,cookie,form) => request(path,{method:'POST',headers:{origin,cookie},data:new URLSearchParams(form).toString()});
+  const get=(path,cookie) => request(path,{headers:{cookie}});
+  const created=await post('/api/profiles',alice,{label:'Work'});
+  assert.equal(created.status,201);
+  const {id}=JSON.parse(created.body);
+  assert.equal((await post('/api/profiles',alice,{label:'work'})).status,409);
+  assert.equal((await post('/api/profiles',alice,{label:'\u202eBad'})).status,400);
+  assert.equal((await request('/api/profiles',{method:'POST',headers:{cookie:alice},data:'label=Other'})).status,403);
+  assert.deepEqual(JSON.parse((await get('/api/profiles',bob)).body).profiles,[{id:'primary',label:'Primary'}]);
+  assert.equal((await post('/api/profiles/select',bob,{profile:id})).status,404);
+  for(const path of ['/api/connections','/api/chats/models'])
+    assert.equal((await get(path+'?profile='+id,bob)).status,404);
+  for(const path of ['/api/workspace','/api/connections/chrome/start','/api/connections/claude/authorize'])
+    assert.equal((await post(path+'?profile='+id,bob,{})).status,404);
+  const ws=await request('/api/display?profile='+id,{headers:{cookie:bob,origin,connection:'Upgrade',upgrade:'websocket'}});
+  assert.equal(ws.status,403);
+  assert.equal(calls.length,0);
+  assert.equal((await post('/api/profiles/select',alice,{profile:id})).status,200);
+  assert.equal(JSON.parse((await get('/api/chats/models',alice)).body).profile,id);
+  const target=calls[0][0];
+  assert.match(target,/^kolmogor-ws-u-[a-f0-9]{40}$/);
+  assert.notEqual(target,workspaceFor('alice'));
+  for(const path of ['/api/workspace','/api/connections/antigravity/authorize']){
+    assert.equal((await post(path+'?profile='+id,alice,{})).status,200);
+    assert.equal(calls.at(-1)[0],target);
+  }
+});

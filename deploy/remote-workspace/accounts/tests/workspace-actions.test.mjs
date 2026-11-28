@@ -102,3 +102,41 @@ test('switching to Restricted before the next tool asks for that exact action', 
   db.close();
 });
 
+
+test('changing the default preserves account routing, approvals and file ownership through reopen', async () => {
+  const db=new DatabaseSync(':memory:'), routes=[], actions=[], thread=randomUUID();
+  const browser={tool:'browser_open',url:'https://example.org/'};
+  const run=async (ns,turn) => {
+    routes.push(ns);
+    const action = turn.prompt === 'open' ? browser : turn.prompt === 'write' ? command : undefined;
+    return action ? {status:'action',model,thread,action} : {status:'completed',model,thread,reply:'done'};
+  };
+  const dispatch=async (ns,action) => { actions.push([ns,action.tool]); return {ok:true,output:'receipt'}; };
+  let chats=new WorkspaceChats(db,run,dispatch);
+  const p=chats.profiles.add('alice','Work'), ns=chats.profiles.namespace('alice',p.id);
+  const old=chats.send('alice',null,randomUUID(),'hello',model);
+  await tick();
+  db.prepare('UPDATE workspace_chats SET profile=NULL WHERE id=?').run(old.id);
+  chats.profiles.select('alice',p.id);
+  const key=randomUUID(), fresh=chats.send('alice',null,key,'open',model,p.id);
+  await tick();
+  assert.equal(chats.profileForChat('alice',old.id),'primary');
+  assert.deepEqual(routes,['alice',ns]);
+  const [approval]=chats.read('alice',fresh.id,1e9).turns[0].actions;
+  chats.profiles.select('alice','primary');
+  assert.equal(chats.actions.decide('bob',fresh.id,key,approval.id,true),false);
+  assert.equal(chats.actions.decide('alice',fresh.id,key,approval.id,true),true);
+  await tick();
+  assert.deepEqual(chats.send('alice',null,key,'open',model,p.id),fresh);
+  assert.throws(()=>chats.send('alice',null,key,'open',model,'primary'),{status:409});
+  assert.throws(()=>chats.send('bob',null,randomUUID(),'open',model,p.id),{status:404});
+  chats=new WorkspaceChats(db,run,dispatch);
+  assert.equal(chats.profileForChat('alice',fresh.id),p.id);
+  assert.throws(()=>chats.send('alice',fresh.id,randomUUID(),'write',model,'primary'),{status:409});
+  chats.actions.setMode('alice','full');
+  chats.send('alice',fresh.id,randomUUID(),'write',model);
+  await tick();
+  assert.deepEqual(actions,[[ns,'browser_open'],['alice','terminal']]);
+  assert.deepEqual(routes,['alice',ns,ns,ns,ns]);
+  db.close();
+});
