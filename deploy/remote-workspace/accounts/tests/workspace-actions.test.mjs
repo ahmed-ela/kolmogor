@@ -70,3 +70,35 @@ test('mismatched model never dispatches; an uncertain side effect is not retried
   }
 });
 
+test('switching to Restricted before the next tool asks for that exact action', async () => {
+  const db = new DatabaseSync(':memory:');
+  const thread = randomUUID();
+  const open = {tool:'browser_open', url:'https://example.org/'};
+  const write = {tool:'terminal', command:'printf fixture > result.txt'};
+  const dispatched = [];
+  let calls = 0;
+  const chats = new WorkspaceChats(db, async (_owner, turn) => {
+    if (++calls === 1) return {status:'action', model, thread, action:open};
+    assert.equal(turn.thread, thread);
+    assert.match(turn.prompt, /opened tab/);
+    return {status:'action', model, thread, action:write};
+  }, async (owner, action) => {
+    dispatched.push(action);
+    chats.actions.setMode(owner, 'restricted');
+    return {ok:true, output:'opened tab'};
+  });
+  chats.actions.setMode('alice', 'full');
+  const {id, request, read} = send(chats);
+  await tick();
+  const [opened, pending] = read().actions;
+  assert.equal(opened.state, 'completed');
+  assert.equal(pending.state, 'pending');
+  assert.deepEqual(pending.action, write);
+  assert.equal(chats.actions.decide('alice', id, request, pending.id, false), true);
+  await tick();
+  assert.deepEqual(dispatched, [open]);
+  assert.equal(read().actions[1].state, 'denied');
+  assert.equal(calls, 2);
+  db.close();
+});
+
