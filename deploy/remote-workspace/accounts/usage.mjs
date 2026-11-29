@@ -1,5 +1,13 @@
 // Return only the quota windows applicable to this model. Provider payloads stay on the server.
-const durations = new Map([[300, '5-hour'], [10080, 'Weekly']]);
+function durationLabel(minutes, slot) {
+  if (minutes === 10080) return 'Weekly';
+  if (Number.isSafeInteger(minutes) && minutes > 0) {
+    for (const [size,unit] of [[10080,'week'],[1440,'day'],[60,'hour'],[1,'minute']]) {
+      if (minutes % size === 0) return (minutes / size) + '-' + unit;
+    }
+  }
+  return slot === 'primary' ? 'Primary window' : 'Secondary window';
+}
 function window(label, left, reset, now) {
   if (!Number.isFinite(left) || left < 0 || left > 100) return [];
   const resetsAt = typeof reset === 'string' ? Date.parse(reset) : typeof reset === 'number' ? reset * 1000 : undefined;
@@ -17,9 +25,7 @@ export function usageWindows(provider, model, usage, now = Date.now()) {
       ([null,undefined,'codex',model].includes(usage.rateLimits?.limitId) ? usage.rateLimits : undefined);
     return ['primary','secondary'].flatMap(k => {
       const row = bucket?.[k];
-      return row ? window(durations.get(row.windowDurationMins) ??
-        (Number.isSafeInteger(row.windowDurationMins) && row.windowDurationMins > 0 ? row.windowDurationMins + '-minute' :
-          k === 'primary' ? 'Primary window' : 'Secondary window'),left(row.usedPercent),row.resetsAt,now) : [];
+      return row ? window(durationLabel(row.windowDurationMins,k),left(row.usedPercent),row.resetsAt,now) : [];
     });
   }
   if (provider === 'claude') {

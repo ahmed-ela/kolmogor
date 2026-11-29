@@ -7,6 +7,7 @@ test('Codex uses the matching bucket, falls back to its plan, and preserves zero
     special:{primary:{usedPercent:27}},unrelated:{primary:{usedPercent:99}}}};
   assert.deepEqual(usageWindows('codex','standard',raw).map(x=>x.remaining),[88,0]);
   assert.deepEqual(usageWindows('codex','special',raw).map(x=>x.remaining),[73]);
+  assert.equal(usageWindows('codex','standard',{rateLimits:{primary:{usedPercent:0,windowDurationMins:43200}}})[0].label,'30-day');
   assert.deepEqual(usageWindows('codex','standard',{rateLimits:{limitId:'unrelated',primary:{usedPercent:0}}}),[]);
 });
 test('Claude filters families and ignores expired, malformed and unavailable windows', () => {
