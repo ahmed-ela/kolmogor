@@ -47,6 +47,7 @@ const offlineGate = Promise.withResolvers(), offlineDone = Promise.withResolvers
 let executed = 0;
 const observedTab = {tab:'fixture-observed-id',url:'https://github.com/login'};
 const handoffs = [], statusChecks = [], mobileLayouts = [], viewportChanges = [];
+const viewerKeyDowns = [];
 let sheetStep = {host:'github.com',step:'github-passkey'};
 const finishRedirectedTurn = Promise.withResolvers();
 
@@ -225,6 +226,8 @@ const server = accountServer({
           read() {},
           write(bytes,encoding,done) {
             if (handshake.length) this.push(handshake.shift());
+            // Standard RFB KeyEvent from this offline viewer, after ServerInit.
+            else if (bytes.length === 8 && bytes[0] === 4 && bytes[1] === 1) viewerKeyDowns.push(bytes.readUInt32BE(4));
             done();
           },
         });
@@ -634,7 +637,7 @@ try {
       assert.equal((await fetch(launchURL+'/status',{method:'POST',headers:{Origin:origin}})).status,401);
       assert.equal((await page.request.post(launchURL+'/status',{headers:{Origin:'https://other.example'}})).status(),403);
       assert.equal((await page.request.post(foreign+'/status',{headers:{Origin:origin}})).status(),404);
-      await page.getByRole('dialog').getByText('This card closes when GitHub confirms your account.').waitFor();
+      await sheet.getByText('Type the code with the number keys. AutoFill can’t fill this remote tab.').waitFor();
       await page.waitForFunction(() => document.querySelector('#chat-sign-in canvas'));
       assert.deepEqual(handoffs,[namespace]);
       await page.waitForFunction(() => !!document.querySelector('#chat-sign-in canvas'));
@@ -645,10 +648,14 @@ try {
       assert.ok(await surface.evaluate(canvas =>
         canvas === document.activeElement && canvas.isContentEditable && canvas.inputMode === 'numeric'));
       assert.ok(await surface.evaluate(canvas => {
-        const edit = new InputEvent('beforeinput',{bubbles:true,cancelable:true,inputType:'insertText',data:'7'});
+        const edit = new InputEvent('beforeinput',{bubbles:true,cancelable:true,inputType:'insertReplacementText',data:'135790'});
         return !canvas.dispatchEvent(edit) && canvas.textContent === '';
-      }),'Native typing must leave the viewer DOM empty');
+      }),'Keyboard replacements must leave the viewer DOM empty');
+      await page.keyboard.insertText('135790');
+      assert.equal(await surface.textContent(),'');
+      await page.keyboard.type('135790');
       await new Promise(resolve => setTimeout(resolve,2500));
+      assert.equal(String.fromCodePoint(...viewerKeyDowns),'135790','Only the six typed digits reached the remote viewer, exactly once');
       assert.equal(await sheet.isVisible(),true,'A pending challenge keeps the real form open');
       assert.equal(mobileLayouts.length,1);
       const [layout] = mobileLayouts;
