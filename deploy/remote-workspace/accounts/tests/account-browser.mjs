@@ -499,6 +499,23 @@ try {
   await page.setViewportSize({width:390,height:720});
   await page.emulateMedia({colorScheme:'light'});
   await back.click();
+  if (phone) {
+    await page.setViewportSize({width:390,height:360});
+    const index = page.locator('#chat-index');
+    const heading = page.locator('#chat-heading');
+    const nav = page.locator('#destinations');
+    const headerBefore = await heading.boundingBox();
+    const navBefore = await nav.boundingBox();
+    assert.equal(await page.locator('html').evaluate(el => getComputedStyle(el).overscrollBehaviorY), 'none',
+      'Leaving a thread keeps the workspace from rubber-banding on iOS');
+    await index.hover();
+    await page.mouse.wheel(0, 180);
+    await page.waitForFunction(() => document.querySelector('#chat-index').scrollTop > 0);
+    assert.equal(await page.evaluate(() => window.scrollY), 0);
+    assert.deepEqual(await heading.boundingBox(), headerBefore);
+    assert.deepEqual(await nav.boundingBox(), navBefore);
+    await page.setViewportSize({width:390,height:720});
+  }
   await page.getByRole('button',{name:'Settings',exact:true}).click();
   const access=page.getByLabel('Workspace access');
   await page.waitForFunction(()=>!document.querySelector('#workspace-access').disabled);

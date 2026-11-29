@@ -14,9 +14,9 @@
     font: -apple-system-body;
     line-height: 1.48;
   }
-  /* The transcript scrolls independently of the phone's header and composer. */
-  :root:has(#workspace[data-thread] #chats:not([hidden])) { overflow: clip; overscroll-behavior-y: none; }
-  main:has(#workspace[data-thread] #chats:not([hidden])) {
+  /* Each workspace screen owns its scroll area, including the list between chats. */
+  :root:has(#workspace:not([hidden])) { overflow: clip; overscroll-behavior-y: none; }
+  main:has(#workspace:not([hidden])) {
     position: fixed; inset: 0; height: var(--visible-height, auto);
   }
   body { color: var(--foreground); background: var(--background); }
