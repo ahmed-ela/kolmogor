@@ -356,12 +356,14 @@ export function openChats(account) {
           a.tool === 'imessage_send' ? 'To: ' + a.recipient + '\n' + a.text : a.tool === 'imessage_status' ? 'Check the paired Mac’s Messages worker' :
           Object.entries(a).filter(([k])=>k !== 'tool').map(([k,v])=>k + ': ' + v).join('\n') || 'List workspace browser tabs';
         card.append(title,details);
-        if (a.tool === 'browser_read' && ['sign_in_required','failed'].includes(item.state)) {
+        const selectedAccount = a.tool === 'browser_choose_account' && item.state === 'completed';
+        if (selectedAccount || (a.tool === 'browser_read' && ['sign_in_required','failed'].includes(item.state))) {
           const button = document.createElement('button'), chat = selected;
           button.type = 'button';
           button.className = 'btn';
           button.dataset.variant = 'outline';
-          button.textContent = item.state === 'sign_in_required' ? 'Continue sign-in' : 'Check for sign-in tab';
+          button.textContent = selectedAccount ? 'Continue in browser' :
+            item.state === 'sign_in_required' ? 'Continue sign-in' : 'Check for sign-in tab';
           if (item.state === 'sign_in_required') title.textContent = 'Browser · Sign-in needed';
           button.onclick = () => openSignIn(chat,turn.request,item.id);
           card.append(button);

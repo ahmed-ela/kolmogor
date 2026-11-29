@@ -518,6 +518,14 @@ try {
       await page.getByRole('dialog').getByText(/That sign-in tab is no longer available/).waitFor();
       await page.getByRole('button',{name:'Back to chat'}).click();
       assert.deepEqual(handoffs,[namespace,namespace]);
+      const priorAction = JSON.parse(accounts.db.prepare('SELECT action FROM workspace_actions WHERE id=?').get(oldAction).action);
+      accounts.db.prepare("UPDATE workspace_actions SET action=?,state='completed' WHERE id=?").run(
+        JSON.stringify({tool:'browser_choose_account',tab:priorAction.tab,url:priorAction.url,ref:'fixture.doc'}),oldAction);
+      await page.reload();
+      await page.getByRole('button',{name:'Continue in browser',exact:true}).click();
+      await page.getByRole('dialog').getByText(/That sign-in tab is no longer available/).waitFor();
+      await page.getByRole('button',{name:'Back to chat'}).click();
+      assert.deepEqual(handoffs,[namespace,namespace,namespace]);
     }
     await back.click();
   }
@@ -638,7 +646,15 @@ try {
   assert.equal(next.tool,'browser_choose_account');
   assert.equal((await selectAccount(next)).ok,true);
   assert.equal(await fixturePage.title(),'selected');
+  const secondFactorURL = new URL('/sessions/two-factor/webauthn', opened.url).href;
+  await remoteChrome.route(secondFactorURL, r => r.fulfill({contentType:'text/html',body:'<h1>Private verification</h1>'}));
+  await fixturePage.goto(secondFactorURL);
+  assert.equal((await readChoice()).signInRequired,true);
+  assert.equal((await focus()).ok,true);
+  assert.equal(JSON.parse((await browserAction(remoteChrome,{tool:'browser_tabs'})).output).length,0);
   assert.equal((await selectAccount(next)).ok,false);
+  await fixturePage.goBack();
+  await fixturePage.setContent(rows);
   await fixturePage.reload();
   await fixturePage.setContent(rows);
   assert.equal((await selectAccount(next)).ok,false,'A stale document cannot select an account');
