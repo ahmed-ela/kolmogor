@@ -83,5 +83,5 @@ export function workspaceBroker(path) {
   }
   return { call: request, chat: (workspace, turn, onDelta, signal) => request(workspace, 'chat', undefined, undefined, turn, onDelta, signal),
     tool: (workspace, action) => request(workspace, 'tool', undefined, undefined, action),
-    display: (workspace) => request(workspace, 'display') };
+    display: (workspace, layout) => request(workspace, 'display', undefined, undefined, layout) };
 }

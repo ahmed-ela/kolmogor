@@ -45,8 +45,8 @@ const lastChunk = Promise.withResolvers();
 let sendCount = 0, push;
 const offlineGate = Promise.withResolvers(), offlineDone = Promise.withResolvers(), offlineCalls = [];
 let executed = 0;
-const observedTab = {tab:'fixture-observed-id',url:'https://fixture.example.org/login'};
-const handoffs = [], statusChecks = [];
+const observedTab = {tab:'fixture-observed-id',url:'https://github.com/login'};
+const handoffs = [], statusChecks = [], mobileLayouts = [];
 let sheetStep = {host:'github.com',step:'github-passkey'};
 const finishRedirectedTurn = Promise.withResolvers();
 
@@ -204,7 +204,8 @@ const server = accountServer({
       assert.equal(model,thread ? 'fixture-b' : 'fixture-a');
       return {status:'completed',thread:session,model,reply:thread ? 'I remember' : 'Stored'};
     },
-    async display(workspace) {
+    async display(workspace,layout) {
+      if (layout) mobileLayouts.push({workspace,...layout});
       viewers.push(workspace);
       return new Duplex({
         read() {},
@@ -560,7 +561,9 @@ try {
     if (provider === 'codex') {
       await input.fill('Check the redirected tab');
       await send.click();
-      const handoffName = 'Continue sign-in for fixture.example.org';
+      const priorViewport = page.viewportSize();
+      await page.setViewportSize({...priorViewport,width:900});
+      const handoffName = 'Continue sign-in for github.com';
       const handoff = page.locator('.sign-in-action').getByRole('button',{name:handoffName,exact:true});
       await handoff.waitFor();
       assert.equal(await page.getByText('Finish the sign-in.',{exact:true}).count(),0);
@@ -597,8 +600,8 @@ try {
       assert.deepEqual(handoffs,[]);
       await sheet.getByRole('button',{name:'Back to chat'}).click();
       sheetStep = {host:'github.com',step:'github-sms'};
+      await page.setViewportSize({...priorViewport,width:390});
       await handoff.click();
-      await sheet.getByRole('button',{name:'Enter code on GitHub'}).click();
       const launchURL = (await launch).url();
       assert.equal((await fetch(launchURL,{method:'POST',headers:{Origin:origin}})).status,401);
       assert.equal((await page.request.post(launchURL,{headers:{Origin:'https://other.example'}})).status(),403);
@@ -607,10 +610,23 @@ try {
       assert.equal((await fetch(launchURL+'/status',{method:'POST',headers:{Origin:origin}})).status,401);
       assert.equal((await page.request.post(launchURL+'/status',{headers:{Origin:'https://other.example'}})).status(),403);
       assert.equal((await page.request.post(foreign+'/status',{headers:{Origin:origin}})).status(),404);
-      await page.getByRole('dialog').getByText('Finish signing in here, then return to the chat.').waitFor();
+      await page.getByRole('dialog').getByText('This card closes when GitHub confirms your account.').waitFor();
       await page.waitForFunction(() => document.querySelector('#chat-sign-in canvas'));
       assert.deepEqual(handoffs,[namespace]);
-      await page.getByRole('button',{name:'Back to chat'}).click();
+      await page.waitForFunction(() => !!document.querySelector('#chat-sign-in canvas'));
+      assert.equal(await sheet.locator('input').count(),0);
+      await new Promise(resolve => setTimeout(resolve,2500));
+      assert.equal(await sheet.isVisible(),true,'A pending challenge keeps the real form open');
+      assert.equal(mobileLayouts.length,1);
+      const [layout] = mobileLayouts;
+      assert.equal(layout.tab,observedTab.tab);
+      assert.equal(layout.workspace,namespace);
+      assert.equal(layout.width,await sheet.locator('.browser-display').evaluate(el=>el.clientWidth));
+      assert.ok(layout.height>=200);
+      sheetStep = {host:'github.com',step:'signed-in',login:'fixture-login'};
+      await page.getByText('Signed in to GitHub as fixture-login.',{exact:true}).waitFor();
+      assert.equal(await sheet.isVisible(),false);
+      await page.setViewportSize(priorViewport);
       finishRedirectedTurn.resolve();
       await page.getByText('Finish the sign-in.',{exact:true}).waitFor();
       await handoff.waitFor();
@@ -640,7 +656,7 @@ try {
       accounts.db.prepare("UPDATE workspace_actions SET action=?,state='completed' WHERE id=?").run(
         JSON.stringify({tool:'browser_choose_account',tab:priorAction.tab,url:priorAction.url,ref:'fixture.doc'}),oldAction);
       await page.reload();
-      await page.locator('.sign-in-action').getByRole('button',{name:'Check sign-in for fixture.example.org',exact:true}).click();
+      await page.locator('.sign-in-action').getByRole('button',{name:'Check sign-in for github.com',exact:true}).click();
       await page.getByRole('dialog').getByText(/That sign-in tab is no longer available/).waitFor();
       await page.getByRole('button',{name:'Back to chat'}).click();
       assert.deepEqual(handoffs,[namespace]);
@@ -648,7 +664,7 @@ try {
       const duplicate = crypto.randomUUID();
       accounts.db.prepare(`INSERT INTO workspace_actions(id,owner,request,action,state)
         SELECT ?,owner,request,action,state FROM workspace_actions WHERE id=?`).run(duplicate,oldAction);
-      const chooserName = 'Check sign-in for fixture.example.org';
+      const chooserName = 'Check sign-in for github.com';
       await page.reload();
       await page.locator('.sign-in-action').getByRole('button',{name:chooserName}).waitFor();
       assert.equal(await page.getByRole('button',{name:chooserName}).count(),1);
@@ -723,7 +739,7 @@ try {
   assert.equal(await ios.locator('#device-code').textContent(),'');
   assert.equal(await ios.locator('#copy-status').textContent(),'');
   await ios.close();
-  const remoteChrome = await browser.newContext();
+  const remoteChrome = await browser.newContext({viewport:null});
   await remoteChrome.route('https://fixture.example.org/**',route=>route.fulfill({contentType:'text/html',
     body:'<title>Test document title</title><label>Name<input id="name"></label><button onclick="document.querySelector(\'p\').textContent=document.querySelector(\'input\').value">Apply</button><p>Ready</p>'}));
   const {browserAction}=actions;
@@ -851,13 +867,23 @@ try {
   await gp.goto(factor);
   assert.deepEqual(await status(),{ok:true,status:{host:'github.com',step:'github-passkey'}});
   const smsURL = 'https://github.com/sessions/two-factor/sms';
-  const smsField = '<input name="sms_otp" autocomplete="one-time-code">';
+  const smsField = '<meta name="viewport" content="width=device-width,initial-scale=1"><input name="sms_otp" autocomplete="one-time-code">';
   await remoteChrome.route(smsURL,r=>r.fulfill({contentType:'text/html',body:'<main>'+smsField+'</main>'}));
   await gp.goto(smsURL);
   assert.deepEqual(await status(),{ok:true,status:{host:'github.com',step:'github-sms'}});
   assert.equal(await gp.locator('input:focus').count(),0,'Inspecting a tab never interacts with it');
   assert.equal((await browserAction(remoteChrome,{tool:'focus_sign_in',...gh})).ok,true);
   assert.equal(await gp.locator('input[name=sms_otp]:focus').count(),1);
+  const viewportBefore = await gp.evaluate(()=>document.documentElement.clientWidth);
+  const fit = (changes={})=>actions.mobileSignInViewport(remoteChrome,{...gh,width:360,height:540,...changes});
+  await assert.rejects(fit({tab:'different-tab'}));
+  await assert.rejects(fit({width:8192}));
+  const phoneDisplay = await fit();
+  try {
+    assert.equal(await gp.evaluate(()=>document.documentElement.clientWidth),360);
+    assert.equal(await gp.locator('input:focus').count(),1);
+  } finally { await phoneDisplay.restore(); }
+  await gp.waitForFunction(expected=>document.documentElement.clientWidth===expected,viewportBefore,{timeout:5000});
   const originalRead = {tool:'browser_read',...gh};
   assert.equal((await browserAction(remoteChrome,originalRead)).signInRequired,true);
   await gp.goto(factor);

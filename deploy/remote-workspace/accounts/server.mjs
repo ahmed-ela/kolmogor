@@ -66,6 +66,15 @@ export function accountServer({ origin, accounts, google, broker, admit = () => 
     }
     return user;
   }
+  function signInTarget(owner,chat,request,id) {
+    const item = chats.actions.list(owner,chat,request).find(row => row.id === id);
+    const redirected = item?.action.tool === 'browser_read' && ['failed','sign_in_required'].includes(item.state);
+    const chosen = ['browser_choose_account','browser_resume_sms'].includes(item?.action.tool) && item.state === 'completed';
+    if (!redirected && !chosen) return;
+    const profile = chats.browserForTurn(owner,chat,request);
+    const {tab,url} = item.action;
+    return {profile,workspace:chats.profiles.namespace(owner,profile),tab,url};
+  }
   // Only the node loopback accepts connections. Cloudflare overwrites CF-Connecting-IP
   // at the public edge and the account service never records these addresses in its logs or DB.
   const loginWindows = new Map();
@@ -216,14 +225,9 @@ export function accountServer({ origin, accounts, google, broker, admit = () => 
       const signIn = /^\/api\/chats\/([a-f0-9-]{36})\/turns\/([a-f0-9-]{36})\/actions\/([a-f0-9-]{36})\/sign-in(\/status)?$/.exec(path);
       if (post && signIn) {
         const [,chat,request,id,statusOnly] = signIn;
-        const profile = chats.browserForTurn(workspace,chat,request);
-        const item = chats.actions.list(workspace,chat,request).find(item => item.id === id);
-        const redirectedRead = item?.action.tool === 'browser_read' && ['failed','sign_in_required'].includes(item.state);
-        const selectedAccount = ['browser_choose_account','browser_resume_sms'].includes(item?.action.tool) && item.state === 'completed';
-        if (!redirectedRead && !selectedAccount)
-          return fail(404,'Sign-in action not found.');
-        const target = profiles.namespace(workspace,profile);
-        const {tab,url} = item.action;
+        const binding = signInTarget(workspace,chat,request,id);
+        if (!binding) return fail(404,'Sign-in action not found.');
+        const {profile,workspace:target,tab,url} = binding;
         const result = await broker.call(target,statusOnly ? 'browser-sign-in-status' : 'browser-sign-in',undefined,undefined,{tab,url});
         if (!result.ready) return fail(409,'That sign-in tab is no longer available. Ask the agent to check the website.');
         return json(200,statusOnly ? result.status : {profile,password:result.password});
@@ -325,18 +329,30 @@ export function accountServer({ origin, accounts, google, broker, admit = () => 
     const token = cookies(req.headers.cookie).get(prefix + 'session'),
       user = currentUser(token);
     const route = /^\/api\/display(?:\?profile=(primary|[a-f0-9-]{36}))?$/.exec(req.url);
+    const mobile = /^\/api\/chats\/([a-f0-9-]{36})\/turns\/([a-f0-9-]{36})\/actions\/([a-f0-9-]{36})\/sign-in\/display\?(?:width=([0-9]{3})&height=([0-9]{3}))$/.exec(req.url);
     if (
       req.headers.host !== base.host ||
       req.headers.origin !== origin ||
-      !route ||
+      (!route && !mobile) ||
       !user ||
       views.has(user.subject)
     ) {
       socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
       return;
     }
-    let target;
-    try { target = chats.profiles.namespace(workspaceFor(user.subject),route[1] ?? primaryProfile); }
+    let target, layout;
+    try {
+      const owner = workspaceFor(user.subject);
+      if (mobile) {
+        const [,chat,request,id,w,h] = mobile;
+        const binding = signInTarget(owner,chat,request,id);
+        const width = Number(w), height = Number(h);
+        if (binding?.url !== 'https://github.com/login' || width < 240 || width > 800 || height < 200 || height > 900)
+          throw Error('Unavailable display');
+        target = binding.workspace;
+        layout = {tab:binding.tab,url:binding.url,width,height};
+      } else target = chats.profiles.namespace(owner,route[1] ?? primaryProfile);
+    }
     catch { socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n'); return; }
     wss.handleUpgrade(req, socket, head, async (ws) => {
       views.set(user.subject, ws);
@@ -353,7 +369,7 @@ export function accountServer({ origin, accounts, google, broker, admit = () => 
         upstream?.destroy();
       });
       try {
-        upstream = await broker.display(target);
+        upstream = await broker.display(target,layout);
         if (ws.readyState !== 1) {
           upstream.destroy();
           return;

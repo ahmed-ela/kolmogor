@@ -92,6 +92,7 @@ function gitHubSmsField(focus) {
     field.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}));
   if (fields.length !== 1) return false;
   if (focus) fields[0].focus();
+  if (focus === 'phone') fields[0].scrollIntoView({block:'center',inline:'nearest',behavior:'instant'});
   return true;
 }
 
@@ -325,7 +326,102 @@ async function browserAction(context, action) {
   return result(true,'Action dispatched to the observed control. Read the page to verify the result.');
 }
 
-module.exports = {browserAction,webURL};
+// The emulation belongs to this CDP session. Closing the human viewer
+// detaches it and restores the original tab without reloading the challenge.
+async function mobileSignInViewport(context,{tab,url,width,height},keyboardHeight=0) {
+  if (url !== 'https://github.com/login' || !Number.isInteger(width) || width < 240 || width > 800 ||
+      !Number.isInteger(height) || height < 200 || height > 900) throw Error('Invalid phone viewport');
+  for (const page of context.pages()) {
+    if (!githubSmsURL(new URL(page.url()))) continue;
+    const cdp = await context.newCDPSession(page);
+    let changed = false;
+    async function restore() {
+      if (changed) await cdp.send('Emulation.clearDeviceMetricsOverride').catch(()=>{});
+      await cdp.detach().catch(()=>{});
+    }
+    try {
+      const {targetInfo} = await cdp.send('Target.getTargetInfo');
+      if (targetInfo.targetId !== tab || !await continuesSignIn({cdp,page},url,false)) {
+        await cdp.detach();
+        continue;
+      }
+      await page.bringToFront();
+      const top = await page.evaluate(() => Math.max(0,window.outerHeight-window.innerHeight));
+      await cdp.send('Emulation.setDeviceMetricsOverride',{
+        mobile:true,width,height:Math.max(90,height-top-keyboardHeight),deviceScaleFactor:1,
+        screenWidth:width,screenHeight:height
+      });
+      changed = true;
+      if (!await page.evaluate(gitHubSmsField,'phone')) throw Error('The sign-in changed');
+      return {page,restore};
+    } catch (error) {
+      await restore();
+      throw error;
+    }
+  }
+  throw Error('The original sign-in is unavailable');
+}
+
+// Existing browser sessions can install the same Debian bookworm executable locally
+// until their headed-browser image is replaced. Only the packaged binary is eligible.
+function guestKeypad() {
+  const fs = require('node:fs');
+  if (fs.existsSync('/usr/bin/xvkbd')) return '/usr/bin/xvkbd';
+  const existing = '/home/node/.local/libexec/kolmogor/xvkbd';
+  if (fs.existsSync(existing) && require('node:crypto').createHash('sha256').update(fs.readFileSync(existing)).digest('hex')
+      === '9a3d31bd52d8514ff976f7de5a2cc6ca82f5cbd07fbdf4cf59de1984790ff12d') return existing;
+  throw Error('The workspace phone keyboard is unavailable');
+}
+
+async function mobileDisplay(layout) {
+  const pw = require(require.resolve('playwright',{paths:['/opt/workspace-tools']}));
+  const keyboard = guestKeypad();
+  const browser = await pw.chromium.connectOverCDP('http://127.0.0.1:9222');
+  try {
+    const keyboardHeight = Math.min(180,Math.floor(layout.height * .36));
+    const {page,restore} = await mobileSignInViewport(browser.contexts()[0],layout,keyboardHeight);
+    let keypad, socket, deadline, visibility;
+    try {
+      const env = {DISPLAY:process.env.DISPLAY || ':99',XAUTHORITY:'/tmp/workspace.xauth',HOME:'/nonexistent',PATH:'/usr/bin:/bin'};
+      const {spawn} = require('node:child_process');
+      // A stock on-screen keyboard on the remote desktop. The phone sends ordinary
+      // pointer events to X11; the chat has neither a credential field nor a value.
+      keypad = spawn(keyboard,['-secure','-keypad','-no-jump-pointer','-dict','/dev/null',
+        '-xrm','*font: fixed','-geometry',layout.width+'x'+keyboardHeight+'+0+'+(layout.height-keyboardHeight)],{env,stdio:'ignore'});
+      socket = require('node:net').connect(5900,'127.0.0.1');
+      const stop = () => socket.destroy();
+      const closed = new Promise(resolve => socket.once('close',resolve));
+      const navigated = frame => {
+        if (frame === page.mainFrame() && !githubSmsURL(new URL(frame.url()))) stop();
+      };
+      page.on('framenavigated',navigated);
+      page.once('close',stop);
+      process.stdin.once('end',stop);
+      process.stdin.once('error',stop);
+      keypad.once('error',stop);
+      keypad.once('exit',stop);
+      socket.on('error',stop);
+      deadline = setTimeout(stop,14*60*1000);
+      visibility = setInterval(async () => {
+        try { if (!await page.evaluate(()=>document.visibilityState==='visible')) stop(); }
+        catch { stop(); }
+      },1000);
+      process.stdin.pipe(socket).pipe(process.stdout);
+      await closed;
+    } finally {
+      clearTimeout(deadline);
+      clearInterval(visibility);
+      socket?.destroy();
+      keypad?.kill();
+      await restore();
+    }
+  } finally { await browser.close(); }
+}
+
+module.exports = {browserAction,webURL,mobileSignInViewport};
+if (process.argv[1] === 'mobile-display' && process.execArgv.includes('-e')) {
+  mobileDisplay(JSON.parse(process.argv[2])).then(()=>process.exit(0),()=>process.exit(1));
+}
 if (!process.argv[1] && process.execArgv.includes('-e')) {
   const pw = require(require.resolve('playwright',{paths:['/opt/workspace-tools']}));
   (async () => {
