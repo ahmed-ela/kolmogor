@@ -396,3 +396,32 @@ test('chat import HTTP endpoints enforce auth, origin, validation and per-worksp
   assert.equal((await request('/api/chats/' + imported.id, { headers: { cookie: bob } })).status, 404);
   assert.equal(calls.length, 0);
 });
+
+test('chat queue sync HTTP endpoints enforce auth, origin, validation and per-owner isolation', async (t) => {
+  const { request, sign, session } = await fixture(t);
+  const alice = session(await sign('alice'));
+  const bob = session(await sign('bob'));
+  const chatKey = '30000000-0000-4000-8000-000000000001';
+  const syncBody = JSON.stringify({
+    paused: true,
+    updatedAtMs: 5000,
+    items: [{ id: 'q1', text: 'Persist across crash', status: 'queued' }],
+  });
+
+  assert.equal((await request('/api/chats/queues')).status, 401);
+  assert.equal((await request('/api/chats/' + chatKey + '/queue', { method: 'POST', headers: { origin, 'content-type': 'application/json' }, data: syncBody })).status, 401);
+  assert.equal((await request('/api/chats/' + chatKey + '/queue', { method: 'POST', headers: { origin: 'https://elsewhere.invalid', cookie: alice, 'content-type': 'application/json' }, data: syncBody })).status, 403);
+  assert.equal((await request('/api/chats/' + chatKey + '/queue', { method: 'POST', headers: { origin, cookie: alice, 'content-type': 'text/plain' }, data: syncBody })).status, 415);
+  assert.equal((await request('/api/chats/' + chatKey + '/queue', { method: 'POST', headers: { origin, cookie: alice, 'content-type': 'application/json' }, data: JSON.stringify({ paused: true, items: [{ id: 'x', text: '   ' }] }) })).status, 400);
+
+  const synced = await request('/api/chats/' + chatKey + '/queue', {
+    method: 'POST',
+    headers: { origin, cookie: alice, 'content-type': 'application/json' },
+    data: syncBody,
+  });
+  assert.equal(synced.status, 200);
+  assert.equal(JSON.parse(synced.body).applied, true);
+  assert.equal(JSON.parse((await request('/api/chats/queues', { headers: { cookie: alice } })).body).queues[chatKey].items[0].text, 'Persist across crash');
+  assert.equal(JSON.parse((await request('/api/chats/' + chatKey + '/queue', { headers: { cookie: alice } })).body).items[0].text, 'Persist across crash');
+  assert.deepEqual(JSON.parse((await request('/api/chats/queues', { headers: { cookie: bob } })).body).queues, {});
+});
