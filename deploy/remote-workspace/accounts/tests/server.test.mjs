@@ -254,10 +254,12 @@ test('only the workspace owner can manage, view, or use a provider account', asy
   assert.equal((await request('/api/profiles',{method:'POST',headers:{cookie:alice},data:'label=Other'})).status,403);
   assert.deepEqual(JSON.parse((await get('/api/profiles',bob)).body).profiles,[{id:'primary',label:'Primary'}]);
   assert.equal((await post('/api/profiles/select',bob,{profile:id})).status,404);
-  for(const path of ['/api/connections','/api/chats/models','/api/chats/usage?model=fixture'])
+  for(const path of ['/api/connections','/api/chats/models'])
     assert.equal((await get(path+'?profile='+id,bob)).status,404);
   for(const path of ['/api/workspace','/api/connections/chrome/start','/api/connections/claude/authorize'])
     assert.equal((await post(path+'?profile='+id,bob,{})).status,404);
+  assert.equal((await request('/api/chats/usage?model=fixture')).status,401);
+  assert.equal((await get('/api/chats/usage?model=fixture&profile='+id,bob)).status,404);
   const ws=await request('/api/display?profile='+id,{headers:{cookie:bob,origin,connection:'Upgrade',upgrade:'websocket'}});
   assert.equal(ws.status,403);
   assert.equal(calls.length,0);
