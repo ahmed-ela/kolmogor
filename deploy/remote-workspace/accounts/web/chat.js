@@ -233,6 +233,35 @@ export function openChats(account) {
   const signInDialog = $('chat-sign-in');
   const signInStatus = signInDialog.querySelector('[role=status]');
   let signInAttempt = 0, disconnectSignIn;
+  const unavailableSignIns = new Set();
+  const signInRoute = (chat,request,id) => '/' + chat + '/turns/' + request + '/actions/' + id + '/sign-in';
+  // Older clients recorded both private redirects and ordinary read failures as "failed".
+  // Check only visible legacy receipts, one at a time. Opening always verifies the tab again.
+  const verifiedLegacySignIns = new Set();
+  let legacyChecks = Promise.resolve();
+  const legacyObserver = new IntersectionObserver(entries => {
+    for (const {target,isIntersecting} of entries) {
+      if (!isIntersecting) continue;
+      legacyObserver.unobserve(target);
+      legacyChecks = legacyChecks.then(async () => {
+        if (!target.isConnected) return;
+        const route = target.dataset.signInRoute;
+        try {
+          if (!verifiedLegacySignIns.has(route)) await api(route + '/status', {});
+          if (!target.isConnected) return;
+          verifiedLegacySignIns.add(route);
+        } catch (error) {
+          if (!target.isConnected) return;
+          if (error.status === 409) {
+            unavailableSignIns.add(route);
+            return;
+          }
+        }
+        const button = target.querySelector('button[data-sign-in-route]');
+        if (button) button.hidden = false;
+      });
+    }
+  });
   function closeSignIn() {
     signInAttempt++;
     const disconnect = disconnectSignIn;
@@ -245,7 +274,7 @@ export function openChats(account) {
     if (selected !== chat || signInDialog.open) return;
     const attempt = ++signInAttempt;
     const current = () => attempt === signInAttempt && selected === chat && signInDialog.open;
-    const route = '/' + chat + '/turns/' + request + '/actions/' + id + '/sign-in';
+    const route = signInRoute(chat,request,id);
     const title = $('chat-sign-in-title'), check = $('check-chat-sign-in'), browser = $('show-chat-sign-in-tab');
     const handoff = $('chat-provider-handoff'), display = signInDialog.querySelector('.browser-display');
     display.hidden = true;
@@ -255,13 +284,19 @@ export function openChats(account) {
     signInStatus.textContent = 'Checking the original tab…';
     signInDialog.showModal();
 
+    let priorStep;
     async function checkTab() {
+      signInStatus.textContent = 'Checking the original tab…';
       check.disabled = true;
       browser.hidden = handoff.hidden = true;
       handoff.removeAttribute('href');
       try {
         const {host,step,login} = await api(route + '/status', {});
         if (!current()) return;
+        const same = priorStep === step + '@' + host;
+        priorStep = step + '@' + host;
+        browser.textContent = 'Open workspace browser';
+        browser.dataset.variant = 'ghost';
         title.textContent = 'Sign in to ' + host;
         check.hidden = step === 'signed-in';
         browser.hidden = step === 'signed-in';
@@ -272,13 +307,26 @@ export function openChats(account) {
           signInStatus.textContent = 'Open the provider’s form on this device and enter your device code there.';
           handoff.href = 'https://' + host + '/codex/device';
           handoff.hidden = false;
-        } else if (step === 'github-passkey') {
-          signInStatus.textContent = 'GitHub is asking for a passkey in workspace Chrome. This tab can’t request Face ID on your iPhone over the network.';
+        } else if (host === 'github.com' && step === 'github-sms') {
+          title.textContent = 'GitHub verification code';
+          signInStatus.textContent = same ? 'GitHub is still waiting for the code it texted you.' : 'Enter the code GitHub texted you.';
+          browser.textContent = 'Enter code on GitHub';
+          browser.dataset.variant = 'primary';
+        } else if (host === 'github.com' && step === 'github-passkey') {
+          signInStatus.textContent = same ? 'GitHub is still asking for a passkey in this tab.' : 'GitHub is asking for a passkey in this tab.';
         } else {
           signInStatus.textContent = 'The website needs you to continue in its original tab.';
         }
       } catch (error) {
-        if (current()) { signInStatus.textContent = error.message; check.hidden = false; }
+        if (current()) {
+          signInStatus.textContent = error.message;
+          check.hidden = error.status === 409;
+          if (check.hidden) {
+            unavailableSignIns.add(route);
+            for (const button of $('messages').querySelectorAll('button[data-sign-in-route]'))
+              if (button.dataset.signInRoute === route) button.remove();
+          }
+        }
       } finally {
         if (current()) check.disabled = false;
       }
@@ -306,6 +354,10 @@ export function openChats(account) {
 
   function select(id, moveFocus = false) {
     closeSignIn();
+    if (selected !== id) {
+      unavailableSignIns.clear();
+      verifiedLegacySignIns.clear();
+    }
     if (selected !== null) {
       if (input.value) drafts.set(selected, { value: input.value, retry });
       else drafts.delete(selected);
@@ -408,6 +460,7 @@ export function openChats(account) {
     const jumpToEnd = followReply || atEnd;
     const turns = [...rows.values()].sort((a, b) => a.seq - b.seq);
     const messages = [];
+    legacyObserver.disconnect();
     const line = (role, text, modelLabel) => {
       const li = document.createElement('li'),
         who = document.createElement('strong'),
@@ -447,9 +500,17 @@ export function openChats(account) {
           button.type = 'button';
           button.className = 'btn';
           button.dataset.variant = 'outline';
+          button.dataset.signInRoute = signInRoute(chat,turn.request,item.id);
           button.textContent = 'Check for sign-in tab';
           button.onclick = () => openSignIn(chat,turn.request,item.id);
-          card.append(button);
+          if (!unavailableSignIns.has(button.dataset.signInRoute)) {
+            button.hidden = !verifiedLegacySignIns.has(button.dataset.signInRoute);
+            card.append(button);
+            if (button.hidden) {
+              card.dataset.signInRoute = button.dataset.signInRoute;
+              legacyObserver.observe(card);
+            }
+          }
         }
         if (item.state === 'pending') {
           const buttons = document.createElement('div'), error = document.createElement('p');
@@ -497,6 +558,8 @@ export function openChats(account) {
         button.type = 'button';
         button.className = 'btn';
         button.dataset.variant = 'primary';
+        button.dataset.signInRoute = signInRoute(chat,turn.request,item.id);
+        if (unavailableSignIns.has(button.dataset.signInRoute)) continue;
         button.textContent = host ? label + ' for ' + host : label;
         button.onclick = () => openSignIn(chat,turn.request,item.id);
         if (signIns.size === 1) {
