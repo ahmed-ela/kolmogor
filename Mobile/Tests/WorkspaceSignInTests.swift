@@ -7,7 +7,7 @@ final class WorkspaceSignInTests: XCTestCase {
     @MainActor
     func testOnlyIPhoneRequestsThePhonePresentation() async throws {
         for idiom: UIUserInterfaceIdiom in [.phone, .pad] {
-            let web = WKWebView(frame: .zero, configuration: WorkspaceScreen.configuration(for: idiom))
+            let web = WorkspaceScreen.makeWebView(for: idiom)
             let value = try await web.evaluateJavaScript("navigator.userAgent")
             let tokens = try XCTUnwrap(value as? String).split(separator: " ")
             XCTAssertEqual(tokens.contains("KolmogorPhoneUI/1"), idiom == .phone)
