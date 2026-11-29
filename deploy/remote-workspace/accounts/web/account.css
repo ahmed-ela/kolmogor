@@ -111,7 +111,8 @@ a, .text-button { color: var(--accent); }
 #messages > li + li { margin-top: 24px; }
 #messages > li > div:not(.reply-markdown) { white-space: pre-wrap; overflow-wrap: anywhere; }
 #messages > li > strong { font-size: .8rem; color: var(--secondary); }
-.user-message { width: fit-content; max-width: 86%; margin-inline-start: auto; }
+/* Keep the offscreen speaker label inside its message and the transcript's scroll area. */
+.user-message { position: relative; width: fit-content; max-width: 86%; margin-inline-start: auto; }
 .user-message div { padding: 10px 15px; background: var(--surface); border-radius: 20px 20px 6px 20px; }
 .user-message strong { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
 .agent-message > strong { display: flex; align-items: center; gap: 6px; margin-bottom: 6px; }

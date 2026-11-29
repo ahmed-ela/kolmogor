@@ -14,6 +14,11 @@
     font: -apple-system-body;
     line-height: 1.48;
   }
+  /* The transcript scrolls independently of the phone's header and composer. */
+  :root:has(#workspace[data-thread] #chats:not([hidden])) { overflow: clip; overscroll-behavior-y: none; }
+  main:has(#workspace[data-thread] #chats:not([hidden])) {
+    position: fixed; inset: 0; height: var(--visible-height, auto);
+  }
   body { color: var(--foreground); background: var(--background); }
   .btn, .input, select.select, #device-help summary { min-height: 44px; }
   .btn { height: auto; white-space: normal; touch-action: manipulation; }
@@ -94,6 +99,6 @@
   #destinations .btn svg { width: 19px; height: 19px; }
   #destinations .btn[aria-current="page"] { background: var(--muted); color: var(--foreground); font-weight: 600; }
   [hidden] { display: none !important; }
-  @media (max-height: 480px) { .screen-heading { padding-block: 4px; } }
+  @media (max-height: 480px) { #workspace:not([data-thread]) .screen-heading { padding-block: 4px; } }
   @media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; } }
 }
