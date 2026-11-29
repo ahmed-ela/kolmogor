@@ -17,7 +17,7 @@ class ActionProtocol:
         self.plain = False
         self.requesting = False
 
-    def prompt(self, message):
+    def prompt(self, message, imessage=False):
         guide = """Kolmogor workspace actions for this turn: reply normally for conversation. To request ONE action,
 start the entire response with {marker} followed by one JSON object, with no Markdown or other text.
 The tool dispatcher handles user permission. Do not ask the user to execute commands for you.
@@ -31,6 +31,12 @@ Copy tab, URL, ref and label exactly from the latest read. Browser actions use t
 After each action Kolmogor returns its receipt for you to use in the same chat.
 
 """
+        if imessage:
+            guide += ('Use {"tool":"imessage_status"} to check if the paired Mac’s Messages worker is reachable. '
+                      'For an explicitly requested iMessage use '
+                      '{"tool":"imessage_send","recipient":"self","text":"..."} or an exact iMessage email or '
+                      'international phone number supplied by the user. Do not infer a recipient. '
+                      'A Messages acceptance receipt confirms submission only. Never retry an uncertain send.\n\n')
         return guide.replace('{marker}', self.marker) + message
 
     def delta(self, text):

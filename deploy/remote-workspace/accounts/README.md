@@ -70,3 +70,7 @@ Back up the account database, broker allocation directory, cluster workspace Sec
 From this directory run `npm ci`, `npm test`, `python3 -m unittest discover -s tests -p 'test_*.py'`, `npm run build`, and `npm audit`. Run `npm run test:browser` with an installed Chrome (or set `CHROME_BIN`) for a complete fixture walkthrough through the browser UI. Run the same suite with `npm run test:browser -- --iphone` for the iPhone shell. The iPhone app advertises `KolmogorPhoneUI/1`. Its HTML shares the workspace template and controllers, and its bundled stylesheet uses Basecoat’s shadcn/ui Nova components. The identity tests use a disposable database. The HTTP tests cover authorization, origin checks, native handoff, and sign-out. The broker tests cover ownership namespace validation, admission capacity, allowed operations, and the official provider authorization URLs.
 
 [Google web authorization](https://developers.google.com/identity/protocols/oauth2/web-server) · [Cloudflare named tunnels](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/do-more-with-tunnels/local-management/create-local-tunnel/)
+
+## Paired macOS Messages
+
+See the [Messages worker setup](../messages-guest/README.md) to pair one Mac with a workspace and verify an iMessage from a model.

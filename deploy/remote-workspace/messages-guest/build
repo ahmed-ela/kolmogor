@@ -1,0 +1,20 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+app=${1:?Supply an absolute output path ending in .app}
+case "$app" in /*.app) ;; *) exit 2 ;; esac
+mkdir -p "$app/Contents/MacOS"
+cat > "$app/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>com.kolmogor.MessagesWorker</string>
+<key>CFBundleExecutable</key><string>MessagesWorker</string>
+<key>CFBundleName</key><string>Kolmogor Messages</string>
+<key>CFBundleVersion</key><string>1</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>LSUIElement</key><true/>
+<key>NSAppleEventsUsageDescription</key><string>Send the iMessages you request in your paired Kolmogor workspace.</string>
+</dict></plist>
+PLIST
+xcrun swiftc -O -parse-as-library Worker.swift -o "$app/Contents/MacOS/MessagesWorker"
+codesign --force --sign "${SIGN_IDENTITY:--}" "$app"

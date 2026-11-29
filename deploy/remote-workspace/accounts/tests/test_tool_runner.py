@@ -5,6 +5,14 @@ from tool_runner import ActionProtocol, terminal
 
 
 class WorkspaceToolTests(unittest.TestCase):
+    def test_mac_tools_are_advertised_only_for_the_paired_workspace(self):
+        protocol = ActionProtocol(lambda _: None)
+        self.assertNotIn('imessage_send', protocol.prompt('hello'))
+        paired = protocol.prompt('hello', imessage=True)
+        self.assertIn('imessage_send', paired)
+        self.assertIn('imessage_status', paired)
+        self.assertNotIn('macos_shell', paired)
+
     def test_only_verified_complete_requests_are_routed_and_never_streamed(self):
         shown=[]
         p=ActionProtocol(shown.append)
