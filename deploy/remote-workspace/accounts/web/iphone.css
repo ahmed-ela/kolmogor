@@ -60,6 +60,7 @@
   #chat-input { height: auto; min-height: 44px; resize: none; padding: 9px 0; box-shadow: none; border: 0; background: transparent; }
   #chat-input::placeholder { color: var(--muted-foreground); }
   #chat-send { border-radius: var(--radius); }
+  #chat-send.enqueue { width: auto; padding-inline: .85rem; }
   #chat-send:disabled { background: var(--muted); color: var(--muted-foreground); opacity: 1; }
   .user-message div { border-radius: 14px 14px 4px 14px; }
   .settings-content { display: grid; gap: 14px; padding-bottom: 24px; }

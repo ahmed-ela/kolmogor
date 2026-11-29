@@ -39,6 +39,7 @@ let second, showGoogleChooser = false;
 const firstChunk = Promise.withResolvers();
 const lastChunk = Promise.withResolvers();
 let sendCount = 0, push;
+const offlineGate = Promise.withResolvers(), offlineDone = Promise.withResolvers(), offlineCalls = [];
 let executed = 0;
 
 const server = accountServer({
@@ -140,6 +141,13 @@ const server = accountServer({
         assert.equal(thread,session); assert.ok(prompt.includes('terminal-receipt-39'));
         return {status:'completed',model,thread,reply:'Received terminal-receipt-39'};
       }
+      if (prompt.startsWith('Offline queue ')) {
+        offlineCalls.push(prompt);
+        if (prompt === 'Offline queue first') await offlineGate.promise;
+        else assert.equal(thread,session);
+        if (prompt === 'Offline queue third') offlineDone.resolve();
+        return {status:'completed',model,thread:session,reply:'Finished: '+prompt};
+      }
       if (prompt === 'A streamed fixture') {
         sendCount++;
         push = onDelta;
@@ -183,8 +191,9 @@ try {
     args:['--host-resolver-rules=MAP oauth.localhost 127.0.0.1'],
   });
   const phone = process.argv.includes('--iphone');
-  const page = await browser.newPage({ viewport: { width:390, height:720 }, isMobile:true, hasTouch:true,
+  const client = await browser.newContext({ viewport: { width:390, height:720 }, isMobile:true, hasTouch:true,
     ...(phone && {userAgent:'Mozilla/5.0 (iPhone) Mobile KolmogorPhoneUI/1'}) });
+  const page = await client.newPage();
   for (const [agent, expected] of [
     ['Mozilla/5.0 (iPhone) Mobile Safari/605.1', false],
     ['Mobile KolmogorProviderSheet/1', false],
@@ -304,6 +313,35 @@ try {
   assert.equal(sendCount,1);
   await back.click();
   console.log('Verified a real SSE preview before completion, reload and snapshot, a new delta and exactly one final reply.');
+  await newChat.click();
+  await input.fill('Offline queue first'); await send.click();
+  await page.getByRole('status').filter({hasText:'is replying'}).waitFor();
+  const observer = await page.context().newPage();
+  await observer.goto(origin);
+  await observer.getByRole('status').filter({hasText:'is replying'}).waitFor();
+  for (const prompt of ['Offline queue second','Offline queue third']) {
+    await input.fill(prompt);
+    await page.getByRole('button',{name:'Queue message',exact:true}).click();
+    await page.locator('#queued-prompts').getByText(prompt,{exact:true}).waitFor();
+    await observer.locator('#queued-prompts').getByText(prompt,{exact:true}).waitFor();
+  }
+  await observer.close();
+  assert.deepEqual(offlineCalls,['Offline queue first']);
+  // Unload the UI, disconnect the client, and give the server no further requests.
+  await page.goto('about:blank');
+  await page.context().setOffline(true);
+  offlineGate.resolve();
+  await Promise.race([offlineDone.promise, new Promise((_,reject) => {
+    const timer=setTimeout(()=>reject(Error('Queue did not drain offline')),5000);
+    timer.unref();
+  })]);
+  assert.deepEqual(offlineCalls,['Offline queue first','Offline queue second','Offline queue third']);
+  await page.context().setOffline(false);
+  await page.goto(origin);
+  for (const prompt of offlineCalls) await page.getByText('Finished: '+prompt,{exact:true}).waitFor();
+  assert.equal(await page.locator('#chat-queue').isVisible(),false);
+  await back.click();
+  console.log('Verified the acknowledged queue drains in order with the client page unloaded and offline; all three replies survive reopening.');
   console.log('Verified fresh workspace, two independent signed-in clients, both turns on one chat and reload.');
   await newChat.click();
   await input.fill('An exhausted account fixture');
@@ -474,14 +512,16 @@ try {
       await input.fill('Pause the fixture');
       await send.click();
       await page.locator('#live-reply').getByText('Saved partial text').waitFor();
+      await input.fill('After pausing');
+      await page.getByRole('button',{name:'Queue message',exact:true}).tap();
+      await page.locator('#queued-prompts').getByText('After pausing').waitFor();
       const pause=page.getByRole('button',{name:'Pause reply'});
       assert.equal(await pause.locator('use').getAttribute('href'),'#i-pause');
       await pause.tap();
       await page.getByText('Reply paused.',{exact:true}).waitFor();
       await page.reload();
       await page.getByText('Saved partial text',{exact:true}).waitFor();
-      await input.fill('After pausing');
-      await send.tap();
+      await page.getByRole('button',{name:'Resume queue'}).tap();
       await page.getByText('Continued',{exact:true}).waitFor();
       await back.click();
     }

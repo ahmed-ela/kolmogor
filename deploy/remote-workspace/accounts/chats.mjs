@@ -62,6 +62,14 @@ export class WorkspaceChats {
     `);
     if (!db.prepare('PRAGMA table_info(workspace_turns)').all().some(c=>c.name==='pause_requested'))
       db.exec('ALTER TABLE workspace_turns ADD COLUMN pause_requested INTEGER NOT NULL DEFAULT 0');
+    if (!db.prepare('PRAGMA table_info(workspace_chats)').all().some(c => c.name === 'queue_held'))
+      db.exec('ALTER TABLE workspace_chats ADD COLUMN queue_held INTEGER NOT NULL DEFAULT 0');
+    db.exec(`CREATE TABLE IF NOT EXISTS workspace_prompt_queue (
+      position INTEGER PRIMARY KEY, owner TEXT NOT NULL, chat TEXT NOT NULL, request TEXT NOT NULL,
+      fingerprint TEXT NOT NULL, prompt TEXT NOT NULL, model TEXT, expected_email TEXT,
+      UNIQUE(owner,request), FOREIGN KEY(owner,chat) REFERENCES workspace_chats(owner,id)
+    );
+    CREATE INDEX IF NOT EXISTS prompt_queue_order ON workspace_prompt_queue(owner,chat,position);`);
     this.messages = new MessagesBridge(db);
     this.actions = new WorkspaceActions(db, (workspace, action) => {
       if (isContactsTool(action.tool)) return this.messages.contacts(workspace, action);
@@ -78,15 +86,20 @@ export class WorkspaceChats {
         if (!existing.has(column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} TEXT`);
     }
     db.exec(`BEGIN IMMEDIATE;
+      UPDATE workspace_chats SET queue_held=1 WHERE id IN (
+        SELECT q.chat FROM workspace_prompt_queue q JOIN workspace_turns t
+        ON t.owner=q.owner AND t.chat=q.chat WHERE t.state='working');
       UPDATE workspace_chats SET provider_thread=NULL,thread_provider=NULL,
         model=coalesce((SELECT requested_model FROM workspace_turns WHERE chat=workspace_chats.id AND state='working'),model)
       WHERE id IN (SELECT chat FROM workspace_turns WHERE state='working' AND pause_requested=1);
       UPDATE workspace_turns SET state='interrupted',error='The chat service restarted before it could confirm the reply. Your message was saved.' WHERE state='working';
       COMMIT;`);
+    for (const {owner} of db.prepare('SELECT DISTINCT owner FROM workspace_prompt_queue').all())
+      this.drain(owner);
   }
 
   list(owner, before) {
-    // Activity uses the globally increasing turn sequence, so there are no timestamp ties.
+    // Admission advances activity even when a new chat must wait for a worker.
     const rows = this.db
       .prepare(
         'SELECT id,title,updated FROM workspace_chats WHERE owner=? AND updated<? ORDER BY updated DESC LIMIT ?',
@@ -111,7 +124,7 @@ export class WorkspaceChats {
 
   read(owner, id, before) {
     const chat = this.db
-      .prepare('SELECT id,title,model FROM workspace_chats WHERE owner=? AND id=?')
+      .prepare('SELECT id,title,model,queue_held AS queueHeld FROM workspace_chats WHERE owner=? AND id=?')
       .get(owner, id);
     if (!chat) throw new ChatError(404, 'Chat not found.');
     const rows = this.db
@@ -121,10 +134,13 @@ export class WorkspaceChats {
       .all(owner, id, before, pageSize + 1);
     const turns = rows.slice(0, pageSize).reverse();
     for (const turn of turns) turn.actions = this.actions.list(owner,id,turn.request);
-    return { ...chat, turns, next: rows.length > pageSize ? turns[0].seq : null };
+    const queue = this.db.prepare(`SELECT request,prompt,model FROM workspace_prompt_queue
+      WHERE owner=? AND chat=? ORDER BY position`).all(owner,id);
+    return { ...chat, queueHeld:Boolean(chat.queueHeld), queue, turns, next: rows.length > pageSize ? turns[0].seq : null };
   }
 
-  send(owner, target, request, prompt, model, profile) {
+  send(owner, target, request, prompt, model, profile, allowQueue = false) {
+    if (typeof allowQueue !== 'boolean') throw new ChatError(400, 'Invalid queue option.');
     if (
       typeof request !== 'string' ||
       !chatID.test(request) ||
@@ -136,9 +152,11 @@ export class WorkspaceChats {
     if (model !== undefined && (typeof model !== 'string' || !modelID.test(model)))
       throw new ChatError(400, 'Choose a valid model.');
     const old = this.db.prepare(`
-      SELECT t.chat,t.request,t.fingerprint,c.profile FROM workspace_turns t
-      JOIN workspace_chats c ON c.owner=t.owner AND c.id=t.chat
-      WHERE t.owner=? AND t.request=?`).get(owner, request);
+      SELECT t.chat,t.request,t.fingerprint,c.profile FROM (
+        SELECT owner,chat,request,fingerprint FROM workspace_turns WHERE owner=? AND request=?
+        UNION ALL SELECT owner,chat,request,fingerprint FROM workspace_prompt_queue WHERE owner=? AND request=?
+      ) t
+      JOIN workspace_chats c ON c.owner=t.owner AND c.id=t.chat`).get(owner,request,owner,request);
     // Resolve an implicit retry against its original chat, even if the default changed.
     if (profile === null) throw new ChatError(400, 'Choose a valid account profile.');
     const account = profile ?? (old ? old.profile ?? primaryProfile
@@ -162,19 +180,21 @@ export class WorkspaceChats {
         if (!chat) throw new ChatError(404, 'Chat not found.');
         if (profile !== undefined && profile !== (chat.profile ?? primaryProfile))
           throw new ChatError(409, 'This chat uses a different account profile. Open a new chat to change accounts.');
-        if (
+        if (!allowQueue && (this.pending(owner, target) ||
           this.db
             .prepare("SELECT 1 FROM workspace_turns WHERE owner=? AND chat=? AND state='working'")
             .get(owner, target)
-        )
+        ))
           throw new ChatError(409, 'Wait for the current reply before sending another message.');
       }
-      if (
+      if (!allowQueue &&
         this.db
           .prepare("SELECT count(*) AS n FROM workspace_turns WHERE owner=? AND state='working'")
           .get(owner).n >= 2
       )
         throw new ChatError(429, 'Two replies are already running in this workspace.');
+      if (this.db.prepare('SELECT count(*) AS n FROM workspace_prompt_queue WHERE owner=?').get(owner).n >= 32)
+        throw new ChatError(429, 'Your workspace queue is full. Wait for a prompt to finish.');
       if (!chat) {
         chat = { id: randomUUID(), provider_thread: null, profile: account };
         const title = Array.from(prompt.trim().replace(/\s+/gu, ' ')).slice(0, 80).join('');
@@ -182,7 +202,9 @@ export class WorkspaceChats {
           .prepare('INSERT INTO workspace_chats(id,owner,title,updated,profile) VALUES(?,?,?,0,?)')
           .run(chat.id, owner, title,chat.profile);
       }
-      model ??= chat.model ?? undefined;
+      model ??= this.db.prepare('SELECT model FROM workspace_prompt_queue WHERE owner=? AND chat=? ORDER BY position DESC LIMIT 1').get(owner,chat.id)?.model
+        ?? this.db.prepare("SELECT requested_model FROM workspace_turns WHERE owner=? AND chat=? AND state='working'").get(owner,chat.id)?.requested_model
+        ?? chat.model ?? undefined;
       const provider = providerOf(model);
       this.profiles.forProvider(owner,account,provider);
       const binding = this.profiles.binding(owner,account);
@@ -190,23 +212,61 @@ export class WorkspaceChats {
       else if (provider === 'codex' || provider === 'claude') {
         expectedEmail = this.confirmedEmail(owner,chat.id,provider) ?? (account === primaryProfile ? this.profiles.primaryEmail(owner,provider) : undefined);
       }
-      const { lastInsertRowid } = this.db
-        .prepare(
-          "INSERT INTO workspace_turns(owner,chat,request,fingerprint,prompt,requested_model,state) VALUES(?,?,?,?,?,?,'working')",
-        )
-        .run(owner, chat.id, request, fingerprint, prompt, model ?? null);
-      this.db
-        .prepare('UPDATE workspace_chats SET updated=? WHERE owner=? AND id=?')
-        .run(lastInsertRowid, owner, chat.id);
+      this.db.prepare(`INSERT INTO workspace_prompt_queue(owner,chat,request,fingerprint,prompt,model,expected_email)
+        VALUES(?,?,?,?,?,?,?)`).run(owner,chat.id,request,fingerprint,prompt,model ?? null,expectedEmail ?? null);
+      this.db.prepare(`UPDATE workspace_chats SET updated=(SELECT max(updated)+1 FROM workspace_chats WHERE owner=?)
+        WHERE owner=? AND id=?`).run(owner,owner,chat.id);
       this.db.exec('COMMIT');
     } catch (error) {
       this.db.exec('ROLLBACK');
       throw error;
     }
-    void this.finish(owner, chat, request, prompt, model, expectedEmail).catch(() =>
-      console.error('Workspace chat result could not be saved'),
-    );
+    this.live.get(chat.id)?.changed('queue');
+    this.drain(owner);
     return { id: chat.id, request };
+  }
+
+  pending(owner, chat) {
+    return this.db.prepare('SELECT 1 FROM workspace_prompt_queue WHERE owner=? AND chat=? LIMIT 1').get(owner,chat);
+  }
+
+  holdPending(owner, chat) {
+    if (this.pending(owner,chat))
+      this.db.prepare('UPDATE workspace_chats SET queue_held=1 WHERE owner=? AND id=?').run(owner,chat);
+  }
+
+  resumeQueue(owner, chat, first) {
+    const row = this.db.prepare(`SELECT c.queue_held,q.request FROM workspace_chats c
+      LEFT JOIN workspace_prompt_queue q ON c.owner=q.owner AND c.id=q.chat
+      WHERE c.owner=? AND c.id=? ORDER BY q.position LIMIT 1`).get(owner,chat);
+    if (!row) throw new ChatError(404,'Chat not found.');
+    if (!row.queue_held || row.request !== first) throw new ChatError(409,'The queue has changed. Refresh this chat.');
+    this.db.prepare('UPDATE workspace_chats SET queue_held=0 WHERE owner=? AND id=?').run(owner,chat);
+    this.drain(owner);
+    return {received:true};
+  }
+
+  drain(owner) {
+    // Single writer. Claim and remove the entry in one transaction before calling a provider.
+    // An interrupted working turn is never placed back in the queue.
+    while (this.db.prepare("SELECT count(*) AS n FROM workspace_turns WHERE owner=? AND state='working'").get(owner).n < 2) {
+      const next = this.db.prepare(`SELECT q.*,c.id,c.provider_thread,c.thread_provider,c.profile
+        FROM workspace_prompt_queue q JOIN workspace_chats c ON c.owner=q.owner AND c.id=q.chat
+        WHERE q.owner=? AND c.queue_held=0 AND NOT EXISTS (
+          SELECT 1 FROM workspace_turns t WHERE t.owner=q.owner AND t.chat=q.chat AND t.state='working'
+        ) ORDER BY q.position LIMIT 1`).get(owner);
+      if (!next) return;
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        this.db.prepare(`INSERT INTO workspace_turns(owner,chat,request,fingerprint,prompt,requested_model,state)
+          VALUES(?,?,?,?,?,?,'working')`).run(owner,next.id,next.request,next.fingerprint,next.prompt,next.model);
+        this.db.prepare('DELETE FROM workspace_prompt_queue WHERE position=?').run(next.position);
+        this.db.exec('COMMIT');
+      } catch (error) { this.db.exec('ROLLBACK'); throw error; }
+      void this.finish(owner,next,next.request,next.prompt,next.model,next.expected_email)
+        .then(() => this.drain(owner))
+        .catch(() => console.error('Workspace chat queue could not advance'));
+    }
   }
 
   pause(owner, chat, request) {
@@ -236,7 +296,10 @@ export class WorkspaceChats {
     const rebuild = !chat.provider_thread && this.db.prepare("SELECT 1 FROM workspace_turns WHERE owner=? AND chat=? AND pause_requested=1 LIMIT 1").get(owner,chat.id);
     let previousThread = switching ? null : chat.provider_thread;
     try {
-      const profileWorkspace = this.profiles.namespace(owner,chat.profile ?? primaryProfile);
+      const profileWorkspace = this.profiles.forProvider(owner,chat.profile ?? primaryProfile,provider);
+      if (!expectedEmail && (provider === 'codex' || provider === 'claude'))
+        expectedEmail = this.confirmedEmail(owner,chat.id,provider)
+          ?? (chat.profile === primaryProfile ? this.profiles.primaryEmail(owner,provider) : undefined);
       const identity = expectedEmail ? {expectedEmail} : {};
       const tools = {workspaceTools:true, ...(this.messages.paired(owner) && {imessage:true}),
         ...(this.messages.supportsContacts(owner) && {contacts:true})};
@@ -288,6 +351,7 @@ export class WorkspaceChats {
           .run(error,owner,chat.id,request);
         this.db.prepare('UPDATE workspace_chats SET provider_thread=NULL,thread_provider=NULL,model=coalesce(?,model) WHERE owner=? AND id=?')
           .run(model ?? null,owner,chat.id);
+        this.holdPending(owner,chat.id);
         this.db.exec('COMMIT');
       } catch (err) { this.db.exec('ROLLBACK'); throw err; }
       finally { this.live.delete(chat.id); live.finish(); }
@@ -340,6 +404,7 @@ export class WorkspaceChats {
         this.db
           .prepare('UPDATE workspace_chats SET provider_thread=?,thread_provider=?,model=coalesce(?,model) WHERE owner=? AND id=?')
           .run(thread, provider, valid ? model ?? result.model ?? null : null, owner, chat.id);
+      if (!valid) this.holdPending(owner,chat.id);
       this.db.exec('COMMIT');
     } catch (err) {
       this.db.exec('ROLLBACK');
@@ -359,6 +424,9 @@ export class WorkspaceChats {
 }
 
 export async function chatRoute({ chats, workspace, req, res, url, json, authorized }) {
+  const resume = /^\/api\/chats\/([a-f0-9-]+)\/queue\/([a-f0-9-]+)\/resume$/.exec(url.pathname);
+  if (req.method === 'POST' && resume && chatID.test(resume[1]) && chatID.test(resume[2]))
+    return json(200,chats.resumeQueue(workspace,resume[1],resume[2]));
   const pause = /^\/api\/chats\/([a-f0-9-]+)\/turns\/([a-f0-9-]+)\/pause$/.exec(url.pathname);
   if (req.method === 'POST' && pause && chatID.test(pause[1]) && chatID.test(pause[2]))
     return json(200,chats.pause(workspace,pause[1],pause[2]));
@@ -388,5 +456,5 @@ export async function chatRoute({ chats, workspace, req, res, url, json, authori
   } catch {
     throw new ChatError(400, 'Invalid message.');
   }
-  return json(202, chats.send(workspace, id, data?.request, data?.prompt, data?.model, data?.profile));
+  return json(202, chats.send(workspace, id, data?.request, data?.prompt, data?.model, data?.profile, data?.queue));
 }

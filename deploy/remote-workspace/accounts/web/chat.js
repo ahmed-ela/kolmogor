@@ -50,6 +50,7 @@ export function openChats(account) {
   const usage = document.documentElement.dataset.ui === 'iphone' ? phoneUsage(api) : undefined;
   const phone = document.documentElement.dataset.ui === 'iphone';
   let workingRequest, pausePosting, pauseRequested = false;
+  let queue = [], queueHeld = false;
   const sendButton = $('chat-send');
   const drafts = new Map();
   const choices = new Map();
@@ -157,13 +158,15 @@ export function openChats(account) {
     const events = new EventSource('/api/chats/' + selected + '/turns/' + request + '/events');
     streamRequest = request;
     source = events;
-    events.addEventListener('actions', () => { if (source === events) requestActionRefresh(); });
+    for (const type of ['actions','queue']) {
+      events.addEventListener(type, () => { if (source === events) requestRefresh(); });
+    }
     for (const type of ['snapshot', 'delta']) {
       events.addEventListener(type, (event) => {
         if (source !== events) return;
         const text = JSON.parse(event.data);
         preview = type === 'snapshot' ? text : preview + text;
-        if (type === 'snapshot') requestActionRefresh();
+        if (type === 'snapshot') requestRefresh();
         paint ??= requestAnimationFrame(showPreview);
       });
     }
@@ -200,15 +203,20 @@ export function openChats(account) {
     usage?.select(selected,catalogProfile,picker.value,picker.selectedOptions[0]?.text);
     profilePicker.disabled = sending || Boolean(retry && retry.prompt === input.value);
     providerPicker.disabled = profilePicker.disabled;
-    picker.disabled = !historyReady || !catalog.length || sending || working || Boolean(retry && retry.prompt === input.value);
+    picker.disabled = !historyReady || !catalog.length || sending || Boolean(retry && retry.prompt === input.value);
     $('retry-models').hidden = !visible || !catalogError;
-    const canPause = phone && working && Boolean(workingRequest);
+    const canPause = phone && working && Boolean(workingRequest) && !input.value.trim();
+    const enqueue = working || queue.length > 0;
+    const label = canPause ? 'Pause reply' : enqueue ? 'Queue message' : 'Send';
+    input.placeholder = enqueue ? 'Queue a message' : 'Message';
     sendButton.type = canPause ? 'button' : 'submit';
-    sendButton.setAttribute('aria-label',canPause ? 'Pause reply' : 'Send');
-    sendButton.title = canPause ? 'Pause reply' : 'Send';
+    sendButton.setAttribute('aria-label',label);
+    sendButton.title = label;
+    sendButton.lastElementChild.hidden = canPause || !enqueue || !input.value.trim();
+    sendButton.classList.toggle('enqueue', !sendButton.lastElementChild.hidden);
     sendButton.querySelector('use').setAttribute('href',canPause ? '#i-pause' : '#i-send');
     sendButton.disabled = canPause ? pauseRequested || pausePosting === workingRequest :
-      sending || working || !historyReady || !picker.value || !input.value.trim();
+      sending || !historyReady || !picker.value || !input.value.trim();
     input.readOnly = sending;
     $('new-chat').disabled = sending || selected === '';
     $('all-chats').disabled = sending;
@@ -244,6 +252,9 @@ export function openChats(account) {
     $('chat-heading').textContent = id === null ? 'Chats' : 'New chat';
     input.value = drafts.get(id)?.value || '';
     $('chat-status').textContent = '';
+    queue = [];
+    queueHeld = false;
+    $('chat-queue').hidden = true;
     $('messages').replaceChildren();
     $('chat-list').replaceChildren();
     $('more-chats').hidden = true;
@@ -281,6 +292,31 @@ export function openChats(account) {
     $('chat-empty').hidden = items.length !== 0;
     $('more-chats').hidden = !next;
   }
+
+  function renderQueue(page) {
+    queue = page.queue ?? [];
+    queueHeld = Boolean(page.queueHeld);
+    $('chat-queue').hidden = !queue.length;
+    $('queue-heading').textContent = queueHeld ? 'Queue paused' : 'Queued';
+    $('resume-queue').hidden = !queueHeld;
+    $('queued-prompts').replaceChildren(...queue.map(item => {
+      const li = document.createElement('li');
+      li.textContent = item.prompt;
+      return li;
+    }));
+  }
+
+  $('resume-queue').onclick = async () => {
+    const chat = selected, first = queue[0]?.request, button = $('resume-queue');
+    if (!queueHeld || !first) return;
+    button.disabled = true;
+    try { await api('/' + chat + '/queue/' + first + '/resume', {}); }
+    catch (err) { if (chat === selected) $('chat-status').textContent = err.message; }
+    finally {
+      button.disabled = false;
+      if (chat === selected) requestRefresh();
+    }
+  };
 
   function renderTurns(older) {
     const anchor = scroller.scrollHeight - scroller.scrollTop;
@@ -371,9 +407,9 @@ export function openChats(account) {
     followReply = false;
   }
 
-  let actionRefreshPending = false;
-  function requestActionRefresh() {
-    actionRefreshPending = true;
+  let refreshPending = false;
+  function requestRefresh() {
+    refreshPending = true;
     if (!busyRead && !sending) void refresh();
   }
   async function refresh(older = false) {
@@ -381,7 +417,7 @@ export function openChats(account) {
     const epoch = generation,
       before = older ? '?before=' + next : '';
     busyRead = true;
-    actionRefreshPending = false;
+    refreshPending = false;
     try {
       const page = await api((selected ? '/' + selected : '') + before);
       if (epoch !== generation) return;
@@ -407,8 +443,12 @@ export function openChats(account) {
         cache.set(id, row);
       }
       if (selected) {
+        if (JSON.stringify(queue) !== JSON.stringify(page.queue ?? []) || queueHeld !== Boolean(page.queueHeld)) {
+          renderQueue(page);
+          changed = true;
+        }
         const latestTurn = incoming.at(-1);
-        const currentModel = !older && latestTurn?.state === 'working' ? latestTurn.requestedModel || page.model : page.model;
+        const currentModel = queue.at(-1)?.model || (!older && latestTurn?.state === 'working' ? latestTurn.requestedModel : null) || page.model;
         if (!historyReady || (!older && storedModel !== currentModel)) {
           storedModel = currentModel;
           historyReady = true;
@@ -432,7 +472,7 @@ export function openChats(account) {
     } finally {
       if (generation === epoch) {
         busyRead = false;
-        if (actionRefreshPending) void refresh();
+        if (refreshPending) void refresh();
       }
     }
   }
@@ -456,7 +496,7 @@ export function openChats(account) {
       if (selected === chat && workingRequest === request) {
         pauseRequested = true;
         $('chat-status').textContent = 'Pausing…';
-        requestActionRefresh();
+        requestRefresh();
       }
     } catch (err) {
       if (selected === chat && workingRequest === request) $('chat-status').textContent = err.message;
@@ -468,8 +508,8 @@ export function openChats(account) {
   $('chat-form').onsubmit = async (event) => {
     event.preventDefault();
     const prompt = $('chat-input').value;
-    if (working || sendButton.disabled) return;
-    if (!retry || retry.prompt !== prompt) retry = { prompt, model: picker.value, profile:catalogProfile, request: crypto.randomUUID() };
+    if (sendButton.type !== 'submit' || sendButton.disabled || !prompt.trim()) return;
+    if (!retry || retry.prompt !== prompt) retry = { prompt, queue:true, model: picker.value, profile:catalogProfile, request: crypto.randomUUID() };
     generation++;
     busyRead = false;
     sending = true;
@@ -493,10 +533,7 @@ export function openChats(account) {
       retry = undefined;
       input.value = '';
       sizeInput();
-      working = true;
-      workingRequest = result.request;
-      pauseRequested = false;
-      $('chat-status').textContent = sourceName(storedModel) + ' is replying…';
+      $('chat-status').textContent = 'Message received.';
     } catch (err) {
       if (err.status >= 400 && err.status < 500) retry = undefined;
       $('chat-status').textContent = err.message;
@@ -517,7 +554,7 @@ export function openChats(account) {
   }
   function schedule() {
     clearTimeout(timer);
-    timer = window.setTimeout(poll, working ? 1400 : 8000);
+    timer = window.setTimeout(poll, working || (queue.length && !queueHeld) ? 1400 : 8000);
   }
   schedule();
   document.addEventListener('visibilitychange', () => {

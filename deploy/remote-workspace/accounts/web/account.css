@@ -170,3 +170,11 @@ a, .text-button { color: var(--accent); }
 #draft-greeting select { width: min(100%, 21rem); text-overflow: ellipsis; }
 #draft-greeting label { font-size: .85rem; color: var(--secondary); }
 #provider-account-form:not([hidden]) { display: grid; gap: .5rem; }
+
+
+#chat-queue { margin-block-start: 1rem; }
+#queue-heading { font-size: .875rem; font-weight: 600; }
+#queued-prompts { padding-inline-start: 1.5rem; list-style: decimal; }
+#queued-prompts li { padding-block: .2rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+#chat-send.enqueue { width: auto; padding-inline: .85rem; }
+#chat-send.enqueue svg { display: none; }
