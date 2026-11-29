@@ -2,6 +2,8 @@ const { isIP } = require('node:net');
 
 class AuthorizationPage extends Error {}
 
+const verificationPath = /(?:^|\/)(?:two[-_]factor|2fa|mfa|verified[-_]device|device[-_]verification)(?:\/|$)|\/(?:signin|login|auth)\/(?:v\d+\/)?challenge(?:\/|$)/i;
+
 function webURL(raw) {
   const url = new URL(raw);
   const host = url.hostname.replace(/\.$/, '').toLowerCase();
@@ -9,7 +11,7 @@ function webURL(raw) {
       url.port || !host.includes('.') || isIP(host) || host.startsWith('[') ||
       /(^|\.)(localhost|local|internal|kolmogor\.com)$/.test(host)) throw Error('Choose an ordinary website in workspace Chrome.');
   if (['myaccount.google.com','accounts.google.com','auth.openai.com','login.microsoftonline.com','appleid.apple.com'].includes(host) ||
-      /\/(?:sessions?|login|signin|auth)\/(?:two[-_]factor|2fa|mfa|verified[-_]device|device[-_]verification)(?:\/|$)/i.test(url.pathname) ||
+      verificationPath.test(url.pathname) ||
       (host === 'chatgpt.com' && url.pathname === '/codex/device') ||
       /(?:^|[/_.-])(?:oauth2?|authorize|callback|deviceauth)(?:$|[/_.-])/i.test(url.pathname) ||
       /(?:[?&#])(?:access_token|id_token|refresh_token|ticket|code)=/i.test(url.search + url.hash))
@@ -221,6 +223,86 @@ async function githubSmsChoice(item,action) {
   return {ok:true,output:'GitHub’s editable SMS field is ready in the original tab. No new code was requested. Ask the user to open Continue sign-in in this chat and enter their code on GitHub.'};
 }
 
+// An observed method can advance a same-origin verification flow. Each read exposes
+// only a one-use handle. Private labels, destinations, and field values stay in Chrome.
+async function verificationMethod(item, action) {
+  if (item.id !== action.tab) return;
+  const source = new URL(webURL(action.url)), url = new URL(item.page.url());
+  if (source.protocol !== 'https:' || source.origin !== url.origin || !verificationPath.test(url.pathname)) return;
+  const frame = (await item.cdp.send('Page.getFrameTree')).frameTree.frame;
+  if (frame.url !== url.href) return;
+  const {executionContextId} = await item.cdp.send('Page.createIsolatedWorld', {
+    frameId:frame.id, worldName:'Kolmogor verification method'
+  });
+  function inspect(address, expected, pathPattern) {
+    if (location.href !== address || self !== top) return;
+    const visible = el => el.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}) &&
+      !el.closest('[inert],[hidden],[aria-hidden=true],[aria-disabled=true]') && !el.matches(':disabled');
+    const inputs = [...document.querySelectorAll('input:not([type=hidden]),textarea,[contenteditable=true]')].filter(visible);
+    if (inputs.some(e => e.matches('[autocomplete~="one-time-code"],[name="sms_otp"]'))) return {field:true};
+    if (inputs.some(e => !e.matches('[type=radio],[type=checkbox],[type=button],[type=submit]'))) return;
+    const methods = [], menus = [], sends = [];
+    const patterns = {
+      menu:/^(?:more options|try another way|use (?:a different|another) (?:verification |sign-in )?method|other (?:ways to sign in|verification methods))$/i,
+      sms:/^(?:sms(?: code| verification)?|text message(?: \(sms\))?|(?:send (?:me )?)?a code (?:by|via) (?:sms|text message)|(?:use|send) (?:an? )?(?:sms|text message)(?: code)?)$/i,
+      send:/^(?:send (?:me )?(?:a |the )?code|send (?:verification )?code|send (?:sms|text message))$/i
+    };
+    for (const el of document.querySelectorAll('button,summary,a[href],input[type=submit],[role=button],[role=menuitem]')) {
+      if (!visible(el)) continue;
+      const r = el.getBoundingClientRect();
+      const x=(Math.max(r.left,0)+Math.min(r.right,innerWidth))/2, y=(Math.max(r.top,0)+Math.min(r.bottom,innerHeight))/2;
+      if (!r.width || !r.height || !el.contains(document.elementFromPoint(x,y))) continue;
+      const name = (el.getAttribute('aria-label') || (el.matches('input[type=submit]') ? el.value : el.textContent) || '').trim().replace(/\s+/g,' ');
+      const smsConfirmation = /(?:^|\/)(?:sms|text-message)(?:\/|$)/i.test(location.pathname);
+      const kind = patterns.menu.test(name) ? 'menu' :
+        smsConfirmation && patterns.send.test(name) ? 'send' : patterns.sms.test(name) ? 'sms' : '';
+      if (!kind || (kind === 'menu' && (el.getAttribute('aria-expanded') === 'true' || el.parentElement?.matches('details[open]')))) continue;
+      const anchor=el.closest('a[href]'), form=el.form;
+      const submits = form && el.type === 'submit';
+      const destination = anchor?.href || (submits ? (el.getAttribute('formaction') === null ? form.action : el.formAction) : '');
+      if (anchor && (!['','_self'].includes(anchor.target) || anchor.hasAttribute('download'))) continue;
+      if (form && el.type === 'submit' && (!['','_self'].includes(form.target) || el.hasAttribute('formtarget') ||
+          form.querySelector('input[type=password],input[autocomplete~="one-time-code"]'))) continue;
+      if (destination) {
+        const target=new URL(destination,location.href);
+        if (target.origin!==location.origin || target.username || target.password ||
+            !(new RegExp(pathPattern,'i')).test(target.pathname)) continue;
+      }
+      (kind === 'menu' ? menus : kind === 'sms' ? methods : sends).push({el,kind,destination});
+    }
+    const group = methods.length ? methods : sends.length ? sends : menus;
+    if (group.length !== 1) return;
+    const {el,kind,destination}=group[0];
+    const state = window.kolmogorMethodState ??= { used:new Set() };
+    if (state.used.has(kind)) return;
+    if (!expected) {
+      const ref=kind+'.'+crypto.randomUUID();
+      state.offer={ref,el,kind,destination};
+      return {ref,kind};
+    }
+    const offer=state.offer;
+    if (!offer || offer.ref !== expected || offer.el !== el || offer.kind !== kind || offer.destination !== destination) return;
+    state.offer=null;
+    state.used.add(kind);
+    el.click();
+    return {clicked:true,kind};
+  }
+  const read=action.tool==='browser_read';
+  const reply=await item.cdp.send('Runtime.callFunctionOn',{executionContextId,functionDeclaration:inspect.toString(),
+    arguments:[{value:url.href},{value:read ? '' : action.ref},{value:verificationPath.source}],returnByValue:true});
+  if (reply.exceptionDetails) {
+    if (!read) throw Error('Verification method outcome unconfirmed');
+    return;
+  }
+  const result=reply.result.value;
+  if (read && result?.field) return {ok:false,signInRequired:true,output:'The verification-code field is visible in the original tab. Ask the user to enter the code there using Continue sign-in.'};
+  if (!read) return result?.clicked ? {ok:true,output:'Activated the observed '+({menu:'verification options',sms:'SMS method',send:'send-code control'}[result.kind])+'. Read the original tab again to verify the next step. Do not repeat the action.'} : undefined;
+  if (!result?.ref) return;
+  const choice={tool:'browser_choose_method',tab:action.tab,url:action.url,ref:result.ref};
+  return {ok:true,signInChoice:choice,output:JSON.stringify({nextAction:choice,
+    message:({menu:'Open the verification methods.',sms:'Select the offered SMS method.',send:'Confirm sending the requested SMS.'}[result.kind])+' Use nextAction once, then read the same tab again.'})};
+}
+
 async function githubReturn(item, observedURL) {
   if (new URL(observedURL).origin !== 'https://github.com') return;
   const history = await item.cdp.send('Page.getNavigationHistory');
@@ -256,7 +338,7 @@ async function browserAction(context, action) {
   const tabs = [];
   let selected;
   const signIns = [];
-  const checkSignIn = ['browser_read','focus_sign_in','inspect_sign_in','browser_choose_account','browser_resume_sms','browser_resend_sms'].includes(action.tool);
+  const checkSignIn = ['browser_read','focus_sign_in','inspect_sign_in','browser_choose_method','browser_choose_account','browser_resume_sms','browser_resend_sms'].includes(action.tool);
   for (const page of context.pages()) {
     try { webURL(page.url()); }
     catch (error) {
@@ -316,6 +398,11 @@ async function browserAction(context, action) {
       if (resend) return resend;
       if (action.tool==='browser_resend_sms') return result(false,'The original resend control is unavailable.');
     }
+    if (action.tool === 'browser_read' || action.tool === 'browser_choose_method') {
+      const choice = await verificationMethod(matching[0],action);
+      if (choice) return choice;
+      if (action.tool === 'browser_choose_method') return result(false,'The verification control changed. Read the original tab again.');
+    }
     if (action.tool === 'browser_read' || action.tool === 'browser_resume_sms') {
       const sms = await githubSmsChoice(matching[0],action);
       if (sms) return sms;
@@ -326,7 +413,7 @@ async function browserAction(context, action) {
     return {ok:false, signInRequired:true, output:'This tab opened a private sign-in page. Ask the user to choose Continue sign-in on this browser read in the chat. After they finish, read the tab list and verify the signed-in website.'};
   }
   if (action.tool === 'focus_sign_in') return result(false,'The sign-in tab is no longer available.');
-  if (['browser_resume_sms','browser_resend_sms'].includes(action.tool)) return result(false,'The original SMS choice is unavailable.');
+  if (['browser_choose_method','browser_resume_sms','browser_resend_sms'].includes(action.tool)) return result(false,'The original SMS choice is unavailable.');
   if (action.tool === 'browser_choose_account') return result(false,'The account chooser changed. Check the original website.');
   if (!selected) return result(false,'Tab unavailable. Read the tab list again.');
   const {page,cdp} = selected;
