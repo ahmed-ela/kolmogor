@@ -98,6 +98,7 @@ const server = accountServer({
           provider === 'codex'
             ? 'https://auth.openai.com/codex/device'
             : provider === 'claude' ? 'https://claude.ai/oauth/authorize?fixture' : 'https://accounts.google.com/o/oauth2/auth?fixture',
+        ...(provider === 'codex' && {userCode:'AB12-CD34'}),
         acceptsCode: provider !== 'codex',
         message: 'Approve the synthetic connection.',
       };
@@ -398,6 +399,19 @@ try {
     'Verified Google entry, all four guided connection steps, manual code, browser viewer, and sign-out with a disposable account.'
   );
 
+  providers.codex = 'disconnected';
+  const ios = await browser.newPage({userAgent:'Mobile KolmogorProviderSheet/1'});
+  await ios.goto(origin);
+  await ios.getByRole('link',{name:'Sign in with Google'}).click();
+  await ios.getByRole('button',{name:'Connections',exact:true}).click();
+  await ios.locator('#providers li').filter({hasText:'Codex CLI'}).getByRole('button').click();
+  const nativeLink = ios.getByRole('link',{name:'Copy code and open OpenAI'});
+  await nativeLink.waitFor();
+  assert.equal(await nativeLink.getAttribute('href'),'https://auth.openai.com/codex/device#kolmogor-copy-code');
+  assert.equal(await nativeLink.getAttribute('data-device-code'),'AB12-CD34');
+  await ios.getByRole('button',{name:'Settings',exact:true}).click();
+  assert.equal(await ios.locator('#authorize').getAttribute('data-device-code'),null);
+  await ios.close();
   const remoteChrome = await browser.newContext();
   await remoteChrome.route('https://fixture.example.org/**',route=>route.fulfill({contentType:'text/html',
     body:'<title>Test document title</title><label>Name<input id="name"></label><button onclick="document.querySelector(\'p\').textContent=document.querySelector(\'input\').value">Apply</button><p>Ready</p>'}));

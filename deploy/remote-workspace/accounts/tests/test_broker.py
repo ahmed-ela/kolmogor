@@ -117,6 +117,8 @@ class BrokerTests(unittest.TestCase):
         self.assertNotIn("url", broker.sign_in_details("claude", actual))
         self.assertNotIn("url", broker.sign_in_details("codex", "Visit https://auth.openai.com/codex/device\n"))
         device = broker.sign_in_details("codex", "Visit https://auth.openai.com/codex/device\nABCD-EFGH")
+        self.assertEqual(device["userCode"], "ABCD-EFGH")
+        self.assertNotIn("ABCD", device["url"])
         self.assertIn("ABCD-EFGH", device["message"])
 
     def test_antigravity_code_only_goes_to_its_registered_google_client(self):

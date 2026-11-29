@@ -179,7 +179,7 @@ def sign_in_details(provider, output):
     match = re.search(r"(?<![A-Za-z0-9])([A-Z0-9]{4,6}-[A-Z0-9]{4,6})(?![A-Za-z0-9])", output)
     if not match:
         return {"message": "Waiting for the Codex device code…"}
-    return {"url": url, "message": f"Open the Codex device page and enter {match[1]}."}
+    return {"url": url, "userCode": match[1], "message": f"Open the Codex device page and enter {match[1]}."}
 
 
 class Login:

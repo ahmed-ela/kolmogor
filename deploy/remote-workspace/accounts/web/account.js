@@ -54,7 +54,10 @@ function clearStep() {
   pending = false;
   $('#instructions').hidden = true;
   $('#instructions input').value = '';
-  $('#authorize').removeAttribute('href');
+  const link = $('#authorize');
+  link.removeAttribute('href');
+  delete link.dataset.deviceCode;
+  link.textContent = 'Open sign-in page';
   $('#profile-authorize').hidden = true;
 }
 async function showDisplay(password, current, provider) {
@@ -94,7 +97,18 @@ async function start(provider, action = 'start') {
     ? ' If OpenAI says device sign-in is disabled, enable it in ChatGPT Settings → Security, then connect again with a fresh code.' : '');
   const link = $('#authorize');
   link.hidden = !data.url;
-  if (data.url) link.href = data.url;
+  delete link.dataset.deviceCode;
+  link.textContent = 'Open sign-in page';
+  if (data.url) {
+    const target = new URL(data.url);
+    if (provider === 'codex' && navigator.userAgent.includes('KolmogorProviderSheet/1') &&
+        /^[A-Z0-9]{4,6}-[A-Z0-9]{4,6}$/.test(data.userCode) && !target.hash && !target.search) {
+      link.dataset.deviceCode = data.userCode;
+      target.hash = 'kolmogor-copy-code';
+      link.textContent = 'Copy code and open OpenAI';
+    }
+    link.href = target.href;
+  }
   $('#profile-authorize').hidden = !data.url;
   $('#instructions form').hidden = !(data.acceptsCode && data.url);
   pending = !data.url;
