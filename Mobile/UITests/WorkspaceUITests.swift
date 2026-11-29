@@ -5,9 +5,17 @@ final class WorkspaceUITests: XCTestCase {
     func testSignedInPhoneWorkspaceDestinations() throws {
         try XCTSkipUnless(ProcessInfo.processInfo.environment["KOLMOGOR_IOS_SIGNED_IN"] == "1",
                           "Requires the signed-in pilot iPhone.")
-        let app = XCUIApplication()
-        app.launch()
+        let app = XCUIApplication(bundleIdentifier: "com.ahmedelamin.Kolmogor")
+        app.activate()
         let web = app.webViews.firstMatch
+        let back = web.buttons["All chats"]
+        if back.waitForExistence(timeout: 4) {
+            let draft = web.textViews.firstMatch
+            if draft.exists, let text = draft.value as? String, !["", "Message"].contains(text) {
+                throw XCTSkip("Keep the existing unsent draft open.")
+            }
+            back.tap()
+        }
         let settings = web.buttons["Settings"]
         XCTAssertTrue(settings.waitForExistence(timeout: 25))
         settings.tap()
