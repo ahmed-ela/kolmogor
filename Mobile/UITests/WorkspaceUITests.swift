@@ -2,6 +2,27 @@ import XCTest
 
 final class WorkspaceUITests: XCTestCase {
     @MainActor
+    func testSignedInPhoneWorkspaceDestinations() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["KOLMOGOR_IOS_SIGNED_IN"] == "1",
+                          "Requires the signed-in pilot iPhone.")
+        let app = XCUIApplication()
+        app.launch()
+        let web = app.webViews.firstMatch
+        let settings = web.buttons["Settings"]
+        XCTAssertTrue(settings.waitForExistence(timeout: 25))
+        settings.tap()
+        XCTAssertTrue(web.buttons["Manage connections"].waitForExistence(timeout: 10))
+        let capture = XCTAttachment(screenshot: app.screenshot())
+        capture.name = "iPhone Settings"
+        capture.lifetime = .keepAlways
+        add(capture)
+        web.buttons["Connections"].tap()
+        XCTAssertTrue(web.buttons["Connect all accounts"].waitForExistence(timeout: 10))
+        web.buttons["Chats"].tap()
+        XCTAssertTrue(web.buttons["New chat"].waitForExistence(timeout: 10))
+    }
+
+    @MainActor
     func testLivePilotOpensGoogleFromASignedOutPhone() throws {
         try XCTSkipUnless(ProcessInfo.processInfo.environment["KOLMOGOR_IOS_LIVE"] == "1",
                           "Requires a signed-out simulator and access to the pilot endpoint.")

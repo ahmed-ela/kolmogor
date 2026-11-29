@@ -1,8 +1,20 @@
 import CryptoKit
+import WebKit
 import XCTest
 @testable import Kolmogor
 
 final class WorkspaceSignInTests: XCTestCase {
+    @MainActor
+    func testOnlyIPhoneRequestsThePhonePresentation() async throws {
+        for idiom: UIUserInterfaceIdiom in [.phone, .pad] {
+            let web = WKWebView(frame: .zero, configuration: WorkspaceScreen.configuration(for: idiom))
+            let value = try await web.evaluateJavaScript("navigator.userAgent")
+            let tokens = try XCTUnwrap(value as? String).split(separator: " ")
+            XCTAssertEqual(tokens.contains("KolmogorPhoneUI/1"), idiom == .phone)
+            XCTAssertTrue(tokens.contains("KolmogorProviderSheet/1"))
+        }
+    }
+
     private let ticket = String(repeating: "A", count: 43)
 
     func testDeviceCodeHandoffOnlyCopiesForTheOfficialVerificationPage() throws {
