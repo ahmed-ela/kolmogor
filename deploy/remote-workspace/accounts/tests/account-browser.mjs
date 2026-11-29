@@ -40,6 +40,8 @@ const firstChunk = Promise.withResolvers();
 const lastChunk = Promise.withResolvers();
 let sendCount = 0, push;
 let executed = 0;
+const observedTab = {tab:'fixture-observed-id',url:'https://fixture.example.org/login'};
+const handoffs = [];
 
 const server = accountServer({
   origin,
@@ -54,7 +56,13 @@ const server = accountServer({
     }),
   },
   broker: {
-    async call(workspace, action, provider, code) {
+    async call(workspace, action, provider, code, data) {
+      if (action === 'browser-sign-in') {
+        assert.equal(slot(workspace)?.provider,'codex');
+        assert.deepEqual(data,observedTab);
+        handoffs.push(workspace);
+        return {ready:handoffs.length===1,password:'fixture-viewer'};
+      }
       const binding = slot(workspace);
       if (action === 'chat-usage') {
         if (provider !== 'codex') return {};
@@ -111,6 +119,11 @@ const server = accountServer({
       };
     },
     async tool(_owner, action) {
+      if (action.tool === 'browser_read') {
+        assert.equal(slot(_owner)?.provider,'codex');
+        assert.deepEqual(action,{tool:'browser_read',...observedTab});
+        return {ok:false,signInRequired:true,output:'Private sign-in page.'};
+      }
       assert.deepEqual(action,{tool:'terminal',command:'printf fixture'});
       executed++;
       return {ok:true,output:'terminal-receipt-39'};
@@ -125,6 +138,8 @@ const server = accountServer({
       if (prompt === 'After pausing') return {status:'completed',model,thread:crypto.randomUUID(),reply:'Continued'};
       if (slot(owner)) {
         assert.equal(expectedEmail,connectedSlots.get(owner));
+        if (prompt === 'Check the redirected tab') return {status:'action',model,account:expectedEmail,thread,action:{tool:'browser_read',...observedTab}};
+        if (prompt.startsWith('Kolmogor tool result')) return {status:'completed',model,account:expectedEmail,thread,reply:'Finish the sign-in.'};
         return {status:'completed',thread:thread || crypto.randomUUID(),model,account:expectedEmail,reply:'Reply from '+model};
       }
       if (prompt === 'Confirm second profile') {
@@ -463,6 +478,31 @@ try {
     await page.getByText('Reply from '+model,{exact:true}).waitFor();
     await page.reload();
     await page.getByText('Account · same@example.invalid',{exact:true}).waitFor();
+    if (provider === 'codex') {
+      await input.fill('Check the redirected tab');
+      await send.click();
+      await page.getByText('Finish the sign-in.',{exact:true}).waitFor();
+      const handoff = page.getByRole('button',{name:'Continue sign-in',exact:true});
+      const launch = page.waitForResponse(r => r.url().endsWith('/sign-in') && r.request().method() === 'POST');
+      await handoff.click();
+      const launchURL = (await launch).url();
+      assert.equal((await fetch(launchURL,{method:'POST',headers:{Origin:origin}})).status,401);
+      assert.equal((await page.request.post(launchURL,{headers:{Origin:'https://other.example'}})).status(),403);
+      const foreign = launchURL.replace(/\/chats\/[a-f0-9-]+/, '/chats/' + crypto.randomUUID());
+      assert.equal((await page.request.post(foreign,{headers:{Origin:origin}})).status(),404);
+      await page.getByRole('dialog').getByText('Finish signing in here, then return to the chat.').waitFor();
+      await page.waitForFunction(() => document.querySelector('#chat-sign-in canvas'));
+      assert.deepEqual(handoffs,[namespace]);
+      await page.getByRole('button',{name:'Back to chat'}).click();
+      // Old versions saved redirected reads as "failed". They can use the same checked handoff.
+      const oldAction = new URL(launchURL).pathname.split('/').at(-2);
+      accounts.db.prepare("UPDATE workspace_actions SET state='failed' WHERE id=?").run(oldAction);
+      await page.reload();
+      await page.getByRole('button',{name:'Check for sign-in tab'}).click();
+      await page.getByRole('dialog').getByText(/That sign-in tab is no longer available/).waitFor();
+      await page.getByRole('button',{name:'Back to chat'}).click();
+      assert.deepEqual(handoffs,[namespace,namespace]);
+    }
     await back.click();
   }
   assert.equal(connectedSlots.size,2);
@@ -554,6 +594,42 @@ try {
   await fixturePage.reload();
   assert.equal((await browserAction(remoteChrome,{tool:'browser_click',...opened,...apply})).ok,false);
   await assert.rejects(browserAction(remoteChrome,{tool:'browser_open',url:'https://accounts.kolmogor.com'}));
+  const privateURL = 'https://accounts.google.com/v3/signin/identifier?code=fixture-private';
+  const returnedURL = 'https://fixture.example.org/signed-in';
+  await remoteChrome.route(returnedURL, r => r.fulfill({contentType:'text/html',body:'<h1>Signed in as Fixture User</h1>'}));
+  await remoteChrome.route('https://accounts.google.com/**', r => r.fulfill({contentType:'text/html',
+    body:'<title>Private account</title><a href="' + returnedURL + '">Approve fixture sign-in</a>'}));
+  const focus = () => browserAction(remoteChrome,{tool:'focus_sign_in',...opened});
+  const readSignIn = () => browserAction(remoteChrome,{tool:'browser_read',...opened});
+  const otherSignIn = await remoteChrome.newPage();
+  await otherSignIn.goto(privateURL);
+  assert.equal((await focus()).ok,false);
+  await fixturePage.goto(privateURL);
+  assert.deepEqual(JSON.parse((await browserAction(remoteChrome,{tool:'browser_tabs'})).output),[]);
+  const sameTab = await readSignIn();
+  assert.equal(sameTab.signInRequired,true);
+  assert.doesNotMatch(JSON.stringify(sameTab),/fixture-private|Private account|accounts\.google|identifier/);
+  assert.equal((await focus()).ok,true);
+  // Simulate the person's approval on the private page, then use only the agent tools to verify the return.
+  await fixturePage.getByRole('link',{name:'Approve fixture sign-in'}).click();
+  const visibleTabs = JSON.parse((await browserAction(remoteChrome,{tool:'browser_tabs'})).output);
+  const returned = visibleTabs.find(t => t.tab === opened.tab && t.url === returnedURL);
+  assert.ok(returned);
+  const receipt = await browserAction(remoteChrome,{tool:'browser_read',tab:returned.tab,url:returned.url});
+  assert.ok(receipt.ok && JSON.parse(receipt.output).headings.includes('Signed in as Fixture User'));
+  await fixturePage.goto(opened.url);
+  assert.equal((await focus()).ok,false);
+  assert.equal((await readSignIn()).ok,true);
+  const popupReady = remoteChrome.waitForEvent('page');
+  await fixturePage.evaluate(url => window.open(url,'_blank','popup'),privateURL);
+  const popup = await popupReady;
+  await popup.waitForURL(privateURL);
+  assert.equal((await readSignIn()).signInRequired,true);
+  assert.equal((await focus()).ok,true);
+  await popup.close();
+  assert.equal((await focus()).ok,false);
+  assert.equal((await readSignIn()).ok,true);
+  await otherSignIn.close();
   await fixturePage.close();
   await remoteChrome.route('**/*', (route) => route.fulfill({ contentType: 'text/html', body: '<main>Fixture</main>' }));
   const unrelated = await remoteChrome.newPage();

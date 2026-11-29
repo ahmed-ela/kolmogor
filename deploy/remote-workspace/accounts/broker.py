@@ -367,10 +367,18 @@ def dispatch(ns, action, provider=None, code=None, turn=None, on_delta=lambda _t
         raise ValueError("Invalid workspace.")
     if (action == "switch" and provider not in ("codex", "claude")) or (action == "authorize" and provider not in DEPLOYMENTS):
         raise ValueError("Unknown workspace operation.")
-    if action not in ("ensure", "status", "start", "switch", "code", "authorize", "display", "chat", "chat-models", "chat-usage", "identity", "tool") or (
+    if action not in ("ensure", "status", "start", "switch", "code", "authorize", "display", "chat", "chat-models", "chat-usage", "identity", "tool", "browser-sign-in") or (
             action in ("start", "code") and provider not in (*DEPLOYMENTS, "chrome")):
         raise ValueError("Unknown workspace operation.")
     ready = allocation(ns, ensure=action == "ensure")
+    if action == "browser-sign-in":
+        if not ready or not isinstance(turn, dict) or set(turn) != {"tab", "url"}:
+            return {"ready": False}
+        result = run(container(ns, "chrome", "node", "-e", tool_runner.BROWSER_RUNNER, interactive=True),
+                     data=json.dumps({"tool": "focus_sign_in", **turn}), timeout=25)
+        if not json.loads(result.stdout).get("ok"):
+            return {"ready": False}
+        return {"ready": True, **viewer(ns)}
     if action == "tool":
         if not ready:
             raise ValueError("Workspace is not ready.")
