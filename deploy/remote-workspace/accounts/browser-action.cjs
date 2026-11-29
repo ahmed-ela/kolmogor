@@ -19,6 +19,24 @@ function webURL(raw) {
 const roles = new Set(['link','button','textbox','searchbox','checkbox','radio','combobox','menuitem','tab','option','switch']);
 function label(node) { return String(node.name?.value || '').slice(0,160); }
 
+// Chrome keeps target IDs when a tab or popup is reused. Only hand off an
+// uninterrupted chain of private pages reached from the recorded public URL.
+async function continuesSignIn(item, observedURL, fromOpener) {
+  const {entries,currentIndex} = await item.cdp.send('Page.getNavigationHistory');
+  if (!entries[currentIndex]) return false;
+  for (let i = currentIndex; i >= 0; i--) {
+    const url = entries[i].url;
+    try { webURL(url); }
+    catch (error) {
+      if (error instanceof AuthorizationPage) continue;
+      return fromOpener && i === 0 && i < currentIndex && url === 'about:blank';
+    }
+    return i < currentIndex && url === observedURL;
+  }
+  // A new popup may have no public history of its own.
+  return fromOpener;
+}
+
 async function browserAction(context, action) {
   const result = (ok, output) => ({ok, output: typeof output === 'string' ? output : JSON.stringify(output)});
   const target = async page => {
@@ -55,7 +73,12 @@ async function browserAction(context, action) {
   }
   if (action.tool === 'browser_tabs') return result(true,tabs);
   // A popup can outlive its opener. Only link it while the observed opener still has the same URL.
-  const matching = signIns.filter(item => item.id === action.tab || selected?.page.url() === action.url);
+  const matching = [];
+  for (const item of signIns) {
+    const fromOpener = item.id !== action.tab;
+    if (fromOpener && selected?.page.url() !== action.url) continue;
+    if (await continuesSignIn(item,action.url,fromOpener)) matching.push(item);
+  }
   if (matching.length === 1) {
     if (action.tool === 'focus_sign_in') {
       await matching[0].page.bringToFront();
