@@ -18,6 +18,28 @@ function launch() {
   });
 }
 
+// Only publish a category from Codex's typed error. Provider text can contain private request data.
+function failureStatus(error) {
+  const info = error?.codexErrorInfo;
+  switch (info) {
+    case 'usageLimitExceeded': return 'usage_limit';
+    case 'rateLimitExceeded': return 'rate_limited';
+    case 'contextWindowExceeded': return 'context_limit';
+    case 'sessionBudgetExceeded': return 'session_budget';
+    case 'serverOverloaded': return 'provider_busy';
+    case 'modelNotFound': return 'model_unavailable';
+    case 'unauthorized': return 'provider_auth';
+  }
+  for (const kind of ['httpConnectionFailed', 'responseStreamConnectionFailed', 'responseStreamDisconnected', 'responseTooManyFailedAttempts']) {
+    switch (info?.[kind]?.httpStatusCode) {
+      case 401: return 'provider_auth';
+      case 403: return 'provider_forbidden';
+      case 429: return 'rate_limited';
+      case 503: return 'provider_busy';
+    }
+  }
+}
+
 async function reply({ thread, prompt, model, operation, expectedEmail }, start = launch, publish = output) {
   const proc = start();
   const stop = () => {
@@ -42,6 +64,7 @@ async function reply({ thread, prompt, model, operation, expectedEmail }, start 
     send({id:2, method:thread ? 'thread/resume' : 'thread/start', params:options});
   }
   let resolvedModel, catalogResult, plan, account, rerouted = false;
+  let finalFailure;
   let session, turn, item, answer, bytes = 0, completed = false, failed = false;
   try {
     send({ id: 1, method: 'initialize', params: {clientInfo: {name:'kolmogor_workspace',version:'1'}} });
@@ -100,14 +123,19 @@ async function reply({ thread, prompt, model, operation, expectedEmail }, start 
         }
         continue;
       }
-      if (!turn || p?.threadId !== session) continue;
+      if (!turn || p?.threadId !== session || completed || failed) continue;
       if (event.method === 'turn/completed' && p.turn?.id === turn) {
         completed = p.turn.status === 'completed';
         failed = p.turn.status === 'failed';
+        if (failed) finalFailure = failureStatus(p.turn.error) ?? finalFailure;
         proc.stdin.end();
         continue;
       }
-      if (completed || failed || p.turnId !== turn) continue;
+      if (p.turnId !== turn) continue;
+      if (event.method === 'error' && p.willRetry === false) {
+        finalFailure = failureStatus(p.error) ?? finalFailure;
+        continue;
+      }
       if (event.method === 'model/rerouted') {
         if (p.fromModel !== resolvedModel || typeof p.toModel !== 'string' || !modelID.test(p.toModel))
           throw Error('Invalid model reroute');
@@ -132,7 +160,7 @@ async function reply({ thread, prompt, model, operation, expectedEmail }, start 
     if (code === 0 && completed && !failed && typeof answer === 'string' &&
         answer.trim() && Buffer.byteLength(answer) <= maxText)
       return {status:'completed', thread:session, reply:answer, ...(account && {account}), ...(resolvedModel ? {model:resolvedModel} : {}), ...(rerouted && {rerouted})};
-    return {status:failed ? 'failed' : 'interrupted', thread:session};
+    return {status:failed ? (finalFailure ?? 'failed') : 'interrupted', thread:session};
   } finally {
     clearTimeout(timeout);
     stop();

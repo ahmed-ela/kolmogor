@@ -96,3 +96,33 @@ test('bounded pages return every turn and every chat, and an unverified provider
   assert.equal(bad.reply, null);
   db.close();
 });
+
+test('usage limits, throttling and unknown failures survive reopen as distinct messages', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'kg-errors-'));
+  t.after(() => rmSync(dir, {recursive:true,force:true}));
+  const path = join(dir,'state.sqlite');
+  let db = new DatabaseSync(path);
+  const statuses = ['usage_limit','rate_limited','failed','interrupted'];
+  const store = new WorkspaceChats(db, async () => ({status:statuses.shift(),thread:randomUUID()}));
+  const cases = [];
+  for (const [state,message] of [
+    ['failed', /Codex usage limit/], ['failed', /rate-limiting requests/],
+    ['failed', /could not determine why/], ['interrupted', /did not confirm/],
+  ]) {
+    const request = randomUUID();
+    const chat = store.send('alice',null,request,'hi');
+    await setImmediate();
+    cases.push({id:chat.id,request,state,message});
+  }
+  db.close();
+  db = new DatabaseSync(path);
+  t.after(() => db.close());
+  const reopened = new WorkspaceChats(db, () => assert.fail('An old turn must not be sent again'));
+  for (const {id,request,state,message} of cases) {
+    const [turn] = reopened.read('alice',id,all).turns;
+    assert.equal(turn.state,state);
+    assert.match(turn.error,message);
+    assert.equal(turn.reply,null);
+    assert.equal(reopened.send('alice',null,request,'hi').id,id);
+  }
+});

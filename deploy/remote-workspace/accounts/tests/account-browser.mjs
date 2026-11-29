@@ -119,6 +119,7 @@ const server = accountServer({
       }
       assert.equal(owner,primary);
       const session = '10000000-0000-4000-8000-000000000003';
+      if (prompt === 'An exhausted account fixture') return {status:'usage_limit',thread:session};
       if (prompt === 'Run the approval fixture')
         return {status:'action',model,thread:session,action:{tool:'terminal',command:'printf fixture'}};
       if (prompt.startsWith('Kolmogor tool result')) {
@@ -264,6 +265,14 @@ try {
   await back.click();
   console.log('Verified a real SSE preview before completion, reload and snapshot, a new delta and exactly one final reply.');
   console.log('Verified fresh workspace, two independent signed-in clients, both turns on one chat and reload.');
+  await newChat.click();
+  await input.fill('An exhausted account fixture');
+  await send.click();
+  const quota = page.getByText(/reached its Codex usage limit/);
+  await quota.waitFor();
+  await page.reload();
+  await quota.waitFor();
+  await back.click();
   await newChat.click();
   await input.fill('A long layout fixture');
   await send.click();
