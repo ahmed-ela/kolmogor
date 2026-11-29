@@ -232,7 +232,7 @@ export function openChats(account) {
 
   const signInDialog = $('chat-sign-in');
   const signInStatus = signInDialog.querySelector('[role=status]');
-  let signInAttempt = 0, disconnectSignIn;
+  let signInAttempt = 0, disconnectSignIn, signInTimer;
   const unavailableSignIns = new Set();
   const signInRoute = (chat,request,id) => '/' + chat + '/turns/' + request + '/actions/' + id + '/sign-in';
   // Older clients recorded both private redirects and ordinary read failures as "failed".
@@ -264,6 +264,7 @@ export function openChats(account) {
   });
   function closeSignIn() {
     signInAttempt++;
+    clearTimeout(signInTimer);
     const disconnect = disconnectSignIn;
     disconnectSignIn = undefined;
     disconnect?.();
@@ -279,12 +280,42 @@ export function openChats(account) {
     const handoff = $('chat-provider-handoff'), display = signInDialog.querySelector('.browser-display');
     display.hidden = true;
     display.replaceChildren();
-    signInDialog.classList.remove('display-open');
+    signInDialog.classList.remove('display-open','phone-display');
     title.textContent = 'Continue sign-in';
     signInStatus.textContent = 'Checking the original tab…';
     signInDialog.showModal();
 
-    let priorStep;
+    let priorStep, showingGitHub = false, opened = false;
+    const phone = matchMedia('(max-width: 600px)').matches;
+    const result = $('chat-sign-in-result');
+    result.hidden = true;
+    let checkingReturn = false;
+    const watchUntil = Date.now() + 15 * 60_000;
+    function scheduleReturnCheck(ms) {
+      clearTimeout(signInTimer);
+      if (current() && Date.now() < watchUntil) signInTimer = setTimeout(verifyReturn,ms);
+    }
+    function finishGitHub(login) {
+      closeSignIn();
+      result.textContent = 'Signed in to GitHub as ' + login + '.';
+      result.hidden = false;
+    }
+    async function verifyReturn() {
+      if (!current() || checkingReturn) return;
+      checkingReturn = true;
+      try {
+        if (!document.hidden) {
+          const status = await api(route + '/status', {});
+          if (!current()) return;
+          if (status.host === 'github.com' && status.step === 'signed-in' && status.login) {
+            finishGitHub(status.login);
+            return;
+          }
+        }
+      } catch { /* An unverified or in-flight redirect cannot complete the handoff. */ }
+      finally { checkingReturn = false; }
+      scheduleReturnCheck(5000);
+    }
     async function checkTab() {
       signInStatus.textContent = 'Checking the original tab…';
       check.disabled = true;
@@ -301,6 +332,7 @@ export function openChats(account) {
         check.hidden = step === 'signed-in';
         browser.hidden = step === 'signed-in';
         if (step === 'signed-in') {
+          if (showingGitHub && host === 'github.com' && login) { finishGitHub(login); return; }
           title.textContent = 'Signed in to ' + host;
           signInStatus.textContent = 'The original tab is signed in as ' + login + '.';
         } else if (step === 'codex-device' && ['auth.openai.com','chatgpt.com'].includes(host)) {
@@ -312,6 +344,7 @@ export function openChats(account) {
           signInStatus.textContent = same ? 'GitHub is still waiting for the code it texted you.' : 'Enter the code GitHub texted you.';
           browser.textContent = 'Enter code on GitHub';
           browser.dataset.variant = 'primary';
+          if (phone && !opened) await openBrowser(true);
         } else if (host === 'github.com' && step === 'github-passkey') {
           signInStatus.textContent = same ? 'GitHub is still asking for a passkey in this tab.' : 'GitHub is asking for a passkey in this tab.';
         } else {
@@ -333,7 +366,10 @@ export function openChats(account) {
     }
     check.hidden = true;
     check.onclick = checkTab;
-    browser.onclick = async () => {
+    async function openBrowser(mobile) {
+      if (opened) return;
+      opened = true;
+      showingGitHub = priorStep === 'github-sms@github.com' || priorStep === 'github-passkey@github.com';
       browser.hidden = check.hidden = handoff.hidden = true;
       signInStatus.textContent = 'Opening the original tab…';
       try {
@@ -342,19 +378,36 @@ export function openChats(account) {
         const {profile,password} = await api(route, {});
         if (!current()) return;
         signInDialog.classList.add('display-open');
+        signInDialog.classList.toggle('phone-display',mobile);
         display.hidden = false;
-        signInStatus.textContent = 'Finish signing in here, then return to the chat.';
+        title.textContent = showingGitHub ? 'GitHub sign-in' : 'Workspace browser';
+        signInStatus.textContent = showingGitHub ? 'This card closes when GitHub confirms your account.' : 'Finish signing in here, then return to the chat.';
         disconnectSignIn = view(display, password, () => {
-          if (current()) signInStatus.textContent = 'The browser display disconnected. Reopen it to continue.';
-        }, profile);
-      } catch (error) { if (current()) { signInStatus.textContent = error.message; check.hidden = false; } }
-    };
+          if (!current()) return;
+          display.hidden = true;
+          opened = false;
+          signInDialog.classList.remove('display-open','phone-display');
+          signInStatus.textContent = 'The browser view has closed. Check the sign-in or reopen the tab.';
+          browser.hidden = check.hidden = false;
+          if (showingGitHub) scheduleReturnCheck(0);
+        }, profile, mobile ? '/api/chats' + route + '/display' : undefined);
+        if (showingGitHub) scheduleReturnCheck(2000);
+      } catch (error) {
+        if (current()) {
+          opened = false;
+          signInStatus.textContent = error.message;
+          browser.hidden = check.hidden = false;
+        }
+      }
+    }
+    browser.onclick = () => openBrowser(phone && priorStep === 'github-sms@github.com');
     await checkTab();
   }
 
   function select(id, moveFocus = false) {
     closeSignIn();
     if (selected !== id) {
+      $('chat-sign-in-result').hidden = true;
       unavailableSignIns.clear();
       verifiedLegacySignIns.clear();
     }

@@ -496,7 +496,9 @@ class Handler(socketserver.StreamRequestHandler):
                               msg.get("code"), msg.get("turn"), on_delta=delta, peer=self.request)
             if msg.get("action") == "display" and result is None:
                 self.wfile.write(b'{"display":true}\n')
-                subprocess.run(container(msg["workspace"], "chrome", "node", "-e", RFB, interactive=True),
+                layout = msg.get("turn")
+                command = [RFB] if layout is None else [tool_runner.BROWSER_RUNNER, "mobile-display", json.dumps(layout)]
+                subprocess.run(container(msg["workspace"], "chrome", "node", "-e", *command, interactive=True),
                                stdin=self.request, stdout=self.request, stderr=subprocess.DEVNULL, timeout=900)
                 return
             self.wfile.write(json.dumps(result, ensure_ascii=False).encode() + b"\n")
