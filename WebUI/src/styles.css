@@ -118,7 +118,7 @@ pre, code, .mono { font-family: ui-monospace, "SFMono-Regular", Menlo, monospace
 .task-search input { width: 100%; min-width: 0; border: 0; outline: 0; background: transparent; color: var(--text); font-size: 13px; }
 .task-search input::placeholder { color: var(--text-secondary); }
 .task-search .clear-search { flex: none; width: 20px; height: 20px; border-radius: 50%; }
-.workspace-tab-row:has(.workspace-close) .task-row { padding-inline-end: 24px; }
+.workspace-tab-row:has(.workspace-close):is(:hover, :focus-within) .task-row { padding-inline-end: 24px; }
 .workspace-tab-row:has(.workspace-pin):is(:hover, :focus-within) .task-row { padding-inline-end: 46px; }
 .workspace-tab-row .workspace-close { inset-inline-end: 2px; }
 .workspace-tab-row .workspace-pin { inset-inline-end: 24px; }
@@ -130,13 +130,19 @@ pre, code, .mono { font-family: ui-monospace, "SFMono-Regular", Menlo, monospace
 .sidebar-section-heading > span { grid-column: 2; }
 .sidebar-section-heading[data-section="tabs"]::before { content: ""; width: 14px; height: 1px; justify-self: center; background: var(--border); }
 .task-row { width: 100%; height: calc(var(--sidebar-row-height) - 1px); margin-bottom: 1px; padding: 0 6px 0 0; border: 0; border-radius: 6px; background: transparent; color: var(--text); }
+.task-row-chat:not(.agent-rail-button) { display: flex; align-items: center; gap: 6px; padding-inline-start: 10px; }
 .task-row:hover { background: var(--surface-hover); }
 .task-row:active, .window-drag-strip button:active, .sidebar-controls-row button:active { translate: none; }
 .task-row.selected { background: var(--surface-selected); }
-.task-row-title { min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
+.task-row-title {
+  display: block; width: 100%; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: clip; white-space: nowrap; font-size: 12px;
+  -webkit-mask-image: linear-gradient(to right, #000 max(0px, calc(100% - 20px)), transparent);
+  mask-image: linear-gradient(to right, #000 max(0px, calc(100% - 20px)), transparent);
+}
+.task-row-chat:not(.agent-rail-button) .task-row-title { flex: 1 1 0%; }
 .task-row.selected .task-row-title { font-weight: 500; }
 .task-row-unread { width: 6px; height: 6px; flex: 0 0 6px; border-radius: 50%; background: var(--blue); }
-.task-row-elapsed { flex: 0 0 auto; color: var(--text-secondary); font-size: 10px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.task-row-chat:not(.agent-rail-button) .task-row-unread { margin-inline-end: 5px; }
 .sidebar-empty { display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 30px 10px; color: var(--text-tertiary); font-size: 11px; text-align: center; }
 .sidebar-empty strong { margin-top: 4px; color: var(--text-secondary); font-weight: 500; }
 
@@ -147,35 +153,7 @@ pre, code, .mono { font-family: ui-monospace, "SFMono-Regular", Menlo, monospace
   --sidebar-end-inset: calc(var(--rail-width, 44px) - var(--rail-center, 22px) - var(--sidebar-icon-track) / 2);
 }
 .app-shell[data-allows-side-pane][data-native-sidebar-controls][data-sidebar-collapsed] .task-toolbar { --toolbar-min-start: 92px; }
-.agent-rail-button { color: var(--text-secondary); }
-.task-row .agent-status-icon { width: 20px; height: 20px; }
-@property --sparkle-phase {
-  syntax: "<angle>";
-  inherits: true;
-  initial-value: 0deg;
-}
-.bot-sparkle-pass { --sparkle-phase: 0deg; }
-.sparkle-track {
-  --side: 1;
-  --along: calc(var(--side) * cos(var(--sparkle-phase)));
-  --across: calc(var(--side) * sin(var(--sparkle-phase)));
-  /* Project the pass onto a narrow diagonal ellipse about (16, 15). */
-  --x: calc(16px + 1.5px * var(--along) + .703px * var(--across));
-  --y: calc(15px + 2.5px * var(--along) - .422px * var(--across));
-  --size: calc((3 - .5 * var(--along) + .48 * var(--across)) / 3.5);
-  transform: translate(var(--x), var(--y)) scale(var(--size));
-  stroke: black;
-  stroke-width: calc(1.9px / var(--size));
-  stroke-linejoin: round;
-  paint-order: stroke fill;
-}
-.sparkle-back { --side: -1; }
-.sparkle-front { stroke-width: calc(.88px / var(--size)); }
-@media (prefers-reduced-motion: no-preference) {
-  /* The upright stars are identical. Each half-turn ends in the next one's starting pose. */
-  [data-agent-status="working"] .bot-sparkle-pass { animation: bot-sparkle-pass 1.6s linear infinite; }
-  @keyframes bot-sparkle-pass { to { --sparkle-phase: 180deg; } }
-}
+.agent-rail-button { color: var(--text-secondary); grid-template-columns: var(--sidebar-icon-track); justify-items: center; padding: 0; }
 
 /* Keep the work itself visually primary. */
 .workspace {
@@ -588,13 +566,12 @@ pre { max-height: 240px; margin: 0; padding: 12px; overflow: auto; border: 1px s
 .workspace-tab-row :is(.workspace-close, .workspace-pin) { position: absolute; top: 50%; width: 20px; transform: translateY(-50%); opacity: 0; }
 .workspace-tab-row .workspace-close { pointer-events: none; }
 .workspace-tab-row:is(:hover, :focus-within) :is(.workspace-close, .workspace-pin) { opacity: 1; pointer-events: auto; }
-.site-favicon, .site-favicon-spinner, .site-initial { width: 16px; height: 16px; flex: 0 0 16px; }
+.site-favicon, .site-favicon-spinner, .task-row-spinner, .site-initial { width: 16px; height: 16px; flex: 0 0 16px; }
 .site-favicon { object-fit: contain; }
-.site-favicon-spinner { background: var(--text-tertiary); mask: url('/icons/favicon-loading.svg') center / contain no-repeat; animation: favicon-spin 1s linear infinite; }
+.site-favicon-spinner, .task-row-spinner { background: var(--text-tertiary); -webkit-mask: url('/icons/favicon-loading.svg') center / contain no-repeat; mask: url('/icons/favicon-loading.svg') center / contain no-repeat; animation: favicon-spin 1s linear infinite; }
 @keyframes favicon-spin { to { transform: rotate(1turn); } }
 .site-initial { display: grid; place-content: center; border-radius: 4px; background: var(--surface-selected); font-size: 11px; font-weight: 600; }
 
-.agent-rail-button .task-row-unread { position: absolute; left: 18px; top: 2px; }
 .agent-settings { width: min(360px, 90vw); padding: 18px; color: var(--text); background: var(--surface); border: 1px solid var(--border); border-radius: 10px; }
 .agent-settings::backdrop { background: rgb(0 0 0 / .22); }
 .agent-settings form, .agent-settings label { display: grid; gap: 8px; }

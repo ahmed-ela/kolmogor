@@ -1,12 +1,11 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'octane';
+import { useLayoutEffect, useMemo, useRef } from 'octane';
 import { Button } from '@octanejs/shadcn/Button';
 import { DesktopChatScope, DesktopChatList } from './CodexDesktopSidebar';
-import { AgentStatusIcon } from './AgentStatusIcon';
 import { Icon } from './Icon';
 import { sidebarRowHeight, useSidebarWindow } from './sidebarWindow';
 import { TaskActivityIndicator } from './TaskActivityIndicator';
 import { displayedConversationID } from './completionAcknowledgment';
-import { isTaskActive, sidebarAgentStatus, startSidebarClock } from './sidebarActivity';
+import { sidebarAgentStatus } from './sidebarActivity';
 import type { AppSnapshot, NativeAction, TaskSnapshot, WorkspaceBrowser, WorkspaceTab } from './types';
 
 type Item = {
@@ -88,18 +87,10 @@ function SiteIcon({ tab }: { tab: WorkspaceBrowser }) {
 export function WorkspaceSidebar({ snapshot, search, setSearch, nativeHost, post }: {
   snapshot: AppSnapshot; search: string; setSearch: (value: string) => void; nativeHost: boolean; post: Action;
 }) {
-  const [now, setNow] = useState(() => Date.now() / 1000);
   const dragging = useRef<WorkspaceTab | null>(null);
   const tabList = useRef<HTMLElement | null>(null);
-  const active = snapshot.tasks.some(isTaskActive);
   const collapsed = sidebarIsCompact(snapshot);
   const viewedChat = displayedConversationID(snapshot);
-  useEffect(() => {
-    if (collapsed || !active) return;
-    return startSidebarClock(setNow, { now: () => Date.now() / 1000, everySecond: (tick) => {
-      const timer = window.setInterval(tick, 1000); return () => window.clearInterval(timer);
-    } });
-  }, [active, collapsed]);
   const items = useMemo(() => workspaceItems(snapshot, search), [snapshot, search]);
   const rows = useMemo(() => sidebarRows(items, !snapshot.mixesBrowserTabsInSidebar), [items, snapshot.mixesBrowserTabsInSidebar]);
   const { start, end } = useSidebarWindow(tabList, rows.length);
@@ -232,7 +223,7 @@ export function WorkspaceSidebar({ snapshot, search, setSearch, nativeHost, post
           onDragEnd={() => { dragging.current = null; }}
           onDragOver={event => { if (item.open && dragging.current) event.preventDefault(); }}
           onDrop={event => { event.preventDefault(); if (item.open && dragging.current) post({ action: 'moveWorkspaceTab', tab: dragging.current, target: item.ref }); dragging.current = null; }}>
-          <Button variant="ghost" className={'task-row' + (collapsed ? ' agent-rail-button' : '') + (selected ? ' selected' : '')}
+          <Button variant="ghost" className={'task-row' + (item.browser ? '' : ' task-row-chat') + (collapsed ? ' agent-rail-button' : '') + (selected ? ' selected' : '')}
             aria-label={label} title={label} data-agent-status={status}
             data-tab-kind={item.ref.kind} aria-current={selected ? 'page' : undefined} onClick={() => select(item)}
             onKeyDown={event => {
@@ -240,9 +231,9 @@ export function WorkspaceSidebar({ snapshot, search, setSearch, nativeHost, post
               event.preventDefault(); const neighbor = rows[start + index + (event.key === 'ArrowUp' ? -1 : 1)];
               if (typeof neighbor !== 'string' && neighbor?.open) post({ action: 'moveWorkspaceTab', tab: item.ref, target: neighbor.ref });
             }}>
-            {item.browser ? <SiteIcon tab={item.browser} /> : <AgentStatusIcon taskID={item.ref.id} working={status === 'working'} />}
+            {item.browser ? <SiteIcon tab={item.browser} /> : null}
             {!collapsed && <span className="task-row-title">{item.title}</span>}
-            {item.task && <TaskActivityIndicator task={item.task} status={status} compact={collapsed} now={now} />}
+            {item.task && <TaskActivityIndicator task={item.task} status={status} />}
           </Button>
           {item.open && !collapsed && <Button variant="ghost" size="icon-xs" className="workspace-pin"
             aria-label={pinLabel + ': ' + item.title} title={pinLabel}

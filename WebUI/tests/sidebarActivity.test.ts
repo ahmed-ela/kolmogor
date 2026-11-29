@@ -10,8 +10,8 @@ const task = (changes: Partial<SidebarTaskActivity> = {}): SidebarTaskActivity =
   status: 'Running', isBusy: true, updatedAt: 190,
   activeTurnStartedAt: 100, hasUnreadCompletion: false, ...changes,
 });
-const render = (task: SidebarTaskActivity, now = 225) => renderToStaticMarkup(h(TaskActivityIndicator,
-  { task, status: sidebarAgentStatus(task, false), compact: false, now })).html;
+const render = (task: SidebarTaskActivity) => renderToStaticMarkup(h(TaskActivityIndicator,
+  { task, status: sidebarAgentStatus(task, false) })).html;
 
 describe('sidebar activity', () => {
   test('the compact rail shows working turns and unread successful completions', () => {
@@ -32,12 +32,12 @@ describe('sidebar activity', () => {
     expect(taskElapsedLabel(task({ activeTurnStartedAt: NaN, updatedAt: NaN }), 225)).toBe('0s');
     expect(taskElapsedLabel(task({ activeTurnStartedAt: 300 }), 225)).toBe('0s');
   });
-  test('Running or native busy status uses elapsed text with no pulsing working dot', () => {
+  test('Running or native busy status uses the hollow loading spinner with no elapsed text or pulsing dot', () => {
     for (const value of [task(), task({ isBusy: false }), task({ status: 'Preparing' })]) {
       expect(isTaskActive(value)).toBe(true);
       const html = render(value);
-      expect(html).toContain('class="task-row-elapsed"');
-      expect(html).toContain('>2m</span>');
+      expect(html).toContain('class="task-row-spinner"');
+      expect(html).not.toContain('task-row-elapsed');
       expect(html).not.toContain('is-running');
       expect(html).not.toContain('task-row-unread');
     }
@@ -48,9 +48,11 @@ describe('sidebar activity', () => {
     const unread = render({ ...completed, hasUnreadCompletion: true, unreadCompletionID: 'finished-turn' });
     expect(unread).toContain('task-row-unread');
     expect(unread).toContain('Completed, unread');
+    expect(unread).not.toContain('task-row-spinner');
     expect(unread).not.toContain('tone-green');
     const read = render(completed);
     expect(read).not.toContain('task-row-status');
+    expect(read).not.toContain('task-row-spinner');
     expect(read).not.toContain('task-row-elapsed');
     expect(read).toContain('Completed');
   });
@@ -59,10 +61,12 @@ describe('sidebar activity', () => {
       for (const isBusy of [false, true]) {
         const html = render(task({ status, isBusy, hasUnreadCompletion: true, unreadCompletionID: 'older-turn' }));
         if (isBusy) {
-          expect(html).toContain('task-row-elapsed');
+          expect(html).toContain('task-row-spinner');
+          expect(html).not.toContain('task-row-elapsed');
           expect(html).not.toContain('task-row-status');
         } else {
           expect(html).not.toContain('task-row-status');
+          expect(html).not.toContain('task-row-spinner');
           expect(html).not.toContain('task-row-elapsed');
         }
         expect(html).toContain(status);
