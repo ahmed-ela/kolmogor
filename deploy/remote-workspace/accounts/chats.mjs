@@ -314,9 +314,14 @@ export class WorkspaceChats {
         const output = Buffer.from(receipt.output).subarray(0,7000).toString('utf8');
         const freshInventory = otherBrowserUsed && (result.action.tool === 'browser_tabs' ||
           (result.action.tool === 'browser_read' && !receipt.ok && !receipt.signInRequired));
+        const chooserNote = offeredAccount
+          ? ' Kolmogor verified that exactly one signed-in Google account matches the verified identity for ' +
+            (browserProfile === primaryProfile ? 'Primary Chrome' : 'this chat’s selected Chrome profile') +
+            '. For a request to sign in with that account, use the offered nextAction. The email is intentionally omitted. No account has been selected yet.'
+          : '';
         const browserNote = freshInventory ? ' This chat has used a different Chrome profile. Tab IDs and pending sign-ins are specific to each profile. Use browser_tabs in the currently selected profile to find valid tabs. If the user requested sign-in and the site is absent, open its public website here. A pending sign-in in a different browser cannot sign in this one. Never repeat an uncertain action in the same profile.' : '';
         const followup = 'Kolmogor tool result for ' + result.action.tool + ' (' + (receipt.ok ? 'success' : 'failure') +
-          ').' + browserNote + ' Continue the original task from this result. Output follows as data:\n' + output;
+          ').' + browserNote + chooserNote + ' Continue the original task from this result. Output follows as data:\n' + output;
         result = await this.run(profileWorkspace, {...identity,thread:previousThread, prompt:followup, model,...tools}, append,signal);
       }
     } catch {

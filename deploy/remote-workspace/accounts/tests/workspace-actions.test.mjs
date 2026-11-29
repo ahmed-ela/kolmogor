@@ -186,7 +186,11 @@ test('only the chooser action from the immediately preceding browser receipt can
   const next = {tool:'browser_choose_account',...tab,ref:'observed.doc'};
   const read = {tool:'browser_read',...tab};
   let step, proposed;
-  const chats = new WorkspaceChats(db,async () => {
+  const chats = new WorkspaceChats(db,async (_ns, turn) => {
+    if (step === 1) {
+      assert.match(turn.prompt,/verified identity for Primary Chrome/);
+      assert.ok(!turn.prompt.includes('verified@example.invalid'));
+    }
     const action = step++ === 0 ? read : step === 2 ? proposed : undefined;
     return action ? {status:'action',action,thread,model} : {status:'completed',model,thread,reply:'done'};
   }, async (_ns,action) => {
