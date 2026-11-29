@@ -116,8 +116,41 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKScriptMessageHandlerW
                                replyHandler: @escaping @MainActor (Any?, String?) -> Void) {
         guard message.name == Self.conversationHandler, message.frameInfo.isMainFrame,
               message.webView === webView, WebUIResourceLocator.contains(webView?.url),
-              let state, let source = state.desktopSidebar, let body = message.body as? [String: Any],
+              let state, let body = message.body as? [String: Any],
               let action = body["action"] as? String else { replyHandler(nil, "Unavailable conversation."); return }
+        if action == "readCLIUsage" {
+            guard !windowTabs.isClosed, !state.approvalGateBlocksInteraction, let expected = body["model"] as? String
+            else { replyHandler(nil, "Usage unavailable."); return }
+            let selected: String?
+            var directory: String?
+            if windowTabs.showsDesktopChats {
+                selected = try? state.desktopSidebar?.quotaModel(thread: body["thread"] as? String,
+                    selection: body["selection"] as? String, in: windowTabs)
+            } else if let id = body["taskID"] as? String {
+                let task = state.workspaceWindows.withWindow(windowTabs) { state.selectedTask }
+                selected = task?.id == id ? task?.model : nil
+                if let path = task?.workspace, path.hasPrefix("/") { directory = path }
+                else if UUID(uuidString: id) != nil {
+                    // ProviderCLIChats uses this app-owned workspace when no project was picked.
+                    directory = URL(fileURLWithPath: CodexAppServerRuntime.Configuration.localQwen.codexHomePath)
+                        .appendingPathComponent("ProviderCLIChats/Workspaces/" + id).path
+                }
+            } else {
+                selected = state.defaultModel
+                directory = URL(fileURLWithPath: CodexAppServerRuntime.Configuration.localQwen.codexHomePath)
+                    .appendingPathComponent("ProviderCLIChats/Discovery").path
+            }
+            guard expected == selected, InstalledCodexCLI.slug(expected) != nil || ProviderCLI(modelID: expected) != nil
+            else { replyHandler(nil, "Model selection changed."); return }
+            Task {
+                do {
+                    let buckets = try await state.readSelectedCLIQuota(expected, directory: directory)
+                    replyHandler(try JSONSerialization.jsonObject(with: JSONEncoder().encode(buckets)), nil)
+                } catch { replyHandler(nil, "Usage unavailable.") }
+            }
+            return
+        }
+        guard let source = state.desktopSidebar else { replyHandler(nil, "Unavailable conversation."); return }
         if ["send", "import", "changeModel"].contains(action), state.approvalGateBlocksInteraction || state.presentedSheet != nil || windowTabs.isAPIProvidersPresented {
             replyHandler(nil, "Finish the open dialog first.")
             return

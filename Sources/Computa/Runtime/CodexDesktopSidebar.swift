@@ -119,6 +119,12 @@ actor CodexDesktopSidebarClient {
         return conn
     }
 
+    func usage() async throws -> [CodexCLIUsage.Bucket] {
+        let connection = try await session()
+        let data = try await connection.request("account/rateLimits/read", params: Data("{}".utf8), timeout: .seconds(10))
+        return try CodexCLIUsage.readResultPayload(data)
+    }
+
     func close() async {
         generation = UUID()
         opening?.cancel()
