@@ -114,6 +114,71 @@ async function privateSignInStep(page,url) {
   return {host,step:'provider'};
 }
 
+// Operate only GitHub's own resend button. Its separate form does not contain the OTP.
+async function githubResend(item,action) {
+  if (item.id!==action.tab || action.url!=='https://github.com/login' ||
+      item.page.url()!=='https://github.com/sessions/two-factor/sms' ||
+      !await item.page.evaluate(gitHubSmsField,false).catch(()=>false)) return;
+  const reading=action.tool==='browser_read';
+  if (reading ? action.offerSmsResend!==true : action.tool!=='browser_resend_sms') return;
+  const {frameTree:{frame}}=await item.cdp.send('Page.getFrameTree');
+  if (frame.url!==item.page.url()) return;
+  const {executionContextId}=await item.cdp.send('Page.createIsolatedWorld',{
+    frameId:frame.id,worldName:'Kolmogor verified GitHub SMS resend'
+  });
+  async function control(expected) {
+    function find() {
+      if (window!==window.top || location.href!=='https://github.com/sessions/two-factor/sms') return;
+      const pick=label=>Array.from(document.querySelectorAll('button')).filter(b=>b.textContent.trim()===label);
+      const menus=pick('More options'), choices=pick('Resend SMS');
+      if (menus.length!==1 || choices.length!==1) return;
+      const menu=menus[0], button=choices[0], form=button.form;
+      if (menu.type!=='button' || !document.getElementById(menu.getAttribute('aria-controls'))?.contains(button) ||
+          button.type!=='submit' || button.matches(':disabled,[aria-disabled=true]') || !form ||
+          form.method!=='post' || form.action!=='https://github.com/sessions/two-factor/resend' ||
+          (form.target && form.target!=='_self') || ['formaction','formmethod','formtarget'].some(k=>button.hasAttribute(k)) ||
+          form.querySelector('input[name=sms_otp]')) return;
+      return {menu,button};
+    }
+    const pair=find();
+    if (!pair) return false;
+    if (!expected) return pair.button;
+    if (expected!==pair.button) return false;
+    if (!pair.button.checkVisibility()) {
+      if (!pair.menu.checkVisibility() || pair.menu.getAttribute('aria-expanded')!=='false') return false;
+      pair.menu.click();
+      for (let i=0;i<10 && !pair.button.checkVisibility();i++) await new Promise(resolve=>setTimeout(resolve,30));
+    }
+    if (find()?.button!==pair.button || !pair.button.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})) return false;
+    pair.button.click();
+    return true;
+  }
+  const call=(expected)=>item.cdp.send('Runtime.callFunctionOn',{executionContextId,functionDeclaration:control.toString(),
+    arguments:expected ? [{objectId:expected}] : [],awaitPromise:true,returnByValue:Boolean(expected)});
+  const observed=await call();
+  const objectId=observed.result?.objectId;
+  if (!objectId || observed.exceptionDetails) return;
+  const {node}=await item.cdp.send('DOM.describeNode',{objectId});
+  const ref=[item.id,frame.loaderId,node.backendNodeId].join('.');
+  const endpoint='https://github.com/sessions/two-factor/resend';
+  if (reading) {
+    const choice={tool:'browser_resend_sms',tab:action.tab,url:action.url,ref};
+    return {ok:true,signInRequired:true,signInChoice:choice,output:JSON.stringify({nextAction:choice,
+      message:'GitHub offers Resend SMS for this sign-in. Use nextAction once for the requested new code.'})};
+  }
+  if (action.ref!==ref) return;
+  const response=item.page.waitForResponse(r=>r.url()===endpoint && r.request().method()==='POST' &&
+    r.request().frame()===item.page.mainFrame(),{timeout:7000}).catch(()=>null);
+  const sent=await call(objectId).catch(()=>null);
+  if (sent && !sent.exceptionDetails && sent.result.value!==true)
+    return {ok:false,output:'The observed resend control changed. No resend was dispatched.'};
+  const receipt=await response;
+  if (!receipt) return {ok:false,output:'The resend outcome is unconfirmed. Do not retry automatically.'};
+  const status=receipt.status();
+  return status>=200 && status<400 ? {ok:true,output:'GitHub received the resend request (HTTP '+status+'). Delivery to the phone is unverified. Enter the newest code on GitHub.'} :
+    {ok:false,output:'GitHub rejected the resend request (HTTP '+status+'). Do not retry automatically.'};
+}
+
 // Return only to a previously visited SMS form in this same GitHub login. This
 // operation cannot start a challenge, resend a code, or navigate to an arbitrary URL.
 async function githubSmsChoice(item,action) {
@@ -179,7 +244,7 @@ async function browserAction(context, action) {
   const tabs = [];
   let selected;
   const signIns = [];
-  const checkSignIn = ['browser_read','focus_sign_in','inspect_sign_in','browser_choose_account','browser_resume_sms'].includes(action.tool);
+  const checkSignIn = ['browser_read','focus_sign_in','inspect_sign_in','browser_choose_account','browser_resume_sms','browser_resend_sms'].includes(action.tool);
   for (const page of context.pages()) {
     try { webURL(page.url()); }
     catch (error) {
@@ -234,6 +299,11 @@ async function browserAction(context, action) {
         ? await page.evaluate(()=>Math.max(0,window.outerHeight-window.innerHeight)) : undefined;
       return {...result(true,'Sign-in tab selected.'),inset};
     }
+    if (action.offerSmsResend===true || action.tool==='browser_resend_sms') {
+      const resend=await githubResend(matching[0],action);
+      if (resend) return resend;
+      if (action.tool==='browser_resend_sms') return result(false,'The original resend control is unavailable.');
+    }
     if (action.tool === 'browser_read' || action.tool === 'browser_resume_sms') {
       const sms = await githubSmsChoice(matching[0],action);
       if (sms) return sms;
@@ -244,7 +314,7 @@ async function browserAction(context, action) {
     return {ok:false, signInRequired:true, output:'This tab opened a private sign-in page. Ask the user to choose Continue sign-in on this browser read in the chat. After they finish, read the tab list and verify the signed-in website.'};
   }
   if (action.tool === 'focus_sign_in') return result(false,'The sign-in tab is no longer available.');
-  if (action.tool === 'browser_resume_sms') return result(false,'The original SMS choice is unavailable.');
+  if (['browser_resume_sms','browser_resend_sms'].includes(action.tool)) return result(false,'The original SMS choice is unavailable.');
   if (action.tool === 'browser_choose_account') return result(false,'The account chooser changed. Check the original website.');
   if (!selected) return result(false,'Tab unavailable. Read the tab list again.');
   const {page,cdp} = selected;

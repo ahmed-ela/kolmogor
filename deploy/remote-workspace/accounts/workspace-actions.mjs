@@ -7,7 +7,7 @@ const names = new Map([
   ['imessage_send', ['recipient','text']], ['imessage_status', []],
   ['browser_open', ['url']], ['browser_read', ['tab','url']],
   ['browser_choose_account', ['tab','url','ref']],
-  ['browser_resume_sms', ['tab','url','ref']],
+  ['browser_resume_sms', ['tab','url','ref']], ['browser_resend_sms', ['tab','url','ref']],
   ['browser_click', ['tab', 'url', 'ref', 'label']],
   ['browser_fill', ['tab', 'url', 'ref', 'label', 'text']],
   ['browser_press', ['tab', 'url', 'ref', 'label', 'key']],
@@ -41,6 +41,7 @@ export class WorkspaceActions {
         id TEXT PRIMARY KEY, owner TEXT NOT NULL, request TEXT NOT NULL, action TEXT NOT NULL,
         state TEXT NOT NULL, FOREIGN KEY(owner,request) REFERENCES workspace_turns(owner,request)
       );
+      CREATE TABLE IF NOT EXISTS github_sms_resends (workspace TEXT PRIMARY KEY, requested_at INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS actions_by_turn ON workspace_actions(owner,request);
       UPDATE workspace_actions SET state='expired' WHERE state='pending';
       UPDATE workspace_actions SET state='unconfirmed' WHERE state='running';
@@ -110,9 +111,19 @@ export class WorkspaceActions {
       const ownerScoped = ['terminal','imessage_send','imessage_status'].includes(action.tool) || isContactsTool(action.tool);
       const target = action.tool.startsWith('browser_') ? browser.workspace ?? profileWorkspace : ownerScoped ? owner : profileWorkspace;
       const canChoose = ['browser_read','browser_choose_account'].includes(action.tool) && browser.googleEmail;
-      const result = await this.dispatch(target, canChoose ? {...action,verifiedGoogleEmail:browser.googleEmail} : action);
+      if (action.tool==='browser_resend_sms') {
+        const now=Date.now();
+        const reserved=browser.resendRequested && this.db.prepare(`INSERT INTO github_sms_resends VALUES(?,?)
+          ON CONFLICT(workspace) DO UPDATE SET requested_at=excluded.requested_at WHERE requested_at<=?`).run(target,now,now-60_000).changes;
+        if (!reserved) {
+          update('failed');
+          return {stopped:'A resend needs an explicit request and at least one minute between attempts. No new SMS was requested.'};
+        }
+      }
+      const result = await this.dispatch(target,{...action,...(canChoose && {verifiedGoogleEmail:browser.googleEmail}),
+        ...(action.tool==='browser_read' && browser.resendRequested && {offerSmsResend:true})});
       if (!result || typeof result.ok !== 'boolean' || typeof result.output !== 'string') throw Error('Invalid action receipt');
-      const signInRequired = action.tool === 'browser_read' && !result.ok && result.signInRequired === true;
+      const signInRequired = action.tool === 'browser_read' && result.signInRequired === true;
       update(signInRequired ? 'sign_in_required' : result.ok ? 'completed' : 'failed');
       return {receipt: result};
     } catch {

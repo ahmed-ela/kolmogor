@@ -537,7 +537,7 @@ export function openChats(account) {
         const card = document.createElement('li');
         card.className = 'action-card card';
         const title = document.createElement('strong'), details = document.createElement('pre');
-        const toolName = a.tool === 'contacts_list' ? 'List Apple Contacts' : a.tool === 'contacts_get' ? 'Read contact details' :
+        const toolName = a.tool === 'browser_resend_sms' ? 'Resend GitHub SMS' : a.tool === 'contacts_list' ? 'List Apple Contacts' : a.tool === 'contacts_get' ? 'Read contact details' :
           a.tool === 'imessage_send' ? 'Send iMessage' : a.tool === 'imessage_status' ? 'Check iMessage connection' : a.tool.replaceAll('_',' ');
         title.textContent = toolName + ' · ' + (item.state === 'pending' ? 'Approval needed' : item.state);
         details.textContent = a.tool === 'terminal' ? a.command : a.tool === 'connections' ? 'Read provider connection statuses' :
@@ -546,7 +546,7 @@ export function openChats(account) {
           a.tool === 'imessage_send' ? 'To: ' + a.recipient + '\n' + a.text : a.tool === 'imessage_status' ? 'Check the paired Mac’s Messages worker' :
           Object.entries(a).filter(([k])=>k !== 'tool').map(([k,v])=>k + ': ' + v).join('\n') || 'List workspace browser tabs';
         card.append(title,details);
-        const selectedAccount = ['browser_choose_account','browser_resume_sms'].includes(a.tool) && item.state === 'completed';
+        const selectedAccount = ['browser_choose_account','browser_resume_sms','browser_resend_sms'].includes(a.tool) && item.state === 'completed';
         if (selectedAccount || (a.tool === 'browser_read' && item.state === 'sign_in_required')) {
           if (!selectedAccount) title.textContent = 'Browser · Sign-in needed';
           signIns.set(JSON.stringify([a.tab, a.url]), {item, card});
