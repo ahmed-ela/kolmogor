@@ -56,6 +56,13 @@ const server = accountServer({
   broker: {
     async call(workspace, action, provider, code) {
       const binding = slot(workspace);
+      if (action === 'chat-usage') {
+        if (provider !== 'codex') return {};
+        return {account:binding ? connectedSlots.get(workspace) : undefined,usage:{rateLimitsByLimitId:{
+          codex:{primary:{usedPercent:binding ? 87 : 38,windowDurationMins:300}},
+          'fixture-b':{primary:{usedPercent:100,windowDurationMins:300}},
+        }}};
+      }
       if (binding) {
         const actual = connectedSlots.get(workspace);
         if (action==='ensure') return {ready:true};
@@ -209,6 +216,32 @@ try {
   }
   await page.setViewportSize({width:390,height:720});
   await newChat.click();
+  if (phone) {
+    const late = Promise.withResolvers(), started = Promise.withResolvers();
+    const usage = page.getByRole('button',{name:'Fixture A usage. 62% left'});
+    await usage.tap();
+    await page.getByRole('region',{name:'Fixture A usage'}).getByText('62% left').waitFor();
+    assert.ok((await usage.boundingBox()).width >= 44);
+    await page.keyboard.press('Escape');
+    const model = page.getByLabel('Model',{exact:true});
+    await model.selectOption('fixture-b');
+    await page.getByRole('button',{name:'Fixture B usage. 0% left'}).waitFor();
+    await page.route('**/api/chats/usage?model=fixture-a&*',async route => {
+      started.resolve();
+      await late.promise;
+      await route.fulfill({json:{windows:[{label:'Weekly',remaining:91}]}});
+    });
+    await model.selectOption('fixture-a');
+    await started.promise;
+    await model.selectOption('fixture-b');
+    await page.getByRole('button',{name:'Fixture B usage. 0% left'}).waitFor();
+    const delivered = page.waitForResponse(r=>r.url().includes('/usage?model=fixture-a'));
+    late.resolve();
+    await (await delivered).finished();
+    assert.equal(await page.locator('#model-usage').getAttribute('aria-label'),'Fixture B usage. 0% left');
+    await page.unroute('**/api/chats/usage?model=fixture-a&*');
+    await model.selectOption('fixture-a');
+  } else assert.equal(await page.locator('#model-usage').isVisible(),false);
   await input.fill('Unsent draft');
   await back.click();
   await connections.click();
@@ -286,7 +319,8 @@ try {
   for (const viewport of [{width:320,height:360},{width:740,height:290},{width:1024,height:720}]) {
     await page.setViewportSize(viewport);
     await fits(back);
-    await fits(page.getByLabel('Model'));
+    await fits(page.getByRole('combobox',{name:'Model',exact:true}));
+    if (phone) await fits(page.locator('#model-usage'));
     await fits(send);
     const transcript = page.locator('#conversation');
     await transcript.evaluate(el=>{ el.scrollTop=0; });
@@ -417,6 +451,7 @@ try {
     connectedSlots.set(namespace,'same@example.invalid');
     await page.getByRole('button',{name:'Reload models'}).click();
     await picker.selectOption(model);
+    if (phone && provider === 'codex') await page.getByRole('button',{name:'Account model usage. 13% left'}).waitFor();
     await input.fill('hi'); await send.click();
     await page.getByText('Reply from '+model,{exact:true}).waitFor();
     await page.reload();

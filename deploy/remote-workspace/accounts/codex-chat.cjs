@@ -52,7 +52,7 @@ async function reply({ thread, prompt, model, operation, expectedEmail }, start 
     proc.once('close', resolve);
   });
   proc.stdin.on('error', () => {});
-  const timeout = setTimeout(stop, 115000);
+  const timeout = setTimeout(stop, operation === 'usage' ? 15000 : 115000);
   const send = (value) => proc.stdin.write(JSON.stringify(value) + '\n');
   const options = { cwd, sandbox: 'read-only', approvalPolicy: 'never', modelProvider: 'openai' };
   const listOnly = operation === 'models';
@@ -75,12 +75,17 @@ async function reply({ thread, prompt, model, operation, expectedEmail }, start 
         if (event.method || event.error) throw Error('Unexpected worker request or error');
         if (event.id === 1) {
           send({method:'initialized'});
-          if (listOnly || operation === 'account' || model || expectedEmail) send({id:6,method:'account/read',params:{refreshToken:false}});
+          if (listOnly || operation === 'account' || operation === 'usage' || model || expectedEmail) send({id:6,method:'account/read',params:{refreshToken:false}});
           else if (model) list(null);
           else openThread();
         } else if (event.id === 6) {
           const reported = event.result?.account?.email;
           account = typeof reported === 'string' ? reported.trim().toLowerCase() : undefined;
+          if (operation === 'usage') {
+            if (account) send({id:7,method:'account/rateLimits/read',params:{}});
+            else { catalogResult = {status:'disconnected'}; proc.stdin.end(); }
+            continue;
+          }
           if (operation === 'account') { catalogResult = {account}; proc.stdin.end(); continue; }
           if (expectedEmail && account !== expectedEmail) {
             catalogResult = {status:'identity_mismatch'};
@@ -90,6 +95,9 @@ async function reply({ thread, prompt, model, operation, expectedEmail }, start 
           const tier = event.result?.account?.planType;
           if (typeof tier === 'string' && /^[a-z_]{1,32}$/.test(tier)) plan = tier;
           if (listOnly || model) list(null); else openThread();
+        } else if (event.id === 7 && operation === 'usage') {
+          catalogResult = {account,usage:event.result};
+          proc.stdin.end();
         } else if (event.id === 4) {
           for (const row of event.result.data) {
             if (!row.hidden && typeof row.model === 'string' && modelID.test(row.model))

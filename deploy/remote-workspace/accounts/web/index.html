@@ -31,6 +31,14 @@
             <button class="btn icon-button" id="all-chats" aria-label="All chats" hidden data-variant="ghost"><svg aria-hidden="true"><use href="#i-back"/></svg></button>
             <h1 id="chat-heading" tabindex="-1">Chats</h1>
             <select id="chat-model" aria-label="Model" hidden class="select"></select>
+            <button type="button" id="model-usage" class="btn icon-button" data-variant="ghost" popovertarget="usage-detail" aria-label="Model usage" hidden>
+              <svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2">
+                <circle cx="8" cy="8" r="6" opacity=".25"/><circle cx="8" cy="8" r="6" pathLength="100" transform="rotate(-90 8 8)" stroke-linecap="round"/>
+              </svg>
+            </button>
+            <div id="usage-detail" popover="auto" role="region" aria-labelledby="usage-heading">
+              <h2 id="usage-heading">Model usage</h2><div id="usage-windows" aria-live="polite"></div>
+            </div>
             <button type="button" id="retry-models" hidden class="btn" data-variant="outline">Reload models</button>
             <button class="btn icon-button compose" id="new-chat" aria-label="New chat" title="New chat" data-variant="secondary"><svg aria-hidden="true"><use href="#i-compose"/></svg></button>
           </header>

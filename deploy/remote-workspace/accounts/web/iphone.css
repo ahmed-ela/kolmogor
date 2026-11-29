@@ -36,7 +36,18 @@
   .chat-glyph { border-radius: var(--radius); }
   .row-title { font-size: 1rem; font-weight: 550; }
   #chat-model, .input, select.select, #chat-input { font-size: max(16px, 1rem); }
-  #chat-model { max-width: 45%; }
+  #chat-model { max-width: 45%; min-width: 0; }
+  #model-usage { flex: 0 0 44px; }
+  #model-usage svg { width: 16px; height: 16px; }
+  #usage-detail:popover-open {
+    position: fixed; inset: calc(env(safe-area-inset-top) + 64px) var(--pad) auto auto; margin: 0;
+    max-width: calc(100vw - 2 * var(--pad)); padding: 14px 18px; border: 1px solid var(--border);
+    border-radius: var(--radius); background: var(--popover); color: var(--popover-foreground);
+    box-shadow: 0 4px 18px rgb(0 0 0 / 12%);
+  }
+  #usage-detail h2 { font-size: 1rem; margin: 0 0 6px; }
+  #usage-windows p { margin: 8px 0 0; }
+  #usage-windows small { display: block; color: var(--muted-foreground); }
   #draft-greeting { padding-block: 12px; }
   #draft-greeting .brand { margin: 0; }
   #draft-greeting label { margin-top: 4px; }
