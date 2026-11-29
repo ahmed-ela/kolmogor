@@ -93,11 +93,18 @@ function ImportSources({snapshot, request, collapsed, post}: {
 export function DesktopChatList({snapshot, collapsed, search, post}: ListProps & { snapshot: AppSnapshot }) {
   const request = snapshot.codexImportRequest;
   const toggleLabel = request ? 'Close Codex picker' : 'Import from Codex';
+  const syncing = Boolean(snapshot.importingWorkspaceCodexChats);
+  const syncLabel = syncing ? 'Cancel workspace import' : 'Import all to workspace';
   return <>
     <Button className="codex-import-toggle" variant="ghost" title={toggleLabel} aria-label={toggleLabel} aria-expanded={!!request}
       onClick={() => post({action: request ? 'closeCodexImports' : 'browseCodexImports'})}>
       {collapsed ? <Icon name="terminal" size={15} /> : request ? toggleLabel : 'Import from Codex…'}
     </Button>
+    {!collapsed && <Button className="codex-import-toggle" variant="ghost" title={syncLabel} aria-label={syncLabel}
+      onClick={() => post({action: syncing ? 'cancelCodexWorkspaceImport' : 'importCodexToWorkspace'})}>
+      {syncLabel}
+    </Button>}
+    {!collapsed && snapshot.workspaceCodexImportStatus && <p className="sidebar-empty" role="status">{snapshot.workspaceCodexImportStatus}</p>}
     <ChatRows sections={snapshot.desktopSections ?? []} selectedID={snapshot.desktopReader?.id} status={snapshot.desktopSidebarError}
       search={search} collapsed={collapsed} post={post} select={id => post({action:'openDesktopChat', id})} />
     {request && <ImportSources key={request} snapshot={snapshot} request={request} collapsed={collapsed} post={post} />}

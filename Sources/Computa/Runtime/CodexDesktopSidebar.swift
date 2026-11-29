@@ -238,6 +238,20 @@ actor CodexDesktopSidebarClient {
         try await verifyVisible(id, owner: owner)
     }
 
+    func accountMatches(_ owner: Account) async -> Bool {
+        guard currentAuthFile() == authFile else { return false }
+        return (try? await account()) == owner
+    }
+
+    func checkImportPolicy() async throws {
+        struct Policy: Decodable {
+            struct Requirements: Decodable { let modelProvider: String? }
+            let requirements: Requirements?
+        }
+        guard try await read(Policy.self, "configRequirements/read", [:]).requirements?.modelProvider == nil
+        else { throw AgentCLIError.unavailable("Your managed Codex profile restricts provider transfers.") }
+    }
+
     /// Capture complete items, including normally deferred tool output. Check the
     /// source on both sides of pagination before publishing anything locally.
     func importSnapshot(_ id: String, owner: Account, title: String) async throws -> CodexImportStore.Snapshot {
@@ -256,12 +270,7 @@ actor CodexDesktopSidebarClient {
             return value
         }
         let first = try await stamp()
-        struct Policy: Decodable {
-            struct Requirements: Decodable { let modelProvider: String? }
-            let requirements: Requirements?
-        }
-        guard try await read(Policy.self, "configRequirements/read", [:]).requirements?.modelProvider == nil
-        else { throw AgentCLIError.unavailable("Your managed Codex profile restricts provider transfers.") }
+        try await checkImportPolicy()
         let routed: CodexRoutedHistory?
         do {
             let records = try await all(CodexRoutedHistory.Attachment.self, "thread/attachment/list", ["threadId": id])
@@ -295,6 +304,6 @@ actor CodexDesktopSidebarClient {
             params["cursor"] = next
         }
         guard try await stamp() == first, currentAuthFile() == authFile, try await account() == owner else { throw Failure.inconsistent }
-        return .init(title: title, model: first.model.map { InstalledCodexCLI.prefix + $0 } ?? "", pages: pages)
+        return .init(title: title, model: first.model.map { InstalledCodexCLI.prefix + $0 } ?? "", pages: pages, updatedAt: first.updatedAt)
     }
 }

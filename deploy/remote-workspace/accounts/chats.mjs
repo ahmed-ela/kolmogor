@@ -3,9 +3,15 @@ import { createHash, randomUUID } from 'node:crypto';
 import { LiveReply, serveReply } from './reply-stream.mjs';
 
 export const chatID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
+const sourceOwnerID = /^[a-f0-9]{64}$/;
 const pageSize = 30;
+const maxImportBytes = 4 * 1024 * 1024;
+const maxImportTurns = 2000;
+const maxImportFieldBytes = 262_144;
+const maxImportErrorBytes = 1024;
 const modelID = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,119}$/;
 const providerOf = model => model?.startsWith('gemini/') ? 'gemini' : 'codex';
+const routableModel = model => typeof model === 'string' && modelID.test(model) && (!model.includes('/') || model.startsWith('gemini/'));
 
 // Transfer recent completed exchanges only. Keep the account boundary and the
 // original transcript in SQLite even when the receiving CLI starts a new session.
@@ -56,12 +62,124 @@ export class WorkspaceChats {
       UPDATE workspace_turns SET state='interrupted', error='The chat service restarted before it could confirm the reply. Your message was saved.' WHERE state='working';
     `);
     for (const [table, columns] of [
-      ['workspace_chats', ['model','thread_provider']],
-      ['workspace_turns', ['requested_model', 'model']],
+      ['workspace_chats', [['model', 'TEXT'], ['thread_provider', 'TEXT'], ['source_owner', 'TEXT'], ['source_thread', 'TEXT'], ['source_updated', 'REAL']]],
+      ['workspace_turns', [['requested_model', 'TEXT'], ['model', 'TEXT']]],
     ]) {
       const existing = new Set(db.prepare(`PRAGMA table_info(${table})`).all().map((row) => row.name));
-      for (const column of columns)
-        if (!existing.has(column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} TEXT`);
+      for (const [column, type] of columns)
+        if (!existing.has(column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
+    }
+    db.exec(`
+      CREATE UNIQUE INDEX IF NOT EXISTS chat_import_source
+      ON workspace_chats(owner, source_owner, source_thread)
+      WHERE source_owner IS NOT NULL AND source_thread IS NOT NULL;
+    `);
+  }
+
+  nextUpdated(minSeq = 0) {
+    const current = this.db.prepare('SELECT coalesce(max(updated), 0) AS n FROM workspace_chats').get().n;
+    return Math.max(Number(minSeq), Number(current) + 1);
+  }
+
+  importedSources(owner, sourceOwner) {
+    if (typeof sourceOwner !== 'string' || !sourceOwnerID.test(sourceOwner))
+      throw new ChatError(400, 'Invalid import source.');
+    const threads = this.db
+      .prepare('SELECT source_thread FROM workspace_chats WHERE owner=? AND source_owner=?')
+      .all(owner, sourceOwner)
+      .map((row) => row.source_thread);
+    return { threads };
+  }
+
+  importChat(owner, payload) {
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload))
+      throw new ChatError(400, 'Invalid imported chat.');
+    const sourceOwner = payload.sourceOwner;
+    const sourceThread = typeof payload.sourceThread === 'string' ? payload.sourceThread.toLowerCase() : '';
+    if (typeof sourceOwner !== 'string' || !sourceOwnerID.test(sourceOwner) || !chatID.test(sourceThread))
+      throw new ChatError(400, 'Invalid import source.');
+    if (payload.title !== undefined && typeof payload.title !== 'string')
+      throw new ChatError(400, 'Invalid chat title.');
+    const title = Array.from((payload.title || '').trim().replace(/\s+/gu, ' ')).slice(0, 120).join('') || 'Imported chat';
+    const chatModel = routableModel(payload.model) ? payload.model : null;
+    const sourceUpdated =
+      typeof payload.sourceUpdatedAt === 'number' && Number.isFinite(payload.sourceUpdatedAt) && payload.sourceUpdatedAt >= 0
+        ? payload.sourceUpdatedAt
+        : null;
+    if (!Array.isArray(payload.turns) || payload.turns.length > maxImportTurns)
+      throw new ChatError(400, 'Invalid imported turns.');
+    const turns = payload.turns.map((entry, index) => {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry))
+        throw new ChatError(400, 'Invalid imported turn.');
+      if (entry.prompt !== undefined && entry.prompt !== null && typeof entry.prompt !== 'string')
+        throw new ChatError(400, 'Invalid imported turn.');
+      if (entry.reply !== undefined && entry.reply !== null && typeof entry.reply !== 'string')
+        throw new ChatError(400, 'Invalid imported turn.');
+      if (entry.error !== undefined && entry.error !== null && typeof entry.error !== 'string')
+        throw new ChatError(400, 'Invalid imported turn.');
+      const prompt = entry.prompt ?? '';
+      const reply = entry.reply ?? null;
+      const error = entry.error ?? null;
+      if (
+        Buffer.byteLength(prompt) > maxImportFieldBytes ||
+        (reply !== null && Buffer.byteLength(reply) > maxImportFieldBytes) ||
+        (error !== null && Buffer.byteLength(error) > maxImportErrorBytes)
+      )
+        throw new ChatError(400, 'Imported message too large.');
+      const hasReply = typeof reply === 'string' && Boolean(reply.trim());
+      if (!prompt.trim() && !hasReply && !error?.trim())
+        throw new ChatError(400, 'Invalid imported turn.');
+      const model = typeof entry.model === 'string' && modelID.test(entry.model) ? entry.model : null;
+      const storedReply = hasReply ? reply : null;
+      const storedError = hasReply ? null : error?.trim() || 'No reply was recorded in Codex.';
+      const state = hasReply ? 'completed' : 'interrupted';
+      const fingerprint = createHash('sha256')
+        .update(JSON.stringify(['import', sourceOwner, sourceThread, index, prompt, storedReply, storedError]))
+        .digest('hex');
+      return { prompt, reply: storedReply, error: storedError, state, model, fingerprint };
+    });
+
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const existing = this.db
+        .prepare('SELECT id FROM workspace_chats WHERE owner=? AND source_owner=? AND source_thread=?')
+        .get(owner, sourceOwner, sourceThread);
+      if (existing) {
+        this.db.exec('COMMIT');
+        return { id: existing.id, created: false };
+      }
+      const id = randomUUID();
+      this.db
+        .prepare(
+          'INSERT INTO workspace_chats(id,owner,title,provider_thread,thread_provider,model,source_owner,source_thread,source_updated,updated) VALUES(?,?,?,NULL,NULL,?,?,?,?,0)',
+        )
+        .run(id, owner, title, chatModel, sourceOwner, sourceThread, sourceUpdated);
+      const insertTurn = this.db.prepare(
+        'INSERT INTO workspace_turns(owner,chat,request,fingerprint,prompt,reply,error,state,requested_model,model) VALUES(?,?,?,?,?,?,?,?,NULL,?)',
+      );
+      let lastSeq = 0;
+      for (const turn of turns) {
+        const { lastInsertRowid } = insertTurn.run(
+          owner,
+          id,
+          randomUUID(),
+          turn.fingerprint,
+          turn.prompt,
+          turn.reply,
+          turn.error,
+          turn.state,
+          turn.model,
+        );
+        lastSeq = Number(lastInsertRowid);
+      }
+      this.db
+        .prepare('UPDATE workspace_chats SET updated=? WHERE owner=? AND id=?')
+        .run(this.nextUpdated(lastSeq), owner, id);
+      this.db.exec('COMMIT');
+      return { id, created: true };
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
     }
   }
 
@@ -148,7 +266,7 @@ export class WorkspaceChats {
         .run(owner, chat.id, request, fingerprint, prompt, model ?? null);
       this.db
         .prepare('UPDATE workspace_chats SET updated=? WHERE owner=? AND id=?')
-        .run(lastInsertRowid, owner, chat.id);
+        .run(this.nextUpdated(lastInsertRowid), owner, chat.id);
       this.db.exec('COMMIT');
     } catch (error) {
       this.db.exec('ROLLBACK');
@@ -165,11 +283,18 @@ export class WorkspaceChats {
     this.live.set(chat.id, live);
     let result;
     const provider = providerOf(model);
-    const switching = chat.provider_thread && provider !== (chat.thread_provider || 'codex');
+    const switching = Boolean(chat.provider_thread && provider !== (chat.thread_provider || 'codex'));
     const previousThread = switching ? null : chat.provider_thread;
+    const needsHistory = Boolean(
+      switching ||
+        (!previousThread &&
+          this.db
+            .prepare("SELECT 1 FROM workspace_turns WHERE owner=? AND chat=? AND state='completed' LIMIT 1")
+            .get(owner, chat.id)),
+    );
     try {
       result = await this.run(owner, { thread: previousThread, prompt, ...(model && {model}),
-        ...(switching && {context:transferredHistory(this.db,owner,chat.id)}) }, (delta) => live.append(delta));
+        ...(needsHistory && {context:transferredHistory(this.db,owner,chat.id)}) }, (delta) => live.append(delta));
     } catch {
       result = null;
     }
@@ -206,7 +331,7 @@ export class WorkspaceChats {
           "UPDATE workspace_turns SET reply=?,state=?,error=?,model=? WHERE owner=? AND request=? AND state='working'",
         )
         .run(valid ? result.reply : null, state, error, valid ? result.model ?? null : null, owner, request).changes;
-      if (changed && thread && (valid || !switching))
+      if (changed && thread && (valid || !needsHistory))
         this.db
           .prepare('UPDATE workspace_chats SET provider_thread=?,thread_provider=?,model=coalesce(?,model) WHERE owner=? AND id=?')
           .run(thread, provider, valid ? model ?? result.model ?? null : null, owner, chat.id);
@@ -228,7 +353,33 @@ export class WorkspaceChats {
   }
 }
 
+async function readJSON(req, limit, tooLarge, invalid) {
+  if (req.headers['content-type']?.split(';')[0] !== 'application/json')
+    throw new ChatError(415, 'Send JSON.');
+  let bytes = 0;
+  const chunks = [];
+  for await (const chunk of req) {
+    if ((bytes += chunk.length) > limit) throw new ChatError(413, tooLarge);
+    chunks.push(chunk);
+  }
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  } catch {
+    throw new ChatError(400, invalid);
+  }
+}
+
 export async function chatRoute({ chats, workspace, req, res, url, json, authorized }) {
+  if (url.pathname === '/api/chats/imports') {
+    if (req.method !== 'GET') throw new ChatError(405, 'Unsupported chat action.');
+    return json(200, chats.importedSources(workspace, url.searchParams.get('sourceOwner')));
+  }
+  if (url.pathname === '/api/chats/import') {
+    if (req.method !== 'POST') throw new ChatError(405, 'Unsupported chat action.');
+    const data = await readJSON(req, maxImportBytes, 'Imported chat too large.', 'Invalid imported chat.');
+    const result = chats.importChat(workspace, data);
+    return json(result.created ? 201 : 200, result);
+  }
   const stream = /^\/api\/chats\/([a-f0-9-]+)\/turns\/([a-f0-9-]+)\/events$/.exec(url.pathname);
   if (req.method === 'GET' && stream && chatID.test(stream[1]) && chatID.test(stream[2]))
     return serveReply(res, chats.stream(workspace, stream[1], stream[2]), authorized);
@@ -241,19 +392,6 @@ export async function chatRoute({ chats, workspace, req, res, url, json, authori
     return json(200, id ? chats.read(workspace, id, before) : chats.list(workspace, before));
   }
   if (req.method !== 'POST') throw new ChatError(405, 'Unsupported chat action.');
-  if (req.headers['content-type']?.split(';')[0] !== 'application/json')
-    throw new ChatError(415, 'Send JSON.');
-  let bytes = 0;
-  const chunks = [];
-  for await (const chunk of req) {
-    if ((bytes += chunk.length) > 65536) throw new ChatError(413, 'Message too large.');
-    chunks.push(chunk);
-  }
-  let data;
-  try {
-    data = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-  } catch {
-    throw new ChatError(400, 'Invalid message.');
-  }
+  const data = await readJSON(req, 65536, 'Message too large.', 'Invalid message.');
   return json(202, chats.send(workspace, id, data?.request, data?.prompt, data?.model));
 }

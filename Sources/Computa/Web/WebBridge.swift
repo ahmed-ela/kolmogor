@@ -475,6 +475,14 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKScriptMessageHandlerW
                   !state.approvalGateBlocksInteraction else { return }
             WorkspaceAccountWindow.shared.open()
 
+        case "importCodexToWorkspace", "cancelCodexWorkspaceImport":
+            guard Set(body.keys) == ["action"], !windowTabs.isClosed, !state.approvalGateBlocksInteraction,
+                  !windowTabs.isAPIProvidersPresented,
+                  (state.presentedSheet == .settings || (state.presentedSheet == nil && windowTabs.showsDesktopChats))
+            else { return }
+            if action == "importCodexToWorkspace" { state.startWorkspaceCodexImport() }
+            else { state.cancelWorkspaceCodexImport() }
+
         case "importChromeProfile":
             guard Set(body.keys) == ["action"], state.presentedSheet == .settings, !state.approvalGateBlocksInteraction,
                   let window = webView?.window, let profile = state.browserSession.workspaceProfileID,
