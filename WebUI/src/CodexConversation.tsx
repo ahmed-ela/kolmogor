@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'octane';
 import { Button } from '@octanejs/shadcn/Button';
 import { Textarea } from '@octanejs/shadcn/Textarea';
 import { ResponseMarkdown } from './ResponseMarkdown';
+import { SelectedCLIUsage } from './CodexCLIUsage';
 import { Icon } from './Icon';
 import { shouldSubmitPromptKey } from './promptQueue';
 import { activityLabel, activityText, entryKey, CodexHistoryWindow } from './codexTranscript';
@@ -147,6 +148,8 @@ function Chat({reader, snapshot, onConnect}: {reader:DesktopReader} & WebsitePic
               <option value={'@'+p.id}>{choices[p.id] ? 'Refresh models…' : 'Load models…'}</option>
             </optgroup>)}
           </select>
+          {model && <SelectedCLIUsage model={model} selection={{thread: reader.id, selection: reader.request}}
+            blocked={snapshot.pendingApprovalCount > 0} busy={working} />}
           <Button aria-label="Send to selected model" disabled={!loaded || !model || working || !draft.trim() || (model.startsWith('browser/') && !websiteChoices.some(option=>option.id===model))} onClick={()=>{void send();}}><Icon name="send" size={16}/></Button>
         </div>
       </div>

@@ -702,6 +702,33 @@ final class AppState {
         }
     }
 
+    // Simultaneous views share only an in-flight read for the same selection and workspace.
+    // Completed reads are never reused across sign-ins.
+    @ObservationIgnored private var quotaReads: [[String]: Task<[CodexCLIUsage.Bucket], Error>] = [:]
+
+    func readSelectedCLIQuota(_ model: String, directory: String?) async throws -> [CodexCLIUsage.Bucket] {
+        guard !isShuttingDown, !approvalGateBlocksInteraction else { throw CLIQuotaReader.Failure.unavailable }
+        let key = [model, directory ?? ""]
+        if let active = quotaReads[key] { return try await active.value }
+        guard quotaReads.count < 6 else { throw CLIQuotaReader.Failure.unavailable }
+        let read = Task { () throws -> [CodexCLIUsage.Bucket] in
+            if InstalledCodexCLI.slug(model) != nil {
+                // A passive meter must never restart the agent runtime or interrupt a turn.
+                let client = CodexDesktopSidebarClient(candidates: InstalledCodexCLI.candidateURLs,
+                    home: FileManager.default.homeDirectoryForCurrentUser, codexHome: InstalledCodexCLI.userProfile)
+                do {
+                    let buckets = try await client.usage()
+                    await client.close()
+                    return buckets
+                } catch { await client.close(); throw error }
+            }
+            return try await CLIQuotaReader.read(model, directory: directory)
+        }
+        quotaReads[key] = read
+        defer { quotaReads[key] = nil }
+        return try await read.value
+    }
+
     func refreshCodexCLIUsage(taskID: String) async {
         guard let runtime, !isShuttingDown, !codexCLIUsageRefreshing,
               !approvalGateBlocksInteraction, presentedSheet == nil, !isAPIProvidersPresented,

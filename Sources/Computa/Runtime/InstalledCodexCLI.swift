@@ -36,12 +36,17 @@ enum CodexCLIUsage {
     }
 
     static func read(_ data: Data) throws -> [Bucket] {
+        return try readResultPayload(data, wrapped: true)
+    }
+
+    /// AgentCLIConnection unwraps the JSON-RPC result before returning it.
+    static func readResultPayload(_ data: Data, wrapped: Bool = false) throws -> [Bucket] {
         struct Result: Decodable {
             let rateLimits: WireBucket?
             let rateLimitsByLimitId: [String: WireBucket]?
         }
         struct Reply: Decodable { let result: Result }
-        let result = try JSONDecoder().decode(Reply.self, from: data).result
+        let result = try wrapped ? JSONDecoder().decode(Reply.self, from: data).result : JSONDecoder().decode(Result.self, from: data)
         let buckets = result.rateLimitsByLimitId?.compactMap { key, value in value.bucket(key: key) } ?? []
         if !buckets.isEmpty { return buckets }
         return result.rateLimits?.bucket().map { [$0] } ?? []

@@ -18,7 +18,7 @@ import { WorkspaceSidebar, sidebarIsCompact } from './WorkspaceSidebar';
 import { copyText } from './clipboard';
 import { ReviewPanel } from './ReviewPanel';
 import { ModelLabel, ModelSelector } from './ModelSelector';
-import { CodexCLIUsage, isCodexCLIModel } from './CodexCLIUsage';
+import { CodexCLIUsage, SelectedCLIUsage, codexModelBuckets, isCodexCLIModel } from './CodexCLIUsage';
 import { WebsiteSessionCleanupControl } from './WebsiteSessionCleanupControl';
 import { fileChangeSummary } from './reviewDiff';
 import { ResponseMarkdown } from './ResponseMarkdown';
@@ -562,11 +562,11 @@ function Composer({
               onSelect={(modelID, thinkingEffort) => post({ action: 'setTaskModel', taskID: task.id, modelID, ...(thinkingEffort ? { thinkingEffort } : {}) })}
             />
             {isCodexCLIModel(task.model) ? (
-              <CodexCLIUsage key={task.id} buckets={snapshot.codexCLIUsage}
+              <CodexCLIUsage key={task.model} buckets={codexModelBuckets(task.model, snapshot.codexCLIUsage)}
                 refreshing={snapshot.codexCLIUsageRefreshing === true}
                 blocked={snapshot.pendingApprovalCount > 0}
                 onRefresh={() => post({ action: 'refreshCodexCLIUsage', taskID: task.id })} />
-            ) : null}
+            ) : <SelectedCLIUsage model={task.model} selection={{taskID: task.id}} busy={task.isBusy} blocked={snapshot.pendingApprovalCount > 0} />}
             {/* Model refresh controls are temporarily hidden; retain the component for later restoration.
             <WebsiteModelsRefresh model={task.model} canRefresh={snapshot.canRefreshWebsiteModels === true} refreshing={snapshot.websiteModelsRefreshing}
               onRefresh={post} />
@@ -785,12 +785,13 @@ function Inspector({ snapshot, task }: { snapshot: AppSnapshot; task: TaskSnapsh
 }
 
 function DefaultModelSelector({ snapshot }: { snapshot: AppSnapshot }) {
-  return <ModelSelector label="Default model for new tasks" model={snapshot.defaultModel} thinkingEffort={snapshot.defaultThinkingEffort}
+  return <div className="composer-left"><ModelSelector label="Default model for new tasks" model={snapshot.defaultModel} thinkingEffort={snapshot.defaultThinkingEffort}
     options={snapshot.modelOptions} setups={snapshot.providerSetups} canConnect={snapshot.canRefreshWebsiteModels === true}
     onConnect={(route) => post({ action: 'connectModelProvider', route })}
     onCLISetup={(route, operation) => post({ action: 'manageCLISetup', route, operation })}
     onRefresh={post}
-    onSelect={(modelID, thinkingEffort) => post({ action: 'setDefaultModel', modelID, ...(thinkingEffort ? { thinkingEffort } : {}) })} />;
+    onSelect={(modelID, thinkingEffort) => post({ action: 'setDefaultModel', modelID, ...(thinkingEffort ? { thinkingEffort } : {}) })} />
+    <SelectedCLIUsage model={snapshot.defaultModel} selection={{}} blocked={snapshot.pendingApprovalCount > 0} /></div>;
 }
 
 function SettingsModal({ snapshot, nativeHost }: { snapshot: AppSnapshot; nativeHost: boolean }) {
