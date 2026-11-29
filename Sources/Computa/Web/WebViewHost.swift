@@ -172,7 +172,7 @@ struct WebWorkspaceView: View {
 
     private func workspace(topInset: CGFloat) -> some View {
         // Align the sidebar and any visible pane controls with the native title bar.
-        let rowHeight = topInset > 0 ? topInset : 32
+        let rowHeight = BrowserChromeMetrics.headerHeight(nativeInset: topInset)
         let browserPrimary = state.primaryBrowserID != nil && state.shouldPresentBrowserPane
         let titlebarAddress = browserPrimary && state.browserAddressPlacement == .titleBar
         let windowAddress = titlebarAddress && !state.workspaceLayout.allowsBrowserSidePane
@@ -573,7 +573,7 @@ private final class WindowConfiguredWebView: WKWebView {
         compose.isEnabled = !state.approvalGateBlocksInteraction
         guard !compose.isHidden else { return }
         let height = window.frame.height - window.contentLayoutRect.maxY
-        let top = (height > 0 ? height : 32) / 2 - 11
+        let top = BrowserChromeMetrics.headerHeight(nativeInset: height) / 2 - 11
         let trailing = windowTabs.browserSidePaneOpen ? 6 : BrowserTitlebarToggle.width + 4
         compose.frame = NSRect(x: bounds.maxX - trailing - 28,
                                y: isFlipped ? bounds.minY + top : bounds.maxY - top - 22,
@@ -651,6 +651,14 @@ private final class WindowConfiguredWebView: WKWebView {
         window.styleMask.insert(.fullSizeContentView)
         window.minSize = NSSize(width: 980, height: 640)
         guard window.styleMask.contains(.titled) else { return }
+        if state?.workspaceLayout.allowsBrowserSidePane == true {
+            if window.toolbar == nil {
+                let toolbar = NSToolbar(identifier: "KolmogorWindowTitlebar")
+                toolbar.displayMode = .iconOnly
+                window.toolbar = toolbar
+            }
+            window.toolbarStyle = .unifiedCompact
+        }
         for kind in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] {
             guard let button = window.standardWindowButton(kind) else { continue }
             button.postsFrameChangedNotifications = true

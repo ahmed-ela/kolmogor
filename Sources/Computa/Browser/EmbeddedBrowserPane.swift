@@ -2,12 +2,28 @@ import AppKit
 import SwiftUI
 import WebKit
 
+/// The address pill and its insets define the window chrome. The original
+/// tab artwork and hit regions were laid out on a 160 × 26 point grid.
+enum BrowserChromeMetrics {
+    static let addressHeight: CGFloat = 34
+    static let rowInset: CGFloat = 3
+    static let rowHeight = addressHeight + 2 * rowInset
+    static let tabScale = addressHeight / 26
+    static let tabWidth = 160 * tabScale
+    static let railInset: CGFloat = 4
+    static let railWidth = addressHeight + 2 * railInset
+
+    static func headerHeight(nativeInset: CGFloat) -> CGFloat {
+        nativeInset > 0 ? nativeInset : rowHeight
+    }
+}
+
 /// A presentation-only component. The injected session owns tab lifetimes, so
 /// collapsing this pane or showing Settings never closes pages or loses logins.
 @MainActor
 struct EmbeddedBrowserPane: View {
     let session: EmbeddedBrowserSession
-    var tabRowHeight: CGFloat = 32
+    var tabRowHeight: CGFloat = BrowserChromeMetrics.rowHeight
     var usesSidebarTabs = false
     var workspacePageID: UUID?
     var workspace: (state: AppState, tabs: WorkspaceTabs)?
@@ -30,6 +46,10 @@ struct EmbeddedBrowserPane: View {
     @State private var addressFocused = false
     @State private var addressFocusRequest = 0
     @State private var addressBlurRequest = 0
+    @State private var railHovered = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var vertical: Bool { !usesSidebarTabs && workspace?.state.usesVerticalBrowserTabs == true }
 
     private var selectedTab: EmbeddedBrowserTab? {
         if let workspace {
@@ -47,10 +67,40 @@ struct EmbeddedBrowserPane: View {
                 browserHeader
                 Divider()
             }
-            if !usesSidebarTabs {
+            if !usesSidebarTabs && !vertical {
                 navigationBar
+                    .padding(.horizontal, 10)
+                    .frame(height: BrowserChromeMetrics.rowHeight)
                 Divider()
             }
+
+            pageContent
+                .padding(.leading, vertical ? BrowserChromeMetrics.railWidth : 0)
+                .overlay(alignment: .leading) {
+                    if vertical { verticalRail }
+                }
+        }
+        .background(Color(nsColor: .windowBackgroundColor))
+        .accessibilityIdentifier("embedded-browser-pane")
+        .focusedSceneValue(\.browserZoomTabID, selectedTab?.id)
+        .focusedValue(\.browserPaneFocused, true)
+        .focusedSceneValue(\.focusBrowserAddress, focusAddressAndSelectAll)
+        .onAppear { synchronizeAddress() }
+        .onChange(of: selectedTab?.id) { _, _ in
+            addressError = nil
+            address = selectedTab?.url?.absoluteString ?? ""
+        }
+        .onChange(of: selectedTab?.url) { _, _ in synchronizeAddress() }
+        .onChange(of: addressFocused) { _, focused in
+            if !focused { synchronizeAddress() }
+        }
+        .onChange(of: isInteractionBlocked) { _, blocked in
+            if blocked { blurAddress() }
+        }
+    }
+
+    private var pageContent: some View {
+        VStack(spacing: 0) {
 
             if let tab = selectedTab, let provider = tab.setupProvider,
                session.setupTab(for: provider)?.id == tab.id {
@@ -117,28 +167,26 @@ struct EmbeddedBrowserPane: View {
                 emptyPage(hasTab: false)
             }
         }
-        .background(Color(nsColor: .windowBackgroundColor))
-        .accessibilityIdentifier("embedded-browser-pane")
-        .focusedSceneValue(\.browserZoomTabID, selectedTab?.id)
-        .focusedValue(\.browserPaneFocused, true)
-        .focusedSceneValue(\.focusBrowserAddress, focusAddressAndSelectAll)
-        .onAppear { synchronizeAddress() }
-        .onChange(of: selectedTab?.id) { _, _ in
-            addressError = nil
-            address = selectedTab?.url?.absoluteString ?? ""
-        }
-        .onChange(of: selectedTab?.url) { _, _ in synchronizeAddress() }
-        .onChange(of: addressFocused) { _, focused in
-            if !focused { synchronizeAddress() }
-        }
-        .onChange(of: isInteractionBlocked) { _, blocked in
-            if blocked { blurAddress() }
-        }
+    }
+
+    private var verticalRail: some View {
+        tabPicker
+            .padding(.horizontal, BrowserChromeMetrics.railInset)
+            .frame(width: (railHovered ? BrowserChromeMetrics.tabWidth : BrowserChromeMetrics.addressHeight)
+                   + 2 * BrowserChromeMetrics.railInset)
+            .frame(maxHeight: .infinity, alignment: .top)
+            .background(Color(nsColor: .windowBackgroundColor))
+            .overlay(alignment: .trailing) { Divider() }
+            .contentShape(Rectangle())
+            .onHover { railHovered = $0 }
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.14), value: railHovered)
+            .onDisappear { railHovered = false }
     }
 
     private var browserHeader: some View {
         HStack(spacing: 4) {
-            if !usesSidebarTabs { tabPicker }
+            if vertical { navigationBar }
+            else if !usesSidebarTabs { tabPicker }
             if let openTitlebarAddress, let tab = selectedTab {
                 BrowserTitlebarAddressControls(session: session, tab: tab, rowHeight: tabRowHeight, edit: openTitlebarAddress)
             }
@@ -173,14 +221,16 @@ struct EmbeddedBrowserPane: View {
 
     private var tabPicker: some View {
         ScrollViewReader { scroll in
-            ScrollView(.horizontal) {
-                HStack(spacing: 4) {
+            ScrollView(vertical ? .vertical : .horizontal) {
+                let layout = vertical ? AnyLayout(VStackLayout(spacing: 4)) : AnyLayout(HStackLayout(spacing: 4))
+                layout {
                     ForEach(visibleTabs) { tab in
                         let ref = WorkspaceTabID.browser(tab.workspaceID)
                         let pinned = workspace?.tabs.pinnedTabs.contains(ref) == true
                         EmbeddedBrowserTabButton(
                             tab: tab,
                             selected: tab.id == selectedTab?.id,
+                            compact: vertical && !railHovered,
                             pinned: pinned,
                             isKimiProfile: session.isKimiProfileTab(tab.id),
                             onSelect: { session.selectTab(tab.id) },
@@ -194,10 +244,11 @@ struct EmbeddedBrowserPane: View {
                                     }
                                 }
                             }
+                            if vertical { Button("Close Tab") { onCloseTab(ref) } }
                         }
                         .background {
                             if let workspace {
-                                BrowserTabDropAnchor(hosting: workspace.state.windowHosting, tabs: workspace.tabs, tab: ref)
+                                BrowserTabDropAnchor(hosting: workspace.state.windowHosting, tabs: workspace.tabs, tab: ref, vertical: vertical)
                                     .allowsHitTesting(false)
                             }
                         }
@@ -207,14 +258,14 @@ struct EmbeddedBrowserPane: View {
                         .id(tab.id)
                     }
                 }
-                .padding(.vertical, 2)
+                .padding(.vertical, vertical ? BrowserChromeMetrics.railInset : 0)
             }
             .scrollIndicators(.hidden)
             .onChange(of: selectedTab?.id) { _, id in
-                if let id { scroll.scrollTo(id, anchor: .trailing) }
+                if let id { scroll.scrollTo(id, anchor: vertical ? nil : .trailing) }
             }
             .onAppear {
-                if let id = selectedTab?.id { scroll.scrollTo(id, anchor: .trailing) }
+                if let id = selectedTab?.id { scroll.scrollTo(id, anchor: vertical ? nil : .trailing) }
             }
         }
     }
@@ -255,13 +306,21 @@ struct EmbeddedBrowserPane: View {
                     .accessibilityLabel("Go to address")
             }
             .padding(.horizontal, 12)
-            .frame(height: 34)
+            .frame(height: BrowserChromeMetrics.addressHeight)
             .background(.primary.opacity(0.055), in: Capsule())
             .overlay { Capsule().strokeBorder(Color.secondary.opacity(addressFocused ? 0.7 : 0), lineWidth: 1.5).allowsHitTesting(false) }
+            if let workspace, !usesSidebarTabs {
+                Button { workspace.state.usesVerticalBrowserTabs.toggle() } label: {
+                    Image(systemName: vertical ? "rectangle.topthird.inset.filled" : "sidebar.leading")
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel(vertical ? "Use horizontal browser tabs" : "Use vertical browser tabs")
+                .accessibilityIdentifier("browser-tab-layout")
+                .help(vertical ? "Use horizontal browser tabs" : "Use vertical browser tabs")
+            }
         }
         .buttonStyle(.borderless)
-        .padding(.horizontal, 10)
-        .padding(.vertical, 5)
     }
 
     private func emptyPage(hasTab: Bool) -> some View {
@@ -355,6 +414,7 @@ private struct LoadingFavicon: View {
 private struct EmbeddedBrowserTabButton: View {
     let tab: EmbeddedBrowserTab
     let selected: Bool
+    let compact: Bool
     let pinned: Bool
     let isKimiProfile: Bool
     let onSelect: () -> Void
@@ -371,40 +431,54 @@ private struct EmbeddedBrowserTabButton: View {
         return isKimiProfile ? "Kimi sign-in, " + pageTitle : pageTitle
     }
 
+    private let scale = BrowserChromeMetrics.tabScale
+
+    @ViewBuilder private var favicon: some View {
+        if tab.isFaviconLoading {
+            LoadingFavicon()
+        } else if let data = tab.favicon, let image = NSImage(data: data) {
+            Image(nsImage: image).resizable().scaledToFit()
+        } else {
+            Image(systemName: tabIcon).font(.system(size: 11 * scale)).foregroundStyle(.secondary)
+        }
+    }
+
     var body: some View {
-        HStack(spacing: 4) {
+        HStack(spacing: 4 * scale) {
             Button(action: onSelect) {
-                HStack(spacing: 6) {
-                    if tab.isFaviconLoading {
-                        LoadingFavicon().frame(width: 14, height: 14)
-                    } else if let data = tab.favicon, let image = NSImage(data: data) {
-                        Image(nsImage: image).resizable().scaledToFit().frame(width: 14, height: 14)
-                    } else {
-                        Image(systemName: tabIcon).font(.caption)
-                            .foregroundStyle(.secondary)
+                HStack(spacing: 6 * scale) {
+                    favicon.frame(width: 14 * scale, height: 14 * scale)
+                    if !compact {
+                        if pinned { Image(systemName: "pin.fill").font(.system(size: 10 * scale)).accessibilityLabel("Pinned") }
+                        Text(displayTitle)
+                            .font(.system(size: 12 * scale))
+                            .lineLimit(1)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    if pinned { Image(systemName: "pin.fill").font(.caption2).accessibilityLabel("Pinned") }
-                    Text(displayTitle)
-                        .font(.system(size: 12))
-                        .lineLimit(1)
-                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .contentShape(Rectangle())
             }
             .help(tabDescription)
             .accessibilityLabel(tabDescription)
-            .accessibilityValue(selected ? "Selected" : "")
+            .accessibilityValue([selected ? "Selected" : nil, pinned ? "Pinned" : nil].compactMap { $0 }.joined(separator: ", "))
 
-            Button(action: onClose) { Image(systemName: "xmark").font(.system(size: 9, weight: .semibold)) }
-                .frame(width: 18, height: 24)
+            if !compact {
+                Button(action: onClose) {
+                    Image(systemName: "xmark").font(.system(size: 9 * scale, weight: .semibold))
+                        .frame(width: 18 * scale, height: 24 * scale)
+                        .contentShape(Rectangle())
+                }
                 .help("Close tab")
-                .accessibilityLabel("Close \(isKimiProfile ? "Kimi sign-in tab" : tab.title.isEmpty ? "tab" : tab.title)")
+                .accessibilityLabel("Close " + displayTitle)
+            }
         }
         .buttonStyle(.plain)
-        .padding(.horizontal, 8)
-        .frame(width: 160, height: 26)
-        .background(selected ? Color(nsColor: .controlBackgroundColor) : .clear, in: RoundedRectangle(cornerRadius: 7))
-        .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(.primary.opacity(selected ? 0.12 : 0.04)))
+        .padding(.horizontal, compact ? 0 : 8 * scale)
+        .frame(width: compact ? BrowserChromeMetrics.addressHeight : BrowserChromeMetrics.tabWidth,
+               height: BrowserChromeMetrics.addressHeight)
+        .background(selected ? Color(nsColor: .controlBackgroundColor) : .clear, in: RoundedRectangle(cornerRadius: 7 * scale))
+        .overlay(RoundedRectangle(cornerRadius: 7 * scale).strokeBorder(.primary.opacity(selected ? 0.12 : 0.04)))
         .accessibilityIdentifier("browser-tab-\(tab.id.uuidString)")
     }
 }

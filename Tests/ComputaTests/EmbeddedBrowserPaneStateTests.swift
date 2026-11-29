@@ -3608,6 +3608,95 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
     }
 
     @MainActor
+    func testTallerTitlebarAndVerticalBrowserTabRailLayoutAndPersistence() async throws {
+        let prefs = isolatedTestPreferences()
+        let session = EmbeddedBrowserSession(persistent: false, defaults: prefs)
+        defer { session.shutdown() }
+        let firstURL = try XCTUnwrap(URL(string: "https://example.com/one"))
+        let secondURL = try XCTUnwrap(URL(string: "https://example.com/two"))
+        let firstTab = try session.createTab(url: firstURL)
+        let secondTab = try session.createTab(url: secondURL)
+        let firstWorkspaceID = try XCTUnwrap(session.humanTab(id: firstTab)?.workspaceID)
+        let secondWorkspaceID = try XCTUnwrap(session.humanTab(id: secondTab)?.workspaceID)
+        let state = AppState(tasks: [], preferences: prefs, browserSession: session)
+        state.toggleWorkspaceBrowser()
+        XCTAssertFalse(state.usesVerticalBrowserTabs)
+
+        let hosting = NSHostingView(rootView: WebWorkspaceView(state: state))
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1_200, height: 740),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            backing: .buffered, defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.contentView = hosting
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+        await settleLayout(hosting)
+
+        // Native .unifiedCompact toolbar raises the titlebar container above 32pt and centers the traffic lights.
+        XCTAssertNotNil(window.toolbar)
+        XCTAssertEqual(window.toolbarStyle, .unifiedCompact)
+        let titlebarHeight = window.frame.height - window.contentLayoutRect.maxY
+        XCTAssertEqual(titlebarHeight, BrowserChromeMetrics.rowHeight, accuracy: 2)
+        XCTAssertGreaterThan(titlebarHeight, 36)
+        let close = try XCTUnwrap(window.standardWindowButton(.closeButton))
+        let trafficLight = close.convert(close.bounds, to: nil)
+        XCTAssertEqual(window.frame.height - trafficLight.midY, titlebarHeight / 2, accuracy: 2)
+
+        let split = try XCTUnwrap(nativeViews(in: hosting).compactMap { $0 as? NSSplitView }.first)
+        let pane = try XCTUnwrap(split.arrangedSubviews.last)
+        let horizontalAnchors = nativeViews(in: pane).compactMap { $0 as? BrowserTabAnchorView }
+        XCTAssertEqual(horizontalAnchors.count, 2)
+        XCTAssertTrue(horizontalAnchors.allSatisfy { !$0.vertical })
+        let horizontalFrames = horizontalAnchors.map { $0.convert($0.bounds, to: nil) }
+        XCTAssertEqual(horizontalFrames[0].height, BrowserChromeMetrics.addressHeight, accuracy: 1)
+        XCTAssertEqual(horizontalFrames[0].midY, trafficLight.midY, accuracy: 3)
+
+        // Switch to vertical browser tabs: preference persists, address bar moves into the titlebar row,
+        // and tabs stack vertically in the leading rail.
+        state.usesVerticalBrowserTabs = true
+        let restored = AppState(tasks: [], preferences: prefs, browserSession: session)
+        XCTAssertTrue(restored.usesVerticalBrowserTabs)
+        await settleLayout(hosting)
+
+        let verticalAnchors = nativeViews(in: pane).compactMap { $0 as? BrowserTabAnchorView }
+        XCTAssertEqual(verticalAnchors.count, 2)
+        XCTAssertTrue(verticalAnchors.allSatisfy(\.vertical))
+        let firstAnchor = try XCTUnwrap(verticalAnchors.first { $0.tab == .browser(firstWorkspaceID) })
+        let secondAnchor = try XCTUnwrap(verticalAnchors.first { $0.tab == .browser(secondWorkspaceID) })
+        let firstRect = firstAnchor.convert(firstAnchor.bounds, to: nil)
+        let secondRect = secondAnchor.convert(secondAnchor.bounds, to: nil)
+        XCTAssertEqual(firstRect.width, BrowserChromeMetrics.addressHeight, accuracy: 1)
+        XCTAssertEqual(firstRect.height, BrowserChromeMetrics.addressHeight, accuracy: 1)
+        XCTAssertEqual(secondRect.width, BrowserChromeMetrics.addressHeight, accuracy: 1)
+        XCTAssertEqual(secondRect.height, BrowserChromeMetrics.addressHeight, accuracy: 1)
+        // Newest browser tab sits at the top of the vertical rail, stacked above earlier tabs.
+        XCTAssertGreaterThan(secondRect.minY, firstRect.maxY - 1, "Vertical tabs should stack top-to-bottom")
+        XCTAssertEqual(firstRect.minX, secondRect.minX, accuracy: 1)
+        XCTAssertLessThanOrEqual(secondRect.maxY, window.contentLayoutRect.maxY + 1)
+
+        // Midpoint hit-testing follows axis orientation.
+        let sample = BrowserTabAnchorView(frame: NSRect(x: 0, y: 0, width: 100, height: 40))
+        sample.vertical = false
+        XCTAssertFalse(sample.isAfterMidpoint(CGPoint(x: 49, y: 39)))
+        XCTAssertTrue(sample.isAfterMidpoint(CGPoint(x: 50, y: 1)))
+        sample.vertical = true
+        XCTAssertFalse(sample.isAfterMidpoint(CGPoint(x: 99, y: 19)))
+        XCTAssertTrue(sample.isAfterMidpoint(CGPoint(x: 1, y: 20)))
+
+        // Address field moves into the 40pt titlebar row and still supports click-to-select-all.
+        let address = try XCTUnwrap(nativeViews(in: pane).compactMap { $0 as? NSTextField }
+            .first { $0.identifier?.rawValue == "browser-address" })
+        let addressRect = address.convert(address.bounds, to: nil)
+        XCTAssertEqual(addressRect.midY, trafficLight.midY, accuracy: 3)
+        try await clickInWindow(at: NSPoint(x: addressRect.midX, y: addressRect.midY), window: window, throughApplication: true)
+        let editor = try XCTUnwrap(window.firstResponder as? NSTextView)
+        XCTAssertEqual(editor.string, secondURL.absoluteString)
+        XCTAssertEqual(editor.selectedRange(), NSRange(location: 0, length: secondURL.absoluteString.utf16.count))
+    }
+
+    @MainActor
     private func nativeViews(in root: NSView) -> [NSView] {
         var pending = [root]
         var result: [NSView] = []
