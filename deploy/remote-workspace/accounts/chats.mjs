@@ -266,12 +266,23 @@ export class WorkspaceChats {
       const sent = new Set();
       result = await this.run(profileWorkspace, { ...identity, thread: previousThread, prompt, ...(model && {model,...tools}),
         ...((switching || rebuild) && {context:transferredHistory(this.db,owner,chat.id)}) }, append,signal);
-      let count = 0, offeredAccount;
-      while (!signal.aborted && result?.status === 'action') {
+      let count = 0, offeredAccount, formatCorrected = false;
+      while (!signal.aborted && ['action','invalid_action_format'].includes(result?.status)) {
         if ((expectedEmail && result.account !== expectedEmail) || !model || result.model !== model || !chatID.test(result.thread) || (previousThread && result.thread !== previousThread))
           throw Error('Unverified tool request');
         previousThread = result.thread;
         if (++count > 32) { result = {status:'action_limit'}; break; }
+        if (result.status === 'invalid_action_format') {
+          if (formatCorrected) {
+            result = {status:'action_stopped',explanation:'The model sent an unreadable tool request twice. Neither request ran.'};
+            break;
+          }
+          formatCorrected = true;
+          offeredAccount = undefined;
+          result = await this.run(profileWorkspace, {...identity,thread:previousThread,model,...tools,
+            prompt:'Kolmogor could not parse your last tool request. It was never dispatched. If an action is still needed, send the current action marker followed by one JSON object only. Use earlier receipts to avoid repeating completed actions. Read the current tab for a fresh account choice if needed.'},append,signal);
+          continue;
+        }
         if (isContactsTool(result.action?.tool) && !tools.contacts) {
           result = {status:'action_stopped',explanation:'A connected Contacts-capable Mac worker is required.'};
           break;

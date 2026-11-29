@@ -68,8 +68,12 @@ After each action Kolmogor returns its receipt for you to use in the same chat.
         if text.startswith(self.marker):
             if self.plain or result.get('rerouted'):
                 raise ValueError('Unverified workspace action.')
-            action = json.loads(text[len(self.marker):])
-            return {'status':'action','action':action,'model':result.get('model'),'thread':result.get('thread'), **({'account':result['account']} if result.get('account') else {})}
+            source = {k: result[k] for k in ('model', 'thread', 'account') if k in result}
+            try:
+                action = json.loads(text[len(self.marker):])
+            except json.JSONDecodeError:
+                return {'status': 'invalid_action_format', **source}
+            return {'status': 'action', 'action': action, **source}
         if self.requesting:
             raise ValueError('Unverified workspace reply.')
         return result

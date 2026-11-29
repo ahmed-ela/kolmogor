@@ -203,3 +203,26 @@ test('only the chooser action from the immediately preceding browser receipt can
   }
   db.close();
 });
+
+test('a malformed model request can be corrected once with no dispatch or replay', async () => {
+  for (const repeat of [false,true]) {
+    const db = new DatabaseSync(':memory:'), thread = randomUUID(), dispatched = [];
+    let calls = 0;
+    const chats = new WorkspaceChats(db, async (_workspace, args) => {
+      calls++;
+      if (calls === 1 || (calls === 2 && repeat)) return {status:'invalid_action_format',model,thread};
+      assert.equal(args.thread,thread);
+      if (calls === 2) {
+        assert.match(args.prompt,/never dispatched/);
+        return {status:'action', model,thread,action:{tool:'browser_tabs'}};
+      }
+      return {status:'completed',model,thread,reply:'Done.'};
+    }, async (_workspace, action) => { dispatched.push(action.tool); return {ok:true,output:'[]'}; });
+    chats.actions.setMode('alice','full');
+    const {read} = send(chats);
+    await tick();
+    assert.equal(read().state, repeat ? 'failed' : 'completed');
+    assert.deepEqual(dispatched, repeat ? [] : ['browser_tabs']);
+    db.close();
+  }
+});
