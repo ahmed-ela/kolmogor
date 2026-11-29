@@ -23,19 +23,29 @@ struct WorkspaceScreen: View {
     @State private var failure: String?
 
     var body: some View {
-        NavigationStack {
-            WorkspacePage(web: web, signIn: signIn, failed: { failure = $0 })
-                .navigationTitle("Kolmogor")
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    Button("Reload workspace", systemImage: "arrow.clockwise") { loadHome() }
-                        .disabled(signingIn)
+        Group {
+            if UIDevice.current.userInterfaceIdiom == .phone {
+                workspace
+            } else {
+                NavigationStack {
+                    workspace
+                        .navigationTitle("Kolmogor")
+                        .navigationBarTitleDisplayMode(.inline)
+                        .toolbar {
+                            Button("Reload workspace", systemImage: "arrow.clockwise") { loadHome() }
+                                .disabled(signingIn)
+                        }
                 }
-                .alert("Workspace unavailable", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {
-                    Button("Try again") { loadHome() }
-                    Button("Cancel", role: .cancel) {}
-                } message: { Text(failure ?? "") }
+            }
         }
+        .alert("Workspace unavailable", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {
+            Button("Try again") { loadHome() }
+            Button("Cancel", role: .cancel) {}
+        } message: { Text(failure ?? "") }
+    }
+
+    private var workspace: some View {
+        WorkspacePage(web: web, signIn: signIn, failed: { failure = $0 })
     }
 
     private func loadHome() { web.load(URLRequest(url: WorkspaceSignIn.origin)) }

@@ -18,6 +18,8 @@ final class WorkspaceUITests: XCTestCase {
         }
         let settings = web.buttons["Settings"]
         XCTAssertTrue(settings.waitForExistence(timeout: 25))
+        XCTAssertFalse(app.navigationBars["Kolmogor"].exists)
+        XCTAssertFalse(app.buttons["Reload workspace"].exists)
         settings.tap()
         XCTAssertTrue(web.buttons["Manage connections"].waitForExistence(timeout: 10))
         let capture = XCTAttachment(screenshot: app.screenshot())
@@ -38,7 +40,7 @@ final class WorkspaceUITests: XCTestCase {
         app.launch()
         let signIn = app.webViews.links["Sign in with Google"]
         XCTAssertTrue(signIn.waitForExistence(timeout: 30))
-        XCTAssertTrue(app.buttons["Reload workspace"].exists)
+        XCTAssertFalse(app.buttons["Reload workspace"].exists)
         signIn.tap()
         let system = XCUIApplication(bundleIdentifier: "com.apple.springboard")
         let consent = system.alerts.buttons["Continue"]
