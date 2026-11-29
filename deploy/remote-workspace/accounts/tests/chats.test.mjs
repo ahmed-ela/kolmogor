@@ -215,3 +215,45 @@ test('imports Codex chats idempotently, isolates accounts, transfers history on 
   assert.equal(calls[2].turn.context, undefined);
   db.close();
 });
+
+test('persists synced Mac follow-up queues across SQLite reopen with owner isolation and monotonic timestamps', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'kg-mac-queue-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, 'state.sqlite');
+  let db = new DatabaseSync(path);
+  let store = new WorkspaceChats(db, async () => ({ status: 'completed', thread: randomUUID(), reply: 'ok' }));
+
+  const localChat = randomUUID();
+  const synced = store.syncQueue('alice', localChat, {
+    paused: false,
+    updatedAtMs: 2000,
+    items: [
+      { id: 'item-1', text: 'First local follow-up', status: 'queued' },
+      { id: 'item-2', text: 'Uncertain item', status: 'failed', error: 'Check first', deliveryUncertain: true },
+    ],
+  });
+  assert.equal(synced.applied, true);
+  assert.equal(synced.items.length, 2);
+  assert.deepEqual(store.listQueues('bob').queues, {});
+
+  // Stale write with an older timestamp must not clobber newer queue state.
+  const stale = store.syncQueue('alice', localChat, { paused: false, updatedAtMs: 1000, items: [] });
+  assert.equal(stale.applied, false);
+  assert.equal(store.readQueue('alice', localChat).items.length, 2);
+
+  // Reopen SQLite file and confirm durability.
+  db.close();
+  db = new DatabaseSync(path);
+  store = new WorkspaceChats(db, async () => ({ status: 'completed', thread: randomUUID(), reply: 'ok' }));
+  assert.deepEqual(store.readQueue('alice', localChat).items.map((i) => i.text), ['First local follow-up', 'Uncertain item']);
+
+  // Newer empty tombstone clears items and blocks older resurrection.
+  const cleared = store.syncQueue('alice', localChat, { paused: false, updatedAtMs: 3000, items: [] });
+  assert.equal(cleared.applied, true);
+  assert.deepEqual(store.readQueue('alice', localChat).items, []);
+  assert.equal(
+    store.syncQueue('alice', localChat, { paused: false, updatedAtMs: 2500, items: [{ id: 'old', text: 'stale' }] }).applied,
+    false,
+  );
+  db.close();
+});
