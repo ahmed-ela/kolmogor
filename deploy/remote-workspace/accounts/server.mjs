@@ -219,7 +219,7 @@ export function accountServer({ origin, accounts, google, broker, admit = () => 
         const profile = chats.browserForTurn(workspace,chat,request);
         const item = chats.actions.list(workspace,chat,request).find(item => item.id === id);
         const redirectedRead = item?.action.tool === 'browser_read' && ['failed','sign_in_required'].includes(item.state);
-        const selectedAccount = item?.action.tool === 'browser_choose_account' && item.state === 'completed';
+        const selectedAccount = ['browser_choose_account','browser_resume_sms'].includes(item?.action.tool) && item.state === 'completed';
         if (!redirectedRead && !selectedAccount)
           return fail(404,'Sign-in action not found.');
         const target = profiles.namespace(workspace,profile);

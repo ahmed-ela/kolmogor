@@ -198,7 +198,7 @@ test('only the chooser action from the immediately preceding browser receipt can
     return action.tool === 'browser_read' ? {ok:true,accountChoice:next,output:'choice available'} : {ok:true,output:'selected'};
   });
   chats.actions.setMode('alice','full');
-  for (const [action,expected] of [[{...next,ref:'stale'},['browser_read']], [{...next,verifiedGoogleEmail:'wrong@example.invalid'},['browser_read']], [next,['browser_read','browser_choose_account']]]) {
+  for (const [action,expected] of [[{...next,tool:'browser_resume_sms'},['browser_read']], [{...next,ref:'stale'},['browser_read']], [{...next,verifiedGoogleEmail:'wrong@example.invalid'},['browser_read']], [next,['browser_read','browser_choose_account']]]) {
     step = 0; proposed = action; executions.length = 0;
     const {id} = chats.send('alice',null,randomUUID(),'Sign in',model,'primary','model','verified@example.invalid');
     await tick();
