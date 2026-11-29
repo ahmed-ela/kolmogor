@@ -48,6 +48,7 @@ let executed = 0;
 const observedTab = {tab:'fixture-observed-id',url:'https://github.com/login'};
 const handoffs = [], statusChecks = [], mobileLayouts = [], viewportChanges = [];
 const viewerKeyDowns = [];
+const viewerClicks = [];
 let sheetStep = {host:'github.com',step:'github-passkey'};
 const finishRedirectedTurn = Promise.withResolvers();
 
@@ -219,7 +220,7 @@ const server = accountServer({
         // after version negotiation, security selection and ServerInit.
         const initialized = Buffer.alloc(24);
         initialized.writeUInt16BE(layout.width,0);
-        initialized.writeUInt16BE(layout.height,2);
+        initialized.writeUInt16BE(layout.height+90,2); // framebuffer includes the cropped Chrome toolbar
         Buffer.from([32,24,0,1,0,255,0,255,0,255,16,8,0]).copy(initialized,4);
         const handshake = [Buffer.from([1,1]),Buffer.alloc(4),initialized];
         const peer = new Duplex({
@@ -228,6 +229,11 @@ const server = accountServer({
             if (handshake.length) this.push(handshake.shift());
             // Standard RFB KeyEvent from this offline viewer, after ServerInit.
             else if (bytes.length === 8 && bytes[0] === 4 && bytes[1] === 1) viewerKeyDowns.push(bytes.readUInt32BE(4));
+            else if (bytes.length === 6 && bytes[0] === 5) {
+              const x=bytes.readUInt16BE(2), y=bytes.readUInt16BE(4);
+              if (bytes[1] === 1 || viewerClicks.at(-1)?.down)
+                viewerClicks.push({down:bytes[1] === 1,x,y});
+            }
             done();
           },
         });
@@ -637,14 +643,19 @@ try {
       assert.equal((await fetch(launchURL+'/status',{method:'POST',headers:{Origin:origin}})).status,401);
       assert.equal((await page.request.post(launchURL+'/status',{headers:{Origin:'https://other.example'}})).status(),403);
       assert.equal((await page.request.post(foreign+'/status',{headers:{Origin:origin}})).status(),404);
-      await sheet.getByText('Type the code with the number keys. AutoFill can’t fill this remote tab.').waitFor();
+      await sheet.getByText('Tap the page to use it. To type the code, tap its field, then Keyboard.').waitFor();
       await page.waitForFunction(() => document.querySelector('#chat-sign-in canvas'));
       assert.deepEqual(handoffs,[namespace]);
       await page.waitForFunction(() => !!document.querySelector('#chat-sign-in canvas'));
       assert.equal(await sheet.locator('input,textarea').count(),0);
       const surface = sheet.locator('.browser-display canvas');
       await page.getByRole('application',{name:'Workspace browser'}).waitFor();
-      await surface.tap();
+      const viewport = sheet.locator('.browser-display');
+      const keyboard = sheet.getByRole('button',{name:'Keyboard',exact:true});
+      await viewport.tap({position:{x:100,y:70}});
+      assert.equal(await keyboard.getAttribute('aria-pressed'),'false');
+      assert.equal(await surface.evaluate(canvas=>canvas.isContentEditable),false);
+      await keyboard.tap();
       assert.ok(await surface.evaluate(canvas =>
         canvas === document.activeElement && canvas.isContentEditable && canvas.inputMode === 'numeric'));
       assert.ok(await surface.evaluate(canvas => {
@@ -656,6 +667,7 @@ try {
       await page.keyboard.type('135790');
       await new Promise(resolve => setTimeout(resolve,2500));
       assert.equal(String.fromCodePoint(...viewerKeyDowns),'135790','Only the six typed digits reached the remote viewer, exactly once');
+      assert.deepEqual(viewerClicks,[{down:true,x:100,y:160},{down:false,x:100,y:160}]);
       assert.equal(await sheet.isVisible(),true,'A pending challenge keeps the real form open');
       assert.equal(mobileLayouts.length,1);
       const [layout] = mobileLayouts;
@@ -668,11 +680,27 @@ try {
       await page.waitForResponse(r => r.url().endsWith('/display/size') && r.status()===200);
       assert.equal(viewportChanges.at(-1).height,245);
       assert.equal(await surface.evaluate(el=>el===document.activeElement),true,'Keep the system keyboard focused through resize');
+      await viewport.tap({position:{x:130,y:105}});
+      await keyboard.tap();
+      assert.equal(await keyboard.getAttribute('aria-pressed'),'false');
+      await viewport.tap({position:{x:150,y:145}});
+      assert.equal(await surface.evaluate(canvas=>canvas.isContentEditable),false);
+      const touch = await page.context().newCDPSession(page);
+      const box = await viewport.boundingBox();
+      try {
+        await touch.send('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[{x:box.x+100,y:box.y+70}]});
+        await touch.send('Input.dispatchTouchEvent',{type:'touchCancel',touchPoints:[]});
+      } finally { await touch.detach(); }
       const parameters = {width:350,height:245,view:layout.view};
       assert.equal((await page.request.post(launchURL+'/display/size',{headers:{Origin:origin},form:{...parameters,view:crypto.randomUUID()}})).status(),400);
       assert.equal((await page.request.post(launchURL+'/display/size',{headers:{Origin:'https://other.example'},form:parameters})).status(),403);
       sheetStep = {host:'github.com',step:'signed-in',login:'fixture-login'};
       await page.getByText('Signed in to GitHub as fixture-login.',{exact:true}).waitFor();
+      assert.deepEqual(viewerClicks.slice(2),[
+        {down:true,x:130,y:195},{down:false,x:130,y:195},
+        {down:true,x:150,y:235},{down:false,x:150,y:235}
+      ],'One remote click per page tap, including with the shorter keyboard viewport');
+      assert.equal(await keyboard.count(),0);
       assert.equal(await sheet.isVisible(),false);
       await page.setViewportSize(priorViewport);
       finishRedirectedTurn.resolve();

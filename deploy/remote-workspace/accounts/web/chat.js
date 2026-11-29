@@ -393,11 +393,11 @@ export function openChats(account) {
         }, profile, mobile ? '/api/chats' + route + '/display' : undefined,inset,()=>{
           if (!current()) return;
           if (mobile && priorStep === 'github-sms@github.com') {
-            signInStatus.textContent = 'Type the code with the number keys. AutoFill can’t fill this remote tab.';
+            signInStatus.textContent = 'Tap the page to use it. To type the code, tap its field, then Keyboard.';
           } else {
             signInStatus.textContent = showingGitHub ? 'This card closes when GitHub confirms your account.' : 'Finish signing in here, then return to the chat.';
           }
-        });
+        },signInDialog.querySelector('header form'));
         if (showingGitHub) scheduleReturnCheck(2000);
       } catch (error) {
         if (current()) {
