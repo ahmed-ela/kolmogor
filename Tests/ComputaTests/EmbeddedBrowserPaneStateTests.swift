@@ -3854,6 +3854,37 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
             BrowserChromeMetrics.verticalRailInlineHeight(tabCount: 23, showsNewTabButton: false),
             accuracy: 2
         )
+
+        // Clicking the top-left button (left of < > reload) pins the vertical tab bar expanded and shifts page content beside it; clicking again undoes it.
+        XCTAssertFalse(state.keepsVerticalBrowserTabsExpanded)
+        let paneRect = pane.convert(pane.bounds, to: nil)
+        let expandButtonPoint = NSPoint(x: paneRect.minX + 8 + 12, y: trafficLight.midY)
+        let selectedWebView = try XCTUnwrap(session.webView(for: try XCTUnwrap(session.selectedTabID)))
+        let collapsedWebRect = selectedWebView.convert(selectedWebView.bounds, to: nil)
+        XCTAssertEqual(collapsedWebRect.minX - paneRect.minX, BrowserChromeMetrics.railWidth, accuracy: 2)
+
+        try await clickInWindow(at: expandButtonPoint, window: window, throughApplication: true)
+        try await Task.sleep(for: .milliseconds(220))
+        await settleLayout(hosting)
+        XCTAssertTrue(state.keepsVerticalBrowserTabsExpanded, "Clicking the top-left toggle should lock the vertical tab rail expanded")
+        let restoredExpandedSession = EmbeddedBrowserSession(persistent: false, defaults: prefs)
+        defer { restoredExpandedSession.shutdown() }
+        let restoredExpanded = AppState(tasks: [], preferences: prefs, browserSession: restoredExpandedSession)
+        XCTAssertTrue(restoredExpanded.keepsVerticalBrowserTabsExpanded)
+        let expandedTabAnchor = try XCTUnwrap(nativeViews(in: pane).compactMap { $0 as? BrowserTabAnchorView }.first)
+        let expandedTabRect = expandedTabAnchor.convert(expandedTabAnchor.bounds, to: nil)
+        XCTAssertEqual(expandedTabRect.width, BrowserChromeMetrics.tabWidth, accuracy: 2, "Expanded rail should show full-width tabs")
+        let expandedWebRect = selectedWebView.convert(selectedWebView.bounds, to: nil)
+        XCTAssertEqual(expandedWebRect.minX - paneRect.minX, BrowserChromeMetrics.expandedRailWidth, accuracy: 2, "Web content should shift right beside the fixed expanded tab bar")
+
+        try await clickInWindow(at: expandButtonPoint, window: window, throughApplication: true)
+        try await Task.sleep(for: .milliseconds(220))
+        await settleLayout(hosting)
+        XCTAssertFalse(state.keepsVerticalBrowserTabsExpanded, "Clicking the top-left toggle again should unpin and collapse the vertical tab rail")
+        let recollapsedTabRect = expandedTabAnchor.convert(expandedTabAnchor.bounds, to: nil)
+        XCTAssertEqual(recollapsedTabRect.width, BrowserChromeMetrics.addressHeight, accuracy: 2)
+        let recollapsedWebRect = selectedWebView.convert(selectedWebView.bounds, to: nil)
+        XCTAssertEqual(recollapsedWebRect.minX - paneRect.minX, BrowserChromeMetrics.railWidth, accuracy: 2)
     }
 
     @MainActor
