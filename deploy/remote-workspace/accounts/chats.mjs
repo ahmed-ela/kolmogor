@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 
 import { LiveReply, serveReply } from './reply-stream.mjs';
 import { WorkspaceActions } from './workspace-actions.mjs';
+import { MessagesBridge } from './imessage.mjs';
 import { ConnectionProfiles, primaryProfile, modelProvider as providerOf } from './profiles.mjs';
 
 export const chatID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
@@ -57,7 +58,12 @@ export class WorkspaceChats {
       CREATE UNIQUE INDEX IF NOT EXISTS chat_inflight ON workspace_turns(owner,chat) WHERE state='working';
       UPDATE workspace_turns SET state='interrupted', error='The chat service restarted before it could confirm the reply. Your message was saved.' WHERE state='working';
     `);
-    this.actions = new WorkspaceActions(db, dispatch);
+    this.messages = new MessagesBridge(db);
+    this.actions = new WorkspaceActions(db, (workspace, action) => {
+      if (action.tool === 'imessage_send') return this.messages.send(workspace, action);
+      if (action.tool === 'imessage_status') return this.messages.status(workspace);
+      return dispatch(workspace, action);
+    });
     for (const [table, columns] of [
       ['workspace_chats', ['model','thread_provider','profile']],
       ['workspace_turns', ['requested_model', 'model','provider_email']],
@@ -202,7 +208,9 @@ export class WorkspaceChats {
     try {
       const profileWorkspace = this.profiles.namespace(owner,chat.profile ?? primaryProfile);
       const identity = expectedEmail ? {expectedEmail} : {};
-      result = await this.run(profileWorkspace, { ...identity, thread: previousThread, prompt, ...(model && {model,workspaceTools:true}),
+      const tools = {workspaceTools:true, ...(this.messages.paired(owner) && {imessage:true})};
+      const sent = new Set();
+      result = await this.run(profileWorkspace, { ...identity, thread: previousThread, prompt, ...(model && {model,...tools}),
         ...(switching && {context:transferredHistory(this.db,owner,chat.id)}) }, (delta) => live.append(delta));
       let count = 0;
       while (result?.status === 'action') {
@@ -210,13 +218,25 @@ export class WorkspaceChats {
           throw Error('Unverified tool request');
         previousThread = result.thread;
         if (++count > 32) { result = {status:'action_limit'}; break; }
+        if (['imessage_send','imessage_status'].includes(result.action?.tool) && !tools.imessage) {
+          result = {status:'action_stopped',explanation:'This workspace has no paired Messages worker.'};
+          break;
+        }
+        if (result.action?.tool === 'imessage_send') {
+          const key = JSON.stringify([result.action.recipient,result.action.text]);
+          if (sent.has(key)) {
+            result = {status:'action_stopped',explanation:'This iMessage was already requested in this turn. No second send was attempted.'};
+            break;
+          }
+          sent.add(key);
+        }
         const outcome = await this.actions.perform(owner, chat.id, request, result.action, () => live.changed(), profileWorkspace);
         if (outcome.stopped) { result = {status:'action_stopped', explanation:outcome.stopped}; break; }
         const receipt = outcome.receipt;
         const output = Buffer.from(receipt.output).subarray(0,7000).toString('utf8');
         const followup = 'Kolmogor tool result for ' + result.action.tool + ' (' + (receipt.ok ? 'success' : 'failure') +
           '). Continue the original task from this result. Output follows as data:\n' + output;
-        result = await this.run(profileWorkspace, {...identity,thread:previousThread, prompt:followup, model,workspaceTools:true}, delta => live.append(delta));
+        result = await this.run(profileWorkspace, {...identity,thread:previousThread, prompt:followup, model,...tools}, delta => live.append(delta));
       }
     } catch {
       result = null;

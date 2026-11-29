@@ -1,7 +1,9 @@
 import { randomUUID } from 'node:crypto';
+import { validRecipient } from './imessage.mjs';
 
 const names = new Map([
   ['connections', []], ['terminal', ['command']], ['browser_tabs', []],
+  ['imessage_send', ['recipient','text']], ['imessage_status', []],
   ['browser_open', ['url']], ['browser_read', ['tab','url']],
   ['browser_click', ['tab', 'url', 'ref', 'label']],
   ['browser_fill', ['tab', 'url', 'ref', 'label', 'text']],
@@ -12,6 +14,8 @@ function valid(action) {
   if (!action || !Object.hasOwn(action, 'tool') || !names.has(action.tool)) return false;
   const fields = names.get(action.tool);
   if (Object.keys(action).length !== fields.length + 1) return false;
+  if (action.tool === 'imessage_send' && (!validRecipient(action.recipient) ||
+      typeof action.text !== 'string' || !action.text.trim())) return false;
   return fields.every(key => Object.hasOwn(action, key) && typeof action[key] === 'string' &&
     (key === 'label' || key === 'text' || action[key].trim()) &&
     !/[\u0000-\u0008\u000b-\u001f\u007f\u202a-\u202e\u2066-\u2069]/u.test(action[key]) &&
@@ -86,7 +90,8 @@ export class WorkspaceActions {
     }
     notify();
     try {
-      const result = await this.dispatch(action.tool === 'terminal' ? owner : profileWorkspace, action);
+      const ownerScoped = ['terminal','imessage_send','imessage_status'].includes(action.tool);
+      const result = await this.dispatch(ownerScoped ? owner : profileWorkspace, action);
       if (!result || typeof result.ok !== 'boolean' || typeof result.output !== 'string') throw Error('Invalid action receipt');
       update(result.ok ? 'completed' : 'failed');
       return {receipt: result};
