@@ -1,5 +1,5 @@
 import RFB from '@novnc/novnc';
-export function view(target, password, disconnected, profile = 'primary', mobileRoute, inset = 0, connected) {
+export function view(target, password, disconnected, profile = 'primary', mobileRoute, inset = 0, connected, keyboardControls) {
   const url = new URL(mobileRoute || '/api/display', location.origin);
   const viewId = mobileRoute && crypto.randomUUID();
   const size = () => ({width:Math.max(240,Math.min(800,target.clientWidth)),height:Math.max(140,Math.min(900,target.clientHeight))});
@@ -46,21 +46,65 @@ export function view(target, password, disconnected, profile = 'primary', mobile
   if (mobileRoute && navigator.maxTouchPoints > 0) {
     rfb.addEventListener('connect',() => {
       const canvas = target.querySelector('canvas');
-      canvas?.setAttribute('role','application');
-      canvas?.setAttribute('aria-label','Workspace browser');
-    },{once:true,signal:events.signal});
-    // WebKit shows the system keyboard only for an editable view focused by a user
-    // gesture. Let noVNC handle keys on its actual canvas, over the existing RFB session.
-    target.addEventListener('touchstart',event => {
-      const canvas = event.target;
-      if (!(canvas instanceof HTMLCanvasElement) || event.touches.length !== 1) return;
-      canvas.contentEditable = 'true';
+      if (!canvas) return;
+      canvas.setAttribute('role','application');
+      canvas.setAttribute('aria-label','Workspace browser');
+      // noVNC snaps successive taps within 50 px to the first tap for desktop
+      // double-clicks. Adjacent form controls need each tap at its own position.
+      const capture = {capture:true,signal:events.signal};
+      let canceled = false;
+      canvas.addEventListener('touchstart',() => { canceled = false; },capture);
+      canvas.addEventListener('touchcancel',() => { canceled = true; },capture);
+      canvas.addEventListener('gesturestart',event => {
+        if (event.detail?.type !== 'onetap') return;
+        if (canceled) {
+          event.stopImmediatePropagation();
+          return;
+        }
+        // noVNC 1.7 has no public knob for its double-tap position adjustment.
+        // Clear only its previous-tap timestamp before its normal pointer handler.
+        rfb._gestureLastTapTime = null;
+      },capture);
       canvas.inputMode = 'numeric';
       canvas.spellcheck = false;
       canvas.setAttribute('autocapitalize','off');
       canvas.setAttribute('autocorrect','off');
-      canvas.focus({preventScroll:true});
-    },{capture:true,passive:true,signal:events.signal});
+      const keyboard = document.createElement('button');
+      keyboard.type = 'button';
+      keyboard.className = 'btn';
+      keyboard.dataset.variant = 'outline';
+      keyboard.textContent = 'Keyboard';
+      keyboard.setAttribute('aria-pressed','false');
+      if (keyboardControls) keyboardControls.prepend(keyboard);
+      else target.before(keyboard);
+      // A page tap belongs to noVNC. Only the Keyboard button asks WebKit for a
+      // numeric keyboard; showing it on touchstart can move a control mid-tap.
+      // iOS may blur the canvas between pointerdown and click, which would
+      // otherwise turn a request to hide the keyboard into another show.
+      let hideOnClick;
+      keyboard.addEventListener('pointerdown',event => {
+        hideOnClick = canvas.isContentEditable && canvas === document.activeElement;
+        event.preventDefault();
+      },{signal:events.signal});
+      keyboard.addEventListener('pointercancel',() => { hideOnClick = undefined; },{signal:events.signal});
+      keyboard.addEventListener('click',() => {
+        const hide = hideOnClick ?? (canvas.isContentEditable && canvas === document.activeElement);
+        hideOnClick = undefined;
+        if (hide) {
+          canvas.blur();
+          return;
+        }
+        canvas.blur();
+        canvas.contentEditable = 'true';
+        canvas.focus({preventScroll:true});
+        keyboard.setAttribute('aria-pressed',String(canvas === document.activeElement));
+      },{signal:events.signal});
+      canvas.addEventListener('blur',() => {
+        canvas.removeAttribute('contenteditable');
+        keyboard.setAttribute('aria-pressed','false');
+      },{signal:events.signal});
+      events.signal.addEventListener('abort',() => keyboard.remove(),{once:true});
+    },{once:true,signal:events.signal});
     // The canvas paints the remote page. Never accumulate text in its fallback DOM.
     target.addEventListener('beforeinput',event=>event.preventDefault(),{signal:events.signal});
   }
