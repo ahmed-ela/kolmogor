@@ -22,7 +22,7 @@ function worker() {
   return {calls,run};
 }
 const send = (store,owner,chat,prompt,model='gpt-test',request=randomUUID(),profile) =>
-  store.send(owner,chat,request,prompt,model,profile,true);
+  store.send(owner,chat,request,prompt,model,profile,undefined,undefined,true);
 
 test('queues FIFO with stable receipts, owner, account and per-message model; binds the thread at dispatch', async () => {
   const db = new DatabaseSync(':memory:'), {calls,run} = worker(), store = new WorkspaceChats(db,run);
@@ -52,6 +52,29 @@ test('queues FIFO with stable receipts, owner, account and per-message model; bi
   const page=store.read('a',id,all);
   assert.deepEqual(page.queue,[]);
   assert.deepEqual(page.turns.map(t=>[t.reply,t.model]),[['one','gpt-a'],['two','gpt-b'],['three','gpt-c']]);
+  db.close();
+});
+
+test('queued turns keep their selected Chrome profile when the next prompt switches browsers', async () => {
+  const db = new DatabaseSync(':memory:'), {calls,run} = worker(), store = new WorkspaceChats(db,run);
+  const profile = store.profiles.addProvider('a','codex','second@example.invalid').id;
+  const first = send(store,'a',null,'one','gpt-test',randomUUID(),profile);
+  const queue = (request, prompt, browser) => store.send('a',first.id,request,prompt,'gpt-test',profile,
+    browser,'primary@example.invalid',true);
+  const request = randomUUID();
+  const second = queue(request,'two','primary');
+  const third = queue(randomUUID(),'three','model');
+  assert.deepEqual(queue(request,'two',undefined),second);
+  assert.throws(() => queue(request,'two','model'),{status:409});
+  assert.equal(store.read('a',first.id,all).browserMode,'model');
+  assert.equal(calls.length,1);
+  calls[0].complete(); await tick();
+  assert.equal(store.browserForTurn('a',first.id,second.request),'primary');
+  calls[1].complete(); await tick();
+  assert.equal(store.browserForTurn('a',first.id,third.request),profile);
+  assert.equal(store.browserForTurn('a',first.id,first.request),profile);
+  assert.ok(calls.every(c => c.turn.expectedEmail === 'second@example.invalid'));
+  calls[2].complete(); await tick();
   db.close();
 });
 

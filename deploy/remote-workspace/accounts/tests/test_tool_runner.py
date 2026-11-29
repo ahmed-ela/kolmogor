@@ -30,6 +30,9 @@ class WorkspaceToolTests(unittest.TestCase):
         self.assertNotIn('action',p.finish(dict(r,status='failed')))
         with self.assertRaises(ValueError):
             p.finish(dict(r,rerouted=True))
+        malformed = dict(r, reply=reply+' extra text', account='me')
+        self.assertEqual(p.finish(malformed), {'status':'invalid_action_format','model':'m','thread':'id','account':'me'})
+        self.assertEqual(shown, [])
         other=ActionProtocol(shown.append)
         for chunk in ['K','olmogor',' is connected']:
             other.delta(chunk)

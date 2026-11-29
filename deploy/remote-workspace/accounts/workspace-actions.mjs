@@ -6,6 +6,7 @@ const names = new Map([
   ['connections', []], ['terminal', ['command']], ['browser_tabs', []],
   ['imessage_send', ['recipient','text']], ['imessage_status', []],
   ['browser_open', ['url']], ['browser_read', ['tab','url']],
+  ['browser_choose_account', ['tab','url','ref']],
   ['browser_click', ['tab', 'url', 'ref', 'label']],
   ['browser_fill', ['tab', 'url', 'ref', 'label', 'text']],
   ['browser_press', ['tab', 'url', 'ref', 'label', 'key']],
@@ -69,7 +70,7 @@ export class WorkspaceActions {
     return true;
   }
 
-  async perform(owner, chat, request, action, notify, profileWorkspace = owner, signal) {
+  async perform(owner, chat, request, action, notify, profileWorkspace = owner, signal, browser = {}) {
     signal?.throwIfAborted();
     if (!valid(action)) throw Error('Invalid workspace action');
     const id = randomUUID();
@@ -106,9 +107,12 @@ export class WorkspaceActions {
     notify();
     try {
       const ownerScoped = ['terminal','imessage_send','imessage_status'].includes(action.tool) || isContactsTool(action.tool);
-      const result = await this.dispatch(ownerScoped ? owner : profileWorkspace, action);
+      const target = action.tool.startsWith('browser_') ? browser.workspace ?? profileWorkspace : ownerScoped ? owner : profileWorkspace;
+      const canChoose = ['browser_read','browser_choose_account'].includes(action.tool) && browser.googleEmail;
+      const result = await this.dispatch(target, canChoose ? {...action,verifiedGoogleEmail:browser.googleEmail} : action);
       if (!result || typeof result.ok !== 'boolean' || typeof result.output !== 'string') throw Error('Invalid action receipt');
-      update(result.ok ? 'completed' : 'failed');
+      const signInRequired = action.tool === 'browser_read' && !result.ok && result.signInRequired === true;
+      update(signInRequired ? 'sign_in_required' : result.ok ? 'completed' : 'failed');
       return {receipt: result};
     } catch {
       update('unconfirmed');

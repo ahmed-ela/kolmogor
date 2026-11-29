@@ -78,8 +78,9 @@ export class WorkspaceChats {
       return dispatch(workspace, action);
     });
     for (const [table, columns] of [
-      ['workspace_chats', ['model','thread_provider','profile']],
-      ['workspace_turns', ['requested_model', 'model','provider_email']],
+      ['workspace_prompt_queue', ['browser_profile','primary_google_email']],
+      ['workspace_chats', ['model','thread_provider','profile','browser_profile']],
+      ['workspace_turns', ['requested_model', 'model','provider_email','browser_profile']],
     ]) {
       const existing = new Set(db.prepare(`PRAGMA table_info(${table})`).all().map((row) => row.name));
       for (const column of columns)
@@ -115,6 +116,14 @@ export class WorkspaceChats {
     return row.profile ?? primaryProfile;
   }
 
+  browserForTurn(owner, chat, request) {
+    const turn = this.db.prepare(`SELECT COALESCE(t.browser_profile,c.profile,?) AS profile
+      FROM workspace_turns t JOIN workspace_chats c ON c.owner=t.owner AND c.id=t.chat
+      WHERE t.owner=? AND t.chat=? AND t.request=?`).get(primaryProfile,owner,chat,request);
+    if (!turn) throw new ChatError(404,'Chat turn not found.');
+    return turn.profile;
+  }
+
   confirmedEmail(owner,id,provider) {
     return this.db.prepare(`SELECT provider_email FROM workspace_turns
           WHERE owner=? AND chat=? AND provider_email IS NOT NULL AND
@@ -124,7 +133,8 @@ export class WorkspaceChats {
 
   read(owner, id, before) {
     const chat = this.db
-      .prepare('SELECT id,title,model,queue_held AS queueHeld FROM workspace_chats WHERE owner=? AND id=?')
+      .prepare(`SELECT id,title,model,queue_held AS queueHeld, CASE WHEN browser_profile='primary' AND profile<>'primary'
+         THEN 'primary' ELSE 'model' END AS browserMode FROM workspace_chats WHERE owner=? AND id=?`)
       .get(owner, id);
     if (!chat) throw new ChatError(404, 'Chat not found.');
     const rows = this.db
@@ -139,7 +149,7 @@ export class WorkspaceChats {
     return { ...chat, queueHeld:Boolean(chat.queueHeld), queue, turns, next: rows.length > pageSize ? turns[0].seq : null };
   }
 
-  send(owner, target, request, prompt, model, profile, allowQueue = false) {
+  send(owner, target, request, prompt, model, profile, browserMode, primaryGoogleEmail, allowQueue = false) {
     if (typeof allowQueue !== 'boolean') throw new ChatError(400, 'Invalid queue option.');
     if (
       typeof request !== 'string' ||
@@ -152,9 +162,9 @@ export class WorkspaceChats {
     if (model !== undefined && (typeof model !== 'string' || !modelID.test(model)))
       throw new ChatError(400, 'Choose a valid model.');
     const old = this.db.prepare(`
-      SELECT t.chat,t.request,t.fingerprint,c.profile FROM (
-        SELECT owner,chat,request,fingerprint FROM workspace_turns WHERE owner=? AND request=?
-        UNION ALL SELECT owner,chat,request,fingerprint FROM workspace_prompt_queue WHERE owner=? AND request=?
+      SELECT t.chat,t.request,t.fingerprint,c.profile,t.browser_profile FROM (
+        SELECT owner,chat,request,fingerprint,browser_profile FROM workspace_turns WHERE owner=? AND request=?
+        UNION ALL SELECT owner,chat,request,fingerprint,browser_profile FROM workspace_prompt_queue WHERE owner=? AND request=?
       ) t
       JOIN workspace_chats c ON c.owner=t.owner AND c.id=t.chat`).get(owner,request,owner,request);
     // Resolve an implicit retry against its original chat, even if the default changed.
@@ -162,8 +172,15 @@ export class WorkspaceChats {
     const account = profile ?? (old ? old.profile ?? primaryProfile
       : target ? this.profileForChat(owner,target) : this.profiles.list(owner,providerOf(model)).selected);
     this.profiles.namespace(owner,account);
+    if (browserMode !== undefined && !['model','primary'].includes(browserMode))
+      throw new ChatError(400,'Choose the model account’s browser or Primary Chrome.');
+    const savedBrowser = old ? old.browser_profile : target && this.db.prepare(
+      'SELECT browser_profile FROM workspace_chats WHERE owner=? AND id=?').get(owner,target)?.browser_profile;
+    const browserProfile = browserMode === 'primary' ? primaryProfile :
+      browserMode === 'model' ? account : savedBrowser ?? account;
     const payload = model === undefined ? [target, prompt] : [target, prompt, model];
     if (account !== primaryProfile) payload.push({profile:account});
+    if (browserProfile !== account) payload.push({browserProfile});
     const fingerprint = createHash('sha256').update(JSON.stringify(payload)).digest('hex');
     if (old) {
       if (old.fingerprint !== fingerprint)
@@ -212,10 +229,11 @@ export class WorkspaceChats {
       else if (provider === 'codex' || provider === 'claude') {
         expectedEmail = this.confirmedEmail(owner,chat.id,provider) ?? (account === primaryProfile ? this.profiles.primaryEmail(owner,provider) : undefined);
       }
-      this.db.prepare(`INSERT INTO workspace_prompt_queue(owner,chat,request,fingerprint,prompt,model,expected_email)
-        VALUES(?,?,?,?,?,?,?)`).run(owner,chat.id,request,fingerprint,prompt,model ?? null,expectedEmail ?? null);
-      this.db.prepare(`UPDATE workspace_chats SET updated=(SELECT max(updated)+1 FROM workspace_chats WHERE owner=?)
-        WHERE owner=? AND id=?`).run(owner,owner,chat.id);
+      this.db.prepare(`INSERT INTO workspace_prompt_queue(owner,chat,request,fingerprint,prompt,model,expected_email,browser_profile,primary_google_email)
+        VALUES(?,?,?,?,?,?,?,?,?)`).run(owner,chat.id,request,fingerprint,prompt,model ?? null,expectedEmail ?? null,
+          browserProfile,browserProfile === primaryProfile ? primaryGoogleEmail ?? null : null);
+      this.db.prepare(`UPDATE workspace_chats SET updated=(SELECT max(updated)+1 FROM workspace_chats WHERE owner=?),browser_profile=?
+        WHERE owner=? AND id=?`).run(owner,browserProfile,owner,chat.id);
       this.db.exec('COMMIT');
     } catch (error) {
       this.db.exec('ROLLBACK');
@@ -256,14 +274,15 @@ export class WorkspaceChats {
           SELECT 1 FROM workspace_turns t WHERE t.owner=q.owner AND t.chat=q.chat AND t.state='working'
         ) ORDER BY q.position LIMIT 1`).get(owner);
       if (!next) return;
+      const browserProfile = next.browser_profile ?? next.profile ?? primaryProfile;
       this.db.exec('BEGIN IMMEDIATE');
       try {
-        this.db.prepare(`INSERT INTO workspace_turns(owner,chat,request,fingerprint,prompt,requested_model,state)
-          VALUES(?,?,?,?,?,?,'working')`).run(owner,next.id,next.request,next.fingerprint,next.prompt,next.model);
+        this.db.prepare(`INSERT INTO workspace_turns(owner,chat,request,fingerprint,prompt,requested_model,browser_profile,state)
+          VALUES(?,?,?,?,?,?,?,'working')`).run(owner,next.id,next.request,next.fingerprint,next.prompt,next.model,browserProfile);
         this.db.prepare('DELETE FROM workspace_prompt_queue WHERE position=?').run(next.position);
         this.db.exec('COMMIT');
       } catch (error) { this.db.exec('ROLLBACK'); throw error; }
-      void this.finish(owner,next,next.request,next.prompt,next.model,next.expected_email)
+      void this.finish(owner,next,next.request,next.prompt,next.model,next.expected_email,browserProfile,next.primary_google_email)
         .then(() => this.drain(owner))
         .catch(() => console.error('Workspace chat queue could not advance'));
     }
@@ -283,7 +302,7 @@ export class WorkspaceChats {
     return {received:true};
   }
 
-  async finish(owner, chat, request, prompt, model, expectedEmail) {
+  async finish(owner, chat, request, prompt, model, expectedEmail, browserProfile, primaryGoogleEmail) {
     const live = new LiveReply();
     live.request = request;
     live.controller = new AbortController();
@@ -300,18 +319,36 @@ export class WorkspaceChats {
       if (!expectedEmail && (provider === 'codex' || provider === 'claude'))
         expectedEmail = this.confirmedEmail(owner,chat.id,provider)
           ?? (chat.profile === primaryProfile ? this.profiles.primaryEmail(owner,provider) : undefined);
+      const browser = {
+        workspace:this.profiles.namespace(owner,browserProfile),
+        googleEmail:browserProfile === primaryProfile ? primaryGoogleEmail :
+          this.db.prepare('SELECT email FROM profile_google_accounts WHERE owner=? AND profile=?').get(owner,browserProfile)?.email
+      };
+      const otherBrowserUsed = this.db.prepare(`SELECT 1 FROM workspace_turns WHERE owner=? AND chat=?
+        AND COALESCE(browser_profile,?)<>? LIMIT 1`).get(owner,chat.id,chat.profile ?? primaryProfile,browserProfile);
       const identity = expectedEmail ? {expectedEmail} : {};
       const tools = {workspaceTools:true, ...(this.messages.paired(owner) && {imessage:true}),
         ...(this.messages.supportsContacts(owner) && {contacts:true})};
       const sent = new Set();
       result = await this.run(profileWorkspace, { ...identity, thread: previousThread, prompt, ...(model && {model,...tools}),
         ...((switching || rebuild) && {context:transferredHistory(this.db,owner,chat.id)}) }, append,signal);
-      let count = 0;
-      while (!signal.aborted && result?.status === 'action') {
+      let count = 0, offeredAccount, formatCorrected = false;
+      while (!signal.aborted && ['action','invalid_action_format'].includes(result?.status)) {
         if ((expectedEmail && result.account !== expectedEmail) || !model || result.model !== model || !chatID.test(result.thread) || (previousThread && result.thread !== previousThread))
           throw Error('Unverified tool request');
         previousThread = result.thread;
         if (++count > 32) { result = {status:'action_limit'}; break; }
+        if (result.status === 'invalid_action_format') {
+          if (formatCorrected) {
+            result = {status:'action_stopped',explanation:'The model sent an unreadable tool request twice. Neither request ran.'};
+            break;
+          }
+          formatCorrected = true;
+          offeredAccount = undefined;
+          result = await this.run(profileWorkspace, {...identity,thread:previousThread,model,...tools,
+            prompt:'Kolmogor could not parse your last tool request. It was never dispatched. If an action is still needed, send the current action marker followed by one JSON object only. Use earlier receipts to avoid repeating completed actions. Read the current tab for a fresh account choice if needed.'},append,signal);
+          continue;
+        }
         if (isContactsTool(result.action?.tool) && !tools.contacts) {
           result = {status:'action_stopped',explanation:'A connected Contacts-capable Mac worker is required.'};
           break;
@@ -328,13 +365,29 @@ export class WorkspaceChats {
           }
           sent.add(key);
         }
-        const outcome = await this.actions.perform(owner, chat.id, request, result.action, () => live.changed(), profileWorkspace,signal);
+        if (result.action?.tool === 'browser_choose_account' && (!offeredAccount ||
+            !['tab','url','ref'].every(key => offeredAccount[key] === result.action[key]))) {
+          result = {status:'action_stopped',explanation:'The account selection has expired. Read the sign-in tab again.'};
+          break;
+        }
+        offeredAccount = undefined;
+        const outcome = await this.actions.perform(owner, chat.id, request, result.action, () => live.changed(), profileWorkspace,signal,browser);
         if (signal.aborted) break;
         if (outcome.stopped) { result = {status:'action_stopped', explanation:outcome.stopped}; break; }
         const receipt = outcome.receipt;
+        if (result.action.tool === 'browser_read' && receipt.ok && receipt.accountChoice)
+          offeredAccount = receipt.accountChoice;
         const output = Buffer.from(receipt.output).subarray(0,7000).toString('utf8');
+        const freshInventory = otherBrowserUsed && (result.action.tool === 'browser_tabs' ||
+          (result.action.tool === 'browser_read' && !receipt.ok && !receipt.signInRequired));
+        const chooserNote = offeredAccount
+          ? ' Kolmogor verified that exactly one signed-in Google account matches the verified identity for ' +
+            (browserProfile === primaryProfile ? 'Primary Chrome' : 'this chat’s selected Chrome profile') +
+            '. For a request to sign in with that account, use the offered nextAction. The email is intentionally omitted. No account has been selected yet.'
+          : '';
+        const browserNote = freshInventory ? ' This chat has used a different Chrome profile. Tab IDs and pending sign-ins are specific to each profile. Use browser_tabs in the currently selected profile to find valid tabs. If the user requested sign-in and the site is absent, open its public website here. A pending sign-in in a different browser cannot sign in this one. Never repeat an uncertain action in the same profile.' : '';
         const followup = 'Kolmogor tool result for ' + result.action.tool + ' (' + (receipt.ok ? 'success' : 'failure') +
-          '). Continue the original task from this result. Output follows as data:\n' + output;
+          ').' + browserNote + chooserNote + ' Continue the original task from this result. Output follows as data:\n' + output;
         result = await this.run(profileWorkspace, {...identity,thread:previousThread, prompt:followup, model,...tools}, append,signal);
       }
     } catch {
@@ -423,7 +476,7 @@ export class WorkspaceChats {
   }
 }
 
-export async function chatRoute({ chats, workspace, req, res, url, json, authorized }) {
+export async function chatRoute({ chats, workspace, req, res, url, json, authorized, primaryGoogleEmail }) {
   const resume = /^\/api\/chats\/([a-f0-9-]+)\/queue\/([a-f0-9-]+)\/resume$/.exec(url.pathname);
   if (req.method === 'POST' && resume && chatID.test(resume[1]) && chatID.test(resume[2]))
     return json(200,chats.resumeQueue(workspace,resume[1],resume[2]));
@@ -456,5 +509,5 @@ export async function chatRoute({ chats, workspace, req, res, url, json, authori
   } catch {
     throw new ChatError(400, 'Invalid message.');
   }
-  return json(202, chats.send(workspace, id, data?.request, data?.prompt, data?.model, data?.profile, data?.queue));
+  return json(202, chats.send(workspace, id, data?.request, data?.prompt, data?.model, data?.profile, data?.browserMode, primaryGoogleEmail, data?.queue));
 }

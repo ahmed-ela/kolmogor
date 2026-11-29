@@ -36,11 +36,17 @@ function slot(workspace) {
   return accounts.db.prepare('SELECT owner,provider,profile,email FROM provider_accounts').all().find(p=>profiles.namespace(p.owner,p.profile)===workspace);
 }
 let second, showGoogleChooser = false;
+const streamIntro = '## Plan\n\n- **First**\n- Second\n\n```text\n  two';
+const streamPrompt = '**A streamed fixture**';
+const streamRest = ' spaces\n```\n\n> A note with `code` and [docs](https://example.com/).'
+  + '\n\n| Fruit | Count |\n|---|---:|\n| Pear | 2 |\n\n<i>literal</i> ![sample](https://example.com/sample.png)';
 const firstChunk = Promise.withResolvers();
 const lastChunk = Promise.withResolvers();
 let sendCount = 0, push;
 const offlineGate = Promise.withResolvers(), offlineDone = Promise.withResolvers(), offlineCalls = [];
 let executed = 0;
+const observedTab = {tab:'fixture-observed-id',url:'https://fixture.example.org/login'};
+const handoffs = [];
 
 const server = accountServer({
   origin,
@@ -55,7 +61,13 @@ const server = accountServer({
     }),
   },
   broker: {
-    async call(workspace, action, provider, code) {
+    async call(workspace, action, provider, code, data) {
+      if (action === 'browser-sign-in') {
+        assert.equal(slot(workspace)?.provider,'codex');
+        assert.deepEqual(data,observedTab);
+        handoffs.push(workspace);
+        return {ready:handoffs.length===1,password:'fixture-viewer'};
+      }
       const binding = slot(workspace);
       if (action === 'chat-usage') {
         if (provider !== 'codex') return {};
@@ -112,6 +124,15 @@ const server = accountServer({
       };
     },
     async tool(_owner, action) {
+      if (action.tool === 'browser_tabs') {
+        assert.equal(_owner,primary);
+        return {ok:true,output:'primary-browser-inventory'};
+      }
+      if (action.tool === 'browser_read') {
+        assert.equal(slot(_owner)?.provider,'codex');
+        assert.deepEqual(action,{tool:'browser_read',...observedTab});
+        return {ok:false,signInRequired:true,output:'Private sign-in page.'};
+      }
       assert.deepEqual(action,{tool:'terminal',command:'printf fixture'});
       executed++;
       return {ok:true,output:'terminal-receipt-39'};
@@ -126,6 +147,10 @@ const server = accountServer({
       if (prompt === 'After pausing') return {status:'completed',model,thread:crypto.randomUUID(),reply:'Continued'};
       if (slot(owner)) {
         assert.equal(expectedEmail,connectedSlots.get(owner));
+        if (prompt === 'Check Primary Chrome') return {status:'action',model,account:expectedEmail,thread,action:{tool:'browser_tabs'}};
+        if (prompt.includes('primary-browser-inventory')) return {status:'completed',model,account:expectedEmail,thread,reply:'Checked Primary Chrome.'};
+        if (prompt === 'Check the redirected tab') return {status:'action',model,account:expectedEmail,thread,action:{tool:'browser_read',...observedTab}};
+        if (prompt.startsWith('Kolmogor tool result')) return {status:'completed',model,account:expectedEmail,thread,reply:'Finish the sign-in.'};
         return {status:'completed',thread:thread || crypto.randomUUID(),model,account:expectedEmail,reply:'Reply from '+model};
       }
       if (prompt === 'Confirm second profile') {
@@ -148,13 +173,13 @@ const server = accountServer({
         if (prompt === 'Offline queue third') offlineDone.resolve();
         return {status:'completed',model,thread:session,reply:'Finished: '+prompt};
       }
-      if (prompt === 'A streamed fixture') {
+      if (prompt === streamPrompt) {
         sendCount++;
         push = onDelta;
-        onDelta('First part');
+        onDelta(streamIntro);
         firstChunk.resolve();
         await lastChunk.promise;
-        return {status:'completed',thread:session,model,reply:'First part and final.'};
+        return {status:'completed',thread:session,model,reply:streamIntro+streamRest};
       }
       if (prompt === 'A long layout fixture')
         return { status:'completed', thread:session, model, reply:'A readable paragraph on a narrow screen. '.repeat(240) };
@@ -298,18 +323,38 @@ try {
   assert.equal(await page.locator('#chat-list button').count(),1);
   await other.close();
   await newChat.click();
-  await input.fill('A streamed fixture');
+  await input.fill(streamPrompt);
   await send.click();
   await firstChunk.promise;
-  const partial = page.locator('#live-reply div');
-  await partial.filter({hasText:/^First part$/}).waitFor();
+  const partial = page.locator('#live-reply');
+  await partial.getByText(/two/).last().waitFor();
+  assert.equal(await partial.getByRole('heading',{name:'Plan',level:2}).count(),1,
+    'A Markdown heading in the first live delta is a heading');
+  assert.equal(await partial.locator('li strong').textContent(),'First');
   assert.equal(await page.getByRole('status').filter({hasText:'Codex is replying'}).count(),1);
   await page.reload();
-  await partial.filter({hasText:/^First part$/}).waitFor();
-  push(' and final.');
-  await partial.filter({hasText:/^First part and final\.$/}).waitFor();
+  await partial.getByRole('heading',{name:'Plan'}).waitFor();
+  assert.match(await partial.locator('pre code').textContent(),/^  two\n?$/);
+  push(streamRest);
+  await partial.getByRole('cell',{name:'Pear'}).waitFor();
   lastChunk.resolve();
-  await page.locator('.agent-message:not(#live-reply) div').filter({hasText:/^First part and final\.$/}).waitFor();
+  const settled = page.locator('.agent-message:not(#live-reply)');
+  async function checkFormattedReply() {
+    await settled.getByRole('heading',{name:'Plan'}).waitFor();
+    assert.equal(await settled.locator('ul li').count(),2);
+    assert.ok(await settled.locator('ul').evaluate(list => parseFloat(getComputedStyle(list).marginTop) > 0));
+    assert.equal(await settled.locator('ul').evaluate(list => getComputedStyle(list).listStyleType),'disc');
+    assert.equal(await page.locator('.user-message div').last().textContent(),streamPrompt);
+    assert.equal(await settled.locator('pre code').textContent(),'  two spaces\n');
+    assert.equal(await settled.locator('blockquote code').textContent(),'code');
+    assert.equal(await settled.getByRole('link',{name:'docs'}).getAttribute('href'),'https://example.com/');
+    assert.equal(await settled.locator('tbody td').first().textContent(),'Pear');
+    assert.equal(await settled.locator('i, img').count(),0);
+    assert.ok((await settled.innerText()).includes('<i>literal</i>'));
+  }
+  await checkFormattedReply();
+  await page.reload();
+  await checkFormattedReply();
   assert.equal(sendCount,1);
   await back.click();
   console.log('Verified a real SSE preview before completion, reload and snapshot, a new delta and exactly one final reply.');
@@ -501,6 +546,49 @@ try {
     await page.getByText('Reply from '+model,{exact:true}).waitFor();
     await page.reload();
     await page.getByText('Account · same@example.invalid',{exact:true}).waitFor();
+    if (provider === 'codex') {
+      await input.fill('Check the redirected tab');
+      await send.click();
+      await page.getByText('Finish the sign-in.',{exact:true}).waitFor();
+      const handoff = page.locator('.agent-message').getByRole('button',{name:'Open sign-in window',exact:true});
+      await page.locator('.action-card').getByRole('button',{name:'Continue sign-in',exact:true}).waitFor();
+      const launch = page.waitForResponse(r => r.url().endsWith('/sign-in') && r.request().method() === 'POST');
+      await handoff.click();
+      const launchURL = (await launch).url();
+      assert.equal((await fetch(launchURL,{method:'POST',headers:{Origin:origin}})).status,401);
+      assert.equal((await page.request.post(launchURL,{headers:{Origin:'https://other.example'}})).status(),403);
+      const foreign = launchURL.replace(/\/chats\/[a-f0-9-]+/, '/chats/' + crypto.randomUUID());
+      assert.equal((await page.request.post(foreign,{headers:{Origin:origin}})).status(),404);
+      await page.getByRole('dialog').getByText('Finish signing in here, then return to the chat.').waitFor();
+      await page.waitForFunction(() => document.querySelector('#chat-sign-in canvas'));
+      assert.deepEqual(handoffs,[namespace]);
+      await page.getByRole('button',{name:'Back to chat'}).click();
+      // A different browser selection applies to the next turn, never old handoffs.
+      await page.getByLabel('Browser for next message').selectOption('primary');
+      await input.fill('Check Primary Chrome');
+      await send.click();
+      await page.getByText('Checked Primary Chrome.',{exact:true}).waitFor();
+      await page.reload();
+      await page.waitForFunction(() => document.querySelector('#chat-browser')?.value === 'primary');
+      // Old versions saved redirected reads as "failed". They can use the same checked handoff.
+      const oldAction = new URL(launchURL).pathname.split('/').at(-2);
+      accounts.db.prepare("UPDATE workspace_actions SET state='failed' WHERE id=?").run(oldAction);
+      await page.reload();
+      await page.getByRole('button',{name:'Check for sign-in tab'}).waitFor();
+      assert.equal(await page.getByRole('button',{name:'Open sign-in window'}).count(),0);
+      await page.getByRole('button',{name:'Check for sign-in tab'}).click();
+      await page.getByRole('dialog').getByText(/That sign-in tab is no longer available/).waitFor();
+      await page.getByRole('button',{name:'Back to chat'}).click();
+      assert.deepEqual(handoffs,[namespace,namespace]);
+      const priorAction = JSON.parse(accounts.db.prepare('SELECT action FROM workspace_actions WHERE id=?').get(oldAction).action);
+      accounts.db.prepare("UPDATE workspace_actions SET action=?,state='completed' WHERE id=?").run(
+        JSON.stringify({tool:'browser_choose_account',tab:priorAction.tab,url:priorAction.url,ref:'fixture.doc'}),oldAction);
+      await page.reload();
+      await page.getByRole('button',{name:'Continue in browser',exact:true}).click();
+      await page.getByRole('dialog').getByText(/That sign-in tab is no longer available/).waitFor();
+      await page.getByRole('button',{name:'Back to chat'}).click();
+      assert.deepEqual(handoffs,[namespace,namespace,namespace]);
+    }
     await back.click();
   }
   assert.equal(connectedSlots.size,2);
@@ -594,6 +682,90 @@ try {
   await fixturePage.reload();
   assert.equal((await browserAction(remoteChrome,{tool:'browser_click',...opened,...apply})).ok,false);
   await assert.rejects(browserAction(remoteChrome,{tool:'browser_open',url:'https://accounts.kolmogor.com'}));
+  const privateURL = 'https://accounts.google.com/v3/signin/identifier?code=fixture-private';
+  const returnedURL = 'https://fixture.example.org/signed-in';
+  await remoteChrome.route(returnedURL, r => r.fulfill({contentType:'text/html',body:'<h1>Signed in as Fixture User</h1>'}));
+  await remoteChrome.route('https://accounts.google.com/**', r => r.fulfill({contentType:'text/html',
+    body:'<title>Private account</title><a href="' + returnedURL + '">Approve fixture sign-in</a>'}));
+  const focus = () => browserAction(remoteChrome,{tool:'focus_sign_in',...opened});
+  const readSignIn = () => browserAction(remoteChrome,{tool:'browser_read',...opened});
+  const otherSignIn = await remoteChrome.newPage();
+  await otherSignIn.goto(privateURL);
+  assert.equal((await focus()).ok,false);
+  await fixturePage.goto(privateURL);
+  assert.deepEqual(JSON.parse((await browserAction(remoteChrome,{tool:'browser_tabs'})).output),[]);
+  const chooserURL = 'https://accounts.google.com/v3/signin/accountchooser?redirect_uri=' +
+    encodeURIComponent(new URL('/finish',opened.url).href) + '&scope=openid+email+profile';
+  const googleEmail = 'fixture@example.invalid';
+  const rows = '<div role="link" data-identifier="other@example.invalid">Other</div>' +
+    `<div role="link" data-identifier="fixture@example.invalid" onclick="document.title='selected'">Fixture</div>`;
+  const readChoice = () => browserAction(remoteChrome,{tool:'browser_read',...opened,verifiedGoogleEmail:googleEmail});
+  const selectAccount = a => browserAction(remoteChrome,{...a,verifiedGoogleEmail:googleEmail});
+  await fixturePage.goto(chooserURL);
+  await fixturePage.setContent(rows);
+  assert.equal((await readSignIn()).signInRequired,true);
+  let choice = (await readChoice()).output;
+  assert.doesNotMatch(choice,/fixture@example|other@example|accounts.google.com/);
+  const next = JSON.parse(choice).nextAction;
+  assert.equal(next.tool,'browser_choose_account');
+  assert.equal((await selectAccount(next)).ok,true);
+  assert.equal(await fixturePage.title(),'selected');
+  const secondFactorURL = new URL('/sessions/two-factor/webauthn', opened.url).href;
+  await remoteChrome.route(secondFactorURL, r => r.fulfill({contentType:'text/html',body:'<h1>Private verification</h1>'}));
+  await fixturePage.goto(secondFactorURL);
+  assert.equal((await readChoice()).signInRequired,true);
+  assert.equal((await focus()).ok,true);
+  assert.equal(JSON.parse((await browserAction(remoteChrome,{tool:'browser_tabs'})).output).length,0);
+  assert.equal((await selectAccount(next)).ok,false);
+  await fixturePage.goBack();
+  await fixturePage.setContent(rows);
+  await fixturePage.reload();
+  await fixturePage.setContent(rows);
+  assert.equal((await selectAccount(next)).ok,false,'A stale document cannot select an account');
+  for (const html of [rows + '<input type=password>',rows + rows,rows.replace(googleEmail,'absent@example.invalid')]) {
+    await fixturePage.setContent(html);
+    assert.equal((await readChoice()).signInRequired,true);
+  }
+  for (const url of [chooserURL.replace('openid+email+profile','openid+cloud-platform'),chooserURL.replace('fixture.example.org','other.example.org'),privateURL]) {
+    await fixturePage.goto(url);
+    await fixturePage.setContent(rows);
+    assert.equal((await readChoice()).signInRequired,true);
+  }
+  await fixturePage.goto(privateURL);
+  const sameTab = await readSignIn();
+  assert.equal(sameTab.signInRequired,true);
+  assert.doesNotMatch(JSON.stringify(sameTab),/fixture-private|Private account|accounts\.google|identifier/);
+  assert.equal((await focus()).ok,true);
+  // Simulate the person's approval on the private page, then use only the agent tools to verify the return.
+  await fixturePage.getByRole('link',{name:'Approve fixture sign-in'}).click();
+  const visibleTabs = JSON.parse((await browserAction(remoteChrome,{tool:'browser_tabs'})).output);
+  const returned = visibleTabs.find(t => t.tab === opened.tab && t.url === returnedURL);
+  assert.ok(returned);
+  const receipt = await browserAction(remoteChrome,{tool:'browser_read',tab:returned.tab,url:returned.url});
+  assert.ok(receipt.ok && JSON.parse(receipt.output).headings.includes('Signed in as Fixture User'));
+  await fixturePage.goto(opened.url);
+  assert.equal((await focus()).ok,false);
+  assert.equal((await readSignIn()).ok,true);
+  const popupReady = remoteChrome.waitForEvent('page');
+  await fixturePage.evaluate(url => window.open(url,'_blank','popup'),privateURL);
+  const popup = await popupReady;
+  await popup.waitForURL(privateURL);
+  assert.equal((await readSignIn()).signInRequired,true);
+  assert.equal((await focus()).ok,true);
+  const differentSite = 'https://different.example.org/login';
+  await remoteChrome.route(differentSite, route => route.fulfill({contentType:'text/html',body:'Another website'}));
+  await popup.goto(differentSite);
+  await popup.goto(privateURL);
+  assert.equal((await focus()).ok,false,'An old action cannot reopen a popup reused by another site');
+  await popup.close();
+  assert.equal((await focus()).ok,false);
+  assert.equal((await readSignIn()).ok,true);
+  await fixturePage.goto(differentSite);
+  await fixturePage.goto(privateURL);
+  assert.equal((await focus()).ok,false,'An old action cannot reopen a different sign-in in a reused tab');
+  const nextHandoff = await browserAction(remoteChrome,{tool:'browser_read',tab:opened.tab,url:differentSite});
+  assert.equal(nextHandoff.signInRequired,true);
+  await otherSignIn.close();
   await fixturePage.close();
   await remoteChrome.route('**/*', (route) => route.fulfill({ contentType: 'text/html', body: '<main>Fixture</main>' }));
   const unrelated = await remoteChrome.newPage();

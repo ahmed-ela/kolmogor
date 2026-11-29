@@ -64,6 +64,12 @@
                 <select id="chat-profile" aria-label="Provider account" hidden class="select"></select>
               </div>
               <p id="thread-profile" hidden></p>
+              <label id="browser-profile-choice" hidden>Browser for next message
+                <select id="chat-browser" class="select">
+                  <option value="model">Model account’s Chrome</option>
+                  <option value="primary">Primary Chrome</option>
+                </select>
+              </label>
               <ol id="messages" aria-label="Conversation"></ol>
               <section id="chat-queue" aria-labelledby="queue-heading" hidden>
                 <h2 id="queue-heading">Queued</h2>
@@ -72,6 +78,11 @@
               </section>
             </div>
           </div>
+          <dialog id="chat-sign-in" aria-labelledby="chat-sign-in-title">
+            <header><h2 id="chat-sign-in-title">Continue sign-in</h2>
+              <form method="dialog"><button class="btn" data-variant="outline">Back to chat</button></form></header>
+            <p role="status"></p><div class="browser-display"></div>
+          </dialog>
           <p id="chat-status" role="status"></p>
           <form id="chat-form" hidden>
             <div class="composer">

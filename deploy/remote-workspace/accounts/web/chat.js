@@ -1,3 +1,4 @@
+import { renderReply } from './reply-markdown.js';
 import { phoneUsage } from './usage.js';
 
 const $ = (id) => document.getElementById(id);
@@ -52,6 +53,10 @@ export function openChats(account) {
   let workingRequest, pausePosting, pauseRequested = false;
   let queue = [], queueHeld = false;
   const sendButton = $('chat-send');
+  const browserChoices = new Map();
+  const browserPicker = $('chat-browser');
+  browserPicker.onchange = () => browserChoices.set(selected,browserPicker.value);
+  let savedBrowserMode = 'model';
   const drafts = new Map();
   const choices = new Map();
   const picker = $('chat-model');
@@ -147,7 +152,7 @@ export function openChats(account) {
     if (!line) return;
     const atEnd = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 48;
     line.hidden = !preview;
-    line.lastElementChild.textContent = preview;
+    renderReply(line.lastElementChild, preview);
     if (atEnd) scroller.scrollTop = scroller.scrollHeight;
   }
 
@@ -201,6 +206,9 @@ export function openChats(account) {
     $('destinations').hidden = visible;
     picker.hidden = !visible;
     usage?.select(selected,catalogProfile,picker.value,picker.selectedOptions[0]?.text);
+    $('browser-profile-choice').hidden = !visible || !catalogProfile || catalogProfile === 'primary';
+    browserPicker.value = browserChoices.get(selected) ?? savedBrowserMode;
+    browserPicker.disabled = !historyReady || sending || Boolean(retry && retry.prompt === input.value);
     profilePicker.disabled = sending || Boolean(retry && retry.prompt === input.value);
     providerPicker.disabled = profilePicker.disabled;
     picker.disabled = !historyReady || !catalog.length || sending || Boolean(retry && retry.prompt === input.value);
@@ -222,7 +230,38 @@ export function openChats(account) {
     $('all-chats').disabled = sending;
   }
 
+  const signInDialog = $('chat-sign-in');
+  const signInStatus = signInDialog.querySelector('[role=status]');
+  let signInAttempt = 0, disconnectSignIn;
+  function closeSignIn() {
+    signInAttempt++;
+    const disconnect = disconnectSignIn;
+    disconnectSignIn = undefined;
+    disconnect?.();
+    if (signInDialog.open) signInDialog.close();
+  }
+  signInDialog.addEventListener('close', () => { if (!signInDialog.open) closeSignIn(); });
+  async function openSignIn(chat, request, id) {
+    if (selected !== chat || signInDialog.open) return;
+    const attempt = ++signInAttempt;
+    signInStatus.textContent = 'Opening the sign-in tab…';
+    signInDialog.showModal();
+    try {
+      const {view} = await import('/display.js');
+      if (attempt !== signInAttempt || !signInDialog.open) return;
+      const {profile,password} = await api('/' + chat + '/turns/' + request + '/actions/' + id + '/sign-in', {});
+      if (attempt !== signInAttempt || !signInDialog.open) return;
+      signInStatus.textContent = 'Finish signing in here, then return to the chat.';
+      disconnectSignIn = view(signInDialog.querySelector('.browser-display'), password, () => {
+        if (attempt === signInAttempt) signInStatus.textContent = 'The browser display disconnected. Reopen it to continue.';
+      }, profile);
+    } catch (error) {
+      if (attempt === signInAttempt) signInStatus.textContent = error.message;
+    }
+  }
+
   function select(id, moveFocus = false) {
+    closeSignIn();
     if (selected !== null) {
       if (input.value) drafts.set(selected, { value: input.value, retry });
       else drafts.delete(selected);
@@ -237,6 +276,7 @@ export function openChats(account) {
     profilePicker.hidden = true;
     if (id === '' && !drafts.has('')) { draftProfile = undefined; providerPicker.value = 'codex'; choices.delete(''); }
     storedModel = undefined;
+    savedBrowserMode = 'model';
     historyReady = id === '';
     if (id) localStorage.setItem(key, id);
     else localStorage.removeItem(key);
@@ -331,13 +371,15 @@ export function openChats(account) {
       li.className = role === 'You' ? 'user-message' : 'agent-message';
       if (role === 'Codex' || role === 'Gemini') who.append(icon('brand'));
       who.append(modelLabel || role);
-      content.textContent = text;
+      if (role === 'You' || role === 'Workspace') content.textContent = text;
+      else renderReply(content, text);
       li.append(who, content);
       messages.push(li);
       return li;
     };
     for (const turn of turns) {
       line('You', turn.prompt);
+      const replySignIns = [];
       for (const item of turn.actions || []) {
         const a = item.action;
         const card = document.createElement('li');
@@ -352,6 +394,19 @@ export function openChats(account) {
           a.tool === 'imessage_send' ? 'To: ' + a.recipient + '\n' + a.text : a.tool === 'imessage_status' ? 'Check the paired Mac’s Messages worker' :
           Object.entries(a).filter(([k])=>k !== 'tool').map(([k,v])=>k + ': ' + v).join('\n') || 'List workspace browser tabs';
         card.append(title,details);
+        const selectedAccount = a.tool === 'browser_choose_account' && item.state === 'completed';
+        if (selectedAccount || (a.tool === 'browser_read' && ['sign_in_required','failed'].includes(item.state))) {
+          const button = document.createElement('button'), chat = selected;
+          button.type = 'button';
+          button.className = 'btn';
+          button.dataset.variant = 'outline';
+          button.textContent = selectedAccount ? 'Continue in browser' :
+            item.state === 'sign_in_required' ? 'Continue sign-in' : 'Check for sign-in tab';
+          if (item.state === 'sign_in_required') title.textContent = 'Browser · Sign-in needed';
+          button.onclick = () => openSignIn(chat,turn.request,item.id);
+          card.append(button);
+          if (item.state === 'sign_in_required') replySignIns.push(item.id);
+        }
         if (item.state === 'pending') {
           const buttons = document.createElement('div'), error = document.createElement('p');
           const chat = selected;
@@ -381,7 +436,16 @@ export function openChats(account) {
       if (turn.state === 'completed') {
         const label = turn.model && (turn.requestedModel && turn.requestedModel !== turn.model
           ? turn.model + ' (requested ' + turn.requestedModel + ')' : turn.model.replace(/^gemini\//,''));
-        line(sourceName(turn.model), turn.reply, label);
+        const reply = line(sourceName(turn.model), turn.reply, label);
+        if (replySignIns.length === 1) {
+          const button = document.createElement('button'), chat = selected;
+          button.type = 'button';
+          button.className = 'btn';
+          button.dataset.variant = 'primary';
+          button.textContent = 'Open sign-in window';
+          button.onclick = () => openSignIn(chat,turn.request,replySignIns[0]);
+          reply.append(button);
+        }
       }
       if (turn.state === 'working' && !turn.pauseRequested) {
         const text = streamRequest === turn.request ? preview : '';
@@ -447,6 +511,8 @@ export function openChats(account) {
           renderQueue(page);
           changed = true;
         }
+        if (!older) savedBrowserMode = page.browserMode ?? 'model';
+        controls();
         const latestTurn = incoming.at(-1);
         const currentModel = queue.at(-1)?.model || (!older && latestTurn?.state === 'working' ? latestTurn.requestedModel : null) || page.model;
         if (!historyReady || (!older && storedModel !== currentModel)) {
@@ -509,7 +575,8 @@ export function openChats(account) {
     event.preventDefault();
     const prompt = $('chat-input').value;
     if (sendButton.type !== 'submit' || sendButton.disabled || !prompt.trim()) return;
-    if (!retry || retry.prompt !== prompt) retry = { prompt, queue:true, model: picker.value, profile:catalogProfile, request: crypto.randomUUID() };
+    if (!retry || retry.prompt !== prompt) retry = { prompt, queue:true, model: picker.value, profile:catalogProfile,
+      browserMode:catalogProfile === 'primary' ? 'model' : browserPicker.value, request: crypto.randomUUID() };
     generation++;
     busyRead = false;
     sending = true;
@@ -519,6 +586,8 @@ export function openChats(account) {
       const result = await api(selected ? '/' + selected : '', retry);
       const same = selected === result.id;
       drafts.delete(selected);
+      savedBrowserMode = retry.browserMode;
+      browserChoices.delete(selected);
       choices.delete(selected);
       storedModel = retry.model;
       followReply = true;
@@ -562,6 +631,7 @@ export function openChats(account) {
     else { void usage?.refresh(); void refresh(); }
   });
   window.addEventListener('pagehide', () => {
+    closeSignIn();
     clearTimeout(timer);
     closeStream();
   });
