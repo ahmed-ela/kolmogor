@@ -198,6 +198,8 @@ a, .text-button { color: var(--accent); }
 #chat-sign-in.phone-display .browser-display {
   height: clamp(170px, min(60dvh, calc(var(--visible-height, 100dvh) - 9rem)), 680px); width: 100%; overflow: hidden; border-radius: 6px;
 }
+/* WebKit magnifies editable surfaces with a font size under 16px on focus. */
+#chat-sign-in.phone-display canvas[contenteditable] { font-size: 16px; }
 #chat-sign-in-result { font-size: .9rem; color: var(--secondary); }
 #chat-sign-in header { display: flex; align-items: center; justify-content: space-between; gap: .75rem; }
 #chat-sign-in:not(.display-open) .browser-display:empty { display: none; }
