@@ -48,7 +48,37 @@ function closeDisplay() {
   current?.();
   $('#viewer').hidden = true;
 }
+const pairing = $('#pairing-code');
+const deviceCode = $('#device-code');
+const copyStatus = $('#copy-status');
+function setPairingCode(code) {
+  if (!pairing) return;
+  deviceCode.textContent = code;
+  copyStatus.textContent = '';
+  pairing.hidden = !code;
+  $('#device-help').hidden = true;
+  $('#device-help').open = false;
+}
+$('#copy-code')?.addEventListener('click', async () => {
+  const code = deviceCode.textContent;
+  if (pairing.hidden || !code) return;
+  try {
+    await navigator.clipboard.writeText(code);
+    if (deviceCode.textContent !== code) return;
+    copyStatus.textContent = 'Copied';
+    // After a standalone copy, opening OpenAI should leave the clipboard alone.
+    const link = $('#authorize');
+    if (link.hash === '#kolmogor-copy-code') {
+      link.hash = '';
+      delete link.dataset.deviceCode;
+      link.textContent = 'Open OpenAI';
+    }
+  } catch {
+    if (deviceCode.textContent === code) copyStatus.textContent = 'Select the code and choose Copy.';
+  }
+});
 function clearStep() {
+  setPairingCode('');
   closeDisplay();
   active = null;
   pending = false;
@@ -74,6 +104,7 @@ async function start(provider, action = 'start') {
   const current = epoch;
   if (active !== provider) clearStep();
   active = provider;
+  setPairingCode('');
   $('#instructions').hidden = false;
   $('#instructions h2').textContent = names[provider];
   $('#instructions p').textContent = 'Opening this connection…';
@@ -93,16 +124,18 @@ async function start(provider, action = 'start') {
     await showDisplay(data.password, current, provider);
     return;
   }
-  $('#instructions p').textContent = data.message + (provider === 'codex' && data.url
-    ? ' If OpenAI says device sign-in is disabled, enable it in ChatGPT Settings → Security, then connect again with a fresh code.' : '');
+  const hasCode = provider === 'codex' && data.url && /^[A-Z0-9]{4,6}-[A-Z0-9]{4,6}$/.test(data.userCode);
+  if (hasCode) setPairingCode(data.userCode);
+  $('#instructions p').textContent = hasCode && pairing ? 'Paste this code on the Codex device page.' : data.message;
+  if (pairing) $('#device-help').hidden = !(provider === 'codex' && data.url);
   const link = $('#authorize');
   link.hidden = !data.url;
   delete link.dataset.deviceCode;
   link.textContent = 'Open sign-in page';
   if (data.url) {
+    if (hasCode) link.textContent = 'Open OpenAI';
     const target = new URL(data.url);
-    if (provider === 'codex' && navigator.userAgent.includes('KolmogorProviderSheet/1') &&
-        /^[A-Z0-9]{4,6}-[A-Z0-9]{4,6}$/.test(data.userCode) && !target.hash && !target.search) {
+    if (hasCode && navigator.userAgent.includes('KolmogorProviderSheet/1') && !target.hash && !target.search) {
       link.dataset.deviceCode = data.userCode;
       target.hash = 'kolmogor-copy-code';
       link.textContent = 'Copy code and open OpenAI';

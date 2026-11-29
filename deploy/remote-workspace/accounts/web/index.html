@@ -77,8 +77,16 @@
             <ul id="providers" aria-label="Providers"></ul>
             <section id="instructions" hidden>
               <h2></h2><p></p>
+              <div id="pairing-code" hidden>
+                <span>One-time code</span>
+                <div class="code-row"><code id="device-code"></code><button type="button" id="copy-code">Copy code</button></div>
+                <span id="copy-status" role="status"></span>
+              </div>
               <a id="authorize" target="_blank" rel="noopener noreferrer" hidden>Open sign-in page</a>
               <button type="button" id="profile-authorize" hidden>Sign in with workspace Chrome</button>
+              <details id="device-help" hidden><summary>Device sign-in disabled?</summary>
+                <p>In ChatGPT, open Settings → Security, enable device-code sign-in, then connect again for a fresh code.</p>
+              </details>
               <form hidden><label>Authorization code<input type="password" autocomplete="off" required /></label>
                 <button>Submit code</button>
               </form>

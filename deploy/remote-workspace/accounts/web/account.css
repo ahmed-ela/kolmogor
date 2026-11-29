@@ -145,6 +145,12 @@ a, .text-button { color: var(--accent); }
 #providers button, #logout, #close-view { flex: none; font-size: .88rem; }
 #instructions { padding: 16px; margin-bottom: 16px; border-radius: 16px; background: var(--surface); }
 #instructions p { margin: 8px 0; }
+#pairing-code { margin-block: 12px; }
+#pairing-code > span { font-size: .9rem; color: var(--secondary); }
+.code-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; }
+#device-code { font: 600 1.25rem ui-monospace, monospace; letter-spacing: .045em; user-select: all; -webkit-user-select: all; }
+#copy-code { background: var(--tint); color: var(--accent); }
+#device-help summary { color: var(--secondary); font-size: .9rem; cursor: pointer; }
 #instructions a { display: inline-flex; align-items: center; min-height: 44px; }
 #instructions label { display: grid; gap: 6px; }
 #instructions input { width: 100%; min-height: 44px; border: 1px solid var(--line); border-radius: 9px; padding: 6px 10px; background: var(--page); }

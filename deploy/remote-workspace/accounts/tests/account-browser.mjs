@@ -304,11 +304,19 @@ try {
   await page.getByRole('button', { name: 'Connect all accounts' }).click();
   await page.getByRole('heading', { name: 'Codex CLI' }).waitFor();
   assert.equal(
-    await page.getByRole('link', { name: 'Open sign-in page' }).getAttribute('href'),
+    await page.getByRole('link', { name: 'Open OpenAI' }).getAttribute('href'),
     'https://auth.openai.com/codex/device'
   );
+  await page.context().grantPermissions(['clipboard-read','clipboard-write'], {origin});
+  await page.getByRole('button',{name:'Copy code',exact:true}).click();
+  await page.getByText('Copied',{exact:true}).waitFor();
+  assert.equal(await page.evaluate(()=>navigator.clipboard.readText()),'AB12-CD34');
+  assert.equal(page.url(), origin + '/');
+  assert.equal(page.context().pages().length,1);
   await page.getByRole('button', { name: 'Skip this account' }).click();
   await page.getByLabel('Authorization code').fill('fixture-claude');
+  assert.equal(await page.getByRole('button',{name:'Copy code',exact:true}).isVisible(),false);
+  assert.equal(await page.locator('#device-code').textContent(),'');
   await page.getByRole('button', { name: 'Submit code' }).click();
   await page.getByRole('heading', { name: 'Antigravity CLI' }).waitFor();
   await page.getByRole('link', { name: 'Open sign-in page' }).waitFor();
@@ -409,8 +417,24 @@ try {
   await nativeLink.waitFor();
   assert.equal(await nativeLink.getAttribute('href'),'https://auth.openai.com/codex/device#kolmogor-copy-code');
   assert.equal(await nativeLink.getAttribute('data-device-code'),'AB12-CD34');
+  const copy = ios.getByRole('button',{name:'Copy code',exact:true});
+  await ios.context().grantPermissions(['clipboard-read','clipboard-write'],{origin});
+  await ios.evaluate(() => {
+    Object.defineProperty(navigator.clipboard, 'writeText', {configurable:true, value:async () => {throw new Error('Denied');}});
+  });
+  await copy.click();
+  await ios.getByText('Select the code and choose Copy.').waitFor();
+  assert.equal(await ios.locator('#device-code').textContent(),'AB12-CD34');
+  await ios.evaluate(() => { delete navigator.clipboard.writeText; });
+  await copy.click();
+  await ios.getByText('Copied',{exact:true}).waitFor();
+  assert.equal(await ios.evaluate(()=>navigator.clipboard.readText()),'AB12-CD34');
+  assert.equal(await ios.getByRole('link',{name:'Open OpenAI'}).getAttribute('href'),'https://auth.openai.com/codex/device');
+  assert.equal(ios.context().pages().length,1);
   await ios.getByRole('button',{name:'Settings',exact:true}).click();
   assert.equal(await ios.locator('#authorize').getAttribute('data-device-code'),null);
+  assert.equal(await ios.locator('#device-code').textContent(),'');
+  assert.equal(await ios.locator('#copy-status').textContent(),'');
   await ios.close();
   const remoteChrome = await browser.newContext();
   await remoteChrome.route('https://fixture.example.org/**',route=>route.fulfill({contentType:'text/html',
