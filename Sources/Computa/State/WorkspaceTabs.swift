@@ -244,7 +244,7 @@ final class WorkspaceTabs {
         recentlyClosed.append((content, pinned ? index : index - pinnedCount, pinned))
     }
 
-    func open(_ tab: WorkspaceTabID) {
+    func open(_ tab: WorkspaceTabID, atEnd: Bool = false) {
         guard !order.contains(tab) else { return }
         // Both the explicit reopen command and opening a closed chat from Search consume its entry.
         let record = recentlyClosed.last { $0.content.tab == tab }
@@ -252,8 +252,12 @@ final class WorkspaceTabs {
         if let record, record.pinned {
             order.insert(tab, at: min(record.sectionIndex, pinnedCount))
             pinnedCount += 1
+        } else if let record {
+            order.insert(tab, at: min(pinnedCount + record.sectionIndex, order.count))
+        } else if atEnd {
+            order.append(tab)
         } else {
-            order.insert(tab, at: min(pinnedCount + (record?.sectionIndex ?? 0), order.count))
+            order.insert(tab, at: min(pinnedCount, order.count))
         }
         onChange?()
     }

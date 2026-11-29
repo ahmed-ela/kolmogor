@@ -12,9 +12,21 @@ enum BrowserChromeMetrics {
     static let tabWidth = 160 * tabScale
     static let railInset: CGFloat = 4
     static let railWidth = addressHeight + 2 * railInset
+    static let tabSpacing: CGFloat = 4
 
     static func headerHeight(nativeInset: CGFloat) -> CGFloat {
         nativeInset > 0 ? nativeInset : rowHeight
+    }
+
+    static func verticalRailInlineHeight(tabCount: Int, showsNewTabButton: Bool) -> CGFloat {
+        let rows = tabCount + (showsNewTabButton ? 1 : 0)
+        guard rows > 0 else { return 0 }
+        return 2 * railInset + CGFloat(rows) * addressHeight + CGFloat(rows - 1) * tabSpacing
+    }
+
+    static func verticalRailPinsNewTab(tabCount: Int, showsNewTabButton: Bool, availableHeight: CGFloat) -> Bool {
+        guard showsNewTabButton, availableHeight > 0 else { return false }
+        return verticalRailInlineHeight(tabCount: tabCount, showsNewTabButton: true) > availableHeight
     }
 }
 
@@ -170,28 +182,81 @@ struct EmbeddedBrowserPane: View {
     }
 
     private var verticalRail: some View {
-        tabPicker
-            .padding(.horizontal, BrowserChromeMetrics.railInset)
-            .frame(width: (railHovered ? BrowserChromeMetrics.tabWidth : BrowserChromeMetrics.addressHeight)
-                   + 2 * BrowserChromeMetrics.railInset)
+        GeometryReader { geometry in
+            let stickyNewTab = BrowserChromeMetrics.verticalRailPinsNewTab(
+                tabCount: visibleTabs.count,
+                showsNewTabButton: showsNewTabButton,
+                availableHeight: geometry.size.height
+            )
+            VStack(spacing: 0) {
+                tabPicker(includeInlineNewTab: showsNewTabButton && !stickyNewTab, stickyNewTab: stickyNewTab)
+                    .padding(.horizontal, BrowserChromeMetrics.railInset)
+                if stickyNewTab {
+                    Divider()
+                    verticalNewTabButton
+                        .padding(.horizontal, BrowserChromeMetrics.railInset)
+                        .padding(.vertical, BrowserChromeMetrics.railInset)
+                }
+            }
             .frame(maxHeight: .infinity, alignment: .top)
-            .background(Color(nsColor: .windowBackgroundColor))
-            .overlay(alignment: .trailing) { Divider() }
+        }
+        .frame(width: (railHovered ? BrowserChromeMetrics.tabWidth : BrowserChromeMetrics.addressHeight)
+               + 2 * BrowserChromeMetrics.railInset)
+        .frame(maxHeight: .infinity, alignment: .top)
+        .background(Color(nsColor: .windowBackgroundColor))
+        .overlay(alignment: .trailing) {
+            Rectangle()
+                .fill(Color(nsColor: .separatorColor))
+                .frame(width: 1)
+                .accessibilityHidden(true)
+        }
+        .contentShape(Rectangle())
+        .onHover { railHovered = $0 }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.14), value: railHovered)
+        .onDisappear { railHovered = false }
+    }
+
+    private var verticalNewTabButton: some View {
+        let scale = BrowserChromeMetrics.tabScale
+        let compact = !railHovered
+        return Button { createTab() } label: {
+            HStack(spacing: 6 * scale) {
+                Image(systemName: "plus")
+                    .font(.system(size: 13 * scale, weight: .medium))
+                    .frame(width: 14 * scale, height: 14 * scale)
+                if !compact {
+                    Text("New tab")
+                        .font(.system(size: 12 * scale))
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, compact ? 0 : 8 * scale)
+            .frame(width: compact ? BrowserChromeMetrics.addressHeight : BrowserChromeMetrics.tabWidth,
+                   height: BrowserChromeMetrics.addressHeight)
             .contentShape(Rectangle())
-            .onHover { railHovered = $0 }
-            .animation(reduceMotion ? nil : .easeInOut(duration: 0.14), value: railHovered)
-            .onDisappear { railHovered = false }
+        }
+        .buttonStyle(.plain)
+        .background(.clear, in: RoundedRectangle(cornerRadius: 7 * scale))
+        .overlay(RoundedRectangle(cornerRadius: 7 * scale).strokeBorder(.primary.opacity(0.06)))
+        .contextMenu {
+            Button("New Mobile Tab") { createTab(requestsMobileSite: true) }
+        }
+        .help("New browser tab. Control-click for a mobile tab.")
+        .accessibilityLabel("New browser tab")
+        .accessibilityIdentifier("browser-new-tab")
     }
 
     private var browserHeader: some View {
         HStack(spacing: 4) {
             if vertical { navigationBar }
-            else if !usesSidebarTabs { tabPicker }
+            else if !usesSidebarTabs { tabPicker(includeInlineNewTab: false, stickyNewTab: false) }
             if let openTitlebarAddress, let tab = selectedTab {
                 BrowserTitlebarAddressControls(session: session, tab: tab, rowHeight: tabRowHeight, edit: openTitlebarAddress)
             }
 
-            if showsNewTabButton {
+            if showsNewTabButton && !vertical {
                 Button { createTab() } label: {
                     Image(systemName: "plus")
                         .font(.system(size: 16, weight: .medium))
@@ -219,10 +284,12 @@ struct EmbeddedBrowserPane: View {
         return workspace.state.workspaceWindows.withWindow(workspace.tabs) { workspace.state.windowBrowserTabs }
     }
 
-    private var tabPicker: some View {
+    private func tabPicker(includeInlineNewTab: Bool, stickyNewTab: Bool) -> some View {
         ScrollViewReader { scroll in
             ScrollView(vertical ? .vertical : .horizontal) {
-                let layout = vertical ? AnyLayout(VStackLayout(spacing: 4)) : AnyLayout(HStackLayout(spacing: 4))
+                let layout = vertical
+                    ? AnyLayout(VStackLayout(spacing: BrowserChromeMetrics.tabSpacing))
+                    : AnyLayout(HStackLayout(spacing: BrowserChromeMetrics.tabSpacing))
                 layout {
                     ForEach(visibleTabs) { tab in
                         let ref = WorkspaceTabID.browser(tab.workspaceID)
@@ -257,12 +324,18 @@ struct EmbeddedBrowserPane: View {
                         })
                         .id(tab.id)
                     }
+                    if includeInlineNewTab {
+                        verticalNewTabButton
+                    }
                 }
                 .padding(.vertical, vertical ? BrowserChromeMetrics.railInset : 0)
             }
             .scrollIndicators(.hidden)
             .onChange(of: selectedTab?.id) { _, id in
                 if let id { scroll.scrollTo(id, anchor: vertical ? nil : .trailing) }
+            }
+            .onChange(of: stickyNewTab) { _, _ in
+                if vertical, let id = selectedTab?.id { scroll.scrollTo(id) }
             }
             .onAppear {
                 if let id = selectedTab?.id { scroll.scrollTo(id, anchor: vertical ? nil : .trailing) }

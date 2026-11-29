@@ -1578,14 +1578,16 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
             XCTAssertLessThanOrEqual(address.convert(address.bounds, to: nil).maxY, window.contentLayoutRect.maxY)
 
             if width == 980 {
-                // The strip uses saved workspace order. Hit the actual buttons in this
-                // clipped scroll view even when the newest tab is at the leading edge.
+                // The strip uses saved workspace order (oldest to newest). Hit the actual
+                // buttons in the visible portion of this clipped scroll view.
                 func clickTab(_ id: UUID, close: Bool = false) async throws {
                     let page = try XCTUnwrap(session.humanTab(id: id)?.workspaceID)
                     let anchor = try XCTUnwrap(nativeViews(in: pane).compactMap { $0 as? BrowserTabAnchorView }
                         .first { $0.tab == .browser(page) })
                     let rect = anchor.convert(anchor.bounds, to: nil)
-                    let point = NSPoint(x: close ? rect.maxX - 17 : rect.minX + 44, y: rect.midY)
+                    let visible = rect.intersection(strip)
+                    let selectX = min(max(rect.minX + 44, visible.minX + 12), rect.maxX - 44)
+                    let point = NSPoint(x: close ? rect.maxX - 17 : selectX, y: rect.midY)
                     XCTAssertTrue(strip.contains(point))
                     try await clickInWindow(at: point, window: window)
                 }
@@ -3677,7 +3679,9 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
         // Switch to vertical browser tabs: preference persists, address bar moves into the titlebar row,
         // and tabs stack vertically in the leading rail.
         state.usesVerticalBrowserTabs = true
-        let restored = AppState(tasks: [], preferences: prefs, browserSession: session)
+        let restoredSession = EmbeddedBrowserSession(persistent: false, defaults: prefs)
+        defer { restoredSession.shutdown() }
+        let restored = AppState(tasks: [], preferences: prefs, browserSession: restoredSession)
         XCTAssertTrue(restored.usesVerticalBrowserTabs)
         await settleLayout(hosting)
 
@@ -3692,10 +3696,68 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
         XCTAssertEqual(firstRect.height, BrowserChromeMetrics.addressHeight, accuracy: 1)
         XCTAssertEqual(secondRect.width, BrowserChromeMetrics.addressHeight, accuracy: 1)
         XCTAssertEqual(secondRect.height, BrowserChromeMetrics.addressHeight, accuracy: 1)
-        // Newest browser tab sits at the top of the vertical rail, stacked above earlier tabs.
-        XCTAssertGreaterThan(secondRect.minY, firstRect.maxY - 1, "Vertical tabs should stack top-to-bottom")
+        // Newer browser tabs spawn below earlier tabs in the vertical rail (AppKit Y grows upward).
+        XCTAssertEqual(state.windowBrowserTabs.map(\.workspaceID), [firstWorkspaceID, secondWorkspaceID])
+        XCTAssertGreaterThan(firstRect.minY, secondRect.maxY - 1, "Newer vertical tabs should spawn below earlier tabs")
         XCTAssertEqual(firstRect.minX, secondRect.minX, accuracy: 1)
-        XCTAssertLessThanOrEqual(secondRect.maxY, window.contentLayoutRect.maxY + 1)
+        XCTAssertLessThanOrEqual(firstRect.maxY, window.contentLayoutRect.maxY + 1)
+
+        // The vertical rail scroll container spans all the way to the bottom of the window while tabs + "+" fit.
+        let railScroll = try XCTUnwrap(nativeViews(in: pane).compactMap { $0 as? NSScrollView }.first)
+        let railScrollRect = railScroll.convert(railScroll.bounds, to: nil)
+        XCTAssertEqual(railScrollRect.minY, 0, accuracy: 1)
+        XCTAssertGreaterThan(railScrollRect.height, window.contentLayoutRect.height - 8)
+        let inlineDoc = try XCTUnwrap(railScroll.documentView)
+        XCTAssertEqual(
+            inlineDoc.frame.height,
+            BrowserChromeMetrics.verticalRailInlineHeight(tabCount: 2, showsNewTabButton: true),
+            accuracy: 2,
+            "With 2 tabs, the + button should sit inline inside the vertical rail scroll view"
+        )
+
+        // Clicking the inline "+" directly below the newest tab spawns a 3rd tab at the bottom of the list.
+        let inlinePlusPoint = NSPoint(
+            x: secondRect.midX,
+            y: secondRect.minY - BrowserChromeMetrics.tabSpacing - BrowserChromeMetrics.addressHeight / 2
+        )
+        XCTAssertGreaterThan(inlinePlusPoint.y, 100, "New-tab button should follow the last tab inline until the list fills the rail")
+        try await clickInWindow(at: inlinePlusPoint, window: window, throughApplication: true)
+        await settleLayout(hosting)
+        XCTAssertEqual(state.windowBrowserTabs.count, 3, "Clicking inline + in the vertical rail should spawn a new tab")
+        let thirdWorkspaceID = try XCTUnwrap(state.windowBrowserTabs.last?.workspaceID)
+        XCTAssertNotEqual(thirdWorkspaceID, firstWorkspaceID)
+        XCTAssertNotEqual(thirdWorkspaceID, secondWorkspaceID)
+        let thirdAnchors = nativeViews(in: pane).compactMap { $0 as? BrowserTabAnchorView }
+        let thirdAnchor = try XCTUnwrap(thirdAnchors.first { $0.tab == .browser(thirdWorkspaceID) })
+        let thirdRect = thirdAnchor.convert(thirdAnchor.bounds, to: nil)
+        XCTAssertGreaterThan(secondRect.minY, thirdRect.maxY - 1, "Tab spawned from + should appear below the previous last tab")
+        XCTAssertEqual(
+            inlineDoc.frame.height,
+            BrowserChromeMetrics.verticalRailInlineHeight(tabCount: 3, showsNewTabButton: true),
+            accuracy: 2
+        )
+
+        // Regression check: the vertical rail must not render a stray horizontal grey divider halfway down.
+        let paneBitmap = try XCTUnwrap(pane.bitmapImageRepForCachingDisplay(in: pane.bounds))
+        pane.cacheDisplay(in: pane.bounds, to: paneBitmap)
+        let scaleX = CGFloat(paneBitmap.pixelsWide) / pane.bounds.width
+        let scaleY = CGFloat(paneBitmap.pixelsHigh) / pane.bounds.height
+        let railMidPixelX = Int(round((BrowserChromeMetrics.railWidth / 2) * scaleX))
+        let bgSampleY = Int(round((pane.bounds.height - 20) * scaleY))
+        let railBg = try XCTUnwrap(paneBitmap.colorAt(x: railMidPixelX, y: bgSampleY)?.usingColorSpace(.deviceRGB))
+        let midBandStart = Int(round((pane.bounds.height / 2 - 40) * scaleY))
+        let midBandEnd = Int(round((pane.bounds.height / 2 + 40) * scaleY))
+        for py in midBandStart...midBandEnd {
+            let sample = try XCTUnwrap(paneBitmap.colorAt(x: railMidPixelX, y: py)?.usingColorSpace(.deviceRGB))
+            XCTAssertEqual(sample.redComponent, railBg.redComponent, accuracy: 0.02, "Unexpected horizontal divider pixel in vertical rail at y=\(py)")
+            XCTAssertEqual(sample.greenComponent, railBg.greenComponent, accuracy: 0.02, "Unexpected horizontal divider pixel in vertical rail at y=\(py)")
+            XCTAssertEqual(sample.blueComponent, railBg.blueComponent, accuracy: 0.02, "Unexpected horizontal divider pixel in vertical rail at y=\(py)")
+        }
+
+        // Verify exact sticky threshold math.
+        XCTAssertFalse(BrowserChromeMetrics.verticalRailPinsNewTab(tabCount: 2, showsNewTabButton: true, availableHeight: 700))
+        XCTAssertTrue(BrowserChromeMetrics.verticalRailPinsNewTab(tabCount: 20, showsNewTabButton: true, availableHeight: 700))
+        XCTAssertFalse(BrowserChromeMetrics.verticalRailPinsNewTab(tabCount: 20, showsNewTabButton: false, availableHeight: 700))
 
         // Midpoint hit-testing follows axis orientation.
         let sample = BrowserTabAnchorView(frame: NSRect(x: 0, y: 0, width: 100, height: 40))
@@ -3707,6 +3769,8 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
         XCTAssertTrue(sample.isAfterMidpoint(CGPoint(x: 1, y: 20)))
 
         // Address field moves into the 40pt titlebar row and still supports click-to-select-all.
+        session.selectTab(secondTab)
+        await settleLayout(hosting)
         let address = try XCTUnwrap(nativeViews(in: pane).compactMap { $0 as? NSTextField }
             .first { $0.identifier?.rawValue == "browser-address" })
         let addressRect = address.convert(address.bounds, to: nil)
@@ -3715,6 +3779,37 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
         let editor = try XCTUnwrap(window.firstResponder as? NSTextView)
         XCTAssertEqual(editor.string, secondURL.absoluteString)
         XCTAssertEqual(editor.selectedRange(), NSRange(location: 0, length: secondURL.absoluteString.utf16.count))
+
+        // Spawn enough tabs to overflow the rail: "+" becomes sticky at the bottom and tabs scroll above it.
+        for index in 4...22 {
+            _ = try session.createTab(url: URL(string: "https://example.com/tab-\(index)"))
+        }
+        await settleLayout(hosting)
+        let overflowScroll = try XCTUnwrap(nativeViews(in: pane).compactMap { $0 as? NSScrollView }.first)
+        let overflowScrollRect = overflowScroll.convert(overflowScroll.bounds, to: nil)
+        let expectedFooterHeight = BrowserChromeMetrics.addressHeight + 2 * BrowserChromeMetrics.railInset + 1
+        XCTAssertEqual(overflowScrollRect.minY, expectedFooterHeight, accuracy: 2, "Scrolling tabs should sit above the sticky + footer")
+        let overflowDoc = try XCTUnwrap(overflowScroll.documentView)
+        XCTAssertEqual(
+            overflowDoc.frame.height,
+            BrowserChromeMetrics.verticalRailInlineHeight(tabCount: 22, showsNewTabButton: false),
+            accuracy: 2,
+            "Once overflowing, + moves out of the scroll view into the sticky footer"
+        )
+
+        // Clicking the sticky "+" at the bottom of the rail still spawns a new tab at the end of the list.
+        let stickyPlusPoint = NSPoint(
+            x: secondRect.midX,
+            y: BrowserChromeMetrics.railInset + BrowserChromeMetrics.addressHeight / 2
+        )
+        try await clickInWindow(at: stickyPlusPoint, window: window, throughApplication: true)
+        await settleLayout(hosting)
+        XCTAssertEqual(state.windowBrowserTabs.count, 23, "Clicking the sticky + footer should spawn a new tab")
+        XCTAssertEqual(
+            overflowDoc.frame.height,
+            BrowserChromeMetrics.verticalRailInlineHeight(tabCount: 23, showsNewTabButton: false),
+            accuracy: 2
+        )
     }
 
     @MainActor

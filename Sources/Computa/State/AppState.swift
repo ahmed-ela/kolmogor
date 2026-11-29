@@ -378,7 +378,9 @@ final class AppState {
             workspaceTabs.browserIsPrimary = mixesBrowserTabsInSidebar && restoredPrimary
             isBrowserPresented = snapshot.showsBrowserPane || (!mixesBrowserTabsInSidebar && restoredPrimary)
         }
-        for tab in self.browserSession.workspaceBrowserTabs { workspaceTabs.open(.browser(tab.workspaceID)) }
+        for tab in self.browserSession.workspaceBrowserTabs {
+            workspaceTabs.open(.browser(tab.workspaceID), atEnd: !mixesBrowserTabsInSidebar)
+        }
         workspaceTabs.selectedPage = self.browserSession.workspaceBrowserTabs.first { $0.id == self.browserSession.selectedTabID }?.workspaceID
         if !self.cookieMaintenanceOnlyLaunch {
             workspaceTabs.onChange = { [weak self] in self?.saveWorkspace() }
@@ -387,7 +389,7 @@ final class AppState {
         self.browserSession.onWorkspaceTabOpened = { [weak self] page, opener in
             guard let self else { return }
             let owner = opener.flatMap { workspaceWindows.owner(of: .browser($0)) } ?? workspaceTabs
-            owner.open(.browser(page))
+            owner.open(.browser(page), atEnd: !mixesBrowserTabsInSidebar)
         }
         self.browserSession.onWorkspacePageSelected = { [weak self] page in
             guard let self, let owner = workspaceWindows.owner(of: .browser(page)), owner.selectedPage != page else { return }
@@ -398,11 +400,22 @@ final class AppState {
             guard let self, let owner = workspaceWindows.owner(of: .browser(id)) else { return }
             workspaceWindows.withWindow(owner) {
                 let closingSelection = owner.selectedPage == id
+                let browserOrder = owner.order.compactMap { $0.kind == .browser ? UUID(uuidString: $0.id) : nil }
+                let closingBrowserIndex = browserOrder.firstIndex(of: id) ?? 0
                 let localOpener = opener.flatMap { owner.order.contains(.browser($0)) ? $0 : nil }
                 if closingSelection { owner.selectedPage = localOpener }
                 removeWorkspaceTab(.browser(id), wasSelected: closingSelection && owner.browserIsPrimary && localOpener == nil)
                 if owner.selectedPage == nil {
-                    owner.selectedPage = owner.order.first { $0.kind == .browser }.flatMap { UUID(uuidString: $0.id) }
+                    let remainingBrowsers = owner.order.compactMap { $0.kind == .browser ? UUID(uuidString: $0.id) : nil }
+                    if !remainingBrowsers.isEmpty {
+                        owner.selectedPage = remainingBrowsers[min(closingBrowserIndex, remainingBrowsers.count - 1)]
+                    }
+                }
+                if closingSelection, (!mixesBrowserTabsInSidebar || owner.browserIsPrimary),
+                   let nextPage = owner.selectedPage,
+                   let tab = self.browserSession.workspaceBrowserTabs.first(where: { $0.workspaceID == nextPage }),
+                   self.browserSession.selectedTabID != tab.id {
+                    self.browserSession.selectTab(tab.id, notifyWorkspace: false)
                 }
                 saveWorkspace()
             }
