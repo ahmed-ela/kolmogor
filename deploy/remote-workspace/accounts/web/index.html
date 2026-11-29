@@ -71,6 +71,11 @@
                 </select>
               </label>
               <ol id="messages" aria-label="Conversation"></ol>
+              <section id="chat-queue" aria-labelledby="queue-heading" hidden>
+                <h2 id="queue-heading">Queued</h2>
+                <ol id="queued-prompts"></ol>
+                <button type="button" class="btn" id="resume-queue" hidden>Resume queue</button>
+              </section>
             </div>
           </div>
           <dialog id="chat-sign-in" aria-labelledby="chat-sign-in-title">
@@ -83,7 +88,7 @@
             <div class="composer">
               <label class="sr-only" for="chat-input">Message</label>
               <textarea id="chat-input" placeholder="Message" rows="1" required class="textarea"></textarea>
-              <button id="chat-send" aria-label="Send" title="Send" class="btn"><svg aria-hidden="true"><use href="#i-send"/></svg></button>
+              <button id="chat-send" aria-label="Send" title="Send" class="btn"><svg aria-hidden="true"><use href="#i-send"/></svg><span hidden>Queue</span></button>
             </div>
           </form>
         </section>

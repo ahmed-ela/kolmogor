@@ -36,9 +36,14 @@ function slot(workspace) {
   return accounts.db.prepare('SELECT owner,provider,profile,email FROM provider_accounts').all().find(p=>profiles.namespace(p.owner,p.profile)===workspace);
 }
 let second, showGoogleChooser = false;
+const streamIntro = '## Plan\n\n- **First**\n- Second\n\n```text\n  two';
+const streamPrompt = '**A streamed fixture**';
+const streamRest = ' spaces\n```\n\n> A note with `code` and [docs](https://example.com/).'
+  + '\n\n| Fruit | Count |\n|---|---:|\n| Pear | 2 |\n\n<i>literal</i> ![sample](https://example.com/sample.png)';
 const firstChunk = Promise.withResolvers();
 const lastChunk = Promise.withResolvers();
 let sendCount = 0, push;
+const offlineGate = Promise.withResolvers(), offlineDone = Promise.withResolvers(), offlineCalls = [];
 let executed = 0;
 const observedTab = {tab:'fixture-observed-id',url:'https://fixture.example.org/login'};
 const handoffs = [];
@@ -161,13 +166,20 @@ const server = accountServer({
         assert.equal(thread,session); assert.ok(prompt.includes('terminal-receipt-39'));
         return {status:'completed',model,thread,reply:'Received terminal-receipt-39'};
       }
-      if (prompt === 'A streamed fixture') {
+      if (prompt.startsWith('Offline queue ')) {
+        offlineCalls.push(prompt);
+        if (prompt === 'Offline queue first') await offlineGate.promise;
+        else assert.equal(thread,session);
+        if (prompt === 'Offline queue third') offlineDone.resolve();
+        return {status:'completed',model,thread:session,reply:'Finished: '+prompt};
+      }
+      if (prompt === streamPrompt) {
         sendCount++;
         push = onDelta;
-        onDelta('First part');
+        onDelta(streamIntro);
         firstChunk.resolve();
         await lastChunk.promise;
-        return {status:'completed',thread:session,model,reply:'First part and final.'};
+        return {status:'completed',thread:session,model,reply:streamIntro+streamRest};
       }
       if (prompt === 'A long layout fixture')
         return { status:'completed', thread:session, model, reply:'A readable paragraph on a narrow screen. '.repeat(240) };
@@ -204,8 +216,9 @@ try {
     args:['--host-resolver-rules=MAP oauth.localhost 127.0.0.1'],
   });
   const phone = process.argv.includes('--iphone');
-  const page = await browser.newPage({ viewport: { width:390, height:720 }, isMobile:true, hasTouch:true,
+  const client = await browser.newContext({ viewport: { width:390, height:720 }, isMobile:true, hasTouch:true,
     ...(phone && {userAgent:'Mozilla/5.0 (iPhone) Mobile KolmogorPhoneUI/1'}) });
+  const page = await client.newPage();
   for (const [agent, expected] of [
     ['Mozilla/5.0 (iPhone) Mobile Safari/605.1', false],
     ['Mobile KolmogorProviderSheet/1', false],
@@ -310,21 +323,70 @@ try {
   assert.equal(await page.locator('#chat-list button').count(),1);
   await other.close();
   await newChat.click();
-  await input.fill('A streamed fixture');
+  await input.fill(streamPrompt);
   await send.click();
   await firstChunk.promise;
-  const partial = page.locator('#live-reply div');
-  await partial.filter({hasText:/^First part$/}).waitFor();
+  const partial = page.locator('#live-reply');
+  await partial.getByText(/two/).last().waitFor();
+  assert.equal(await partial.getByRole('heading',{name:'Plan',level:2}).count(),1,
+    'A Markdown heading in the first live delta is a heading');
+  assert.equal(await partial.locator('li strong').textContent(),'First');
   assert.equal(await page.getByRole('status').filter({hasText:'Codex is replying'}).count(),1);
   await page.reload();
-  await partial.filter({hasText:/^First part$/}).waitFor();
-  push(' and final.');
-  await partial.filter({hasText:/^First part and final\.$/}).waitFor();
+  await partial.getByRole('heading',{name:'Plan'}).waitFor();
+  assert.match(await partial.locator('pre code').textContent(),/^  two\n?$/);
+  push(streamRest);
+  await partial.getByRole('cell',{name:'Pear'}).waitFor();
   lastChunk.resolve();
-  await page.locator('.agent-message:not(#live-reply) div').filter({hasText:/^First part and final\.$/}).waitFor();
+  const settled = page.locator('.agent-message:not(#live-reply)');
+  async function checkFormattedReply() {
+    await settled.getByRole('heading',{name:'Plan'}).waitFor();
+    assert.equal(await settled.locator('ul li').count(),2);
+    assert.ok(await settled.locator('ul').evaluate(list => parseFloat(getComputedStyle(list).marginTop) > 0));
+    assert.equal(await settled.locator('ul').evaluate(list => getComputedStyle(list).listStyleType),'disc');
+    assert.equal(await page.locator('.user-message div').last().textContent(),streamPrompt);
+    assert.equal(await settled.locator('pre code').textContent(),'  two spaces\n');
+    assert.equal(await settled.locator('blockquote code').textContent(),'code');
+    assert.equal(await settled.getByRole('link',{name:'docs'}).getAttribute('href'),'https://example.com/');
+    assert.equal(await settled.locator('tbody td').first().textContent(),'Pear');
+    assert.equal(await settled.locator('i, img').count(),0);
+    assert.ok((await settled.innerText()).includes('<i>literal</i>'));
+  }
+  await checkFormattedReply();
+  await page.reload();
+  await checkFormattedReply();
   assert.equal(sendCount,1);
   await back.click();
   console.log('Verified a real SSE preview before completion, reload and snapshot, a new delta and exactly one final reply.');
+  await newChat.click();
+  await input.fill('Offline queue first'); await send.click();
+  await page.getByRole('status').filter({hasText:'is replying'}).waitFor();
+  const observer = await page.context().newPage();
+  await observer.goto(origin);
+  await observer.getByRole('status').filter({hasText:'is replying'}).waitFor();
+  for (const prompt of ['Offline queue second','Offline queue third']) {
+    await input.fill(prompt);
+    await page.getByRole('button',{name:'Queue message',exact:true}).click();
+    await page.locator('#queued-prompts').getByText(prompt,{exact:true}).waitFor();
+    await observer.locator('#queued-prompts').getByText(prompt,{exact:true}).waitFor();
+  }
+  await observer.close();
+  assert.deepEqual(offlineCalls,['Offline queue first']);
+  // Unload the UI, disconnect the client, and give the server no further requests.
+  await page.goto('about:blank');
+  await page.context().setOffline(true);
+  offlineGate.resolve();
+  await Promise.race([offlineDone.promise, new Promise((_,reject) => {
+    const timer=setTimeout(()=>reject(Error('Queue did not drain offline')),5000);
+    timer.unref();
+  })]);
+  assert.deepEqual(offlineCalls,['Offline queue first','Offline queue second','Offline queue third']);
+  await page.context().setOffline(false);
+  await page.goto(origin);
+  for (const prompt of offlineCalls) await page.getByText('Finished: '+prompt,{exact:true}).waitFor();
+  assert.equal(await page.locator('#chat-queue').isVisible(),false);
+  await back.click();
+  console.log('Verified the acknowledged queue drains in order with the client page unloaded and offline; all three replies survive reopening.');
   console.log('Verified fresh workspace, two independent signed-in clients, both turns on one chat and reload.');
   await newChat.click();
   await input.fill('An exhausted account fixture');
@@ -538,14 +600,16 @@ try {
       await input.fill('Pause the fixture');
       await send.click();
       await page.locator('#live-reply').getByText('Saved partial text').waitFor();
+      await input.fill('After pausing');
+      await page.getByRole('button',{name:'Queue message',exact:true}).tap();
+      await page.locator('#queued-prompts').getByText('After pausing').waitFor();
       const pause=page.getByRole('button',{name:'Pause reply'});
       assert.equal(await pause.locator('use').getAttribute('href'),'#i-pause');
       await pause.tap();
       await page.getByText('Reply paused.',{exact:true}).waitFor();
       await page.reload();
       await page.getByText('Saved partial text',{exact:true}).waitFor();
-      await input.fill('After pausing');
-      await send.tap();
+      await page.getByRole('button',{name:'Resume queue'}).tap();
       await page.getByText('Continued',{exact:true}).waitFor();
       await back.click();
     }
