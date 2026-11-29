@@ -7,7 +7,7 @@ const slug = /^claude-[a-z0-9][a-z0-9.-]{0,110}$/;
 function launch(args) {
   return spawn('claude',args,{cwd:'/tmp',detached:true,stdio:['pipe','pipe','ignore']});
 }
-async function reply({operation,thread,prompt,model,expectedEmail}, start=launch, publish=()=>{}) {
+async function reply({operation,thread,prompt,model,expectedEmail}, start=launch, publish=()=>{}, signal) {
   const catalogOnly = operation === 'models' || operation === 'account' || operation === 'usage';
   const session = thread || randomUUID(), request = randomUUID();
   const args = ['-p','--input-format','stream-json','--output-format','stream-json','--verbose',
@@ -21,6 +21,7 @@ async function reply({operation,thread,prompt,model,expectedEmail}, start=launch
     try { process.kill(-proc.pid,'SIGKILL'); } catch (err) { if (err.code !== 'ESRCH') throw err; }
   }};
   const closed = new Promise(resolve=>{proc.once('close',resolve);proc.once('error',()=>resolve(-1));});
+  signal?.addEventListener('abort',stop,{once:true});
   const timer = setTimeout(stop,operation === 'usage' ? 15000 : 115000);
   const send = data => proc.stdin.write(JSON.stringify(data)+'\n');
   let account, sent=false, assistantText, result;
@@ -66,8 +67,9 @@ async function reply({operation,thread,prompt,model,expectedEmail}, start=launch
       }
     }
     return await closed===0 && result ? result : {status:'interrupted'};
-  } finally {clearTimeout(timer);stop();}
+  } finally {signal?.removeEventListener('abort',stop);clearTimeout(timer);stop();}
 }
+const runWorkspaceTurn = (turn,emit,signal) => reply(turn,launch,emit,signal);
 module.exports={reply};
 if (require.main===module || (!process.argv[1] && process.execArgv.includes('-e'))) {
   const emit=value=>process.stdout.write(JSON.stringify(value)+'\n');

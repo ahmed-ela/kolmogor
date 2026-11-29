@@ -32,6 +32,8 @@ The workspace picker groups models by provider. Codex lists every selectable mod
 
 Within a provider, the next message resumes the bound CLI session. Switching providers starts a new provider session in the same Kolmogor chat and includes recent completed exchanges from that chat. Transfers are limited to 32 KiB and 64 exchanges. The transfer marks omitted or shortened history, while the complete transcript stays in SQLite. Gemini checks the selected model and effort in its ACP session before dispatch. Completed replies retain their model and reopening restores the last successful choice.
 
+On iPhone, the composer’s two-bar Pause button interrupts the active reply. Partial text stays in the chat after reopening. Pausing withdraws pending approvals. An action already running can finish, and its receipt stays visible. A new message continues the chat from its saved history.
+
 ### Workspace access
 
 In **Settings → Workspace access**, **Restricted** asks for approval on each action.

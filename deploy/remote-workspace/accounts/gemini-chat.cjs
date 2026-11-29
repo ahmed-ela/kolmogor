@@ -30,7 +30,7 @@ function controls(options = []) {
   );
 }
 
-async function reply({ thread, prompt, model }, publish = () => {}, start = spawn) {
+async function reply({ thread, prompt, model }, publish = () => {}, start = spawn, signal) {
   if (!gemini.test(model) || (thread && !uuid.test(thread))) return { status: 'model_unavailable' };
   // Keep the user's workspace files and project customizations outside this chat.
   const cwd = fs.mkdtempSync('/tmp/kolmogor-gemini-');
@@ -53,6 +53,7 @@ async function reply({ thread, prompt, model }, publish = () => {}, start = spaw
         }
       }
     }
+    signal?.addEventListener('abort',stop,{once:true});
     timer = setTimeout(stop, 115000);
     proc.stdin.on('error', () => {});
     const closed = new Promise((resolve) => {
@@ -137,6 +138,7 @@ async function reply({ thread, prompt, model }, publish = () => {}, start = spaw
       }
       return (await closed) === 0 && result ? result : { status: 'interrupted' };
     } finally {
+      signal?.removeEventListener('abort',stop);
       stop();
     }
   } finally {
@@ -144,6 +146,7 @@ async function reply({ thread, prompt, model }, publish = () => {}, start = spaw
     fs.rmSync(cwd, { recursive: true, force: true });
   }
 }
+const runWorkspaceTurn = (turn,emit,signal) => reply(turn,emit,spawn,signal);
 module.exports = { reply };
 if (require.main === module || (!process.argv[1] && process.execArgv.includes('-e'))) {
   const write = (value) => process.stdout.write(JSON.stringify(value) + '\n');

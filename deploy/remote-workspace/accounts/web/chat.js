@@ -48,6 +48,9 @@ export function openChats(account) {
     timer;
 
   const usage = document.documentElement.dataset.ui === 'iphone' ? phoneUsage(api) : undefined;
+  const phone = document.documentElement.dataset.ui === 'iphone';
+  let workingRequest, pausePosting, pauseRequested = false;
+  const sendButton = $('chat-send');
   const drafts = new Map();
   const choices = new Map();
   const picker = $('chat-model');
@@ -199,7 +202,13 @@ export function openChats(account) {
     providerPicker.disabled = profilePicker.disabled;
     picker.disabled = !historyReady || !catalog.length || sending || working || Boolean(retry && retry.prompt === input.value);
     $('retry-models').hidden = !visible || !catalogError;
-    $('chat-send').disabled = sending || working || !historyReady || !picker.value || !$('chat-input').value.trim();
+    const canPause = phone && working && Boolean(workingRequest);
+    sendButton.type = canPause ? 'button' : 'submit';
+    sendButton.setAttribute('aria-label',canPause ? 'Pause reply' : 'Send');
+    sendButton.title = canPause ? 'Pause reply' : 'Send';
+    sendButton.querySelector('use').setAttribute('href',canPause ? '#i-pause' : '#i-send');
+    sendButton.disabled = canPause ? pauseRequested || pausePosting === workingRequest :
+      sending || working || !historyReady || !picker.value || !input.value.trim();
     input.readOnly = sending;
     $('new-chat').disabled = sending || selected === '';
     $('all-chats').disabled = sending;
@@ -229,6 +238,7 @@ export function openChats(account) {
     busyRead = false;
     sending = false;
     working = false;
+    workingRequest = undefined; pausePosting = undefined; pauseRequested = false;
     retry = drafts.get(id)?.retry;
     followReply = true;
     $('chat-heading').textContent = id === null ? 'Chats' : 'New chat';
@@ -330,12 +340,14 @@ export function openChats(account) {
         }
         messages.push(card);
       }
+      if (turn.pauseRequested && turn.reply) line(sourceName(turn.requestedModel),turn.reply,'Partial reply');
+      if (turn.state === 'paused') line('Workspace','Reply paused.');
       if (turn.state === 'completed') {
         const label = turn.model && (turn.requestedModel && turn.requestedModel !== turn.model
           ? turn.model + ' (requested ' + turn.requestedModel + ')' : turn.model.replace(/^gemini\//,''));
         line(sourceName(turn.model), turn.reply, label);
       }
-      if (turn.state === 'working') {
+      if (turn.state === 'working' && !turn.pauseRequested) {
         const text = streamRequest === turn.request ? preview : '';
         const live = line(sourceName(turn.requestedModel), text);
         live.id = 'live-reply';
@@ -347,7 +359,11 @@ export function openChats(account) {
     $('messages').replaceChildren(...messages);
     $('older-turns').hidden = !next;
     const latest = turns.at(-1);
-    $('chat-status').textContent = !working ? '' : latest.actions?.at(-1)?.state === 'pending'
+    workingRequest = working ? latest.request : undefined;
+    pauseRequested = Boolean(working && latest.pauseRequested);
+    $('chat-status').textContent = !working ? '' : pauseRequested ?
+      (latest.actions?.at(-1)?.state === 'running' ? 'Pausing after the current action…' : 'Pausing…') :
+      latest.actions?.at(-1)?.state === 'pending'
       ? 'Waiting for your approval' : sourceName(latest.requestedModel) + ' is replying…';
     controls();
     if (older) scroller.scrollTop = scroller.scrollHeight - anchor;
@@ -386,7 +402,7 @@ export function openChats(account) {
       for (const row of incoming) {
         const id = idOf(row),
           prior = cache.get(id);
-        if (!prior || (selected ? prior.state !== row.state || JSON.stringify(prior.actions) !== JSON.stringify(row.actions) : prior.updated !== row.updated))
+        if (!prior || (selected ? prior.state !== row.state || prior.pauseRequested !== row.pauseRequested || JSON.stringify(prior.actions) !== JSON.stringify(row.actions) : prior.updated !== row.updated))
           changed = true;
         cache.set(id, row);
       }
@@ -428,10 +444,31 @@ export function openChats(account) {
     sizeInput();
     controls();
   };
+  sendButton.addEventListener('click',async event => {
+    if (sendButton.type !== 'button') return;
+    event.preventDefault();
+    const chat = selected, request = workingRequest;
+    if (!request || sendButton.disabled) return;
+    pausePosting = request;
+    controls();
+    try {
+      await api('/'+chat+'/turns/'+request+'/pause',{});
+      if (selected === chat && workingRequest === request) {
+        pauseRequested = true;
+        $('chat-status').textContent = 'Pausing…';
+        requestActionRefresh();
+      }
+    } catch (err) {
+      if (selected === chat && workingRequest === request) $('chat-status').textContent = err.message;
+    } finally {
+      if (pausePosting === request) pausePosting = undefined;
+      controls();
+    }
+  });
   $('chat-form').onsubmit = async (event) => {
     event.preventDefault();
     const prompt = $('chat-input').value;
-    if ($('chat-send').disabled) return;
+    if (working || sendButton.disabled) return;
     if (!retry || retry.prompt !== prompt) retry = { prompt, model: picker.value, profile:catalogProfile, request: crypto.randomUUID() };
     generation++;
     busyRead = false;
@@ -457,6 +494,8 @@ export function openChats(account) {
       input.value = '';
       sizeInput();
       working = true;
+      workingRequest = result.request;
+      pauseRequested = false;
       $('chat-status').textContent = sourceName(storedModel) + ' is replying…';
     } catch (err) {
       if (err.status >= 400 && err.status < 500) retry = undefined;

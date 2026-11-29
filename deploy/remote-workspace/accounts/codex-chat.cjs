@@ -40,13 +40,14 @@ function failureStatus(error) {
   }
 }
 
-async function reply({ thread, prompt, model, operation, expectedEmail }, start = launch, publish = output) {
+async function reply({ thread, prompt, model, operation, expectedEmail }, start = launch, publish = output, signal) {
   const proc = start();
   const stop = () => {
     if (proc.pid && proc.exitCode === null && proc.signalCode === null) {
       try { process.kill(-proc.pid, 'SIGKILL'); } catch (err) { if (err.code !== 'ESRCH') throw err; }
     }
   };
+  signal?.addEventListener('abort', stop, {once:true});
   const closed = new Promise((resolve) => {
     proc.once('error', () => resolve(-1));
     proc.once('close', resolve);
@@ -170,11 +171,13 @@ async function reply({ thread, prompt, model, operation, expectedEmail }, start 
       return {status:'completed', thread:session, reply:answer, ...(account && {account}), ...(resolvedModel ? {model:resolvedModel} : {}), ...(rerouted && {rerouted})};
     return {status:failed ? (finalFailure ?? 'failed') : 'interrupted', thread:session};
   } finally {
+    signal?.removeEventListener('abort',stop);
     clearTimeout(timeout);
     stop();
   }
 }
 
+const runWorkspaceTurn = (turn,emit,signal) => reply(turn,launch,emit,signal);
 module.exports = { reply };
 if (require.main === module || (!process.argv[1] && process.execArgv.includes('-e')))
   reply(JSON.parse(readFileSync(0, 'utf8'))).then(output).catch(() => { process.exitCode = 1; });
