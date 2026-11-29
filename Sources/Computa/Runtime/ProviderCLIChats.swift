@@ -5,6 +5,8 @@ actor ProviderCLIChats {
     struct Record: Codable {
         var task: AgentTask
         var session: String
+        var defaultThinkingEffort: String? = nil
+        var appliedThinkingEffort: String? = nil
     }
     struct Turn {
         var id = UUID().uuidString
@@ -136,32 +138,115 @@ actor ProviderCLIChats {
             guard let session = config["sessionId"] as? String, !session.isEmpty else {
                 throw AgentCLIError.protocolError("The provider did not confirm a CLI session.")
             }
+            let catalog = AgentCLIModels(session: config)
+            let initialOptions = config["configOptions"] as? [[String: Any]] ?? []
+            let initialEffort = AgentCLIThinkingEffort(configOptions: initialOptions)
+            var currentModel = catalog.currentValue
+            var currentEffort = initialEffort
+            var needsDefaultRestore = false
+            var probing = catalog.configID != nil && (initialEffort != nil || [.antigravity, .claude].contains(provider))
             var seen = Set<String>()
-            let options = AgentCLIModels(session: config).entries.compactMap { row -> LocalModelOption? in
+            var options: [LocalModelOption] = []
+            for row in catalog.entries {
                 let id = provider.route + "/model/" + row.id
-                guard ProviderCLI.slug(id) != nil, seen.insert(id).inserted else { return nil }
-                return LocalModelOption(id: id, label: provider.name + " / " + row.label, detail: row.id, highMemory: false)
+                guard ProviderCLI.slug(id) != nil, seen.insert(id).inserted else { continue }
+                var effort: AgentCLIThinkingEffort?
+                if probing, let key = catalog.configID {
+                    if row.id == currentModel && !needsDefaultRestore {
+                        effort = currentEffort
+                    } else {
+                        do {
+                            if needsDefaultRestore, let initialModel = catalog.currentValue, row.id != initialModel {
+                                let restored = try await rpc(conn, "session/set_config_option", [
+                                    "sessionId": session, "configId": key, "value": initialModel,
+                                ], timeout: .seconds(10))
+                                if let controls = restored["configOptions"] as? [[String: Any]],
+                                   controls.first(where: { $0["id"] as? String == key })?["currentValue"] as? String == initialModel {
+                                    currentModel = initialModel
+                                    currentEffort = AgentCLIThinkingEffort(configOptions: controls)
+                                    needsDefaultRestore = false
+                                }
+                            }
+                            let changed = try await rpc(conn, "session/set_config_option", [
+                                "sessionId": session, "configId": key, "value": row.id,
+                            ], timeout: .seconds(10))
+                            if let controls = changed["configOptions"] as? [[String: Any]],
+                               controls.first(where: { $0["id"] as? String == key })?["currentValue"] as? String == row.id {
+                                let parsed = AgentCLIThinkingEffort(configOptions: controls)
+                                currentModel = row.id
+                                currentEffort = parsed
+                                effort = parsed
+                                if parsed == nil, initialEffort != nil { needsDefaultRestore = true }
+                            }
+                        } catch {
+                            if shuttingDown || Task.isCancelled { throw error }
+                            if case AgentCLIError.cancelled = error { probing = false }
+                        }
+                    }
+                }
+                options.append(LocalModelOption(
+                    id: id, label: provider.name + " / " + row.label, detail: row.id, highMemory: false,
+                    thinkingEfforts: effort?.values, defaultThinkingEffort: effort?.defaultValue
+                ))
             }
             await conn.close()
             return options
         } catch { await conn.close(); throw error }
     }
 
-    private func selectModel(_ modelID: String, session: String, config: [String: Any], connection conn: AgentCLIConnection) async throws {
-        if let slug = ProviderCLI.slug(modelID) {
-            let catalog = AgentCLIModels(session: config)
-            guard catalog.entries.contains(where: { $0.id == slug }) else {
-                throw AgentCLIError.unavailable("The CLI no longer lists this model. Refresh its models and choose again.")
+    @discardableResult
+    private func selectModel(_ modelID: String, session: String, config: [String: Any], connection conn: AgentCLIConnection) async throws -> [[String: Any]] {
+        let initial = config["configOptions"] as? [[String: Any]] ?? []
+        guard let slug = ProviderCLI.slug(modelID) else { return initial }
+        let catalog = AgentCLIModels(session: config)
+        guard catalog.entries.contains(where: { $0.id == slug }) else {
+            throw AgentCLIError.unavailable("The CLI no longer lists this model. Refresh its models and choose again.")
+        }
+        if let key = catalog.configID {
+            let changed = try await rpc(conn, "session/set_config_option", ["sessionId": session, "configId": key, "value": slug])
+            let controls = changed["configOptions"] as? [[String: Any]]
+            guard let controls, controls.first(where: { $0["id"] as? String == key })?["currentValue"] as? String == slug else {
+                throw AgentCLIError.protocolError("The CLI did not confirm the selected model.")
             }
-            if let key = catalog.configID {
-                let changed = try await rpc(conn, "session/set_config_option", ["sessionId": session, "configId": key, "value": slug])
-                let controls = changed["configOptions"] as? [[String: Any]]
-                guard controls?.first(where: { $0["id"] as? String == key })?["currentValue"] as? String == slug else {
-                    throw AgentCLIError.protocolError("The CLI did not confirm the selected model.")
-                }
-            } else {
-                _ = try await rpc(conn, "session/set_model", ["sessionId": session, "modelId": slug])
+            return controls
+        } else {
+            _ = try await rpc(conn, "session/set_model", ["sessionId": session, "modelId": slug])
+            return initial
+        }
+    }
+
+    private func selectThinkingEffort(_ effort: String?, wasOverridden: Bool, defaultEffort: String?,
+                                      session: String, configOptions: [[String: Any]], connection conn: AgentCLIConnection) async throws {
+        let control = AgentCLIThinkingEffort(configOptions: configOptions)
+        if let effort {
+            guard let control, control.values.contains(effort) else {
+                throw AgentRuntimeCapabilityError.thinkingEffortUnsupported
             }
+            let changed = try await rpc(conn, "session/set_config_option", [
+                "sessionId": session, "configId": control.configID, "value": effort,
+            ])
+            let controls = changed["configOptions"] as? [[String: Any]]
+            guard controls?.first(where: { $0["id"] as? String == control.configID })?["currentValue"] as? String == effort else {
+                throw AgentCLIError.protocolError("The CLI did not confirm the selected thinking effort.")
+            }
+            return
+        }
+        guard wasOverridden, let control else { return }
+        let target: String?
+        if let sentinel = control.providerDefaultValue {
+            target = control.currentValue != sentinel ? sentinel : nil
+        } else if let fallback = defaultEffort, control.values.contains(fallback), control.currentValue != fallback {
+            target = fallback
+        } else {
+            target = nil
+        }
+        guard let target else { return }
+        let changed = try await rpc(conn, "session/set_config_option", [
+            "sessionId": session, "configId": control.configID, "value": target,
+        ])
+        let controls = changed["configOptions"] as? [[String: Any]]
+        guard controls?.first(where: { $0["id"] as? String == control.configID })?["currentValue"] as? String == target else {
+            throw AgentCLIError.protocolError("The CLI did not confirm the default thinking effort.")
         }
     }
 
@@ -194,7 +279,7 @@ actor ProviderCLIChats {
         } catch { await conn.close(); throw error }
     }
 
-    func submit(_ prompt: String, id: String, provider: ProviderCLI, modelID: String) async throws {
+    func submit(_ prompt: String, id: String, provider: ProviderCLI, modelID: String, thinkingEffort: String? = nil) async throws {
         guard UUID(uuidString: id) != nil, !shuttingDown else { throw AgentCLIError.cancelled }
         guard active[id] == nil else { throw InstalledCodexCLI.Failure.busy }
         let saved = records[id]
@@ -249,7 +334,11 @@ actor ProviderCLIChats {
                 session = newID
             }
             try check(id, turnID)
-            try await selectModel(modelID, session: session, config: config, connection: conn)
+            let configOptions = try await selectModel(modelID, session: session, config: config, connection: conn)
+            try check(id, turnID)
+            let observedDefault = saved?.defaultThinkingEffort ?? AgentCLIThinkingEffort(configOptions: configOptions)?.defaultValue
+            try await selectThinkingEffort(thinkingEffort, wasOverridden: saved?.appliedThinkingEffort != nil,
+                defaultEffort: observedDefault, session: session, configOptions: configOptions, connection: conn)
             try check(id, turnID)
             var task = saved?.task ?? AgentTask(id: id, runtimeThreadID: id, title: String(prompt.prefix(72)),
                 summary: prompt, status: .running, workspace: directory.path, model: modelID, entries: [])
@@ -258,7 +347,7 @@ actor ProviderCLIChats {
             task.status = .running
             task.updatedAt = .now
             task.entries.append(.init(kind: .user, title: "You", body: prompt, turnID: turnID))
-            try save(Record(task: task, session: session))
+            try save(Record(task: task, session: session, defaultThinkingEffort: observedDefault, appliedThinkingEffort: thinkingEffort))
             active[id]?.session = session
             active[id]?.acceptingUpdates = true
             publish(.taskThreadBound(taskID: id, threadID: id))

@@ -132,7 +132,9 @@ actor SelectableCodexRuntime: AgentRuntimeClient {
     }
 
     func submit(prompt: String, toTaskID taskID: String, modelID: String, accessMode: AccessMode, thinkingEffort: String?) async throws {
-        if thinkingEffort != nil, InstalledCodexCLI.slug(modelID) == nil { throw AgentRuntimeCapabilityError.thinkingEffortUnsupported }
+        if thinkingEffort != nil, InstalledCodexCLI.slug(modelID) == nil, ProviderCLI.slug(modelID) == nil {
+            throw AgentRuntimeCapabilityError.thinkingEffortUnsupported
+        }
         listen()
         if let provider = ProviderCLI(modelID: modelID) {
             guard owners[taskID] == nil, providerOwners[taskID].map({ $0 == provider }) != false else { throw InstalledCodexCLI.Failure.differentRuntime }
@@ -140,7 +142,7 @@ actor SelectableCodexRuntime: AgentRuntimeClient {
             defer { submitting.remove(taskID) }
             let previous = providerOwners[taskID]
             providerOwners[taskID] = provider
-            do { try await providerChats.submit(prompt, id: taskID, provider: provider, modelID: modelID) }
+            do { try await providerChats.submit(prompt, id: taskID, provider: provider, modelID: modelID, thinkingEffort: thinkingEffort) }
             catch { providerOwners[taskID] = previous; throw error }
             return
         }

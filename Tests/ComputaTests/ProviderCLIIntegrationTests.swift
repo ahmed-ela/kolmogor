@@ -16,6 +16,327 @@ final class ProviderCLIIntegrationTests: XCTestCase {
         XCTAssertNil(ProviderCLI(modelID: "cli/gemini/default"))
     }
 
+    func testThinkingEffortOptionParsingAcrossAntigravityAndClaude() {
+        let antigravity = AgentCLIThinkingEffort(session: ["configOptions": [
+            ["id": "model", "category": "model", "currentValue": "gemini-4-neon", "options": [["value": "gemini-4-neon", "name": "Gemini 4 Neon"]]],
+            ["id": "thought_level", "category": "thought_level", "currentValue": "high", "options": [
+                ["value": "low", "name": "Low"], ["value": "medium", "name": "Medium"],
+                ["value": "high", "name": "High"], ["value": "xhigh", "name": "Extra"],
+            ]],
+        ]])
+        XCTAssertEqual(antigravity?.configID, "thought_level")
+        XCTAssertEqual(antigravity?.values, ["low", "medium", "high", "xhigh"])
+        XCTAssertEqual(antigravity?.defaultValue, "high")
+        XCTAssertNil(antigravity?.providerDefaultValue)
+
+        let claude = AgentCLIThinkingEffort(session: ["configOptions": [
+            ["id": "effort", "category": "thought_level", "currentValue": "default", "options": [
+                ["value": "default", "name": "Default"], ["value": "low", "name": "Low"],
+                ["value": "medium", "name": "Medium"], ["value": "high", "name": "High"], ["value": "max", "name": "Max"],
+            ]],
+        ]])
+        XCTAssertEqual(claude?.configID, "effort")
+        XCTAssertEqual(claude?.values, ["low", "medium", "high", "max"])
+        XCTAssertNil(claude?.defaultValue)
+        XCTAssertEqual(claude?.providerDefaultValue, "default")
+
+        let claudeConfigured = AgentCLIThinkingEffort(session: ["configOptions": [
+            ["id": "effort", "category": "thought_level", "currentValue": "medium", "options": [
+                ["group": "Levels", "options": [["value": "default", "name": "Default"], ["value": "medium", "name": "Medium"], ["value": "medium", "name": "Medium"]]],
+            ]],
+        ]])
+        XCTAssertEqual(claudeConfigured?.values, ["medium"])
+        XCTAssertEqual(claudeConfigured?.defaultValue, "medium")
+        XCTAssertEqual(claudeConfigured?.providerDefaultValue, "default")
+
+        XCTAssertNil(AgentCLIThinkingEffort(session: ["configOptions": [
+            ["id": "effort", "category": "thought_level", "currentValue": "default", "options": [["value": "default", "name": "Default"]]],
+        ]]))
+        XCTAssertNil(AgentCLIThinkingEffort(session: ["configOptions": [
+            ["id": "mode", "category": "mode", "currentValue": "default", "options": [["value": "default", "name": "Default"]]],
+        ]]))
+    }
+
+    @MainActor
+    func testAntigravityAndClaudeThinkingEffortsDiscoverDispatchResetAndRestore() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let agyLog = root.appendingPathComponent("agy.log")
+        let agyBin = root.appendingPathComponent("agy")
+        let agyScript = #"""
+        #!/usr/bin/python3
+        import json, os, sys
+        from pathlib import Path
+        log_path = Path(os.environ["FIXTURE_LOG"])
+        efforts_by_model = {
+            "gemini-4-neon": ["low", "medium", "high", "xhigh"],
+            "gemini-4-carbon": ["low", "medium", "high"],
+            "gemini-pro-orchestrator": None,
+            "gemini-3.8-flash": ["low", "medium", "high"],
+        }
+        state_path = Path(os.environ["FIXTURE_STATE"])
+        def load_state():
+            if state_path.exists(): return json.loads(state_path.read_text())
+            return {"model": "gemini-4-neon", "thought": "high"}
+        def save_state(st): state_path.write_text(json.dumps(st))
+        def options_for(st):
+            opts = [{
+                "id": "model", "category": "model", "currentValue": st["model"],
+                "options": [
+                    {"value": "gemini-4-neon", "name": "Gemini 4 Neon"},
+                    {"value": "gemini-4-carbon", "name": "Gemini 4 Carbon"},
+                    {"value": "gemini-pro-orchestrator", "name": "Orchestrator"},
+                    {"value": "gemini-3.8-flash", "name": "Gemini 3.8 Flash"},
+                ],
+            }]
+            allowed = efforts_by_model.get(st["model"])
+            if allowed:
+                opts.append({
+                    "id": "thought_level", "category": "thought_level", "currentValue": st["thought"],
+                    "options": [{"value": v, "name": v.title()} for v in allowed],
+                })
+            return opts
+        st = {"model": "gemini-4-neon", "thought": "high"}
+        for line in sys.stdin:
+            m = json.loads(line); method = m["method"]; p = m.get("params", {})
+            if method == "initialize":
+                result = {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}
+            elif method == "session/new":
+                st = {"model": "gemini-4-neon", "thought": "high"}
+                result = {"sessionId": "agy-session", "configOptions": options_for(st)}
+            elif method == "session/load":
+                st = load_state()
+                result = {"configOptions": options_for(st)}
+            elif method == "session/set_config_option":
+                cid, val = p["configId"], p["value"]
+                if cid == "model":
+                    st["model"] = val
+                    allowed = efforts_by_model.get(val)
+                    if not allowed: st["thought"] = None
+                    elif st["thought"] not in allowed: st["thought"] = "high" if val == "gemini-4-neon" else "medium"
+                elif cid == "thought_level":
+                    allowed = efforts_by_model.get(st["model"]) or []
+                    if val not in allowed:
+                        print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "error": {"code": -32602, "message": "Invalid effort"}}), flush=True)
+                        continue
+                    st["thought"] = val
+                result = {"configOptions": options_for(st)}
+            elif method == "session/prompt":
+                save_state(st)
+                with log_path.open("a") as f: f.write(json.dumps(st) + "\n")
+                print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+                    "sessionId": "agy-session",
+                    "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"{st['model']}:{st['thought']}"}},
+                }}), flush=True)
+                result = {"stopReason": "end_turn"}
+            else:
+                raise Exception(method)
+            print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": result}), flush=True)
+        """#
+        let agyWrapper = "#!/bin/sh\nFIXTURE_LOG=\(ProviderCLISetup.shellWord(agyLog.path)) FIXTURE_STATE=\(ProviderCLISetup.shellWord(root.appendingPathComponent("agy-state.json").path)) exec /usr/bin/python3 \(ProviderCLISetup.shellWord(root.appendingPathComponent("agy.py").path)) \"$@\"\n"
+        try Data(agyScript.utf8).write(to: root.appendingPathComponent("agy.py"))
+        try Data(agyWrapper.utf8).write(to: agyBin)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: agyBin.path)
+
+        let claudeLog = root.appendingPathComponent("claude.log")
+        let claudeBin = root.appendingPathComponent("claude")
+        try Data("#!/bin/sh\nexit 0\n".utf8).write(to: claudeBin)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: claudeBin.path)
+        let claudeAcpBin = root.appendingPathComponent("claude-agent-acp")
+        let claudeScript = #"""
+        #!/usr/bin/python3
+        import json, os, sys
+        from pathlib import Path
+        log_path = Path(os.environ["FIXTURE_LOG"])
+        state_path = Path(os.environ["FIXTURE_STATE"])
+        efforts_by_model = {
+            "haiku": None,
+            "sonnet": ["default", "low", "medium", "high"],
+            "opus": ["default", "low", "medium", "high", "max"],
+        }
+        def load_state():
+            if state_path.exists(): return json.loads(state_path.read_text())
+            return {"model": "haiku", "effort": "default"}
+        def save_state(st): state_path.write_text(json.dumps(st))
+        def options_for(st):
+            opts = [{
+                "id": "model", "category": "model", "currentValue": st["model"],
+                "options": [
+                    {"value": "haiku", "name": "Haiku"},
+                    {"value": "sonnet", "name": "Sonnet"},
+                    {"value": "opus", "name": "Opus"},
+                ],
+            }]
+            allowed = efforts_by_model.get(st["model"])
+            if allowed:
+                opts.append({
+                    "id": "effort", "category": "thought_level", "currentValue": st["effort"] if st["effort"] in allowed else "default",
+                    "options": [{"value": v, "name": v.title()} for v in allowed],
+                })
+            return opts
+        st = {"model": "haiku", "effort": "default"}
+        for line in sys.stdin:
+            m = json.loads(line); method = m["method"]; p = m.get("params", {})
+            if method == "initialize":
+                result = {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}
+            elif method == "session/new":
+                st = {"model": "haiku", "effort": "default"}
+                result = {"sessionId": "claude-session", "configOptions": options_for(st)}
+            elif method == "session/load":
+                st = load_state()
+                result = {"configOptions": options_for(st)}
+            elif method == "session/set_config_option":
+                cid, val = p["configId"], p["value"]
+                if cid == "model":
+                    st["model"] = val
+                    allowed = efforts_by_model.get(val)
+                    if not allowed or st["effort"] not in allowed: st["effort"] = "default"
+                elif cid == "effort":
+                    allowed = efforts_by_model.get(st["model"]) or []
+                    if val not in allowed:
+                        print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "error": {"code": -32602, "message": "Invalid effort"}}), flush=True)
+                        continue
+                    st["effort"] = val
+                result = {"configOptions": options_for(st)}
+            elif method == "session/prompt":
+                save_state(st)
+                with log_path.open("a") as f: f.write(json.dumps(st) + "\n")
+                print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+                    "sessionId": "claude-session",
+                    "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"{st['model']}:{st['effort']}"}},
+                }}), flush=True)
+                result = {"stopReason": "end_turn"}
+            else:
+                raise Exception(method)
+            print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": result}), flush=True)
+        """#
+        let claudeWrapper = "#!/bin/sh\nFIXTURE_LOG=\(ProviderCLISetup.shellWord(claudeLog.path)) FIXTURE_STATE=\(ProviderCLISetup.shellWord(root.appendingPathComponent("claude-state.json").path)) exec /usr/bin/python3 \(ProviderCLISetup.shellWord(root.appendingPathComponent("claude-acp.py").path)) \"$@\"\n"
+        try Data(claudeScript.utf8).write(to: root.appendingPathComponent("claude-acp.py"))
+        try Data(claudeWrapper.utf8).write(to: claudeAcpBin)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: claudeAcpBin.path)
+
+        var config = CodexAppServerRuntime.Configuration.localQwen
+        config.codexHomePath = root.appendingPathComponent("store").path
+        let runtime = SelectableCodexRuntime(configuration: config, providerCLISearchDirectories: [root.path, "/usr/bin"])
+        let prefs = isolatedTestPreferences()
+        let state = AppState(tasks: [], runtime: runtime, preferences: prefs)
+        let listener = Task { @MainActor in
+            for await event in runtime.events() { state.apply(event) }
+        }
+        defer { listener.cancel() }
+
+        func connect(_ provider: ProviderCLI) async throws {
+            state.connectModelProvider(route: provider.route)
+            let deadline = ContinuousClock.now.advanced(by: .seconds(10))
+            while state.providerCLISetups.first(where: { $0.route == provider.route })?.connected != true,
+                  ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertTrue(state.providerCLISetups.first(where: { $0.route == provider.route })?.connected == true)
+        }
+
+        func sendAndWait(taskID: String, prompt: String) async throws -> String {
+            let previousCount = state.tasks.first(where: { $0.id == taskID })?.entries.count ?? 0
+            let accepted = await state.submit(prompt: prompt, toTaskID: taskID)
+            XCTAssertTrue(accepted)
+            let deadline = ContinuousClock.now.advanced(by: .seconds(10))
+            while ContinuousClock.now < deadline {
+                if let task = state.tasks.first(where: { $0.id == taskID }), task.status == .completed, task.entries.count > previousCount {
+                    return task.entries.last?.body ?? ""
+                }
+                if let task = state.tasks.first(where: { $0.id == taskID }), task.status == .failed {
+                    XCTFail(task.entries.last?.body ?? "Turn failed")
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            throw AgentCLIError.protocolError("Timed out waiting for reply")
+        }
+
+        // 1. Antigravity CLI discovery & sticky default preservation across non-thinking orchestrator model
+        try await connect(.antigravity)
+        let agyOptions = WebUISnapshot(state: state).modelOptions.filter { $0.id.hasPrefix("cli/antigravity/model/") }
+        XCTAssertEqual(agyOptions.map(\.id), [
+            "cli/antigravity/model/gemini-4-neon",
+            "cli/antigravity/model/gemini-4-carbon",
+            "cli/antigravity/model/gemini-pro-orchestrator",
+            "cli/antigravity/model/gemini-3.8-flash",
+        ])
+        XCTAssertEqual(agyOptions.map(\.thinkingEfforts), [
+            ["low", "medium", "high", "xhigh"],
+            ["low", "medium", "high"],
+            nil,
+            ["low", "medium", "high"],
+        ])
+        XCTAssertEqual(agyOptions.map(\.defaultThinkingEffort), ["high", "high", nil, "high"])
+
+        // Selection validation, explicit effort dispatch, default restoration, and stale effort rejection
+        state.createTask()
+        let agyTaskID = try XCTUnwrap(state.selectedTaskID)
+        XCTAssertFalse(state.setTaskModel("cli/antigravity/model/gemini-4-carbon", taskID: agyTaskID, thinkingEffort: "xhigh"))
+        XCTAssertFalse(state.setTaskModel("cli/antigravity/model/gemini-pro-orchestrator", taskID: agyTaskID, thinkingEffort: "low"))
+        XCTAssertTrue(state.setTaskModel("cli/antigravity/model/gemini-4-neon", taskID: agyTaskID, thinkingEffort: "low"))
+        let agyFirst = try await sendAndWait(taskID: agyTaskID, prompt: "first")
+        XCTAssertEqual(agyFirst, "gemini-4-neon:low")
+
+        do {
+            try await runtime.submit(prompt: "invalid", toTaskID: agyTaskID,
+                modelID: "cli/antigravity/model/gemini-4-carbon", accessMode: .askEveryTime, thinkingEffort: "xhigh")
+            XCTFail("Accepted unsupported thinking effort on Antigravity CLI")
+        } catch AgentRuntimeCapabilityError.thinkingEffortUnsupported { }
+
+        XCTAssertTrue(state.setTaskModel("cli/antigravity/model/gemini-4-carbon", taskID: agyTaskID))
+        let agySecond = try await sendAndWait(taskID: agyTaskID, prompt: "second")
+        XCTAssertEqual(agySecond, "gemini-4-carbon:high")
+
+        // Idle model+effort switch persists across relaunch for ProviderCLI chats
+        XCTAssertTrue(state.setTaskModel("cli/antigravity/model/gemini-4-neon", taskID: agyTaskID, thinkingEffort: "xhigh"))
+
+        // 2. Claude Code discovery starting from non-thinking Haiku, explicit "max", and reset to "default"
+        try await connect(.claude)
+        let claudeOptions = WebUISnapshot(state: state).modelOptions.filter { $0.id.hasPrefix("cli/claude/model/") }
+        XCTAssertEqual(claudeOptions.map(\.id), [
+            "cli/claude/model/haiku",
+            "cli/claude/model/sonnet",
+            "cli/claude/model/opus",
+        ])
+        XCTAssertEqual(claudeOptions.map(\.thinkingEfforts), [
+            nil,
+            ["low", "medium", "high"],
+            ["low", "medium", "high", "max"],
+        ])
+        XCTAssertEqual(claudeOptions.map(\.defaultThinkingEffort), [nil, nil, nil])
+
+        state.createTask()
+        let claudeTaskID = try XCTUnwrap(state.selectedTaskID)
+        XCTAssertFalse(state.setTaskModel("cli/claude/model/haiku", taskID: claudeTaskID, thinkingEffort: "low"))
+        XCTAssertFalse(state.setTaskModel("cli/claude/model/sonnet", taskID: claudeTaskID, thinkingEffort: "max"))
+        XCTAssertTrue(state.setTaskModel("cli/claude/model/opus", taskID: claudeTaskID, thinkingEffort: "max"))
+        let claudeFirst = try await sendAndWait(taskID: claudeTaskID, prompt: "claude first")
+        XCTAssertEqual(claudeFirst, "opus:max")
+
+        XCTAssertTrue(state.setTaskModel("cli/claude/model/opus", taskID: claudeTaskID))
+        let claudeSecond = try await sendAndWait(taskID: claudeTaskID, prompt: "claude default")
+        XCTAssertEqual(claudeSecond, "opus:default")
+
+        let stopped = await runtime.shutdown()
+        XCTAssertTrue(stopped.succeeded, stopped.issues.joined(separator: ", "))
+
+        let reopened = SelectableCodexRuntime(configuration: config, providerCLISearchDirectories: [root.path, "/usr/bin"])
+        let chats = try await reopened.loadTasks()
+        let relaunched = AppState(tasks: [], runtime: nil, preferences: prefs)
+        relaunched.replaceTasks(with: chats)
+        let restoredAgy = try XCTUnwrap(relaunched.tasks.first { $0.id == agyTaskID })
+        XCTAssertEqual(restoredAgy.model, "cli/antigravity/model/gemini-4-neon")
+        XCTAssertEqual(restoredAgy.thinkingEffort, "xhigh")
+        let restoredClaude = try XCTUnwrap(relaunched.tasks.first { $0.id == claudeTaskID })
+        XCTAssertEqual(restoredClaude.model, "cli/claude/model/opus")
+        XCTAssertNil(restoredClaude.thinkingEffort)
+        _ = await reopened.shutdown()
+    }
+
     func testOnlyAcknowledgedACPInterruptionsWithSettledToolsResume() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -357,10 +678,12 @@ final class ProviderCLIIntegrationTests: XCTestCase {
             let setup = try XCTUnwrap(picker.providerSetups.first { $0.route == provider.route })
             XCTAssertTrue(setup.connected, setup.detail ?? "Model discovery did not finish")
             let model = env["COMPUTA_TEST_AGENT_MODEL"].map { provider.route + "/model/" + $0 } ?? provider.modelID
-            XCTAssertTrue(picker.modelOptions.contains { $0.id == model })
+            let option = try XCTUnwrap(picker.modelOptions.first { $0.id == model })
+            let effort = env["COMPUTA_TEST_AGENT_EFFORT"]
+            if let effort { XCTAssertTrue(option.allowsThinkingEffort(effort), "Missing effort \(effort) in \(option.thinkingEfforts ?? [])") }
             state.createTask()
             let id = try XCTUnwrap(state.selectedTaskID)
-            XCTAssertTrue(state.setTaskModel(model, taskID: id))
+            XCTAssertTrue(state.setTaskModel(model, taskID: id, thinkingEffort: effort))
             let workspace = directory.appendingPathComponent("fixture", isDirectory: true)
             try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
             try await state.setTaskWorkspace(workspace, taskID: id)
