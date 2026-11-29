@@ -27,7 +27,13 @@ enum ComputaLaunchMode: Equatable {
     func makeState(
         runtimeFactory: () -> any AgentRuntimeClient = { SelectableCodexRuntime() },
         preferencesFactory: () -> UserDefaults = { .standard },
-        unreadCompletionStoreFactory: () -> ChatUnreadCompletionStore? = { .applicationDefault }
+        unreadCompletionStoreFactory: () -> ChatUnreadCompletionStore? = { .applicationDefault },
+        queuedPromptStoreFactory: () -> QueuedPromptStore? = { .applicationDefault },
+        queueSyncTransportFactory: () -> (any WorkspaceQueueSyncTransport)? = {
+            RemoteWorkspaceQueueTransport(origin: WorkspaceAccountWindow.defaultOrigin) {
+                await WorkspaceAccountWindow.sessionCookieHeader()
+            }
+        }
     ) -> AppState {
         switch self {
         case .application:
@@ -37,6 +43,8 @@ enum ComputaLaunchMode: Equatable {
             let browser = EmbeddedBrowserSession(defaults: preferences)
             return AppState(tasks: [], runtime: runtimeFactory(), preferences: preferences,
                             unreadCompletionStore: unreadCompletionStoreFactory(),
+                            queuedPromptStore: queuedPromptStoreFactory(),
+                            queueSyncTransport: queueSyncTransportFactory(),
                             browserSession: browser, desktopSidebar: CodexSidebarSync.installed(preferences: preferences))
         case .testHost:
             // A unique suite prevents even incidental test-host state changes
