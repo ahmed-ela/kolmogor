@@ -95,6 +95,7 @@ final class AppState {
     @ObservationIgnored private var didStartWebsiteModelDiscovery = false
     @ObservationIgnored private var startupWebsiteModelProviders: [String] = []
     @ObservationIgnored private var startupWebsiteModelAttemptedProviders: Set<String> = []
+    @ObservationIgnored private var rejectedWebsiteModelRefreshes: Set<String> = []
     @ObservationIgnored private var startupWebsiteModelInterruptedProviders: Set<String> = []
     @ObservationIgnored private var startupWebsiteModelRefreshTask: Task<Void, Never>?
     @ObservationIgnored private var startupWebsiteModelIdleObservation: UUID?
@@ -825,7 +826,7 @@ final class AppState {
         scheduleStartupWebsiteModelRefresh()
     }
 
-    private func requestAutomaticWebsiteModelRefresh(for modelID: String) {
+    func requestAutomaticWebsiteModelRefresh(for modelID: String) {
         guard didStartWebsiteModelDiscovery, !cookieMaintenanceOnlyLaunch, !isShuttingDown,
               let provider = WebsiteModelCatalog.selection(for: modelID)?.provider,
               WebsiteModelCatalog.discoveryProviders.contains(provider),
@@ -920,6 +921,17 @@ final class AppState {
     func refreshWebsiteModels(provider: String) async {
         guard WebsiteModelCatalog.discoveryProviders.contains(provider), canRefreshWebsiteModels else { return }
         await refreshWebsiteModels(providers: [provider], retryBlocked: true)
+    }
+
+    func refreshAfterUnavailableImportedModel(_ modelID: String, error: Error) async {
+        guard error as? EmbeddedWebModelTransport.Failure == .modelUnavailable,
+              let selection = WebsiteModelCatalog.importedSelection(for: modelID),
+              WebsiteModelCatalog.discoveryProviders.contains(selection.provider),
+              canRefreshWebsiteModels, rejectedWebsiteModelRefreshes.insert(selection.provider).inserted
+        else { return }
+        // Refresh only the account's menu. The original submission remains failed and
+        // its model remains selected until the user explicitly chooses another.
+        await refreshWebsiteModels(providers: [selection.provider], retryBlocked: false)
     }
 
     private var humanWebsiteRecoveryIsIdle: Bool {
