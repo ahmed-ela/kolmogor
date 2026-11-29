@@ -482,7 +482,8 @@ try {
       await input.fill('Check the redirected tab');
       await send.click();
       await page.getByText('Finish the sign-in.',{exact:true}).waitFor();
-      const handoff = page.getByRole('button',{name:'Continue sign-in',exact:true});
+      const handoff = page.locator('.agent-message').getByRole('button',{name:'Open sign-in window',exact:true});
+      await page.locator('.action-card').getByRole('button',{name:'Continue sign-in',exact:true}).waitFor();
       const launch = page.waitForResponse(r => r.url().endsWith('/sign-in') && r.request().method() === 'POST');
       await handoff.click();
       const launchURL = (await launch).url();
@@ -498,6 +499,8 @@ try {
       const oldAction = new URL(launchURL).pathname.split('/').at(-2);
       accounts.db.prepare("UPDATE workspace_actions SET state='failed' WHERE id=?").run(oldAction);
       await page.reload();
+      await page.getByRole('button',{name:'Check for sign-in tab'}).waitFor();
+      assert.equal(await page.getByRole('button',{name:'Open sign-in window'}).count(),0);
       await page.getByRole('button',{name:'Check for sign-in tab'}).click();
       await page.getByRole('dialog').getByText(/That sign-in tab is no longer available/).waitFor();
       await page.getByRole('button',{name:'Back to chat'}).click();
