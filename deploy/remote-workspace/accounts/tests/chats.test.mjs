@@ -126,3 +126,92 @@ test('usage limits, throttling and unknown failures survive reopen as distinct m
     assert.equal(reopened.send('alice',null,request,'hi').id,id);
   }
 });
+
+test('imports Codex chats idempotently, isolates accounts, transfers history on first reply and retries context after interruption', async () => {
+  const db = new DatabaseSync(':memory:');
+  const calls = [];
+  let attempt = 0;
+  const workerThread = randomUUID();
+  const store = new WorkspaceChats(db, async (owner, turn) => {
+    calls.push({ owner, turn });
+    attempt += 1;
+    if (attempt === 1) return { status: 'interrupted', thread: randomUUID() };
+    return { status: 'completed', thread: turn.thread || workerThread, model: turn.model, reply: 'recalled' };
+  });
+  const ownerA = 'a'.repeat(64);
+  const ownerB = 'b'.repeat(64);
+  const sourceThread = randomUUID();
+  const payload = {
+    sourceOwner: ownerA,
+    sourceThread,
+    title: '  Imported   research  ',
+    model: 'browser/chatgpt/model/latest',
+    sourceUpdatedAt: 1764000000,
+    turns: [
+      { prompt: 'remember cedar', reply: 'cedar noted', model: 'gpt-5.4' },
+      { prompt: 'follow up', reply: 'confirmed', model: 'claude/claude-sonnet-4-6' },
+      { prompt: 'pending in codex', reply: null, error: 'Reply unconfirmed' },
+    ],
+  };
+
+  const first = store.importChat('alice', payload);
+  assert.equal(first.created, true);
+  assert.deepEqual(store.importChat('alice', payload), { id: first.id, created: false });
+  assert.deepEqual(store.importedSources('alice', ownerA), { threads: [sourceThread] });
+  assert.deepEqual(store.importedSources('bob', ownerA), { threads: [] });
+
+  const otherSource = store.importChat('alice', { ...payload, sourceOwner: ownerB, model: 'claude/claude-sonnet-4-6', turns: [] });
+  assert.equal(otherSource.created, true);
+  assert.notEqual(otherSource.id, first.id);
+  assert.equal(store.read('alice', otherSource.id, all).model, 'claude/claude-sonnet-4-6');
+
+  const bobCopy = store.importChat('bob', payload);
+  assert.equal(bobCopy.created, true);
+  assert.notEqual(bobCopy.id, first.id);
+
+  const page = store.list('alice', all);
+  assert.equal(page.chats.length, 2);
+  assert.ok(page.chats[0].updated > page.chats[1].updated);
+
+  const read = store.read('alice', first.id, all);
+  assert.equal(read.title, 'Imported research');
+  assert.equal(read.model, null);
+  assert.deepEqual(
+    read.turns.map((t) => [t.prompt, t.reply, t.state, t.model]),
+    [
+      ['remember cedar', 'cedar noted', 'completed', 'gpt-5.4'],
+      ['follow up', 'confirmed', 'completed', 'claude/claude-sonnet-4-6'],
+      ['pending in codex', null, 'interrupted', null],
+    ],
+  );
+
+  // First continuation interrupts: must not bind the failed thread, so retry still transfers history.
+  store.send('alice', first.id, randomUUID(), 'what tree?', 'gpt-5.4');
+  await setImmediate();
+  assert.equal(calls[0].turn.thread, null);
+  assert.deepEqual(JSON.parse(calls[0].turn.context), {
+    partial: false,
+    turns: [
+      { prompt: 'remember cedar', reply: 'cedar noted' },
+      { prompt: 'follow up', reply: 'confirmed' },
+    ],
+  });
+
+  store.send('alice', first.id, randomUUID(), 'what tree again?', 'gpt-5.4');
+  await setImmediate();
+  assert.equal(calls[1].turn.thread, null);
+  assert.deepEqual(JSON.parse(calls[1].turn.context), {
+    partial: false,
+    turns: [
+      { prompt: 'remember cedar', reply: 'cedar noted' },
+      { prompt: 'follow up', reply: 'confirmed' },
+    ],
+  });
+
+  // Subsequent reply on the same provider resumes workerThread without re-sending context.
+  store.send('alice', first.id, randomUUID(), 'next step', 'gpt-5.4');
+  await setImmediate();
+  assert.equal(calls[2].turn.thread, workerThread);
+  assert.equal(calls[2].turn.context, undefined);
+  db.close();
+});
