@@ -1,4 +1,5 @@
 import AuthenticationServices
+import SafariServices
 import SwiftUI
 import WebKit
 
@@ -9,14 +10,18 @@ struct KolmogorApp: App {
 
 struct WorkspaceScreen: View {
     @Environment(\.webAuthenticationSession) private var authentication
-    @Environment(\.openURL) private var openURL
-    @State private var web = WKWebView()
+    @State private var web: WKWebView = {
+        let config = WKWebViewConfiguration()
+        config.applicationNameForUserAgent = [config.applicationNameForUserAgent, "KolmogorProviderSheet/1"]
+            .compactMap { $0 }.joined(separator: " ")
+        return WKWebView(frame: .zero, configuration: config)
+    }()
     @State private var signingIn = false
     @State private var failure: String?
 
     var body: some View {
         NavigationStack {
-            WorkspacePage(web: web, signIn: signIn, openProvider: { openURL($0) }, failed: { failure = $0 })
+            WorkspacePage(web: web, signIn: signIn, failed: { failure = $0 })
                 .navigationTitle("Kolmogor")
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
@@ -53,7 +58,6 @@ struct WorkspaceScreen: View {
 private struct WorkspacePage: UIViewRepresentable {
     let web: WKWebView
     let signIn: () -> Void
-    let openProvider: (URL) -> Void
     let failed: (String) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
@@ -84,8 +88,34 @@ private struct WorkspacePage: UIViewRepresentable {
             }
             let provider = ["auth.openai.com", "chatgpt.com", "claude.ai", "platform.claude.com", "console.anthropic.com"].contains(url.host)
                 || (url.host == "accounts.google.com" && url.path == "/o/oauth2/auth")
-            if tapped, provider { page.openProvider(url) }
+            if tapped, provider { await presentProvider(url, from: webView) }
             return .cancel
+        }
+
+        private func presentProvider(_ requested: URL, from web: WKWebView) async {
+            guard let host = web.window?.rootViewController, host.presentedViewController == nil else { return }
+            var target = requested
+            if requested.fragment == "kolmogor-copy-code" {
+                guard let official = ProviderDeviceCode.destination(requested) else { return }
+                // Read only the live link the workspace rendered. The code never travels in a URL.
+                let script = """
+                    const link = document.getElementById('authorize');
+                    return link && !link.hidden && link.href === href ? link.dataset.deviceCode : null;
+                    """
+                let value = try? await web.callAsyncJavaScript(script, arguments: ["href": requested.absoluteString],
+                                                               in: nil, contentWorld: .defaultClient)
+                guard let code = value as? String, ProviderDeviceCode.valid(code),
+                      web.url?.host == WorkspaceSignIn.origin.host, host.presentedViewController == nil else {
+                    page.failed("Return to Connections and request a fresh OpenAI device code.")
+                    return
+                }
+                UIPasteboard.general.setItems([["public.utf8-plain-text": code]],
+                                              options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(120)])
+                target = official
+            }
+            let sheet = SFSafariViewController(url: target)
+            sheet.dismissButtonStyle = .done
+            host.present(sheet, animated: true)
         }
 
         func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse) async -> WKNavigationResponsePolicy {
@@ -101,5 +131,20 @@ private struct WorkspacePage: UIViewRepresentable {
         func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
             page.failed("The workspace page closed. Reload it to reconnect.")
         }
+    }
+}
+
+enum ProviderDeviceCode {
+    static func destination(_ url: URL) -> URL? {
+        guard var parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              parts.scheme == "https", ["auth.openai.com", "chatgpt.com"].contains(parts.host),
+              parts.user == nil, parts.password == nil, parts.port == nil, parts.query == nil,
+              parts.percentEncodedPath == "/codex/device", parts.fragment == "kolmogor-copy-code" else { return nil }
+        parts.fragment = nil
+        return parts.url
+    }
+
+    static func valid(_ code: String) -> Bool {
+        code.range(of: #"\A[A-Z0-9]{4,6}-[A-Z0-9]{4,6}\z"#, options: .regularExpression) != nil
     }
 }
