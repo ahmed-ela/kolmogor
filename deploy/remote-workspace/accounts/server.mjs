@@ -222,6 +222,20 @@ export function accountServer({ origin, accounts, google, broker, admit = () => 
         if (!post && req.method !== 'GET') return fail(405,'Unsupported method.');
         return json(200,{mode:chats.actions.mode(workspace)});
       }
+      if (post && path.endsWith('/sign-in/display/size')) {
+        const view = views.get(user.subject)?.phone;
+        if (!view || view.path+'/size' !== path || view.token !== token) return fail(409,'Viewer closed.');
+        const form = await body(req), width = Number(form.width), height = Number(form.height);
+        if (view.id!==form.view || !Number.isInteger(width) || width<240 || width>800 ||
+            !Number.isInteger(height) || height<140 || height>900) return fail(400,'Invalid viewport.');
+        if (view.busy || Date.now()-view.last<200) return fail(429,'Resize pending.');
+        view.busy = true;
+        view.last = Date.now();
+        try {
+          const outcome = await broker.call(view.workspace,'browser-view-size',undefined,undefined,{view:view.id,width,height});
+          return json(outcome.ready ? 200 : 409,{ready:outcome.ready});
+        } finally { view.busy=false; }
+      }
       const signIn = /^\/api\/chats\/([a-f0-9-]{36})\/turns\/([a-f0-9-]{36})\/actions\/([a-f0-9-]{36})\/sign-in(\/status)?$/.exec(path);
       if (post && signIn) {
         const [,chat,request,id,statusOnly] = signIn;
@@ -230,7 +244,7 @@ export function accountServer({ origin, accounts, google, broker, admit = () => 
         const {profile,workspace:target,tab,url} = binding;
         const result = await broker.call(target,statusOnly ? 'browser-sign-in-status' : 'browser-sign-in',undefined,undefined,{tab,url});
         if (!result.ready) return fail(409,'That sign-in tab is no longer available. Ask the agent to check the website.');
-        return json(200,statusOnly ? result.status : {profile,password:result.password});
+        return json(200,statusOnly ? result.status : {profile,password:result.password,inset:result.inset});
       }
       const decision = /^\/api\/chats\/([a-f0-9-]{36})\/turns\/([a-f0-9-]{36})\/actions\/([a-f0-9-]{36})$/.exec(path);
       if (post && decision) {
@@ -329,7 +343,7 @@ export function accountServer({ origin, accounts, google, broker, admit = () => 
     const token = cookies(req.headers.cookie).get(prefix + 'session'),
       user = currentUser(token);
     const route = /^\/api\/display(?:\?profile=(primary|[a-f0-9-]{36}))?$/.exec(req.url);
-    const mobile = /^\/api\/chats\/([a-f0-9-]{36})\/turns\/([a-f0-9-]{36})\/actions\/([a-f0-9-]{36})\/sign-in\/display\?(?:width=([0-9]{3})&height=([0-9]{3}))$/.exec(req.url);
+    const mobile = /^\/api\/chats\/([a-f0-9-]{36})\/turns\/([a-f0-9-]{36})\/actions\/([a-f0-9-]{36})\/sign-in\/display\?(?:width=([0-9]{3})&height=([0-9]{3}))(?:&view=([a-f0-9-]{36}))?$/.exec(req.url);
     if (
       req.headers.host !== base.host ||
       req.headers.origin !== origin ||
@@ -344,17 +358,18 @@ export function accountServer({ origin, accounts, google, broker, admit = () => 
     try {
       const owner = workspaceFor(user.subject);
       if (mobile) {
-        const [,chat,request,id,w,h] = mobile;
+        const [,chat,request,id,w,h,view] = mobile;
         const binding = signInTarget(owner,chat,request,id);
         const width = Number(w), height = Number(h);
-        if (binding?.url !== 'https://github.com/login' || width < 240 || width > 800 || height < 200 || height > 900)
+        if (binding?.url !== 'https://github.com/login' || width < 240 || width > 800 || height < 140 || height > 900)
           throw Error('Unavailable display');
         target = binding.workspace;
-        layout = {tab:binding.tab,url:binding.url,width,height};
+        layout = {tab:binding.tab,url:binding.url,width,height,...(view && {view})};
       } else target = chats.profiles.namespace(owner,route[1] ?? primaryProfile);
     }
     catch { socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n'); return; }
     wss.handleUpgrade(req, socket, head, async (ws) => {
+      if (layout?.view) ws.phone = {id:layout.view,path:req.url.split('?')[0],token,workspace:target,last:0};
       views.set(user.subject, ws);
       let upstream;
       const check = setInterval(() => {

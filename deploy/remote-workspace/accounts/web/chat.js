@@ -375,13 +375,13 @@ export function openChats(account) {
       try {
         const {view} = await import('/display.js');
         if (!current()) return;
-        const {profile,password} = await api(route, {});
+        const {profile,password,inset} = await api(route, {});
         if (!current()) return;
         signInDialog.classList.add('display-open');
         signInDialog.classList.toggle('phone-display',mobile);
         display.hidden = false;
-        title.textContent = showingGitHub ? 'GitHub sign-in' : 'Workspace browser';
-        signInStatus.textContent = showingGitHub ? 'This card closes when GitHub confirms your account.' : 'Finish signing in here, then return to the chat.';
+        title.textContent = showingGitHub ? 'Sign in on github.com' : 'Workspace browser';
+        signInStatus.textContent = 'Connecting to the workspace browser…';
         disconnectSignIn = view(display, password, () => {
           if (!current()) return;
           display.hidden = true;
@@ -390,7 +390,9 @@ export function openChats(account) {
           signInStatus.textContent = 'The browser view has closed. Check the sign-in or reopen the tab.';
           browser.hidden = check.hidden = false;
           if (showingGitHub) scheduleReturnCheck(0);
-        }, profile, mobile ? '/api/chats' + route + '/display' : undefined);
+        }, profile, mobile ? '/api/chats' + route + '/display' : undefined,inset,()=>{
+          if (current()) signInStatus.textContent = showingGitHub ? 'This card closes when GitHub confirms your account.' : 'Finish signing in here, then return to the chat.';
+        });
         if (showingGitHub) scheduleReturnCheck(2000);
       } catch (error) {
         if (current()) {

@@ -230,7 +230,9 @@ async function browserAction(context, action) {
       if (githubSmsURL(new URL(url)))
         await page.evaluate(gitHubSmsField,true);
       if (page.url() !== url) return result(false,'The sign-in tab changed.');
-      return result(true,'Sign-in tab selected.');
+      const inset = githubSmsURL(new URL(url)) && matching[0].id === action.tab
+        ? await page.evaluate(()=>Math.max(0,window.outerHeight-window.innerHeight)) : undefined;
+      return {...result(true,'Sign-in tab selected.'),inset};
     }
     if (action.tool === 'browser_read' || action.tool === 'browser_resume_sms') {
       const sms = await githubSmsChoice(matching[0],action);
@@ -330,7 +332,7 @@ async function browserAction(context, action) {
 // detaches it and restores the original tab without reloading the challenge.
 async function mobileSignInViewport(context,{tab,url,width,height}) {
   if (url !== 'https://github.com/login' || !Number.isInteger(width) || width < 240 || width > 800 ||
-      !Number.isInteger(height) || height < 200 || height > 900) throw Error('Invalid phone viewport');
+      !Number.isInteger(height) || height < 140 || height > 900) throw Error('Invalid phone viewport');
   for (const page of context.pages()) {
     if (!githubSmsURL(new URL(page.url()))) continue;
     const cdp = await context.newCDPSession(page);
@@ -346,14 +348,19 @@ async function mobileSignInViewport(context,{tab,url,width,height}) {
         continue;
       }
       await page.bringToFront();
-      const top = await page.evaluate(() => Math.max(0,window.outerHeight-window.innerHeight));
-      await cdp.send('Emulation.setDeviceMetricsOverride',{
-        mobile:true,width,height:Math.max(90,height-top),deviceScaleFactor:1,
-        screenWidth:width,screenHeight:height
-      });
-      changed = true;
-      if (!await page.evaluate(gitHubSmsField,'phone')) throw Error('The sign-in changed');
-      return {page,restore};
+      async function resize(w,h) {
+        if (!Number.isInteger(w) || w<240 || w>800 || !Number.isInteger(h) || h<140 || h>900 ||
+            !githubSmsURL(new URL(page.url())) || !await page.evaluate(gitHubSmsField,false)) return false;
+        await cdp.send('Emulation.setDeviceMetricsOverride',{
+          mobile:true,width:w,height:h,deviceScaleFactor:1,screenWidth:w,screenHeight:h
+        });
+        changed = true;
+        await page.evaluate(()=>{ if (document.activeElement?.matches('input[name=sms_otp]'))
+          document.activeElement.scrollIntoView({block:'nearest',inline:'nearest',behavior:'instant'}); });
+        return true;
+      }
+      if (!await resize(width,height) || !await page.evaluate(gitHubSmsField,'phone')) throw Error('The sign-in changed');
+      return {page,restore,resize};
     } catch (error) {
       await restore();
       throw error;
@@ -366,9 +373,26 @@ async function mobileDisplay(layout) {
   const pw = require(require.resolve('playwright',{paths:['/opt/workspace-tools']}));
   const browser = await pw.chromium.connectOverCDP('http://127.0.0.1:9222');
   try {
-    const {page,restore} = await mobileSignInViewport(browser.contexts()[0],layout);
-    let socket, deadline, visibility;
+    const {page,restore,resize} = await mobileSignInViewport(browser.contexts()[0],layout);
+    let socket, deadline, visibility, control;
     try {
+      if (layout.view) {
+        if (!/^[a-f0-9-]{36}$/.test(layout.view)) throw Error('Invalid viewer');
+        control = require('node:net').createServer({allowHalfOpen:true},peer => {
+          peer.setTimeout(2000,()=>peer.destroy());
+          let data = '';
+          peer.setEncoding('ascii');
+          peer.on('error',()=>{});
+          peer.on('data',part=>{ data+=part; if(data.length>8) peer.destroy(); });
+          peer.on('end',async()=>{
+            const dims = /^(\d{3})x(\d{3})$/.exec(data);
+            try { peer.end(dims && await resize(Number(dims[1]),Number(dims[2])) ? '1':'0'); }
+            catch { peer.destroy(); }
+          });
+        });
+        // A private, per-viewer Unix socket accepts dimensions only, inside this browser pod.
+        await new Promise((resolve,reject)=>control.once('error',reject).listen('/tmp/kolmogor-size-'+layout.view+'.sock',resolve));
+      }
       socket = require('node:net').connect(5900,'127.0.0.1');
       const stop = () => socket.destroy();
       const closed = new Promise(resolve => socket.once('close',resolve));
@@ -388,6 +412,7 @@ async function mobileDisplay(layout) {
       process.stdin.pipe(socket).pipe(process.stdout);
       await closed;
     } finally {
+      control?.close();
       clearTimeout(deadline);
       clearInterval(visibility);
       socket?.destroy();

@@ -46,7 +46,7 @@ let sendCount = 0, push;
 const offlineGate = Promise.withResolvers(), offlineDone = Promise.withResolvers(), offlineCalls = [];
 let executed = 0;
 const observedTab = {tab:'fixture-observed-id',url:'https://github.com/login'};
-const handoffs = [], statusChecks = [], mobileLayouts = [];
+const handoffs = [], statusChecks = [], mobileLayouts = [], viewportChanges = [];
 let sheetStep = {host:'github.com',step:'github-passkey'};
 const finishRedirectedTurn = Promise.withResolvers();
 
@@ -64,6 +64,12 @@ const server = accountServer({
   },
   broker: {
     async call(workspace, action, provider, code, data) {
+      if (action === 'browser-view-size') {
+        assert.equal(workspace,mobileLayouts.at(-1).workspace);
+        assert.equal(data.view,mobileLayouts.at(-1).view);
+        viewportChanges.push(data);
+        return {ready:true};
+      }
       if (action === 'browser-sign-in-status') {
         assert.equal(slot(workspace)?.provider,'codex');
         assert.deepEqual(data,observedTab);
@@ -74,7 +80,7 @@ const server = accountServer({
         assert.equal(slot(workspace)?.provider,'codex');
         assert.deepEqual(data,observedTab);
         handoffs.push(workspace);
-        return {ready:handoffs.length===1,password:'fixture-viewer'};
+        return {ready:handoffs.length===1,password:'fixture-viewer',inset:90};
       }
       const binding = slot(workspace);
       if (action === 'chat-usage') {
@@ -650,6 +656,14 @@ try {
       assert.equal(layout.workspace,namespace);
       assert.equal(layout.width,await sheet.locator('.browser-display').evaluate(el=>el.clientWidth));
       assert.ok(layout.height>=200);
+      const displayBox = sheet.locator('.browser-display');
+      await displayBox.evaluate(el => { el.style.height='245px'; });
+      await page.waitForResponse(r => r.url().endsWith('/display/size') && r.status()===200);
+      assert.equal(viewportChanges.at(-1).height,245);
+      assert.equal(await surface.evaluate(el=>el===document.activeElement),true,'Keep the system keyboard focused through resize');
+      const parameters = {width:350,height:245,view:layout.view};
+      assert.equal((await page.request.post(launchURL+'/display/size',{headers:{Origin:origin},form:{...parameters,view:crypto.randomUUID()}})).status(),400);
+      assert.equal((await page.request.post(launchURL+'/display/size',{headers:{Origin:'https://other.example'},form:parameters})).status(),403);
       sheetStep = {host:'github.com',step:'signed-in',login:'fixture-login'};
       await page.getByText('Signed in to GitHub as fixture-login.',{exact:true}).waitFor();
       assert.equal(await sheet.isVisible(),false);
@@ -909,6 +923,10 @@ try {
   try {
     assert.equal(await gp.evaluate(()=>document.documentElement.clientWidth),360);
     assert.equal(await gp.locator('input:focus').count(),1);
+    assert.equal(await phoneDisplay.resize(360,245),true);
+    await gp.waitForFunction(()=>window.innerWidth===360 && window.innerHeight===245);
+    assert.equal(await gp.locator('input:focus').count(),1);
+    assert.equal(await phoneDisplay.resize(360,9999),false);
   } finally { await phoneDisplay.restore(); }
   await gp.waitForFunction(expected=>document.documentElement.clientWidth===expected,viewportBefore,{timeout:5000});
   const originalRead = {tool:'browser_read',...gh};
