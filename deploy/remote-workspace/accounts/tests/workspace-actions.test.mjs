@@ -230,3 +230,29 @@ test('a malformed model request can be corrected once with no dispatch or replay
     db.close();
   }
 });
+
+test('an explicit resend uses a fresh offer once and consecutive turns share the browser cooldown', async () => {
+  const db=new DatabaseSync(':memory:'), thread=randomUUID();
+  const target={tab:'fixture',url:'https://github.com/login'};
+  const read={tool:'browser_read',...target}, resend={tool:'browser_resend_sms',...target,ref:'current.doc.button'};
+  let step=0, sends=0, authorizedRead=false;
+  const chats=new WorkspaceChats(db,async()=>{
+    const action=[read,resend,read,resend][step++];
+    return action ? {status:'action',thread,model,action} : {status:'completed',thread,model,reply:'Done'};
+  },async (_ns,action)=>{
+    if(action.tool==='browser_read') {
+      authorizedRead=action.offerSmsResend===true;
+      return {ok:true,signInRequired:true,...(authorizedRead && {signInChoice:resend}),output:'Read fixture'};
+    }
+    sends++;return {ok:true,output:'GitHub received the request'};
+  });
+  chats.actions.setMode('alice','full');
+  for(const [prompt,allowed,total] of [['Do not resend the code',false,0],['resend the code',true,1],['Please resend the code',true,1]]) {
+    step=0;
+    chats.send('alice',null,randomUUID(),prompt,model,'primary','model','owner@example.invalid');
+    await tick();
+    assert.equal(authorizedRead,allowed);
+    assert.equal(sends,total);
+  }
+  db.close();
+});

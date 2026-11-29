@@ -69,7 +69,7 @@ export function accountServer({ origin, accounts, google, broker, admit = () => 
   function signInTarget(owner,chat,request,id) {
     const item = chats.actions.list(owner,chat,request).find(row => row.id === id);
     const redirected = item?.action.tool === 'browser_read' && ['failed','sign_in_required'].includes(item.state);
-    const chosen = ['browser_choose_account','browser_resume_sms'].includes(item?.action.tool) && item.state === 'completed';
+    const chosen = ['browser_choose_account','browser_resume_sms','browser_resend_sms'].includes(item?.action.tool) && item.state === 'completed';
     if (!redirected && !chosen) return;
     const profile = chats.browserForTurn(owner,chat,request);
     const {tab,url} = item.action;
