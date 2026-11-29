@@ -5,6 +5,25 @@ import XCTest
 
 @MainActor
 final class AppStateEmbeddedWebModelTests: XCTestCase {
+    func testImportedModelRefusalRefreshesOnlyTheRejectedProvidersMenuOnce() async throws {
+        let preferences = isolatedTestPreferences()
+        let browser = EmbeddedBrowserSession(persistent: false)
+        defer { browser.shutdown() }
+        let previous = WebsiteModelChoice(provider: "chatgpt", key: "chat/composer/chat", label: "Chat")
+        let observed = WebsiteModelChoice(provider: "chatgpt", key: "chat/latest/medium", label: "Medium")
+        WebsiteModelCatalog.save([previous], to: preferences)
+        var providers: [String] = []
+        let state = AppState(tasks: [], preferences: preferences, browserSession: browser,
+            websiteModelDiscovery: { provider in providers.append(provider); return [observed] })
+        await state.refreshAfterUnavailableImportedModel(previous.modelID, error: EmbeddedWebModelTransport.Failure.modelMismatch)
+        await state.refreshAfterUnavailableImportedModel("unrecognized", error: EmbeddedWebModelTransport.Failure.modelUnavailable)
+        XCTAssertTrue(providers.isEmpty)
+        await state.refreshAfterUnavailableImportedModel(previous.modelID, error: EmbeddedWebModelTransport.Failure.modelUnavailable)
+        await state.refreshAfterUnavailableImportedModel(previous.modelID, error: EmbeddedWebModelTransport.Failure.modelUnavailable)
+        XCTAssertEqual(providers, ["chatgpt"])
+        XCTAssertEqual(state.websiteModelChoices.filter { $0.provider == "chatgpt" }, [observed])
+    }
+
     func testUpgradeWithSignedInAccountAndLegacyCatalogDiscoversActualModelsWithoutSetup() async throws {
         let prefs = isolatedTestPreferences()
         let stale = WebsiteModelChoice(provider: "chatgpt", key: "chat/latest/high", label: "High")

@@ -156,9 +156,19 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKScriptMessageHandlerW
             return
         }
         Task {
-            do { replyHandler(try await source.conversation(action, body: body, in: windowTabs, runtime: state.conversationRuntime,
-                                                           websiteOptions: state.modelOptions), nil) }
-            catch { replyHandler(nil, error.localizedDescription) }
+            do {
+                let result = try await source.conversation(action, body: body, in: windowTabs,
+                                                           runtime: state.conversationRuntime, websiteOptions: state.modelOptions)
+                if (action == "currentModel" || action == "changeModel"), let model = result as? String {
+                    state.requestAutomaticWebsiteModelRefresh(for: model)
+                }
+                replyHandler(result, nil)
+            } catch {
+                replyHandler(nil, error.localizedDescription)
+                if action == "send", let model = body["expected"] as? String {
+                    await state.refreshAfterUnavailableImportedModel(model, error: error)
+                }
+            }
         }
     }
 
