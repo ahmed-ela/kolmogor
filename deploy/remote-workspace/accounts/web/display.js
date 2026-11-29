@@ -79,9 +79,18 @@ export function view(target, password, disconnected, profile = 'primary', mobile
       else target.before(keyboard);
       // A page tap belongs to noVNC. Only the Keyboard button asks WebKit for a
       // numeric keyboard; showing it on touchstart can move a control mid-tap.
-      keyboard.addEventListener('pointerdown',event => event.preventDefault(),{signal:events.signal});
+      // iOS may blur the canvas between pointerdown and click, which would
+      // otherwise turn a request to hide the keyboard into another show.
+      let hideOnClick;
+      keyboard.addEventListener('pointerdown',event => {
+        hideOnClick = canvas.isContentEditable && canvas === document.activeElement;
+        event.preventDefault();
+      },{signal:events.signal});
+      keyboard.addEventListener('pointercancel',() => { hideOnClick = undefined; },{signal:events.signal});
       keyboard.addEventListener('click',() => {
-        if (canvas.isContentEditable && canvas === document.activeElement) {
+        const hide = hideOnClick ?? (canvas.isContentEditable && canvas === document.activeElement);
+        hideOnClick = undefined;
+        if (hide) {
           canvas.blur();
           return;
         }
