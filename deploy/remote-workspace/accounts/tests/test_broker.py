@@ -12,6 +12,21 @@ module.loader.exec_module(broker)
 
 
 class BrokerTests(unittest.TestCase):
+    def test_chat_sign_in_focus_checks_the_recorded_tab_before_returning_a_viewer(self):
+        ns = "kolmogor-ws-u-" + "d" * 40
+        target = {"tab": "fixture", "url": "https://example.org/login"}
+        with patch.object(broker, "allocation", return_value=True), patch.object(broker, "run") as run, patch.object(broker, "viewer") as viewer:
+            run.return_value.stdout = '{"ok":false}'
+            self.assertFalse(broker.dispatch(ns, "browser-sign-in", turn=target)["ready"])
+            viewer.assert_not_called()
+            run.return_value.stdout = '{"ok":true}'
+            viewer.return_value = {"password": "viewer-fixture"}
+            self.assertTrue(broker.dispatch(ns, "browser-sign-in", turn=target)["ready"])
+            self.assertEqual(broker.json.loads(run.call_args.kwargs["data"]), {"tool": "focus_sign_in", **target})
+            viewer.assert_called_once_with(ns)
+            with self.assertRaisesRegex(ValueError, "Unknown workspace tool"):
+                broker.dispatch(ns, "tool", turn={"tool": "focus_sign_in", **target})
+
     def test_profile_authorization_uses_only_the_selected_live_provider_login(self):
         a, b = "kolmogor-ws-u-" + "a" * 40, "kolmogor-ws-u-" + "b" * 40
         login = MagicMock()

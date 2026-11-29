@@ -214,7 +214,38 @@ export function openChats(account) {
     $('all-chats').disabled = sending;
   }
 
+  const signInDialog = $('chat-sign-in');
+  const signInStatus = signInDialog.querySelector('[role=status]');
+  let signInAttempt = 0, disconnectSignIn;
+  function closeSignIn() {
+    signInAttempt++;
+    const disconnect = disconnectSignIn;
+    disconnectSignIn = undefined;
+    disconnect?.();
+    if (signInDialog.open) signInDialog.close();
+  }
+  signInDialog.addEventListener('close', () => { if (!signInDialog.open) closeSignIn(); });
+  async function openSignIn(chat, request, id) {
+    if (selected !== chat || signInDialog.open) return;
+    const attempt = ++signInAttempt;
+    signInStatus.textContent = 'Opening the sign-in tab…';
+    signInDialog.showModal();
+    try {
+      const {view} = await import('/display.js');
+      if (attempt !== signInAttempt || !signInDialog.open) return;
+      const {profile,password} = await api('/' + chat + '/turns/' + request + '/actions/' + id + '/sign-in', {});
+      if (attempt !== signInAttempt || !signInDialog.open) return;
+      signInStatus.textContent = 'Finish signing in here, then return to the chat.';
+      disconnectSignIn = view(signInDialog.querySelector('.browser-display'), password, () => {
+        if (attempt === signInAttempt) signInStatus.textContent = 'The browser display disconnected. Reopen it to continue.';
+      }, profile);
+    } catch (error) {
+      if (attempt === signInAttempt) signInStatus.textContent = error.message;
+    }
+  }
+
   function select(id, moveFocus = false) {
+    closeSignIn();
     if (selected !== null) {
       if (input.value) drafts.set(selected, { value: input.value, retry });
       else drafts.delete(selected);
@@ -316,6 +347,16 @@ export function openChats(account) {
           a.tool === 'imessage_send' ? 'To: ' + a.recipient + '\n' + a.text : a.tool === 'imessage_status' ? 'Check the paired Mac’s Messages worker' :
           Object.entries(a).filter(([k])=>k !== 'tool').map(([k,v])=>k + ': ' + v).join('\n') || 'List workspace browser tabs';
         card.append(title,details);
+        if (a.tool === 'browser_read' && ['sign_in_required','failed'].includes(item.state)) {
+          const button = document.createElement('button'), chat = selected;
+          button.type = 'button';
+          button.className = 'btn';
+          button.dataset.variant = 'outline';
+          button.textContent = item.state === 'sign_in_required' ? 'Continue sign-in' : 'Check for sign-in tab';
+          if (item.state === 'sign_in_required') title.textContent = 'Browser · Sign-in needed';
+          button.onclick = () => openSignIn(chat,turn.request,item.id);
+          card.append(button);
+        }
         if (item.state === 'pending') {
           const buttons = document.createElement('div'), error = document.createElement('p');
           const chat = selected;
@@ -525,6 +566,7 @@ export function openChats(account) {
     else { void usage?.refresh(); void refresh(); }
   });
   window.addEventListener('pagehide', () => {
+    closeSignIn();
     clearTimeout(timer);
     closeStream();
   });

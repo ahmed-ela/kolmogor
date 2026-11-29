@@ -1,5 +1,7 @@
 const { isIP } = require('node:net');
 
+class AuthorizationPage extends Error {}
+
 function webURL(raw) {
   const url = new URL(raw);
   const host = url.hostname.replace(/\.$/, '').toLowerCase();
@@ -10,19 +12,37 @@ function webURL(raw) {
       (host === 'chatgpt.com' && url.pathname === '/codex/device') ||
       /(?:^|[/_.-])(?:oauth2?|authorize|callback|deviceauth)(?:$|[/_.-])/i.test(url.pathname) ||
       /(?:[?&#])(?:access_token|id_token|refresh_token|ticket|code)=/i.test(url.search + url.hash))
-    throw Error('Open account authorization in Connections.');
+    throw new AuthorizationPage('Account sign-in needs your attention in workspace Chrome.');
   return url.href;
 }
 
 const roles = new Set(['link','button','textbox','searchbox','checkbox','radio','combobox','menuitem','tab','option','switch']);
 function label(node) { return String(node.name?.value || '').slice(0,160); }
 
+// Chrome keeps target IDs when a tab or popup is reused. Only hand off an
+// uninterrupted chain of private pages reached from the recorded public URL.
+async function continuesSignIn(item, observedURL, fromOpener) {
+  const {entries,currentIndex} = await item.cdp.send('Page.getNavigationHistory');
+  if (!entries[currentIndex]) return false;
+  for (let i = currentIndex; i >= 0; i--) {
+    const url = entries[i].url;
+    try { webURL(url); }
+    catch (error) {
+      if (error instanceof AuthorizationPage) continue;
+      return fromOpener && i === 0 && i < currentIndex && url === 'about:blank';
+    }
+    return i < currentIndex && url === observedURL;
+  }
+  // A new popup may have no public history of its own.
+  return fromOpener;
+}
+
 async function browserAction(context, action) {
   const result = (ok, output) => ({ok, output: typeof output === 'string' ? output : JSON.stringify(output)});
   const target = async page => {
     const cdp = await context.newCDPSession(page);
     const {targetInfo} = await cdp.send('Target.getTargetInfo');
-    return {page,cdp,id:targetInfo.targetId};
+    return {page,cdp,id:targetInfo.targetId,opener:targetInfo.openerId};
   };
   if (action.tool === 'browser_open') {
     const url = webURL(action.url);
@@ -33,16 +53,40 @@ async function browserAction(context, action) {
   }
   const tabs = [];
   let selected;
+  const signIns = [];
+  const checkSignIn = ['browser_read','focus_sign_in'].includes(action.tool);
   for (const page of context.pages()) {
-    try { webURL(page.url()); } catch { continue; }
+    try { webURL(page.url()); }
+    catch (error) {
+      if (checkSignIn && error instanceof AuthorizationPage) {
+        const item = await target(page);
+        if (item.id === action.tab || item.opener === action.tab) signIns.push(item);
+      }
+      continue;
+    }
     const item = await target(page);
     if (action.tool === 'browser_tabs') {
       tabs.push({tab:item.id,url:page.url(),title:(await page.title()).slice(0,100)});
       if (tabs.length >= 40) break;
     }
-    else if (item.id === action.tab) { selected = item; break; }
+    else if (item.id === action.tab) selected = item;
   }
   if (action.tool === 'browser_tabs') return result(true,tabs);
+  // A popup can outlive its opener. Only link it while the observed opener still has the same URL.
+  const matching = [];
+  for (const item of signIns) {
+    const fromOpener = item.id !== action.tab;
+    if (fromOpener && selected?.page.url() !== action.url) continue;
+    if (await continuesSignIn(item,action.url,fromOpener)) matching.push(item);
+  }
+  if (matching.length === 1) {
+    if (action.tool === 'focus_sign_in') {
+      await matching[0].page.bringToFront();
+      return result(true,'Sign-in tab selected.');
+    }
+    return {ok:false, signInRequired:true, output:'This tab opened a private sign-in page. Ask the user to choose Continue sign-in on this browser read in the chat. After they finish, read the tab list and verify the signed-in website.'};
+  }
+  if (action.tool === 'focus_sign_in') return result(false,'The sign-in tab is no longer available.');
   if (!selected) return result(false,'Tab unavailable. Read the tab list again.');
   const {page,cdp} = selected;
   const url = webURL(page.url());

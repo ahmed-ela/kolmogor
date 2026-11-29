@@ -108,7 +108,8 @@ export class WorkspaceActions {
       const ownerScoped = ['terminal','imessage_send','imessage_status'].includes(action.tool) || isContactsTool(action.tool);
       const result = await this.dispatch(ownerScoped ? owner : profileWorkspace, action);
       if (!result || typeof result.ok !== 'boolean' || typeof result.output !== 'string') throw Error('Invalid action receipt');
-      update(result.ok ? 'completed' : 'failed');
+      const signInRequired = action.tool === 'browser_read' && !result.ok && result.signInRequired === true;
+      update(signInRequired ? 'sign_in_required' : result.ok ? 'completed' : 'failed');
       return {receipt: result};
     } catch {
       update('unconfirmed');
