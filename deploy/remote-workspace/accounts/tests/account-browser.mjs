@@ -119,6 +119,10 @@ const server = accountServer({
       };
     },
     async tool(_owner, action) {
+      if (action.tool === 'browser_tabs') {
+        assert.equal(_owner,primary);
+        return {ok:true,output:'primary-browser-inventory'};
+      }
       if (action.tool === 'browser_read') {
         assert.equal(slot(_owner)?.provider,'codex');
         assert.deepEqual(action,{tool:'browser_read',...observedTab});
@@ -138,6 +142,8 @@ const server = accountServer({
       if (prompt === 'After pausing') return {status:'completed',model,thread:crypto.randomUUID(),reply:'Continued'};
       if (slot(owner)) {
         assert.equal(expectedEmail,connectedSlots.get(owner));
+        if (prompt === 'Check Primary Chrome') return {status:'action',model,account:expectedEmail,thread,action:{tool:'browser_tabs'}};
+        if (prompt.includes('primary-browser-inventory')) return {status:'completed',model,account:expectedEmail,thread,reply:'Checked Primary Chrome.'};
         if (prompt === 'Check the redirected tab') return {status:'action',model,account:expectedEmail,thread,action:{tool:'browser_read',...observedTab}};
         if (prompt.startsWith('Kolmogor tool result')) return {status:'completed',model,account:expectedEmail,thread,reply:'Finish the sign-in.'};
         return {status:'completed',thread:thread || crypto.randomUUID(),model,account:expectedEmail,reply:'Reply from '+model};
@@ -495,6 +501,13 @@ try {
       await page.waitForFunction(() => document.querySelector('#chat-sign-in canvas'));
       assert.deepEqual(handoffs,[namespace]);
       await page.getByRole('button',{name:'Back to chat'}).click();
+      // A different browser selection applies to the next turn, never old handoffs.
+      await page.getByLabel('Browser for next message').selectOption('primary');
+      await input.fill('Check Primary Chrome');
+      await send.click();
+      await page.getByText('Checked Primary Chrome.',{exact:true}).waitFor();
+      await page.reload();
+      await page.waitForFunction(() => document.querySelector('#chat-browser')?.value === 'primary');
       // Old versions saved redirected reads as "failed". They can use the same checked handoff.
       const oldAction = new URL(launchURL).pathname.split('/').at(-2);
       accounts.db.prepare("UPDATE workspace_actions SET state='failed' WHERE id=?").run(oldAction);
@@ -609,6 +622,36 @@ try {
   assert.equal((await focus()).ok,false);
   await fixturePage.goto(privateURL);
   assert.deepEqual(JSON.parse((await browserAction(remoteChrome,{tool:'browser_tabs'})).output),[]);
+  const chooserURL = 'https://accounts.google.com/v3/signin/accountchooser?redirect_uri=' +
+    encodeURIComponent(new URL('/finish',opened.url).href) + '&scope=openid+email+profile';
+  const googleEmail = 'fixture@example.invalid';
+  const rows = '<div role="link" data-identifier="other@example.invalid">Other</div>' +
+    `<div role="link" data-identifier="fixture@example.invalid" onclick="document.title='selected'">Fixture</div>`;
+  const readChoice = () => browserAction(remoteChrome,{tool:'browser_read',...opened,verifiedGoogleEmail:googleEmail});
+  const selectAccount = a => browserAction(remoteChrome,{...a,verifiedGoogleEmail:googleEmail});
+  await fixturePage.goto(chooserURL);
+  await fixturePage.setContent(rows);
+  assert.equal((await readSignIn()).signInRequired,true);
+  let choice = (await readChoice()).output;
+  assert.doesNotMatch(choice,/fixture@example|other@example|accounts.google.com/);
+  const next = JSON.parse(choice).nextAction;
+  assert.equal(next.tool,'browser_choose_account');
+  assert.equal((await selectAccount(next)).ok,true);
+  assert.equal(await fixturePage.title(),'selected');
+  assert.equal((await selectAccount(next)).ok,false);
+  await fixturePage.reload();
+  await fixturePage.setContent(rows);
+  assert.equal((await selectAccount(next)).ok,false,'A stale document cannot select an account');
+  for (const html of [rows + '<input type=password>',rows + rows,rows.replace(googleEmail,'absent@example.invalid')]) {
+    await fixturePage.setContent(html);
+    assert.equal((await readChoice()).signInRequired,true);
+  }
+  for (const url of [chooserURL.replace('openid+email+profile','openid+cloud-platform'),chooserURL.replace('fixture.example.org','other.example.org'),privateURL]) {
+    await fixturePage.goto(url);
+    await fixturePage.setContent(rows);
+    assert.equal((await readChoice()).signInRequired,true);
+  }
+  await fixturePage.goto(privateURL);
   const sameTab = await readSignIn();
   assert.equal(sameTab.signInRequired,true);
   assert.doesNotMatch(JSON.stringify(sameTab),/fixture-private|Private account|accounts\.google|identifier/);

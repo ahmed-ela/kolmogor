@@ -37,6 +37,51 @@ async function continuesSignIn(item, observedURL, fromOpener) {
   return fromOpener;
 }
 
+// Only the broker supplies the verified Google identity for this Chrome profile.
+// The model receives an action bound to a document, never the private URL or account list.
+async function googleAccountChoice(item, action, email) {
+  if (!email) return;
+  const reading = action.tool === 'browser_read';
+  const source = new URL(webURL(action.url));
+  const chooser = new URL(item.page.url());
+  if (source.protocol !== 'https:' || chooser.origin !== 'https://accounts.google.com' ||
+      chooser.pathname !== '/v3/signin/accountchooser') return;
+  const params = chooser.searchParams;
+  const callbacks = params.getAll('redirect_uri'), scopes = params.getAll('scope');
+  if (callbacks.length !== 1 || !URL.canParse(callbacks[0]) || scopes.length !== 1 ||
+      new URL(callbacks[0]).origin !== source.origin || params.getAll('access_type').includes('offline') ||
+      params.getAll('continue').some(next => !URL.canParse(next) || new URL(next).origin !== chooser.origin) ||
+      !scopes[0].trim() || !scopes[0].trim().split(/\s+/).every(s => ['openid','email','profile'].includes(s))) return;
+  const getFrame = async () => (await item.cdp.send('Page.getFrameTree')).frameTree.frame;
+  const frame = await getFrame();
+  const ref = item.id + '.' + frame.loaderId;
+  if (frame.url !== chooser.href || (!reading && action.ref !== ref)) return;
+  const {executionContextId} = await item.cdp.send('Page.createIsolatedWorld',{
+    frameId:frame.id,worldName:'Kolmogor Google account selection'
+  });
+  if ((await getFrame()).loaderId !== frame.loaderId) return;
+  // All checks and the one allowed click run together in the observed document.
+  function choose(url, email, click) {
+    if (location.href !== url || window.top !== window.self || window.kolmogorAccountChosen) return false;
+    const visible = el => el.checkVisibility({checkOpacity:true,checkVisibilityCSS:true});
+    if ([...document.querySelectorAll('input:not([type=hidden])')].some(visible)) return false;
+    const rows = [...document.querySelectorAll('[data-identifier][role=link]')].filter(el =>
+      el.dataset.identifier.toLowerCase() === email.toLowerCase() && visible(el) &&
+      !el.closest('[inert],[aria-disabled=true]') && !el.matches(':disabled'));
+    if (rows.length !== 1) return false;
+    if (click) { window.kolmogorAccountChosen = true; rows[0].click(); }
+    return true;
+  }
+  const checked = await item.cdp.send('Runtime.callFunctionOn',{executionContextId,
+    functionDeclaration:choose.toString(), arguments:[{value:chooser.href},{value:email},{value:!reading}],returnByValue:true});
+  if (checked.exceptionDetails && !reading) throw Error('Account selection outcome unconfirmed');
+  if (checked.result.value !== true) return;
+  if (!reading) return {ok:true,output:'Selected the verified Google account. Check the original website for the signed-in identity.'};
+  const accountChoice = {tool:'browser_choose_account',tab:action.tab,url:action.url,ref};
+  return {ok:true,accountChoice,output:JSON.stringify({nextAction:accountChoice,
+    message:'Use this action to select the verified account for the requested sign-in.'})};
+}
+
 async function browserAction(context, action) {
   const result = (ok, output) => ({ok, output: typeof output === 'string' ? output : JSON.stringify(output)});
   const target = async page => {
@@ -54,7 +99,7 @@ async function browserAction(context, action) {
   const tabs = [];
   let selected;
   const signIns = [];
-  const checkSignIn = ['browser_read','focus_sign_in'].includes(action.tool);
+  const checkSignIn = ['browser_read','focus_sign_in','browser_choose_account'].includes(action.tool);
   for (const page of context.pages()) {
     try { webURL(page.url()); }
     catch (error) {
@@ -84,9 +129,12 @@ async function browserAction(context, action) {
       await matching[0].page.bringToFront();
       return result(true,'Sign-in tab selected.');
     }
+    const choice = await googleAccountChoice(matching[0],action,action.verifiedGoogleEmail);
+    if (choice) return choice;
     return {ok:false, signInRequired:true, output:'This tab opened a private sign-in page. Ask the user to choose Continue sign-in on this browser read in the chat. After they finish, read the tab list and verify the signed-in website.'};
   }
   if (action.tool === 'focus_sign_in') return result(false,'The sign-in tab is no longer available.');
+  if (action.tool === 'browser_choose_account') return result(false,'The account chooser changed. Check the original website.');
   if (!selected) return result(false,'Tab unavailable. Read the tab list again.');
   const {page,cdp} = selected;
   const url = webURL(page.url());
