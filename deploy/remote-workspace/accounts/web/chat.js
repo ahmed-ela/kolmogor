@@ -289,7 +289,17 @@ export function openChats(account) {
     const phone = matchMedia('(max-width: 600px)').matches;
     const result = $('chat-sign-in-result');
     result.hidden = true;
-    let checkingReturn = false;
+    let checkingReturn = false, keyboardField, layoutVersion = 0;
+    const fieldChanges = new EventTarget();
+    function setKeyboardField(field) {
+      keyboardField = field;
+      fieldChanges.dispatchEvent(new Event('change'));
+    }
+    function refreshKeyboardLayout(invalidate = true) {
+      if (invalidate) setKeyboardField(undefined);
+      layoutVersion++;
+      scheduleReturnCheck(0);
+    }
     const watchUntil = Date.now() + 15 * 60_000;
     function scheduleReturnCheck(ms) {
       clearTimeout(signInTimer);
@@ -303,18 +313,22 @@ export function openChats(account) {
     async function verifyReturn() {
       if (!current() || checkingReturn) return;
       checkingReturn = true;
+      const version = layoutVersion;
       try {
         if (!document.hidden) {
           const status = await api(route + '/status', {});
           if (!current()) return;
+          if (version === layoutVersion) {
+            setKeyboardField(status.host === 'github.com' && status.step === 'github-sms' ? status.keyboardField : undefined);
+          }
           if (status.host === 'github.com' && status.step === 'signed-in' && status.login) {
             finishGitHub(status.login);
             return;
           }
         }
-      } catch { /* An unverified or in-flight redirect cannot complete the handoff. */ }
+      } catch { setKeyboardField(undefined); }
       finally { checkingReturn = false; }
-      scheduleReturnCheck(5000);
+      scheduleReturnCheck(version === layoutVersion ? 5000 : 0);
     }
     async function checkTab() {
       signInStatus.textContent = 'Checking the original tab…';
@@ -379,6 +393,9 @@ export function openChats(account) {
         if (!current()) return;
         signInDialog.classList.add('display-open');
         signInDialog.classList.toggle('phone-display',mobile);
+        // Keep the viewer's dimensions during the first measurement. The first
+        // visible frame can then respond to a field tap in that same gesture.
+        display.style.visibility = mobile ? 'hidden' : '';
         display.hidden = false;
         title.textContent = showingGitHub ? 'Sign in on github.com' : 'Workspace browser';
         signInStatus.textContent = 'Connecting to the workspace browser…';
@@ -390,15 +407,19 @@ export function openChats(account) {
           signInStatus.textContent = 'The browser view has closed. Check the sign-in or reopen the tab.';
           browser.hidden = check.hidden = false;
           if (showingGitHub) scheduleReturnCheck(0);
-        }, profile, mobile ? '/api/chats' + route + '/display' : undefined,inset,()=>{
+        }, profile, mobile ? '/api/chats' + route + '/display' : undefined,inset,async()=>{
           if (!current()) return;
           if (mobile && priorStep === 'github-sms@github.com') {
-            signInStatus.textContent = 'Tap the page to use it. To type the code, tap its field, then Keyboard.';
+            await verifyReturn();
+            if (!current() || !opened) return;
+            display.style.visibility = '';
+            signInStatus.textContent = keyboardField ? 'Tap the code field to type.' : 'Tap the code field, then Keyboard to type.';
           } else {
+            display.style.visibility = '';
             signInStatus.textContent = showingGitHub ? 'This card closes when GitHub confirms your account.' : 'Finish signing in here, then return to the chat.';
           }
-        },signInDialog.querySelector('header form'));
-        if (showingGitHub) scheduleReturnCheck(2000);
+        },signInDialog.querySelector('header form'),{field:()=>keyboardField,refresh:refreshKeyboardLayout,changes:fieldChanges});
+        if (showingGitHub && !mobile) scheduleReturnCheck(2000);
       } catch (error) {
         if (current()) {
           opened = false;
