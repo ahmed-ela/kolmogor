@@ -8,19 +8,20 @@ function launch(args) {
   return spawn('claude',args,{cwd:'/tmp',detached:true,stdio:['pipe','pipe','ignore']});
 }
 async function reply({operation,thread,prompt,model,expectedEmail}, start=launch, publish=()=>{}) {
-  const catalogOnly = operation === 'models' || operation === 'account';
+  const catalogOnly = operation === 'models' || operation === 'account' || operation === 'usage';
   const session = thread || randomUUID(), request = randomUUID();
   const args = ['-p','--input-format','stream-json','--output-format','stream-json','--verbose',
     '--tools','','--disallowedTools','mcp__*','mcp__browser','--setting-sources','',
     '--disable-slash-commands','--permission-mode','dontAsk'];
   if (!catalogOnly) args.push('--model',model,thread ? '--resume' : '--session-id',session);
+  if (operation === 'usage') args.push('--no-session-persistence','--settings','{"disableAllHooks":true}');
   const proc = start(args);
   proc.stdin.on('error',()=>{});
   const stop = () => { if (proc.pid && proc.exitCode === null && proc.signalCode === null) {
     try { process.kill(-proc.pid,'SIGKILL'); } catch (err) { if (err.code !== 'ESRCH') throw err; }
   }};
   const closed = new Promise(resolve=>{proc.once('close',resolve);proc.once('error',()=>resolve(-1));});
-  const timer = setTimeout(stop,115000);
+  const timer = setTimeout(stop,operation === 'usage' ? 15000 : 115000);
   const send = data => proc.stdin.write(JSON.stringify(data)+'\n');
   let account, sent=false, assistantText, result;
   try {
@@ -31,6 +32,11 @@ async function reply({operation,thread,prompt,model,expectedEmail}, start=launch
         const data=event.response.response;
         account=data?.account?.email?.trim().toLowerCase();
         if (!account) result={status:'disconnected'};
+        else if (operation==='usage') {
+          send({type:'control_request',request_id:request+'-usage',request:{subtype:'get_usage',skip_behaviors:true}});
+          proc.stdin.end();
+          continue;
+        }
         else if (expectedEmail && account!==expectedEmail) result={status:'identity_mismatch'};
         else {
           const models=new Map();
@@ -44,6 +50,8 @@ async function reply({operation,thread,prompt,model,expectedEmail}, start=launch
           }
         }
         proc.stdin.end();
+      } else if (operation==='usage' && account && event.type==='control_response' && event.response?.request_id===request+'-usage') {
+        result=event.response.subtype==='success' ? {account,usage:event.response.response} : {account};
       } else if (sent && event.session_id===session && event.type==='assistant') {
         if (event.message?.model!==model) throw Error('Unexpected Claude model');
         const blocks=event.message.content;

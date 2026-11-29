@@ -4,8 +4,9 @@ import { readFileSync } from 'node:fs';
 import { pipeline } from 'node:stream';
 import { WebSocketServer, createWebSocketStream } from 'ws';
 import { digest, linkMarker, verifiedIdentity, workspaceFor } from './identity.mjs';
-import { ProfileError, primaryProfile, chatProviders } from './profiles.mjs';
+import { ProfileError, primaryProfile, chatProviders, modelProvider } from './profiles.mjs';
 import { WorkspaceChats, ChatError, chatRoute } from './chats.mjs';
+import { workspaceUsage } from './usage.mjs';
 import { WorkspaceError } from './broker-client.mjs';
 
 const staticFiles = new Map([
@@ -13,6 +14,7 @@ const staticFiles = new Map([
   ['/iphone.css', ['public/iphone.css', 'text/css']],
   ['/iphone-notices.txt', ['public/iphone-notices.txt', 'text/plain']],
   ['/chat.js', ['web/chat.js', 'text/javascript']],
+  ['/usage.js', ['web/usage.js', 'text/javascript']],
   ['/account.js', ['web/account.js', 'text/javascript']],
   ['/account.css', ['web/account.css', 'text/css']],
   ['/display.js', ['public/display.js', 'text/javascript']],
@@ -40,6 +42,7 @@ async function body(req) {
 export function accountServer({ origin, accounts, google, broker, admit = () => true }) {
   const chats = new WorkspaceChats(accounts.db, (owner, turn, onDelta) => broker.chat(owner, turn, onDelta),
     (owner, action) => broker.tool(owner, action));
+  const readUsage = workspaceUsage(broker);
   const base = new URL(origin),
     local = base.protocol === 'http:' && base.hostname === '127.0.0.1';
   if (base.origin !== origin || (!local && base.protocol !== 'https:'))
@@ -215,6 +218,18 @@ export function accountServer({ origin, accounts, google, broker, admit = () => 
         if (!['allow','deny'].includes(choice)) return fail(400,'Choose Allow or Deny.');
         return chats.actions.decide(workspace,...decision.slice(1),choice === 'allow')
           ? json(200,{received:true}) : fail(409,'This action is no longer awaiting your approval.');
+      }
+      if (req.method === 'GET' && path === '/api/chats/usage') {
+        const model = url.searchParams.get('model');
+        if (!model || !/^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,119}$/.test(model)) return fail(400,'Choose a model.');
+        const provider = modelProvider(model), chat = url.searchParams.get('chat');
+        const profile = chat !== null ? chats.profileForChat(workspace,chat) :
+          url.searchParams.get('profile') ?? profiles.list(workspace,provider).selected;
+        if (!profiles.list(workspace,provider).profiles.some(p => p.id === profile)) return fail(404,'Account unavailable for this provider.');
+        const target = profiles.forProvider(workspace,profile,provider);
+        const expected = profiles.binding(workspace,profile)?.email ?? (chat ? chats.confirmedEmail(workspace,chat,provider) : undefined)
+          ?? (profile === primaryProfile ? profiles.primaryEmail(workspace,provider) : undefined);
+        return json(200,{windows:await readUsage(target,provider,model,expected)});
       }
       if (req.method === 'GET' && path === '/api/chats/models') {
         const provider = url.searchParams.get('provider') ?? undefined;

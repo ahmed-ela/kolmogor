@@ -1,3 +1,5 @@
+import { phoneUsage } from './usage.js';
+
 const $ = (id) => document.getElementById(id);
 const sourceName = model => model?.startsWith('gemini/') ? 'Gemini' : model?.startsWith('claude/') ? 'Claude' : 'Codex';
 
@@ -45,6 +47,7 @@ export function openChats(account) {
     busyRead = false,
     timer;
 
+  const usage = document.documentElement.dataset.ui === 'iphone' ? phoneUsage(api) : undefined;
   const drafts = new Map();
   const choices = new Map();
   const picker = $('chat-model');
@@ -191,6 +194,7 @@ export function openChats(account) {
     $('workspace').toggleAttribute('data-thread', visible);
     $('destinations').hidden = visible;
     picker.hidden = !visible;
+    usage?.select(selected,catalogProfile,picker.value,picker.selectedOptions[0]?.text);
     profilePicker.disabled = sending || Boolean(retry && retry.prompt === input.value);
     providerPicker.disabled = profilePicker.disabled;
     picker.disabled = !historyReady || !catalog.length || sending || working || Boolean(retry && retry.prompt === input.value);
@@ -468,6 +472,7 @@ export function openChats(account) {
   const saved = localStorage.getItem(key);
   select(saved && /^[0-9a-f-]{36}$/.test(saved) ? saved : null);
   async function poll() {
+    void usage?.refresh();
     if (!document.hidden && source?.readyState !== EventSource.OPEN) await refresh();
     schedule();
   }
@@ -478,7 +483,7 @@ export function openChats(account) {
   schedule();
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) closeStream();
-    else void refresh();
+    else { void usage?.refresh(); void refresh(); }
   });
   window.addEventListener('pagehide', () => {
     clearTimeout(timer);

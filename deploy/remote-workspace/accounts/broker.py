@@ -327,7 +327,7 @@ def dispatch(ns, action, provider=None, code=None, turn=None, on_delta=lambda _t
         raise ValueError("Invalid workspace.")
     if (action == "switch" and provider not in ("codex", "claude")) or (action == "authorize" and provider not in DEPLOYMENTS):
         raise ValueError("Unknown workspace operation.")
-    if action not in ("ensure", "status", "start", "switch", "code", "authorize", "display", "chat", "chat-models", "identity", "tool") or (
+    if action not in ("ensure", "status", "start", "switch", "code", "authorize", "display", "chat", "chat-models", "chat-usage", "identity", "tool") or (
             action in ("start", "code") and provider not in (*DEPLOYMENTS, "chrome")):
         raise ValueError("Unknown workspace operation.")
     ready = allocation(ns, ensure=action == "ensure")
@@ -335,11 +335,22 @@ def dispatch(ns, action, provider=None, code=None, turn=None, on_delta=lambda _t
         if not ready:
             raise ValueError("Workspace is not ready.")
         return tool_runner.execute(ns,turn,kubectl=kubectl,run=run,container=container,status=lambda:dispatch(ns,"status"))
-    if action == "identity" or (action == "chat-models" and provider == "claude"):
+    if action == "chat-usage" and provider == "gemini":
+        if not ready:
+            return {}
+        proc = run(container(ns, "antigravity", "agy", "-p", "/usage", "--output-format", "json"), check=False, timeout=20)
+        if proc.returncode:
+            return {}
+        reply = json.loads(proc.stdout)
+        command = reply.get("command") or {}
+        if reply.get("status") == "SUCCESS" and reply.get("num_turns") == 0 and command.get("name") == "usage":
+            return {"usage": {"groups": command.get("data", {}).get("groups", [])}}
+        return {}
+    if action in ("identity", "chat-usage") or (action == "chat-models" and provider == "claude"):
         if provider not in ("codex","claude") or not ready or not provider_state(ns,provider):
             return {"status":"disconnected","models":[]}
         worker = CLAUDE_WORKER if provider == "claude" else CHAT_WORKER
-        op = "account" if action == "identity" else "models"
+        op = {"identity": "account", "chat-usage": "usage", "chat-models": "models"}[action]
         proc = run(container(ns,provider,"node","-e",worker,interactive=True),data=json.dumps({"operation":op}))
         return json.loads(proc.stdout)
     if action == "chat-models":
