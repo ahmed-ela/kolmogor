@@ -200,11 +200,12 @@ test('agent and browser rows retain order, selection, icons and activity in both
     snapshot.primaryBrowserID = undefined;
     snapshot.canViewConversation = true;
     const rows = render();
-    expect(rows.match(/class="agent-status-icon"/g)).toHaveLength(2);
+    expect(rows).not.toContain('agent-status-icon');
+    expect(rows).not.toContain('bot-sparkle-star');
+    expect(rows).not.toContain('task-row-elapsed');
+    expect(rows.match(/task-row-chat/g)).toHaveLength(2);
     expect(rows.match(/data-agent-status="working"/g)).toHaveLength(1);
-    expect(rows.match(/bot-sparkle-star/g)).toHaveLength(2);
-    expect(rows).toContain(`id="agent-sparkles-${active.id}"`);
-    expect(rows).not.toContain(`id="agent-sparkles-${idle.id}"`);
+    expect(rows.match(/class="task-row-spinner"/g)).toHaveLength(1);
     expect(rows).not.toContain('Ready to read');
     expect(rows).not.toContain('task-row-unread');
     expect(rows.match(/aria-current="page"/g)).toHaveLength(1);

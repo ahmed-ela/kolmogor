@@ -1,7 +1,6 @@
 import { useLayoutEffect, useMemo, useRef, useState } from 'octane';
 import { Button } from '@octanejs/shadcn/Button';
 import { Icon } from './Icon';
-import { AgentStatusIcon } from './AgentStatusIcon';
 import { sidebarRowHeight, useSidebarWindow } from './sidebarWindow';
 import type { AppSnapshot, DesktopSection, NativeAction } from './types';
 
@@ -53,11 +52,11 @@ function ChatRows({sections, collapsed, search, post, select, selectedID, busyID
           )}
         </h2>
       : <div key={row.id} className="workspace-tab-row" data-desktop-chat={row.id}>
-          <Button variant="ghost" className={'task-row' + (collapsed ? ' agent-rail-button' : '') + (selectedID === row.id ? ' selected' : '')}
+          <Button variant="ghost" className={'task-row task-row-chat' + (collapsed ? ' agent-rail-button' : '') + (selectedID === row.id ? ' selected' : '')}
             aria-label={source ? 'Import ' + row.title : row.title} title={row.title} disabled={!!busyID} aria-current={selectedID === row.id ? 'page' : undefined}
             onClick={() => select(row.id)}>
-            <AgentStatusIcon taskID={row.id} working={false} />
             {!collapsed && <span className="task-row-title">{busyID === row.id ? 'Importing…' : row.title}</span>}
+            {busyID === row.id && <span className="task-row-spinner" title="Importing" aria-hidden="true" />}
           </Button></div>)}
     {end < rows.length && <div aria-hidden="true" style={{height:(rows.length-end)*sidebarRowHeight+'px'}} />}
   </nav>;

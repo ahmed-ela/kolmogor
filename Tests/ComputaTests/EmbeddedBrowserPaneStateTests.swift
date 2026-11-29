@@ -1101,9 +1101,24 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
         try await requireDOM("!!document.querySelector('\(toggle)[aria-expanded=false] .lucide-panel-left-open')")
         XCTAssertTrue(prefs.bool(forKey: "taskSidebarCollapsed"))
         try await requireDOM("""
-            (() => { const row = document.querySelector('.workspace-tab-row:has(.workspace-close)');
-              return row.querySelector('.workspace-close').getBoundingClientRect().left >= row.querySelector('.task-row-title').getBoundingClientRect().right
-                && getComputedStyle(document.querySelector('.new-task-button')).borderTopWidth === '0px'; })()
+            (() => {
+              const row = document.querySelector('.workspace-tab-row:has(.workspace-close)');
+              const rowRect = row.getBoundingClientRect();
+              const close = row.querySelector('.workspace-close');
+              const pin = row.querySelector('.workspace-pin');
+              const title = row.querySelector('.task-row-title');
+              const rules = Array.from(document.styleSheets).flatMap(sheet => Array.from(sheet.cssRules));
+              const hoverPad = part => {
+                const rule = rules.find(r => r.selectorText?.includes(part) && r.selectorText.includes(':hover'));
+                return rule ? parseFloat(rule.style.paddingInlineEnd) : 0;
+              };
+              return getComputedStyle(close).opacity === '0'
+                && getComputedStyle(title).textOverflow === 'clip'
+                && getComputedStyle(title).maskImage.includes('linear-gradient')
+                && rowRect.right - hoverPad(':has(.workspace-close)') <= close.getBoundingClientRect().left
+                && (!pin || rowRect.right - hoverPad(':has(.workspace-pin)') <= pin.getBoundingClientRect().left)
+                && getComputedStyle(document.querySelector('.new-task-button')).borderTopWidth === '0px';
+            })()
             """)
         try await requireDOM("!!document.querySelector('.sidebar-search-row #task-search')")
         try hover(false, expectedWidth: 230)
@@ -1127,7 +1142,8 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
             XCTAssertEqual(point[0], railWidth / 2, accuracy: 0.5, name)
         }
         XCTAssertLessThan(chat.bounds.width, lights.green.maxX)
-        let center = try XCTUnwrap(collapsedCenters["Trip agent"])
+        try await requireDOM("!document.querySelector('.agent-rail .agent-status-icon') && !!document.querySelector('.agent-rail [aria-label=\"Trip agent\"]')")
+        let center = try XCTUnwrap(collapsedCenters["Cedar rail"])
         let crop = WKSnapshotConfiguration()
         crop.rect = NSRect(x: center[0] - 10, y: center[1] - 10, width: 20, height: 20)
         let icon = try await chat.takeSnapshot(configuration: crop)
@@ -1135,7 +1151,7 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
         let shades = (0..<pixels.pixelsHigh).flatMap { y in
             (0..<pixels.pixelsWide).compactMap { x in pixels.colorAt(x: x, y: y)?.usingColorSpace(.deviceGray)?.whiteComponent }
         }
-        XCTAssertGreaterThan(try XCTUnwrap(shades.max()) - XCTUnwrap(shades.min()), 0.2, "The idle agent must be painted in the compact rail")
+        XCTAssertGreaterThan(try XCTUnwrap(shades.max()) - XCTUnwrap(shades.min()), 0.2, "The browser tab icon must stay painted in the compact rail")
         _ = try await chat.evaluateJavaScript("document.querySelector('\(toggle)').click(); true")
         try await requireDOM("!document.querySelector('.agent-rail') && innerWidth === 230")
         try await requireDOM("!!document.querySelector('\(toggle)[aria-expanded=true] .lucide-panel-left-close')")
@@ -2276,11 +2292,12 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
         let chat = try XCTUnwrap(nativeViews(in: hosting).compactMap { $0 as? WKWebView }
             .first { $0.configuration.urlSchemeHandler(forURLScheme: WebUIResourceLocator.scheme) != nil })
         let expanded = await waitForScriptBool(on: chat, script: """
-            document.querySelectorAll('.task-row').length === 25 && document.querySelectorAll('.task-row .agent-status-icon').length === 25
+            document.querySelectorAll('.task-row').length === 25
+                && !document.querySelector('.agent-status-icon')
+                && !document.querySelector('.task-row-elapsed')
                 && !!document.querySelector('[aria-label="Archived 20"]') && !document.querySelector('.agent-rail')
-                && document.querySelector('[aria-label="Archived 20"] .agent-status-icon > path')?.getAttribute('d')
-                    === document.querySelector('[data-agent-status=working] .agent-status-icon mask > path')?.getAttribute('d')
-                && document.querySelectorAll('.task-row:not([data-agent-status=working]) .agent-status-icon > path').length === 23
+                && document.querySelectorAll('[data-agent-status=working] .task-row-spinner').length === 2
+                && !document.querySelector('.task-row:not([data-agent-status=working]) .task-row-spinner')
                 && !document.querySelector('.task-row-status, .task-row-unread')
             """)
         XCTAssertTrue(expanded)
@@ -2288,10 +2305,23 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
             (() => {
                 const row = document.querySelector('[aria-label="Research — Working"]');
                 if (!row) return false;
-                const title = row.querySelector('.task-row-title').getBoundingClientRect();
-                const elapsed = row.querySelector('.task-row-elapsed').getBoundingClientRect();
-                const inset = title.left - row.getBoundingClientRect().left;
-                return inset > 0 && inset <= 48 && elapsed.left - title.left > 100 && title.right <= elapsed.left;
+                const rowRect = row.getBoundingClientRect();
+                const titleEl = row.querySelector('.task-row-title');
+                const spinnerEl = row.querySelector('.task-row-spinner');
+                if (!titleEl || !spinnerEl) return false;
+                const title = titleEl.getBoundingClientRect();
+                const spinner = spinnerEl.getBoundingClientRect();
+                const titleStyle = getComputedStyle(titleEl);
+                const spinnerStyle = getComputedStyle(spinnerEl);
+                const inset = title.left - rowRect.left;
+                const rightGap = rowRect.right - spinner.right;
+                return inset > 0 && inset <= 24
+                    && rightGap >= 0 && rightGap <= 10
+                    && spinner.left - title.left > 100 && title.right <= spinner.left
+                    && titleStyle.textOverflow === 'clip'
+                    && titleStyle.maskImage.includes('linear-gradient')
+                    && spinnerStyle.maskImage.includes('/icons/favicon-loading.svg')
+                    && spinnerStyle.animationName === (matchMedia('(prefers-reduced-motion: reduce)').matches ? 'none' : 'favicon-spin');
             })()
             """)
         XCTAssertTrue(titleFits)
@@ -2315,43 +2345,29 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
         XCTAssertTrue(state.isTaskSidebarCollapsed)
         let compactEnd = button.convert(button.bounds, to: nil).maxX
         let working = await waitForScriptBool(on: chat, script: """
-            document.querySelectorAll('.agent-rail .task-row').length === 25
-                && document.querySelectorAll('[data-agent-status="working"]').length === 2
-                && document.querySelectorAll('[data-agent-status=working] .bot-sparkle-star').length === 4
-                && !document.querySelector('.task-row:not([data-agent-status=working]) .bot-sparkle-star')
-                && getComputedStyle(document.querySelector('[data-agent-status=working] .bot-sparkle-pass')).animationName
-                    === (matchMedia('(prefers-reduced-motion: reduce)').matches ? 'none' : 'bot-sparkle-pass')
-                && document.querySelector('.sidebar').getBoundingClientRect().width === 44
-                && document.querySelector('.toolbar-title-block').getBoundingClientRect().left >= \(compactEnd)
-                && !document.querySelector('#task-search')
+            (() => {
+                const spinners = Array.from(document.querySelectorAll('.agent-rail [data-agent-status="working"] .task-row-spinner'));
+                const expectedAnim = matchMedia('(prefers-reduced-motion: reduce)').matches ? 'none' : 'favicon-spin';
+                return document.querySelectorAll('.agent-rail .task-row').length === 25
+                    && !document.querySelector('.agent-rail .agent-status-icon')
+                    && document.querySelectorAll('[data-agent-status="working"]').length === 2
+                    && spinners.length === 2
+                    && !document.querySelector('.task-row:not([data-agent-status=working]) .task-row-spinner')
+                    && spinners.every(spinner => {
+                        const rect = spinner.getBoundingClientRect();
+                        const style = getComputedStyle(spinner);
+                        return Math.abs(rect.left + rect.width / 2 - 22) <= 0.5
+                            && style.maskImage.includes('/icons/favicon-loading.svg')
+                            && style.animationName === expectedAnim;
+                    })
+                    && document.querySelector('.sidebar').getBoundingClientRect().width === 44
+                    && document.querySelector('.toolbar-title-block').getBoundingClientRect().left >= \(compactEnd)
+                    && !document.querySelector('#task-search');
+            })()
             """)
         XCTAssertTrue(working)
         let collapsedCenters = try await sidebarIconCenters(in: chat)
         XCTAssertEqual(collapsedCenters, expandedCenters)
-        let motionMatches = try await chat.evaluateJavaScript("""
-            (() => {
-                const icon = document.querySelector('[data-agent-status="working"] .agent-status-icon');
-                const pass = icon.querySelector('.bot-sparkle-pass');
-                const [animation] = pass.getAnimations();
-                const pose = selector => new DOMMatrix(getComputedStyle(pass.querySelector(selector)).transform);
-                if (matchMedia('(prefers-reduced-motion: reduce)').matches) {
-                    return !animation && pose('.sparkle-front').e === 17.5;
-                }
-                animation.pause();
-                try {
-                    for (const [time, x, y] of [[0, 17.5, 17.5], [800, 16.703, 14.578], [1599, 14.5, 12.5]]) {
-                        animation.currentTime = time;
-                        const front = pose('.sparkle-front'), back = pose('.sparkle-back');
-                        if (Math.abs(front.e - x) > .02 || Math.abs(front.f - y) > .02
-                            || Math.abs(front.e + back.e - 32) > .01 || Math.abs(front.f + back.f - 30) > .01
-                            || front.b || front.c || back.b || back.c
-                            || (time === 0 ? front.a >= back.a : front.a <= back.a)) return false;
-                    }
-                    return true;
-                } finally { animation.play(); }
-            })()
-            """) as? Bool
-        XCTAssertEqual(motionMatches, true, "The stars should swap sizes and stay upright around a fixed midpoint.")
         let restored = AppState(tasks: [], preferences: prefs, browserSession: session)
         XCTAssertTrue(restored.isTaskSidebarCollapsed)
 
@@ -2365,17 +2381,21 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
         state.apply(.taskCompletionObserved(taskID: tasks[2].id, threadID: thread, turnID: UUID().uuidString.lowercased()))
         state.apply(.taskStatusChanged(taskID: tasks[2].id, status: .completed))
         let finished = await waitForScriptBool(on: chat, script: """
-            document.querySelectorAll('.agent-rail .task-row').length === 25
-                && document.querySelectorAll('[data-agent-status=working]').length === 1
-                && document.querySelectorAll('.agent-rail [data-agent-status=ready] .task-row-unread').length === 1
-                && !!document.querySelector('[data-agent-status=ready] .agent-status-icon > path')
-                && !document.querySelector('[data-agent-status=ready] .bot-sparkle-star')
+            (() => {
+                const dot = document.querySelector('.agent-rail [data-agent-status=ready] .task-row-unread');
+                const rect = dot?.getBoundingClientRect();
+                return document.querySelectorAll('.agent-rail .task-row').length === 25
+                    && document.querySelectorAll('[data-agent-status=working]').length === 1
+                    && document.querySelectorAll('.agent-rail [data-agent-status=working] .task-row-spinner').length === 1
+                    && !!rect && Math.abs(rect.left + rect.width / 2 - 22) <= 0.5
+                    && !document.querySelector('[data-agent-status=ready] .task-row-spinner');
+            })()
             """)
         XCTAssertTrue(finished)
         XCTAssertTrue(state.hasUnreadCompletion(for: tasks[2].id))
         try await clickInWindow(at: toggle, window: window)
         let reopened = await waitForScriptBool(on: chat, script: """
-            document.querySelectorAll('.task-row').length === 25 && document.querySelectorAll('.task-row .agent-status-icon').length === 25
+            document.querySelectorAll('.task-row').length === 25 && !document.querySelector('.agent-status-icon')
                 && !!document.querySelector('[aria-label="Review — Ready to read"] .task-row-unread')
             """)
         XCTAssertTrue(reopened)
@@ -2418,16 +2438,17 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
         XCTAssertEqual(collapsedHistoryCenters, scrolledCenters)
         state.apply(.taskStatusChanged(taskID: tasks[1].id, status: .completed))
         let idle = await waitForScriptBool(on: chat, script: """
-            !!document.querySelector('.agent-rail') && document.querySelectorAll('.agent-rail .agent-status-icon').length === 25 && !document.querySelector('[data-agent-status=working]')
-                && document.querySelectorAll('.agent-rail .agent-status-icon > path').length === 25 && !document.querySelector('.agent-rail .bot-sparkle-pass')
+            !!document.querySelector('.agent-rail') && !document.querySelector('.agent-rail .agent-status-icon')
+                && !document.querySelector('[data-agent-status=working]')
+                && !document.querySelector('.agent-rail .task-row-spinner')
                 && !!document.querySelector('[data-native-sidebar-controls=true]') && !document.querySelector('.sidebar [aria-label="New agent"]')
             """)
         XCTAssertTrue(idle)
 
         state.apply(.taskStatusChanged(taskID: tasks[1].id, status: .running))
         let workingAgain = await waitForScriptBool(on: chat, script: """
-            document.querySelectorAll('[aria-label="Research — Working"] .bot-sparkle-star').length === 2
-                && document.querySelectorAll('.agent-rail .agent-status-icon > path').length === 24
+            document.querySelectorAll('[aria-label="Research — Working"] .task-row-spinner').length === 1
+                && document.querySelectorAll('.agent-rail .task-row-spinner').length === 1
             """)
         XCTAssertTrue(workingAgain)
     }
@@ -2487,7 +2508,7 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
     private func sidebarIconCenters(in webView: WKWebView) async throws -> [String: [Double]] {
         let centers = try await webView.evaluateJavaScript("""
             (() => {
-                const controls = document.querySelectorAll('.primary-nav button, [data-tab-kind], #task-sidebar-toggle, .sidebar-address');
+                const controls = document.querySelectorAll('.primary-nav button, [data-tab-kind="browser"], #task-sidebar-toggle, .sidebar-address');
                 const icons = Array.from(controls, control => [control.id || control.getAttribute('aria-label'), control.firstElementChild]);
                 icons.push(['Search', document.querySelector('.task-search > svg, .sidebar-search-icon > svg')]);
                 return Object.fromEntries(icons.map(([label, icon]) => {
