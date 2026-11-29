@@ -123,6 +123,10 @@ final class AppState {
     var isInspectorPresented = false
     private static let sidebarCollapsedKey = "taskSidebarCollapsed"
     private static let addressPlacementKey = "Kolmogor.browserAddressPlacement"
+    private static let verticalBrowserTabsKey = "Kolmogor.verticalBrowserTabs"
+    var usesVerticalBrowserTabs: Bool {
+        didSet { preferences.set(usesVerticalBrowserTabs, forKey: Self.verticalBrowserTabsKey) }
+    }
     var browserAddressPlacement: BrowserAddressPlacement {
         didSet { preferences.set(browserAddressPlacement.rawValue, forKey: Self.addressPlacementKey) }
     }
@@ -267,6 +271,7 @@ final class AppState {
         self.runtime = runtime
         self.permissionClient = permissionClient
         self.preferences = preferences
+        usesVerticalBrowserTabs = preferences.bool(forKey: Self.verticalBrowserTabsKey)
         browserAddressPlacement = preferences.string(forKey: Self.addressPlacementKey)
             .flatMap(BrowserAddressPlacement.init(rawValue:)) ?? .titleBar
         self.desktopSidebar = desktopSidebar

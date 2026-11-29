@@ -18,7 +18,7 @@ struct BrowserTitlebarAddressControls: View {
         HStack(spacing: 4) {
             BrowserHistoryButtons(session: session, selectedTab: tab)
             Button(action: edit) {
-                BrowserAddressPill(height: max(18, min(28, rowHeight - 4)), editing: false) {
+                BrowserAddressPill(height: min(BrowserChromeMetrics.addressHeight, max(24, rowHeight - 4)), editing: false) {
                     Text(tab.url?.absoluteString ?? "Search or enter a website address")
                         .lineLimit(1).truncationMode(.middle)
                         .frame(maxWidth: .infinity, alignment: .leading)

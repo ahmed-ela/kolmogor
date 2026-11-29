@@ -276,7 +276,7 @@ final class WorkspaceWindowHosting: NSObject {
                 let before: WorkspaceTabID?
                 if let anchor = browserAnchor(in: target, at: point), let tab = anchor.tab, let window = anchor.window {
                     let local = anchor.convert(window.convertPoint(fromScreen: point), from: nil)
-                    if local.x >= anchor.bounds.midX, let index = target.tabs.order.firstIndex(of: tab) {
+                    if anchor.isAfterMidpoint(local), let index = target.tabs.order.firstIndex(of: tab) {
                         before = target.tabs.order.dropFirst(index + 1).first
                     } else { before = tab }
                 } else { before = await target.row(at: point) }
@@ -333,6 +333,11 @@ final class WorkspaceWindowHosting: NSObject {
 final class BrowserTabAnchorView: NSView {
     weak var tabs: WorkspaceTabs?
     var tab: WorkspaceTabID?
+    var vertical = false
+    override var isFlipped: Bool { true }
+    func isAfterMidpoint(_ point: CGPoint) -> Bool {
+        vertical ? point.y >= bounds.midY : point.x >= bounds.midX
+    }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
 
@@ -340,10 +345,12 @@ struct BrowserTabDropAnchor: NSViewRepresentable {
     let hosting: WorkspaceWindowHosting
     let tabs: WorkspaceTabs
     let tab: WorkspaceTabID
+    let vertical: Bool
     func makeNSView(context: Context) -> BrowserTabAnchorView { BrowserTabAnchorView() }
     func updateNSView(_ view: BrowserTabAnchorView, context: Context) {
         view.tabs = tabs
         view.tab = tab
+        view.vertical = vertical
         hosting.browserAnchors.add(view)
     }
 }
