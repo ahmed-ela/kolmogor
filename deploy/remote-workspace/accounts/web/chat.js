@@ -244,20 +244,64 @@ export function openChats(account) {
   async function openSignIn(chat, request, id) {
     if (selected !== chat || signInDialog.open) return;
     const attempt = ++signInAttempt;
-    signInStatus.textContent = 'Opening the sign-in tab…';
+    const current = () => attempt === signInAttempt && selected === chat && signInDialog.open;
+    const route = '/' + chat + '/turns/' + request + '/actions/' + id + '/sign-in';
+    const title = $('chat-sign-in-title'), check = $('check-chat-sign-in'), browser = $('show-chat-sign-in-tab');
+    const handoff = $('chat-provider-handoff'), display = signInDialog.querySelector('.browser-display');
+    display.hidden = true;
+    display.replaceChildren();
+    signInDialog.classList.remove('display-open');
+    title.textContent = 'Continue sign-in';
+    signInStatus.textContent = 'Checking the original tab…';
     signInDialog.showModal();
-    try {
-      const {view} = await import('/display.js');
-      if (attempt !== signInAttempt || !signInDialog.open) return;
-      const {profile,password} = await api('/' + chat + '/turns/' + request + '/actions/' + id + '/sign-in', {});
-      if (attempt !== signInAttempt || !signInDialog.open) return;
-      signInStatus.textContent = 'Finish signing in here, then return to the chat.';
-      disconnectSignIn = view(signInDialog.querySelector('.browser-display'), password, () => {
-        if (attempt === signInAttempt) signInStatus.textContent = 'The browser display disconnected. Reopen it to continue.';
-      }, profile);
-    } catch (error) {
-      if (attempt === signInAttempt) signInStatus.textContent = error.message;
+
+    async function checkTab() {
+      check.disabled = true;
+      browser.hidden = handoff.hidden = true;
+      handoff.removeAttribute('href');
+      try {
+        const {host,step,login} = await api(route + '/status', {});
+        if (!current()) return;
+        title.textContent = 'Sign in to ' + host;
+        check.hidden = step === 'signed-in';
+        browser.hidden = step === 'signed-in';
+        if (step === 'signed-in') {
+          title.textContent = 'Signed in to ' + host;
+          signInStatus.textContent = 'The original tab is signed in as ' + login + '.';
+        } else if (step === 'codex-device' && ['auth.openai.com','chatgpt.com'].includes(host)) {
+          signInStatus.textContent = 'Open the provider’s form on this device and enter your device code there.';
+          handoff.href = 'https://' + host + '/codex/device';
+          handoff.hidden = false;
+        } else if (step === 'github-passkey') {
+          signInStatus.textContent = 'GitHub is asking for a passkey in workspace Chrome. This tab can’t request Face ID on your iPhone over the network.';
+        } else {
+          signInStatus.textContent = 'The website needs you to continue in its original tab.';
+        }
+      } catch (error) {
+        if (current()) { signInStatus.textContent = error.message; check.hidden = false; }
+      } finally {
+        if (current()) check.disabled = false;
+      }
     }
+    check.hidden = true;
+    check.onclick = checkTab;
+    browser.onclick = async () => {
+      browser.hidden = check.hidden = handoff.hidden = true;
+      signInStatus.textContent = 'Opening the original tab…';
+      try {
+        const {view} = await import('/display.js');
+        if (!current()) return;
+        const {profile,password} = await api(route, {});
+        if (!current()) return;
+        signInDialog.classList.add('display-open');
+        display.hidden = false;
+        signInStatus.textContent = 'Finish signing in here, then return to the chat.';
+        disconnectSignIn = view(display, password, () => {
+          if (current()) signInStatus.textContent = 'The browser display disconnected. Reopen it to continue.';
+        }, profile);
+      } catch (error) { if (current()) { signInStatus.textContent = error.message; check.hidden = false; } }
+    };
+    await checkTab();
   }
 
   function select(id, moveFocus = false) {

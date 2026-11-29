@@ -213,9 +213,9 @@ export function accountServer({ origin, accounts, google, broker, admit = () => 
         if (!post && req.method !== 'GET') return fail(405,'Unsupported method.');
         return json(200,{mode:chats.actions.mode(workspace)});
       }
-      const signIn = /^\/api\/chats\/([a-f0-9-]{36})\/turns\/([a-f0-9-]{36})\/actions\/([a-f0-9-]{36})\/sign-in$/.exec(path);
+      const signIn = /^\/api\/chats\/([a-f0-9-]{36})\/turns\/([a-f0-9-]{36})\/actions\/([a-f0-9-]{36})\/sign-in(\/status)?$/.exec(path);
       if (post && signIn) {
-        const [,chat,request,id] = signIn;
+        const [,chat,request,id,statusOnly] = signIn;
         const profile = chats.browserForTurn(workspace,chat,request);
         const item = chats.actions.list(workspace,chat,request).find(item => item.id === id);
         const redirectedRead = item?.action.tool === 'browser_read' && ['failed','sign_in_required'].includes(item.state);
@@ -224,9 +224,9 @@ export function accountServer({ origin, accounts, google, broker, admit = () => 
           return fail(404,'Sign-in action not found.');
         const target = profiles.namespace(workspace,profile);
         const {tab,url} = item.action;
-        const result = await broker.call(target,'browser-sign-in',undefined,undefined,{tab,url});
+        const result = await broker.call(target,statusOnly ? 'browser-sign-in-status' : 'browser-sign-in',undefined,undefined,{tab,url});
         if (!result.ready) return fail(409,'That sign-in tab is no longer available. Ask the agent to check the website.');
-        return json(200,{profile,password:result.password});
+        return json(200,statusOnly ? result.status : {profile,password:result.password});
       }
       const decision = /^\/api\/chats\/([a-f0-9-]{36})\/turns\/([a-f0-9-]{36})\/actions\/([a-f0-9-]{36})$/.exec(path);
       if (post && decision) {

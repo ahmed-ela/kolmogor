@@ -46,7 +46,8 @@ let sendCount = 0, push;
 const offlineGate = Promise.withResolvers(), offlineDone = Promise.withResolvers(), offlineCalls = [];
 let executed = 0;
 const observedTab = {tab:'fixture-observed-id',url:'https://fixture.example.org/login'};
-const handoffs = [];
+const handoffs = [], statusChecks = [];
+let sheetStep = {host:'github.com',step:'github-passkey'};
 const finishRedirectedTurn = Promise.withResolvers();
 
 const server = accountServer({
@@ -63,6 +64,12 @@ const server = accountServer({
   },
   broker: {
     async call(workspace, action, provider, code, data) {
+      if (action === 'browser-sign-in-status') {
+        assert.equal(slot(workspace)?.provider,'codex');
+        assert.deepEqual(data,observedTab);
+        statusChecks.push(workspace);
+        return sheetStep ? {ready:true,status:sheetStep} : {ready:false};
+      }
       if (action === 'browser-sign-in') {
         assert.equal(slot(workspace)?.provider,'codex');
         assert.deepEqual(data,observedTab);
@@ -560,11 +567,34 @@ try {
       assert.equal(await page.getByRole('button',{name:handoffName,exact:true}).count(),1);
       const launch = page.waitForResponse(r => r.url().endsWith('/sign-in') && r.request().method() === 'POST');
       await handoff.click();
+      const sheet = page.getByRole('dialog');
+      await sheet.getByRole('heading',{name:'Sign in to github.com'}).waitFor();
+      assert.deepEqual(handoffs,[]);
+      assert.deepEqual(statusChecks,[namespace]);
+      assert.equal(await sheet.locator('canvas,input').count(),0);
+      assert.equal(await sheet.getByRole('link',{name:'Continue on this device'}).count(),0);
+      const recheck = sheet.getByRole('button',{name:'Check again'});
+      sheetStep = {host:'auth.openai.com',step:'codex-device'};
+      await recheck.click();
+      const link=sheet.getByRole('link',{name:'Continue on this device'});
+      await link.waitFor(); assert.equal(await link.getAttribute('href'),'https://auth.openai.com/codex/device');
+      sheetStep = {host:'github.com',step:'signed-in',login:'fixture-login'};
+      await recheck.click();
+      await sheet.getByText('The original tab is signed in as fixture-login.').waitFor();
+      assert.equal(await link.count(),0);
+      assert.deepEqual(handoffs,[]);
+      await sheet.getByRole('button',{name:'Back to chat'}).click();
+      sheetStep = {host:'github.com',step:'github-passkey'};
+      await handoff.click();
+      await sheet.getByRole('button',{name:'Open workspace browser'}).click();
       const launchURL = (await launch).url();
       assert.equal((await fetch(launchURL,{method:'POST',headers:{Origin:origin}})).status,401);
       assert.equal((await page.request.post(launchURL,{headers:{Origin:'https://other.example'}})).status(),403);
       const foreign = launchURL.replace(/\/chats\/[a-f0-9-]+/, '/chats/' + crypto.randomUUID());
       assert.equal((await page.request.post(foreign,{headers:{Origin:origin}})).status(),404);
+      assert.equal((await fetch(launchURL+'/status',{method:'POST',headers:{Origin:origin}})).status,401);
+      assert.equal((await page.request.post(launchURL+'/status',{headers:{Origin:'https://other.example'}})).status(),403);
+      assert.equal((await page.request.post(foreign+'/status',{headers:{Origin:origin}})).status(),404);
       await page.getByRole('dialog').getByText('Finish signing in here, then return to the chat.').waitFor();
       await page.waitForFunction(() => document.querySelector('#chat-sign-in canvas'));
       assert.deepEqual(handoffs,[namespace]);
@@ -579,6 +609,7 @@ try {
       await page.getByText('Checked Primary Chrome.',{exact:true}).waitFor();
       await page.reload();
       await page.waitForFunction(() => document.querySelector('#chat-browser')?.value === 'primary');
+      sheetStep = null;
       // Old versions saved redirected reads as "failed". They can use the same checked handoff.
       const oldAction = new URL(launchURL).pathname.split('/').at(-2);
       accounts.db.prepare("UPDATE workspace_actions SET state='failed' WHERE id=?").run(oldAction);
@@ -588,7 +619,7 @@ try {
       await page.getByRole('button',{name:'Check for sign-in tab'}).click();
       await page.getByRole('dialog').getByText(/That sign-in tab is no longer available/).waitFor();
       await page.getByRole('button',{name:'Back to chat'}).click();
-      assert.deepEqual(handoffs,[namespace,namespace]);
+      assert.deepEqual(handoffs,[namespace]);
       const priorAction = JSON.parse(accounts.db.prepare('SELECT action FROM workspace_actions WHERE id=?').get(oldAction).action);
       accounts.db.prepare("UPDATE workspace_actions SET action=?,state='completed' WHERE id=?").run(
         JSON.stringify({tool:'browser_choose_account',tab:priorAction.tab,url:priorAction.url,ref:'fixture.doc'}),oldAction);
@@ -596,7 +627,7 @@ try {
       await page.locator('.sign-in-action').getByRole('button',{name:'Check sign-in for fixture.example.org',exact:true}).click();
       await page.getByRole('dialog').getByText(/That sign-in tab is no longer available/).waitFor();
       await page.getByRole('button',{name:'Back to chat'}).click();
-      assert.deepEqual(handoffs,[namespace,namespace,namespace]);
+      assert.deepEqual(handoffs,[namespace]);
       // Repeated observations of one tab yield one handoff. Distinct tabs retain their own controls.
       const duplicate = crypto.randomUUID();
       accounts.db.prepare(`INSERT INTO workspace_actions(id,owner,request,action,state)
@@ -792,6 +823,25 @@ try {
   await otherSignIn.close();
   await fixturePage.close();
   await remoteChrome.route('**/*', (route) => route.fulfill({ contentType: 'text/html', body: '<main>Fixture</main>' }));
+  const github = await browserAction(remoteChrome,{tool:'browser_open',url:'https://github.com/login'});
+  const gh = JSON.parse(github.output);
+  const gp = remoteChrome.pages().find(page=>page.url()===gh.url);
+  const status = () => browserAction(remoteChrome,{tool:'inspect_sign_in',...gh});
+  const gitHome='https://github.com/home', factor='https://github.com/sessions/two-factor/webauthn';
+  await remoteChrome.route(gitHome,r=>r.fulfill({contentType:'text/html',body:'<meta name="user-login" content="fixture-login">'}));
+  await gp.goto(gitHome);
+  assert.equal((await status()).ok,false,'Unrelated navigation cannot prove sign-in');
+  await gp.goto(gh.url);
+  await gp.goto(factor);
+  assert.deepEqual(await status(),{ok:true,status:{host:'github.com',step:'github-passkey'}});
+  await gp.goto(gitHome);
+  assert.deepEqual(await status(),{ok:true,status:{host:'github.com',step:'signed-in',login:'fixture-login'}});
+  await gp.goto(gh.url);
+  await gp.goto('https://auth.openai.com/codex/device?code=private-fixture');
+  assert.deepEqual(await status(),{ok:true,status:{host:'auth.openai.com',step:'provider'}});
+  await gp.goto('https://auth.openai.com/codex/device');
+  assert.deepEqual(await status(),{ok:true,status:{host:'auth.openai.com',step:'codex-device'}});
+  await gp.close();
   const unrelated = await remoteChrome.newPage();
   await unrelated.goto('https://example.invalid/user-work');
   const landing = await remoteChrome.newPage();

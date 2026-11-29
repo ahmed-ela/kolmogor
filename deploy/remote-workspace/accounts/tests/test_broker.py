@@ -27,6 +27,18 @@ class BrokerTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Unknown workspace tool"):
                 broker.dispatch(ns, "tool", turn={"tool": "focus_sign_in", **target})
 
+    def test_chat_sheet_reads_step_without_requesting_display_credentials(self):
+        ns = "kolmogor-ws-u-" + "e" * 40
+        target = {"tab": "fixture", "url": "https://github.com/login"}
+        with patch.object(broker, "allocation", return_value=True), patch.object(broker, "run") as run, patch.object(broker, "viewer") as viewer:
+            run.return_value.stdout = '{"ok":true,"status":{"step":"github-passkey","host":"github.com"}}'
+            self.assertEqual(broker.dispatch(ns, "browser-sign-in-status", turn=target),
+                             {"ready": True, "status": {"step": "github-passkey", "host": "github.com"}})
+            self.assertEqual(broker.json.loads(run.call_args.kwargs["data"]), {"tool": "inspect_sign_in", **target})
+            viewer.assert_not_called()
+            with self.assertRaisesRegex(ValueError, "Unknown workspace tool"):
+                broker.dispatch(ns, "tool", turn={"tool": "inspect_sign_in", **target})
+
     def test_profile_authorization_uses_only_the_selected_live_provider_login(self):
         a, b = "kolmogor-ws-u-" + "a" * 40, "kolmogor-ws-u-" + "b" * 40
         login = MagicMock()
