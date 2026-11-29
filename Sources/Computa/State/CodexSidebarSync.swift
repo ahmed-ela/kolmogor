@@ -127,6 +127,12 @@ final class CodexSidebarSync {
         }
     }
 
+    func quotaModel(thread: String?, selection: String?, in window: WorkspaceTabs) throws -> String {
+        guard !window.isClosed, window.showsDesktopChats, let reader = window.desktopReader,
+              reader.id == thread, reader.request == selection.flatMap(UUID.init(uuidString:)) else { throw Client.Failure.noChat }
+        return try store().selectedModel(reader.id)
+    }
+
     func conversation(_ action: String, body: [String: Any], in window: WorkspaceTabs, runtime: (any AgentRuntimeClient)? = nil,
                       websiteOptions: [LocalModelOption] = [])
         async throws -> Any
