@@ -385,8 +385,10 @@ try {
   await page.reload();
   await partial.getByRole('heading',{name:'Plan'}).waitFor();
   assert.match(await partial.locator('pre code').textContent(),/^  two\n?$/);
+  const streaming = await chatGeometry();
   push(streamRest);
   await partial.getByRole('cell',{name:'Pear'}).waitFor();
+  assert.equal((await chatGeometry()).headingTop, streaming.headingTop, 'Streaming keeps the header in place');
   lastChunk.resolve();
   const settled = page.locator('.agent-message:not(#live-reply)');
   async function checkFormattedReply() {
@@ -450,6 +452,32 @@ try {
   await input.fill('A long layout fixture');
   await send.click();
   await page.locator('.agent-message').waitFor();
+  // Put a second, visually hidden speaker label below a long reply.
+  await input.fill('A long layout fixture');
+  await send.click();
+  await page.locator('.agent-message').nth(1).waitFor();
+  async function chatGeometry() {
+    return page.evaluate(() => {
+      const root = document.scrollingElement, transcript = document.querySelector('#conversation');
+      return { pageHeight:root.scrollHeight, viewport:root.clientHeight, pageTop:window.scrollY,
+        headingTop:document.querySelector('#chat-heading').getBoundingClientRect().top,
+        transcriptTop:transcript.scrollTop };
+    });
+  }
+  const openChat = await chatGeometry();
+  assert.ok(openChat.pageHeight <= openChat.viewport + 1, 'Only the transcript should overflow');
+  if (phone) {
+    await input.focus();
+    await page.setViewportSize({width:390,height:420});
+    const typing = await chatGeometry();
+    assert.equal(typing.headingTop,openChat.headingTop,'Opening the keyboard keeps the chat title in place');
+    await page.setViewportSize({width:390,height:720});
+  }
+  await page.locator('#conversation').evaluate(el => { el.scrollTop = 150; });
+  const reading = await chatGeometry();
+  assert.equal(reading.transcriptTop,150);
+  assert.equal(reading.pageTop,0);
+  assert.equal(reading.headingTop,openChat.headingTop);
   await page.emulateMedia({colorScheme:'dark'});
   if (phone) {
     await page.waitForFunction(() => document.documentElement.classList.contains('dark'));
