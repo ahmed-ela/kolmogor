@@ -69,7 +69,7 @@ CMD ["sleep", "infinity"]
 
 FROM browser AS headed-browser
 USER root
-RUN apt-get update && apt-get install -y --no-install-recommends xvfb x11-utils x11vnc xvkbd tini xauth \
+RUN apt-get update && apt-get install -y --no-install-recommends xvfb x11-utils x11vnc tini xauth \
     && rm -rf /var/lib/apt/lists/*
 COPY k3s/headed-browser /usr/local/bin/headed-browser
 USER node

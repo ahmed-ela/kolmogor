@@ -207,6 +207,24 @@ const server = accountServer({
     async display(workspace,layout) {
       if (layout) mobileLayouts.push({workspace,...layout});
       viewers.push(workspace);
+      if (layout) {
+        // Offline RFB 3.8 fixture. A real canvas and keyboard only become usable
+        // after version negotiation, security selection and ServerInit.
+        const initialized = Buffer.alloc(24);
+        initialized.writeUInt16BE(layout.width,0);
+        initialized.writeUInt16BE(layout.height,2);
+        Buffer.from([32,24,0,1,0,255,0,255,0,255,16,8,0]).copy(initialized,4);
+        const handshake = [Buffer.from([1,1]),Buffer.alloc(4),initialized];
+        const peer = new Duplex({
+          read() {},
+          write(bytes,encoding,done) {
+            if (handshake.length) this.push(handshake.shift());
+            done();
+          },
+        });
+        peer.push(Buffer.from('RFB 003.008\n'));
+        return peer;
+      }
       return new Duplex({
         read() {},
         write(_, __, done) {
@@ -614,7 +632,16 @@ try {
       await page.waitForFunction(() => document.querySelector('#chat-sign-in canvas'));
       assert.deepEqual(handoffs,[namespace]);
       await page.waitForFunction(() => !!document.querySelector('#chat-sign-in canvas'));
-      assert.equal(await sheet.locator('input').count(),0);
+      assert.equal(await sheet.locator('input,textarea').count(),0);
+      const surface = sheet.locator('.browser-display canvas');
+      await page.getByRole('application',{name:'Workspace browser'}).waitFor();
+      await surface.tap();
+      assert.ok(await surface.evaluate(canvas =>
+        canvas === document.activeElement && canvas.isContentEditable && canvas.inputMode === 'numeric'));
+      assert.ok(await surface.evaluate(canvas => {
+        const edit = new InputEvent('beforeinput',{bubbles:true,cancelable:true,inputType:'insertText',data:'7'});
+        return !canvas.dispatchEvent(edit) && canvas.textContent === '';
+      }),'Native typing must leave the viewer DOM empty');
       await new Promise(resolve => setTimeout(resolve,2500));
       assert.equal(await sheet.isVisible(),true,'A pending challenge keeps the real form open');
       assert.equal(mobileLayouts.length,1);
