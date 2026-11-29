@@ -291,7 +291,7 @@ export function openChats(account) {
       for (const item of turn.actions || []) {
         const a = item.action;
         const card = document.createElement('li');
-        card.className = 'action-card';
+        card.className = 'action-card card';
         const title = document.createElement('strong'), details = document.createElement('pre');
         title.textContent = a.tool.replaceAll('_',' ') + ' · ' + (item.state === 'pending' ? 'Approval needed' : item.state);
         details.textContent = a.tool === 'terminal' ? a.command : a.tool === 'connections' ? 'Read provider connection statuses' :
@@ -303,6 +303,8 @@ export function openChats(account) {
           for (const choice of ['Allow once','Deny']) {
             const button = document.createElement('button');
             button.type = 'button';
+            button.className = 'btn';
+            button.dataset.variant = choice === 'Deny' ? 'outline' : 'primary';
             button.textContent = choice;
             button.onclick = async () => {
               for (const b of buttons.children) b.disabled = true;

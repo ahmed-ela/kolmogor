@@ -13,3 +13,13 @@ const noVnc = new URL('./node_modules/@novnc/novnc/', import.meta.url);
 const files = ['LICENSE.txt', 'AUTHORS', 'docs/LICENSE.MPL-2.0', 'docs/LICENSE.BSD-2-Clause', 'docs/LICENSE.BSD-3-Clause', 'docs/LICENSE.OFL-1.1'];
 const notices = await Promise.all(files.map(async file => file+'\n'+await readFile(new URL(file, noVnc), 'utf8')));
 await writeFile('public/viewer-licenses.txt', notices.join('\n\n'));
+
+// Build the phone shell from the same markup the browser uses. Its DOM and action handlers stay in sync.
+const workspace = await readFile('web/index.html', 'utf8');
+await writeFile('public/iphone.html', workspace.replace('<html lang="en">', '<html lang="en" data-ui="iphone">')
+  .replace('href="/account.css"', 'href="/iphone.css"'));
+await build({
+  entryPoints: ['web/iphone.css'], bundle: true, minify: true, outfile: 'public/iphone.css',
+  target: 'safari17.4', banner: { css: '/*! Basecoat (shadcn/ui), Tailwind CSS. Licenses: /iphone-notices.txt */' },
+});
+await writeFile('public/iphone-notices.txt', await readFile('node_modules/basecoat-css/LICENSE.md','utf8'));
