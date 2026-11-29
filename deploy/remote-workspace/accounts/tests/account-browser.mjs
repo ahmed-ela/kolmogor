@@ -923,9 +923,18 @@ try {
   try {
     assert.equal(await gp.evaluate(()=>document.documentElement.clientWidth),360);
     assert.equal(await gp.locator('input:focus').count(),1);
+    await gp.locator('input[name=sms_otp]').evaluate(input=>{
+      const form=document.createElement('form'), submit=document.createElement('button');
+      input.parentElement.appendChild(form); form.append(input,submit);
+      form.style.cssText='margin-top:185px;min-height:600px';
+      submit.type='submit';submit.textContent='Verify';submit.style.cssText='display:block;margin-top:24px;height:40px';
+      input.focus();
+    });
     assert.equal(await phoneDisplay.resize(360,245),true);
     await gp.waitForFunction(()=>window.innerWidth===360 && window.innerHeight===245);
     assert.equal(await gp.locator('input:focus').count(),1);
+    assert.ok(await gp.evaluate(()=> document.activeElement.getBoundingClientRect().top>=0 &&
+      document.querySelector('button[type=submit]').getBoundingClientRect().bottom<=innerHeight));
     assert.equal(await phoneDisplay.resize(360,9999),false);
   } finally { await phoneDisplay.restore(); }
   await gp.waitForFunction(expected=>document.documentElement.clientWidth===expected,viewportBefore,{timeout:5000});

@@ -355,8 +355,16 @@ async function mobileSignInViewport(context,{tab,url,width,height}) {
           mobile:true,width:w,height:h,deviceScaleFactor:1,screenWidth:w,screenHeight:h
         });
         changed = true;
-        await page.evaluate(()=>{ if (document.activeElement?.matches('input[name=sms_otp]'))
-          document.activeElement.scrollIntoView({block:'nearest',inline:'nearest',behavior:'instant'}); });
+        await page.evaluate(()=>{
+          const field = document.activeElement;
+          if (!field?.matches('input[name=sms_otp]')) return;
+          const scroll = {block:'nearest',inline:'nearest',behavior:'instant'};
+          field.scrollIntoView(scroll);
+          const submit = field.form?.querySelector('button[type=submit],input[type=submit],button:not([type])');
+          if (!submit?.checkVisibility()) return;
+          const start = field.getBoundingClientRect(), end = submit.getBoundingClientRect();
+          if (end.top >= start.top && end.bottom-start.top <= window.innerHeight) submit.scrollIntoView(scroll);
+        });
         return true;
       }
       if (!await resize(width,height) || !await page.evaluate(gitHubSmsField,'phone')) throw Error('The sign-in changed');
