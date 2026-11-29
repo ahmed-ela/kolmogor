@@ -84,15 +84,24 @@ async function googleAccountChoice(item, action, email) {
 }
 
 // Focus is the only interaction with the provider's field. Its value stays on GitHub.
-function gitHubSmsField(focus) {
+function gitHubSmsField(mode) {
   if (window !== window.top || location.origin !== 'https://github.com' ||
       !/^\/sessions\/two-factor\/sms\/?$/.test(location.pathname)) return false;
   const fields = [...document.querySelectorAll('input[name="sms_otp"]')].filter(field =>
     !field.readOnly && !field.matches(':disabled') && !field.closest('[inert]') &&
     field.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}));
   if (fields.length !== 1) return false;
-  if (focus) fields[0].focus();
-  if (focus === 'phone') fields[0].scrollIntoView({block:'center',inline:'nearest',behavior:'instant'});
+  // The phone draws this page as pixels. Share only the visible keyboard target.
+  if (mode === 'bounds') {
+    const field = fields[0], r = field.getBoundingClientRect();
+    const left = Math.max(0,r.left), top = Math.max(0,r.top);
+    const right = Math.min(innerWidth,r.right), bottom = Math.min(innerHeight,r.bottom);
+    if (document.hidden || visualViewport?.scale !== 1 || right <= left || bottom <= top ||
+        document.elementFromPoint((left+right)/2,(top+bottom)/2) !== field) return true;
+    return {left,top,right,bottom,width:innerWidth,height:innerHeight};
+  }
+  if (mode) fields[0].focus();
+  if (mode === 'phone') fields[0].scrollIntoView({block:'center',inline:'nearest',behavior:'instant'});
   return true;
 }
 
@@ -102,10 +111,13 @@ function githubSmsURL(url) {
 
 // This receipt is available only to the authenticated chat UI. Never include
 // private form contents, query strings, callback URLs or viewer credentials.
-async function privateSignInStep(page,url) {
+async function privateSignInStep(page,url,originalTab) {
   if (url.protocol !== 'https:') return;
   const host = url.hostname;
-  if (githubSmsURL(url) && await page.evaluate(gitHubSmsField,false)) return {host,step:'github-sms'};
+  if (githubSmsURL(url)) {
+    const field = await page.evaluate(gitHubSmsField,originalTab ? 'bounds' : false);
+    if (field) return {host,step:'github-sms',...(typeof field === 'object' && {keyboardField:field})};
+  }
   if (url.origin === 'https://github.com' && /^\/sessions\/two-factor\/(?:passkey|webauthn)(?:\/|$)/.test(url.pathname))
     return {host,step:'github-passkey'};
   if ((url.origin === 'https://auth.openai.com' || url.origin === 'https://chatgpt.com') &&
@@ -276,7 +288,7 @@ async function browserAction(context, action) {
       const fromOpener = matching[0].id !== action.tab;
       if ((!fromOpener || selected?.page.url() === action.url) &&
           await continuesSignIn(matching[0],action.url,fromOpener) && page.url() === url.href) {
-        const status = await privateSignInStep(page,url);
+        const status = await privateSignInStep(page,url,!fromOpener);
         if (status && page.url() === url.href) return {ok:true,status};
       }
     } else if (!matching.length && selected) {

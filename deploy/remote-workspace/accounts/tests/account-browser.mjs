@@ -76,6 +76,11 @@ const server = accountServer({
         assert.equal(slot(workspace)?.provider,'codex');
         assert.deepEqual(data,observedTab);
         statusChecks.push(workspace);
+        const view = mobileLayouts.at(-1);
+        if (view && sheetStep?.step === 'github-sms') {
+          const {width,height} = viewportChanges.at(-1) ?? view;
+          return {ready:true,status:{...sheetStep,keyboardField:{width,height,left:20,top:8,right:250,bottom:48}}};
+        }
         return sheetStep ? {ready:true,status:sheetStep} : {ready:false};
       }
       if (action === 'browser-sign-in') {
@@ -643,7 +648,7 @@ try {
       assert.equal((await fetch(launchURL+'/status',{method:'POST',headers:{Origin:origin}})).status,401);
       assert.equal((await page.request.post(launchURL+'/status',{headers:{Origin:'https://other.example'}})).status(),403);
       assert.equal((await page.request.post(foreign+'/status',{headers:{Origin:origin}})).status(),404);
-      await sheet.getByText('Tap the page to use it. To type the code, tap its field, then Keyboard.').waitFor();
+      await sheet.getByText('Tap the code field to type.').waitFor();
       await page.waitForFunction(() => document.querySelector('#chat-sign-in canvas'));
       assert.deepEqual(handoffs,[namespace]);
       await page.waitForFunction(() => !!document.querySelector('#chat-sign-in canvas'));
@@ -655,7 +660,15 @@ try {
       await viewport.tap({position:{x:100,y:70}});
       assert.equal(await keyboard.getAttribute('aria-pressed'),'false');
       assert.equal(await surface.evaluate(canvas=>canvas.isContentEditable),false);
-      await keyboard.tap();
+      // A canceled field touch must neither open the local keyboard nor click remotely.
+      const fieldTouch = await page.context().newCDPSession(page);
+      try {
+        const rect = await viewport.boundingBox();
+        await fieldTouch.send('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[{x:rect.x+140,y:rect.y+28}]});
+        await fieldTouch.send('Input.dispatchTouchEvent',{type:'touchCancel',touchPoints:[]});
+      } finally { await fieldTouch.detach(); }
+      assert.equal(await keyboard.getAttribute('aria-pressed'),'false');
+      await viewport.tap({position:{x:140,y:28}});
       assert.ok(await surface.evaluate(canvas =>
         canvas === document.activeElement && canvas.isContentEditable && canvas.inputMode === 'numeric'));
       assert.ok(await surface.evaluate(canvas => {
@@ -667,7 +680,7 @@ try {
       await page.keyboard.type('135790');
       await new Promise(resolve => setTimeout(resolve,2500));
       assert.equal(String.fromCodePoint(...viewerKeyDowns),'135790','Only the six typed digits reached the remote viewer, exactly once');
-      assert.deepEqual(viewerClicks,[{down:true,x:100,y:160},{down:false,x:100,y:160}]);
+      assert.deepEqual(viewerClicks,[{down:true,x:100,y:160},{down:false,x:100,y:160},{down:true,x:140,y:118},{down:false,x:140,y:118}]);
       assert.equal(await sheet.isVisible(),true,'A pending challenge keeps the real form open');
       assert.equal(mobileLayouts.length,1);
       const [layout] = mobileLayouts;
@@ -696,7 +709,7 @@ try {
       assert.equal((await page.request.post(launchURL+'/display/size',{headers:{Origin:'https://other.example'},form:parameters})).status(),403);
       sheetStep = {host:'github.com',step:'signed-in',login:'fixture-login'};
       await page.getByText('Signed in to GitHub as fixture-login.',{exact:true}).waitFor();
-      assert.deepEqual(viewerClicks.slice(2),[
+      assert.deepEqual(viewerClicks.slice(4),[
         {down:true,x:130,y:195},{down:false,x:130,y:195},
         {down:true,x:150,y:235},{down:false,x:150,y:235}
       ],'One remote click per page tap, including with the shorter keyboard viewport');
@@ -946,7 +959,15 @@ try {
   const smsField = '<meta name="viewport" content="width=device-width,initial-scale=1"><input name="sms_otp" autocomplete="one-time-code">';
   await remoteChrome.route(smsURL,r=>r.fulfill({contentType:'text/html',body:'<main>'+smsField+'</main>'}));
   await gp.goto(smsURL);
-  assert.deepEqual(await status(),{ok:true,status:{host:'github.com',step:'github-sms'}});
+  const fieldStatus = await status();
+  const keyboardField = await gp.locator('input[name=sms_otp]').evaluate(e=>{
+    const {left,top,right,bottom}=e.getBoundingClientRect();
+    return {left,top,right,bottom,width:innerWidth,height:innerHeight};
+  });
+  assert.deepEqual(fieldStatus,{ok:true,status:{host:'github.com',step:'github-sms',keyboardField}});
+  await gp.evaluate(()=>{ const cover = document.createElement('div'); cover.id='cover'; cover.style.cssText='position:fixed;inset:0;background:white'; document.body.append(cover); });
+  assert.equal((await status()).status.keyboardField,undefined,'A covered field cannot summon the keyboard');
+  await gp.locator('#cover').evaluate(e=>e.remove());
   assert.equal(await gp.locator('input:focus').count(),0,'Inspecting a tab never interacts with it');
   assert.equal((await browserAction(remoteChrome,{tool:'focus_sign_in',...gh})).ok,true);
   assert.equal(await gp.locator('input[name=sms_otp]:focus').count(),1);

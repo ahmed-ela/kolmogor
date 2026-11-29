@@ -1,5 +1,5 @@
 import RFB from '@novnc/novnc';
-export function view(target, password, disconnected, profile = 'primary', mobileRoute, inset = 0, connected, keyboardControls) {
+export function view(target, password, disconnected, profile = 'primary', mobileRoute, inset = 0, connected, keyboardControls, keyboardLayout) {
   const url = new URL(mobileRoute || '/api/display', location.origin);
   const viewId = mobileRoute && crypto.randomUUID();
   const size = () => ({width:Math.max(240,Math.min(800,target.clientWidth)),height:Math.max(140,Math.min(900,target.clientHeight))});
@@ -31,7 +31,10 @@ export function view(target, password, disconnected, profile = 'primary', mobile
       let retry=false;
       try {
         const res = await fetch(mobileRoute+'/size',{method:'POST',body:new URLSearchParams({width,height,view:viewId}),signal:events.signal});
-        if (res.ok) lastSize={width,height};
+        if (res.ok) {
+          lastSize={width,height};
+          keyboardLayout?.refresh();
+        }
         retry=res.status===429;
       } catch { /* A closed viewer has no viewport to update. */ }
       finally { pending=false; }
@@ -52,8 +55,8 @@ export function view(target, password, disconnected, profile = 'primary', mobile
       // noVNC snaps successive taps within 50 px to the first tap for desktop
       // double-clicks. Adjacent form controls need each tap at its own position.
       const capture = {capture:true,signal:events.signal};
-      let canceled = false;
-      canvas.addEventListener('touchstart',() => { canceled = false; },capture);
+      let canceled = false, tappedField = false;
+      canvas.addEventListener('touchstart',() => { canceled = false; tappedField = false; },capture);
       canvas.addEventListener('touchcancel',() => { canceled = true; },capture);
       canvas.addEventListener('gesturestart',event => {
         if (event.detail?.type !== 'onetap') return;
@@ -77,8 +80,55 @@ export function view(target, password, disconnected, profile = 'primary', mobile
       keyboard.setAttribute('aria-pressed','false');
       if (keyboardControls) keyboardControls.prepend(keyboard);
       else target.before(keyboard);
-      // A page tap belongs to noVNC. Only the Keyboard button asks WebKit for a
-      // numeric keyboard; showing it on touchstart can move a control mid-tap.
+      function showKeyboard() {
+        if (canvas.isContentEditable && canvas === document.activeElement) return;
+        canvas.blur();
+        canvas.contentEditable = 'true';
+        canvas.focus({preventScroll:true});
+        keyboard.setAttribute('aria-pressed',String(canvas === document.activeElement));
+      }
+      // The transparent button covers only the field painted by the workspace.
+      // A native button click can present the system keyboard in WKWebView.
+      const fieldButton = document.createElement('button');
+      fieldButton.type = 'button';
+      fieldButton.setAttribute('aria-label','Show keyboard for code field');
+      fieldButton.style.cssText = 'position:absolute;z-index:1;opacity:0;margin:0;padding:0;border:0;touch-action:manipulation';
+      const priorPosition = target.style.position;
+      if (getComputedStyle(target).position === 'static') target.style.position = 'relative';
+      target.append(fieldButton);
+      function placeField() {
+        const field = keyboardLayout?.field(), {width,height} = size();
+        fieldButton.hidden = !field || field.width !== width || field.height !== height;
+        if (fieldButton.hidden) return;
+        const b = canvas.getBoundingClientRect(), t = target.getBoundingClientRect();
+        fieldButton.style.left = (b.left-t.left-target.clientLeft+field.left-rfb._display.absX(0))+'px';
+        fieldButton.style.top = (b.top-t.top-target.clientTop+inset+field.top-rfb._display.absY(0))+'px';
+        fieldButton.style.width = (field.right-field.left)+'px';
+        fieldButton.style.height = (field.bottom-field.top)+'px';
+      }
+      const fieldSize = new ResizeObserver(placeField);
+      fieldSize.observe(target);
+      keyboardLayout?.changes?.addEventListener('change',placeField,{signal:events.signal});
+      placeField();
+      fieldButton.addEventListener('pointerdown',e=>e.preventDefault(),{signal:events.signal});
+      fieldButton.addEventListener('click',event=>{
+        if (!event.isTrusted) return;
+        placeField();
+        if (fieldButton.hidden) return;
+        const rect = fieldButton.getBoundingClientRect();
+        const clientX = event.detail ? event.clientX : rect.left+rect.width/2;
+        const clientY = event.detail ? event.clientY : rect.top+rect.height/2;
+        if (clientX < rect.left || clientX >= rect.right || clientY < rect.top || clientY >= rect.bottom) return;
+        canceled = false;
+        canvas.dispatchEvent(new CustomEvent('gesturestart',{detail:{type:'onetap',clientX,clientY}}));
+        showKeyboard();
+      },{signal:events.signal});
+      events.signal.addEventListener('abort',()=>{
+        fieldSize.disconnect();
+        fieldButton.remove();
+        target.style.position = priorPosition;
+      },{once:true});
+      canvas.addEventListener('gestureend',event=>keyboardLayout?.refresh(event.detail?.type !== 'onetap'),{signal:events.signal});
       // iOS may blur the canvas between pointerdown and click, which would
       // otherwise turn a request to hide the keyboard into another show.
       let hideOnClick;
@@ -94,10 +144,7 @@ export function view(target, password, disconnected, profile = 'primary', mobile
           canvas.blur();
           return;
         }
-        canvas.blur();
-        canvas.contentEditable = 'true';
-        canvas.focus({preventScroll:true});
-        keyboard.setAttribute('aria-pressed',String(canvas === document.activeElement));
+        showKeyboard();
       },{signal:events.signal});
       canvas.addEventListener('blur',() => {
         canvas.removeAttribute('contenteditable');
