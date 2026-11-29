@@ -1,0 +1,387 @@
+import Darwin
+import Foundation
+
+/// Durable app-owned queue state so unsent follow-up prompts survive crashes,
+/// restarts, and app updates. Mirrors the POSIX hygiene of ChatUnreadCompletionStore.
+struct QueuedPromptStore: Sendable {
+    struct TaskQueue: Codable, Equatable, Sendable {
+        var prompts: [QueuedPrompt]
+        var paused: Bool
+        var updatedAtMs: Int64
+    }
+
+    private struct Envelope: Codable {
+        let schemaVersion: Int
+        let tasks: [String: TaskQueue]
+    }
+
+    enum Failure: Error {
+        case invalid
+        case filesystem
+    }
+
+    static let maximumTasks = 500
+    static let maximumItemsPerTask = 100
+    static let maximumPromptBytes = 200_000
+    static let maximumErrorBytes = 1_024
+    static let maximumBytes = 8 * 1_024 * 1_024
+    static let interruptedSendError = "Kolmogor restarted while this message was being sent. Review the conversation before resending."
+
+    let fileURL: URL
+
+    static var applicationDefault: Self {
+        let root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        return Self(fileURL: root.appendingPathComponent("Computa/ChatQueueState/queues-v1.json"))
+    }
+
+    static func canonicalKey(_ value: String) -> String? {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.utf8.count <= 128,
+              !trimmed.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
+            return nil
+        }
+        if let uuid = UUID(uuidString: trimmed) {
+            return uuid.uuidString.lowercased()
+        }
+        return trimmed.lowercased()
+    }
+
+    static func normalizeForRecovery(_ stored: [String: TaskQueue]) -> (records: [String: TaskQueue], unpausedKeys: Set<String>) {
+        var records: [String: TaskQueue] = [:]
+        var unpausedKeys = Set<String>()
+        for (key, queue) in stored {
+            var hadUncertainOrFailed = false
+            let normalizedPrompts: [QueuedPrompt] = queue.prompts.map { item in
+                var copy = item
+                switch copy.status {
+                case .sending:
+                    copy.status = .failed
+                    copy.error = Self.interruptedSendError
+                    copy.deliveryUncertain = true
+                    hadUncertainOrFailed = true
+                case .editing:
+                    copy.status = copy.error == nil ? .queued : .failed
+                    if copy.status == .failed { hadUncertainOrFailed = true }
+                case .failed:
+                    hadUncertainOrFailed = true
+                case .queued:
+                    break
+                }
+                return copy
+            }
+            if !normalizedPrompts.isEmpty && !queue.paused && !hadUncertainOrFailed {
+                unpausedKeys.insert(key)
+            }
+            let paused = !normalizedPrompts.isEmpty && (queue.paused || hadUncertainOrFailed)
+            records[key] = TaskQueue(prompts: normalizedPrompts, paused: paused, updatedAtMs: queue.updatedAtMs)
+        }
+        return (records, unpausedKeys)
+    }
+
+    static func pruned(_ records: [String: TaskQueue]) -> [String: TaskQueue] {
+        guard records.count > maximumTasks else { return records }
+        let nonEmpty = records.filter { !$0.value.prompts.isEmpty }
+        let empty = records.filter { $0.value.prompts.isEmpty }
+            .sorted { $0.value.updatedAtMs > $1.value.updatedAtMs }
+        var result = nonEmpty
+        if result.count > maximumTasks {
+            let trimmed = result.sorted { $0.value.updatedAtMs > $1.value.updatedAtMs }.prefix(maximumTasks)
+            return Dictionary(uniqueKeysWithValues: trimmed.map { ($0.key, $0.value) })
+        }
+        let budget = maximumTasks - result.count
+        for (key, value) in empty.prefix(budget) {
+            result[key] = value
+        }
+        return result
+    }
+
+    func load() throws -> [String: TaskQueue] {
+        guard fileURL.isFileURL else { throw Failure.invalid }
+        let descriptor = open(fileURL.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        if descriptor < 0 {
+            if errno == ENOENT { return [:] }
+            throw Failure.filesystem
+        }
+        defer { close(descriptor) }
+        var info = stat()
+        guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+              info.st_uid == geteuid(), info.st_nlink == 1,
+              info.st_size >= 0, info.st_size <= Self.maximumBytes else { throw Failure.invalid }
+        var bytes = Data()
+        var buffer = [UInt8](repeating: 0, count: 8_192)
+        while true {
+            let count = read(descriptor, &buffer, buffer.count)
+            if count < 0 {
+                if errno == EINTR { continue }
+                throw Failure.filesystem
+            }
+            if count == 0 { break }
+            guard bytes.count + count <= Self.maximumBytes else { throw Failure.invalid }
+            bytes.append(contentsOf: buffer.prefix(count))
+        }
+        let envelope = try JSONDecoder().decode(Envelope.self, from: bytes)
+        guard envelope.schemaVersion == 1 else { throw Failure.invalid }
+        try Self.validate(envelope.tasks)
+        return envelope.tasks
+    }
+
+    func save(_ records: [String: TaskQueue]) throws {
+        guard fileURL.isFileURL else { throw Failure.invalid }
+        let bounded = Self.pruned(records)
+        try Self.validate(bounded)
+        // Refuse to overwrite an existing unreadable/corrupt store.
+        _ = try load()
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let data = try encoder.encode(Envelope(schemaVersion: 1, tasks: bounded))
+        guard data.count <= Self.maximumBytes else { throw Failure.invalid }
+        let directory = fileURL.deletingLastPathComponent()
+        try FileManager.default.createDirectory(
+            at: directory,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        let parent = open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard parent >= 0 else { throw Failure.filesystem }
+        defer { close(parent) }
+        var info = stat()
+        guard fstat(parent, &info) == 0, info.st_uid == geteuid(), info.st_mode & 0o077 == 0 else {
+            throw Failure.filesystem
+        }
+        let temporary = ".queues-\(UUID().uuidString).tmp"
+        let output = openat(parent, temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard output >= 0 else { throw Failure.filesystem }
+        defer {
+            close(output)
+            unlinkat(parent, temporary, 0)
+        }
+        try data.withUnsafeBytes { bytes in
+            guard let base = bytes.baseAddress else { throw Failure.invalid }
+            var written = 0
+            while written < bytes.count {
+                let count = write(output, base.advanced(by: written), bytes.count - written)
+                if count < 0, errno == EINTR { continue }
+                guard count > 0 else { throw Failure.filesystem }
+                written += count
+            }
+        }
+        guard fsync(output) == 0,
+              renameat(parent, temporary, parent, fileURL.lastPathComponent) == 0,
+              fsync(parent) == 0 else {
+            throw Failure.filesystem
+        }
+    }
+
+    private static func validate(_ records: [String: TaskQueue]) throws {
+        guard records.count <= maximumTasks else { throw Failure.invalid }
+        for (key, queue) in records {
+            guard canonicalKey(key) == key,
+                  queue.updatedAtMs >= 0,
+                  queue.prompts.count <= maximumItemsPerTask else {
+                throw Failure.invalid
+            }
+            var seen = Set<String>()
+            for item in queue.prompts {
+                let text = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !item.id.isEmpty, item.id.utf8.count <= 128,
+                      seen.insert(item.id).inserted,
+                      !text.isEmpty, text.utf8.count <= maximumPromptBytes else {
+                    throw Failure.invalid
+                }
+                if let error = item.error, error.utf8.count > maximumErrorBytes {
+                    throw Failure.invalid
+                }
+            }
+        }
+    }
+}
+
+protocol WorkspaceQueueSyncTransport: Sendable {
+    func fetchQueues() async throws -> [String: QueuedPromptStore.TaskQueue]
+    func syncQueue(chatID: String, queue: QueuedPromptStore.TaskQueue) async throws
+}
+
+enum WorkspaceQueueSyncError: Error, Equatable {
+    case signedOut
+    case sessionExpired
+    case invalidResponse
+    case unreachable
+}
+
+final class RemoteWorkspaceQueueTransport: NSObject, WorkspaceQueueSyncTransport, URLSessionTaskDelegate, @unchecked Sendable {
+    private let origin: URL
+    private let cookieProvider: @Sendable () async -> String?
+    private lazy var session: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpCookieAcceptPolicy = .never
+        config.httpShouldSetCookies = false
+        config.timeoutIntervalForRequest = 15
+        config.timeoutIntervalForResource = 30
+        return URLSession(configuration: config, delegate: self, delegateQueue: nil)
+    }()
+
+    init(origin: URL = WorkspaceAccountWindow.defaultOrigin, cookieProvider: @escaping @Sendable () async -> String?) {
+        self.origin = origin
+        self.cookieProvider = cookieProvider
+        super.init()
+    }
+
+    deinit {
+        session.invalidateAndCancel()
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
+    }
+
+    private func originHeader() -> String {
+        var components = URLComponents()
+        components.scheme = origin.scheme
+        components.host = origin.host
+        components.port = origin.port
+        return components.string ?? origin.absoluteString
+    }
+
+    private func requireCookie() async throws -> String {
+        guard let cookie = await cookieProvider(), !cookie.isEmpty else {
+            throw WorkspaceQueueSyncError.signedOut
+        }
+        return cookie
+    }
+
+    private struct WireItem: Codable {
+        let id: String
+        let text: String
+        let status: String
+        let error: String?
+        let deliveryUncertain: Bool?
+    }
+
+    private struct WireQueue: Codable {
+        let paused: Bool
+        let updatedAtMs: Int64
+        let items: [WireItem]
+    }
+
+    private struct WireListResponse: Decodable {
+        let queues: [String: WireQueue]
+    }
+
+    func fetchQueues() async throws -> [String: QueuedPromptStore.TaskQueue] {
+        let cookie = try await requireCookie()
+        var request = URLRequest(url: origin.appending(path: "api/chats/queues"))
+        request.httpMethod = "GET"
+        request.setValue(cookie, forHTTPHeaderField: "Cookie")
+
+        let (data, response): (Data, URLResponse)
+        do {
+            (data, response) = try await session.data(for: request)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as URLError where error.code == .cancelled {
+            throw CancellationError()
+        } catch {
+            throw WorkspaceQueueSyncError.unreachable
+        }
+        guard let http = response as? HTTPURLResponse else { throw WorkspaceQueueSyncError.unreachable }
+        if http.statusCode == 401 { throw WorkspaceQueueSyncError.sessionExpired }
+        guard http.statusCode == 200 else { throw WorkspaceQueueSyncError.invalidResponse }
+        let decoded = try JSONDecoder().decode(WireListResponse.self, from: data)
+        var result: [String: QueuedPromptStore.TaskQueue] = [:]
+        for (rawKey, wire) in decoded.queues {
+            guard let key = QueuedPromptStore.canonicalKey(rawKey) else { continue }
+            let prompts: [QueuedPrompt] = wire.items.compactMap { item in
+                let trimmed = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !item.id.isEmpty, !trimmed.isEmpty else { return nil }
+                var prompt = QueuedPrompt(id: item.id, text: trimmed)
+                prompt.status = item.status == "failed" ? .failed : .queued
+                prompt.error = item.error
+                prompt.deliveryUncertain = item.deliveryUncertain == true ? true : (prompt.status == .failed ? false : nil)
+                return prompt
+            }
+            result[key] = QueuedPromptStore.TaskQueue(
+                prompts: prompts,
+                paused: wire.paused,
+                updatedAtMs: max(0, wire.updatedAtMs)
+            )
+        }
+        return result
+    }
+
+    func syncQueue(chatID: String, queue: QueuedPromptStore.TaskQueue) async throws {
+        guard let uuid = UUID(uuidString: chatID) else { return }
+        let cookie = try await requireCookie()
+        var hasUncertain = false
+        let wireItems: [WireItem] = queue.prompts.map { item in
+            switch item.status {
+            case .sending:
+                hasUncertain = true
+                return WireItem(
+                    id: item.id,
+                    text: item.text,
+                    status: "failed",
+                    error: QueuedPromptStore.interruptedSendError,
+                    deliveryUncertain: true
+                )
+            case .editing:
+                let failed = item.error != nil
+                if failed { hasUncertain = true }
+                return WireItem(
+                    id: item.id,
+                    text: item.text,
+                    status: failed ? "failed" : "queued",
+                    error: item.error,
+                    deliveryUncertain: failed ? (item.deliveryUncertain ?? true) : false
+                )
+            case .failed:
+                hasUncertain = true
+                return WireItem(
+                    id: item.id,
+                    text: item.text,
+                    status: "failed",
+                    error: item.error,
+                    deliveryUncertain: item.deliveryUncertain ?? true
+                )
+            case .queued:
+                return WireItem(
+                    id: item.id,
+                    text: item.text,
+                    status: "queued",
+                    error: nil,
+                    deliveryUncertain: false
+                )
+            }
+        }
+        let body = WireQueue(
+            paused: !wireItems.isEmpty && (queue.paused || hasUncertain),
+            updatedAtMs: max(0, queue.updatedAtMs),
+            items: wireItems
+        )
+        var request = URLRequest(url: origin.appending(path: "api/chats/\(uuid.uuidString.lowercased())/queue"))
+        request.httpMethod = "POST"
+        request.setValue(cookie, forHTTPHeaderField: "Cookie")
+        request.setValue(originHeader(), forHTTPHeaderField: "Origin")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder().encode(body)
+
+        let (_, response): (Data, URLResponse)
+        do {
+            (_, response) = try await session.data(for: request)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as URLError where error.code == .cancelled {
+            throw CancellationError()
+        } catch {
+            throw WorkspaceQueueSyncError.unreachable
+        }
+        guard let http = response as? HTTPURLResponse else { throw WorkspaceQueueSyncError.unreachable }
+        if http.statusCode == 401 { throw WorkspaceQueueSyncError.sessionExpired }
+        guard http.statusCode == 200 else { throw WorkspaceQueueSyncError.invalidResponse }
+    }
+}

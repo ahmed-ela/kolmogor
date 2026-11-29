@@ -384,7 +384,7 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKScriptMessageHandlerW
             else { return }
             // Pause before yielding: completion cannot start a queued message
             // between receipt of Stop and the asynchronous interrupt operation.
-            state.pausedQueueTaskIDs.insert(taskID)
+            state.pauseQueue(taskID: taskID)
             Task { @MainActor [weak state] in
                 await state?.interrupt(taskID: taskID)
             }

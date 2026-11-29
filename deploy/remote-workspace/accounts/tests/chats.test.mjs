@@ -184,3 +184,100 @@ test('imports Codex chats idempotently, isolates accounts, transfers history on 
   assert.equal(calls[2].turn.context, undefined);
   db.close();
 });
+
+test('persists queued prompts in SQLite across restart, drains FIFO on completion, pauses on failure/restart and enforces timestamps', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'kg-queue-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, 'state.sqlite');
+  const worker = randomUUID();
+  const pending = [];
+  let db = new DatabaseSync(path);
+  let store = new WorkspaceChats(db, (_owner, turn) => {
+    const deferred = Promise.withResolvers();
+    pending.push({ turn, deferred });
+    return deferred.promise;
+  });
+
+  // Sync a Mac-side queue for a chat ID that has no remote workspace_chats row yet.
+  const localChat = randomUUID();
+  const synced = store.syncQueue('alice', localChat, {
+    paused: false,
+    updatedAtMs: 2000,
+    items: [
+      { id: 'item-1', text: 'First local follow-up', status: 'queued' },
+      { id: 'item-2', text: 'Uncertain item', status: 'failed', error: 'Check first', deliveryUncertain: true },
+    ],
+  });
+  assert.equal(synced.applied, true);
+  assert.equal(synced.items.length, 2);
+  assert.deepEqual(store.listQueues('bob').queues, {});
+
+  // Stale write with an older timestamp must not clobber newer queue state.
+  const stale = store.syncQueue('alice', localChat, { paused: false, updatedAtMs: 1000, items: [] });
+  assert.equal(stale.applied, false);
+  assert.equal(store.readQueue('alice', localChat).items.length, 2);
+
+  // Newer empty tombstone clears items and blocks older resurrection.
+  const cleared = store.syncQueue('alice', localChat, { paused: false, updatedAtMs: 3000, items: [] });
+  assert.equal(cleared.applied, true);
+  assert.deepEqual(store.readQueue('alice', localChat).items, []);
+  assert.equal(
+    store.syncQueue('alice', localChat, { paused: false, updatedAtMs: 2500, items: [{ id: 'old', text: 'stale' }] }).applied,
+    false,
+  );
+
+  // Remote chat: enqueue two follow-ups while a turn is working, then verify FIFO drain on completion.
+  const first = store.send('alice', null, randomUUID(), 'initial turn', 'gpt-5.4');
+  const afterOne = store.enqueue('alice', first.id, { id: 'q-1', prompt: 'second turn', model: 'gpt-5.4' });
+  const afterTwo = store.enqueue('alice', first.id, { id: 'q-2', prompt: 'third turn', model: 'gpt-5.4' });
+  assert.deepEqual(afterOne.items.map((i) => i.text), ['second turn']);
+  assert.deepEqual(afterTwo.items.map((i) => i.text), ['second turn', 'third turn']);
+  assert.equal(pending.length, 1);
+
+  // Resolve initial turn: q-1 drains automatically while q-2 stays queued.
+  pending[0].deferred.resolve({ status: 'completed', thread: worker, model: 'gpt-5.4', reply: 'reply 1' });
+  await setImmediate();
+  assert.equal(pending.length, 2);
+  assert.equal(pending[1].turn.prompt, 'second turn');
+  assert.deepEqual(store.readQueue('alice', first.id).items.map((i) => i.text), ['third turn']);
+
+  // Simulate server crash/restart while second turn is working and third turn is still queued.
+  db.close();
+  db = new DatabaseSync(path);
+  const resumedCalls = [];
+  store = new WorkspaceChats(db, async (_owner, turn) => {
+    resumedCalls.push(turn);
+    return { status: 'completed', thread: worker, model: 'gpt-5.4', reply: 'reply 3' };
+  });
+
+  // On restart, working turn becomes interrupted and queued follow-up is preserved AND paused (never auto-fired).
+  const reopened = store.read('alice', first.id, all);
+  assert.deepEqual(reopened.turns.map((turn) => turn.state), ['completed', 'interrupted']);
+  assert.equal(reopened.queue.paused, true);
+  assert.deepEqual(reopened.queue.items.map((i) => i.text), ['third turn']);
+  assert.equal(resumedCalls.length, 0);
+
+  // Explicit resume drains q-2.
+  const afterResume = store.resumeQueue('alice', first.id);
+  assert.equal(afterResume.paused, false);
+  assert.deepEqual(afterResume.items, []);
+  await setImmediate();
+  assert.equal(resumedCalls.length, 1);
+  assert.equal(resumedCalls[0].prompt, 'third turn');
+  assert.equal(store.read('alice', first.id, all).turns.at(-1).reply, 'reply 3');
+
+  // Enqueue and delete leaves queue empty and unpaused.
+  const extra = store.enqueue('alice', first.id, { id: 'q-3', prompt: 'wait' });
+  assert.equal(extra.items.length, 0); // idle chat drained immediately
+  await setImmediate();
+  const syncedAgain = store.syncQueue('alice', first.id, {
+    paused: true,
+    updatedAtMs: Date.now() + 1000,
+    items: [{ id: 'del-me', text: 'drop me', status: 'queued' }],
+  });
+  assert.equal(syncedAgain.items.length, 1);
+  const deleted = store.deleteQueuedItem('alice', first.id, 'del-me');
+  assert.deepEqual(deleted.items, []);
+  assert.equal(deleted.paused, false);
+  db.close();
+});

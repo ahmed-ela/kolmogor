@@ -299,3 +299,68 @@ test('chat import HTTP endpoints enforce auth, origin, validation and per-worksp
   assert.equal((await request('/api/chats/' + imported.id, { headers: { cookie: bob } })).status, 404);
   assert.equal(calls.length, 0);
 });
+
+test('chat queue HTTP endpoints enforce auth, origin, owner isolation and full sync/enqueue/delete/resume lifecycle', async (t) => {
+  const replies = [];
+  const { request, sign, session } = await fixture(t, () => {
+    const deferred = Promise.withResolvers();
+    replies.push(deferred);
+    return deferred.promise;
+  });
+  const alice = session(await sign('alice'));
+  const bob = session(await sign('bob'));
+  const chatKey = '30000000-0000-4000-8000-000000000001';
+  const syncBody = JSON.stringify({
+    paused: true,
+    updatedAtMs: 5000,
+    items: [{ id: 'q1', text: 'Persist across crash', status: 'queued' }],
+  });
+
+  // Auth, CSRF origin, content-type and validation checks.
+  assert.equal((await request('/api/chats/queues')).status, 401);
+  assert.equal((await request('/api/chats/' + chatKey + '/queue', { method: 'POST', headers: { origin, 'content-type': 'application/json' }, data: syncBody })).status, 401);
+  assert.equal((await request('/api/chats/' + chatKey + '/queue', { method: 'POST', headers: { origin: 'https://elsewhere.invalid', cookie: alice, 'content-type': 'application/json' }, data: syncBody })).status, 403);
+  assert.equal((await request('/api/chats/' + chatKey + '/queue', { method: 'POST', headers: { origin, cookie: alice, 'content-type': 'text/plain' }, data: syncBody })).status, 415);
+  assert.equal((await request('/api/chats/' + chatKey + '/queue', { method: 'POST', headers: { origin, cookie: alice, 'content-type': 'application/json' }, data: JSON.stringify({ paused: true, items: [{ id: 'x', text: '   ' }] }) })).status, 400);
+
+  // Sync succeeds for alice and stays isolated from bob.
+  const synced = await request('/api/chats/' + chatKey + '/queue', {
+    method: 'POST',
+    headers: { origin, cookie: alice, 'content-type': 'application/json' },
+    data: syncBody,
+  });
+  assert.equal(synced.status, 200);
+  assert.equal(JSON.parse(synced.body).applied, true);
+  assert.equal(JSON.parse((await request('/api/chats/queues', { headers: { cookie: alice } })).body).queues[chatKey].items[0].text, 'Persist across crash');
+  assert.deepEqual(JSON.parse((await request('/api/chats/queues', { headers: { cookie: bob } })).body).queues, {});
+
+  // Remote chat enqueue while working + delete + resume.
+  const started = await request('/api/chats', {
+    method: 'POST',
+    headers: { origin, cookie: alice, 'content-type': 'application/json' },
+    data: JSON.stringify({ request: crypto.randomUUID(), prompt: 'Start turn' }),
+  });
+  assert.equal(started.status, 202);
+  const liveChat = JSON.parse(started.body).id;
+  assert.equal((await request('/api/chats/' + liveChat + '/queue/items', { method: 'POST', headers: { origin, cookie: bob, 'content-type': 'application/json' }, data: JSON.stringify({ prompt: 'hijack' }) })).status, 404);
+
+  const enqueued = await request('/api/chats/' + liveChat + '/queue/items', {
+    method: 'POST',
+    headers: { origin, cookie: alice, 'content-type': 'application/json' },
+    data: JSON.stringify({ id: 'web-q1', prompt: 'Queued from phone' }),
+  });
+  assert.equal(enqueued.status, 201);
+  assert.deepEqual(JSON.parse(enqueued.body).items.map((i) => i.text), ['Queued from phone']);
+
+  const readChat = JSON.parse((await request('/api/chats/' + liveChat, { headers: { cookie: alice } })).body);
+  assert.deepEqual(readChat.queue.items.map((i) => i.text), ['Queued from phone']);
+
+  const removed = await request('/api/chats/' + liveChat + '/queue/items/web-q1/delete', {
+    method: 'POST',
+    headers: { origin, cookie: alice },
+  });
+  assert.equal(removed.status, 200);
+  assert.deepEqual(JSON.parse(removed.body).items, []);
+
+  replies[0].resolve({ status: 'completed', thread: crypto.randomUUID(), reply: 'done' });
+});
