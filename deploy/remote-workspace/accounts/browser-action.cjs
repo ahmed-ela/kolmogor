@@ -83,11 +83,28 @@ async function googleAccountChoice(item, action, email) {
     message:'Use this action to select the verified account for the requested sign-in.'})};
 }
 
+// Focus is the only interaction with the provider's field. Its value stays on GitHub.
+function gitHubSmsField(focus) {
+  if (window !== window.top || location.origin !== 'https://github.com' ||
+      !/^\/sessions\/two-factor\/sms\/?$/.test(location.pathname)) return false;
+  const fields = [...document.querySelectorAll('input[name="sms_otp"]')].filter(field =>
+    !field.readOnly && !field.matches(':disabled') && !field.closest('[inert]') &&
+    field.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}));
+  if (fields.length !== 1) return false;
+  if (focus) fields[0].focus();
+  return true;
+}
+
+function githubSmsURL(url) {
+  return url.origin === 'https://github.com' && /^\/sessions\/two-factor\/sms\/?$/.test(url.pathname);
+}
+
 // This receipt is available only to the authenticated chat UI. Never include
 // private form contents, query strings, callback URLs or viewer credentials.
-function privateSignInStep(url) {
+async function privateSignInStep(page,url) {
   if (url.protocol !== 'https:') return;
   const host = url.hostname;
+  if (githubSmsURL(url) && await page.evaluate(gitHubSmsField,false)) return {host,step:'github-sms'};
   if (url.origin === 'https://github.com' && /^\/sessions\/two-factor\/(?:passkey|webauthn)(?:\/|$)/.test(url.pathname))
     return {host,step:'github-passkey'};
   if ((url.origin === 'https://auth.openai.com' || url.origin === 'https://chatgpt.com') &&
@@ -163,8 +180,8 @@ async function browserAction(context, action) {
       const fromOpener = matching[0].id !== action.tab;
       if ((!fromOpener || selected?.page.url() === action.url) &&
           await continuesSignIn(matching[0],action.url,fromOpener) && page.url() === url.href) {
-        const status = privateSignInStep(url);
-        if (status) return {ok:true,status};
+        const status = await privateSignInStep(page,url);
+        if (status && page.url() === url.href) return {ok:true,status};
       }
     } else if (!matching.length && selected) {
       const status = await githubReturn(selected,action.url);
@@ -174,7 +191,14 @@ async function browserAction(context, action) {
   }
   if (matching.length === 1) {
     if (action.tool === 'focus_sign_in') {
-      await matching[0].page.bringToFront();
+      const {page} = matching[0], url = page.url();
+      await page.bringToFront();
+      if (page.url() !== url || !await continuesSignIn(matching[0], action.url, matching[0].id !== action.tab) ||
+          (matching[0].id !== action.tab && selected?.page.url() !== action.url))
+        return result(false,'The sign-in tab changed.');
+      if (githubSmsURL(new URL(url)))
+        await page.evaluate(gitHubSmsField,true);
+      if (page.url() !== url) return result(false,'The sign-in tab changed.');
       return result(true,'Sign-in tab selected.');
     }
     const choice = await googleAccountChoice(matching[0],action,action.verifiedGoogleEmail);
