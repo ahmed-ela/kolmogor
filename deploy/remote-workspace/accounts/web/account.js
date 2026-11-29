@@ -1,6 +1,12 @@
 import { openChats } from './chat.js';
 
 const $ = (selector) => document.querySelector(selector);
+if (document.documentElement.dataset.ui === 'iphone') {
+  const appearance = matchMedia('(prefers-color-scheme: dark)');
+  const updateAppearance = () => document.documentElement.classList.toggle('dark', appearance.matches);
+  updateAppearance();
+  appearance.addEventListener('change', updateAppearance);
+}
 const names = { codex: 'Codex CLI', claude: 'Claude Code', antigravity: 'Antigravity CLI', chrome: 'Chrome' };
 let renderedProviders;
 let profile = 'primary', epoch = 0, connectionProvider;
@@ -172,6 +178,8 @@ function renderProviders(providers) {
       label = document.createElement('span'),
       sub = document.createElement('small'),
       button = document.createElement('button');
+    button.className = 'btn';
+    button.dataset.variant = 'outline';
     const status = providers[provider];
     label.textContent = name;
     sub.textContent =

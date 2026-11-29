@@ -167,7 +167,19 @@ try {
     headless: true,
     args:['--host-resolver-rules=MAP oauth.localhost 127.0.0.1'],
   });
-  const page = await browser.newPage({ viewport: { width:390, height:720 }, isMobile:true, hasTouch:true });
+  const phone = process.argv.includes('--iphone');
+  const page = await browser.newPage({ viewport: { width:390, height:720 }, isMobile:true, hasTouch:true,
+    ...(phone && {userAgent:'Mozilla/5.0 (iPhone) Mobile KolmogorPhoneUI/1'}) });
+  for (const [agent, expected] of [
+    ['Mozilla/5.0 (iPhone) Mobile Safari/605.1', false],
+    ['Mobile KolmogorProviderSheet/1', false],
+    ['KolmogorPhoneUI/10', false],
+    ['Mobile KolmogorProviderSheet/1 KolmogorPhoneUI/1', true],
+  ]) {
+    const response = await fetch(origin, {headers:{'User-Agent':agent}});
+    assert.equal(response.headers.get('vary'), 'User-Agent');
+    assert.equal((await response.text()).includes('href="/iphone.css"'), expected);
+  }
   async function fits(target) {
     const bounds = await target.boundingBox();
     assert.ok(bounds && bounds.width >= 44 && bounds.height >= 44, '44px touch target');
@@ -257,6 +269,11 @@ try {
   await send.click();
   await page.locator('.agent-message').waitFor();
   await page.emulateMedia({colorScheme:'dark'});
+  if (phone) {
+    await page.waitForFunction(() => document.documentElement.classList.contains('dark'));
+    assert.equal(await page.locator('html').getAttribute('data-ui'), 'iphone');
+    assert.equal(await page.locator('#chat-input').evaluate(el => getComputedStyle(el).resize), 'none');
+  }
   for (const viewport of [{width:320,height:360},{width:740,height:290},{width:1024,height:720}]) {
     await page.setViewportSize(viewport);
     await fits(back);
@@ -408,7 +425,7 @@ try {
   );
 
   providers.codex = 'disconnected';
-  const ios = await browser.newPage({userAgent:'Mobile KolmogorProviderSheet/1'});
+  const ios = await browser.newPage({userAgent:'Mobile KolmogorProviderSheet/1 KolmogorPhoneUI/1'});
   await ios.goto(origin);
   await ios.getByRole('link',{name:'Sign in with Google'}).click();
   await ios.getByRole('button',{name:'Connections',exact:true}).click();

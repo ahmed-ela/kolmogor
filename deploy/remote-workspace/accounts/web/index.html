@@ -23,36 +23,36 @@
         <svg class="brand" aria-hidden="true"><use href="#i-brand"/></svg>
         <h1>Your workspace</h1>
         <p id="entry-status" role="status">Checking your session…</p>
-        <a class="primary" id="login" href="/auth/google" hidden>Sign in with Google</a>
+        <a class="btn primary" id="login" href="/auth/google" hidden>Sign in with Google</a>
       </section>
       <div id="workspace" hidden>
         <section id="chats" aria-labelledby="chat-heading">
           <header class="screen-heading">
-            <button class="icon-button" id="all-chats" aria-label="All chats" hidden><svg aria-hidden="true"><use href="#i-back"/></svg></button>
+            <button class="btn icon-button" id="all-chats" aria-label="All chats" hidden data-variant="ghost"><svg aria-hidden="true"><use href="#i-back"/></svg></button>
             <h1 id="chat-heading" tabindex="-1">Chats</h1>
-            <select id="chat-model" aria-label="Model" hidden></select>
-            <button type="button" id="retry-models" hidden>Reload models</button>
-            <button class="icon-button compose" id="new-chat" aria-label="New chat" title="New chat"><svg aria-hidden="true"><use href="#i-compose"/></svg></button>
+            <select id="chat-model" aria-label="Model" hidden class="select"></select>
+            <button type="button" id="retry-models" hidden class="btn" data-variant="outline">Reload models</button>
+            <button class="btn icon-button compose" id="new-chat" aria-label="New chat" title="New chat" data-variant="secondary"><svg aria-hidden="true"><use href="#i-compose"/></svg></button>
           </header>
           <div id="chat-index" class="scroll-area">
             <div id="chat-empty" class="empty" hidden>
               <svg class="brand" aria-hidden="true"><use href="#i-chats"/></svg>
               <h2>No chats yet</h2>
-              <button id="first-chat" class="primary">Start a chat</button>
+              <button id="first-chat" class="btn primary">Start a chat</button>
             </div>
             <ul id="chat-list"></ul>
-            <button class="text-button" id="more-chats" hidden>More chats</button>
+            <button class="btn text-button" id="more-chats" hidden data-variant="ghost">More chats</button>
           </div>
           <div id="conversation" class="scroll-area" hidden>
             <div class="reading-column">
-              <button class="text-button" id="older-turns" hidden>Earlier messages</button>
+              <button class="btn text-button" id="older-turns" hidden data-variant="ghost">Earlier messages</button>
               <div id="draft-greeting" class="empty" hidden>
                 <svg class="brand" aria-hidden="true"><use href="#i-brand"/></svg>
                 <h2>Kolmogor will take care of it.</h2>
                 <label for="chat-provider">Provider</label>
-                <select id="chat-provider" aria-label="Chat provider"><option value="codex">OpenAI</option><option value="gemini">Gemini</option><option value="claude">Claude</option></select>
+                <select id="chat-provider" aria-label="Chat provider" class="select"><option value="codex">OpenAI</option><option value="gemini">Gemini</option><option value="claude">Claude</option></select>
                 <label for="chat-profile">Account</label>
-                <select id="chat-profile" aria-label="Provider account" hidden></select>
+                <select id="chat-profile" aria-label="Provider account" hidden class="select"></select>
               </div>
               <p id="thread-profile" hidden></p>
               <ol id="messages" aria-label="Conversation"></ol>
@@ -62,74 +62,78 @@
           <form id="chat-form" hidden>
             <div class="composer">
               <label class="sr-only" for="chat-input">Message</label>
-              <textarea id="chat-input" placeholder="Message" rows="1" required></textarea>
-              <button id="chat-send" aria-label="Send" title="Send"><svg aria-hidden="true"><use href="#i-send"/></svg></button>
+              <textarea id="chat-input" placeholder="Message" rows="1" required class="textarea"></textarea>
+              <button id="chat-send" aria-label="Send" title="Send" class="btn"><svg aria-hidden="true"><use href="#i-send"/></svg></button>
             </div>
           </form>
         </section>
         <section id="connections" class="scroll-area" aria-labelledby="connections-title" hidden>
           <header class="screen-heading"><h1 id="connections-title" tabindex="-1">Connections</h1></header>
           <div class="settings-content">
-            <button id="connect" class="primary">Connect all accounts</button>
-            <label id="connection-account" hidden>Account<select id="connection-profile" aria-label="Connection account"></select></label>
+            <button id="connect" class="btn primary">Connect all accounts</button>
+            <label id="connection-account" hidden>Account<select id="connection-profile" aria-label="Connection account" class="select"></select></label>
             <p id="status" role="status"></p>
             <p id="provider-health" role="status">Checking connections…</p>
-            <ul id="providers" aria-label="Providers"></ul>
-            <section id="instructions" hidden>
+            <ul class="card" id="providers" aria-label="Providers"></ul>
+            <section class="card" id="instructions" hidden>
               <h2></h2><p></p>
               <div id="pairing-code" hidden>
                 <span>One-time code</span>
-                <div class="code-row"><code id="device-code"></code><button type="button" id="copy-code">Copy code</button></div>
+                <div class="code-row"><code id="device-code"></code><button type="button" id="copy-code" class="btn" data-variant="outline">Copy code</button></div>
                 <span id="copy-status" role="status"></span>
               </div>
-              <a id="authorize" target="_blank" rel="noopener noreferrer" hidden>Open sign-in page</a>
-              <button type="button" id="profile-authorize" hidden>Sign in with workspace Chrome</button>
+              <a id="authorize" target="_blank" rel="noopener noreferrer" hidden class="btn" data-variant="primary">Open sign-in page</a>
+              <button type="button" id="profile-authorize" hidden class="btn" data-variant="outline">Sign in with workspace Chrome</button>
               <details id="device-help" hidden><summary>Device sign-in disabled?</summary>
                 <p>In ChatGPT, open Settings → Security, enable device-code sign-in, then connect again for a fresh code.</p>
               </details>
-              <form hidden><label>Authorization code<input type="password" autocomplete="off" required /></label>
-                <button>Submit code</button>
+              <form hidden><label>Authorization code<input type="password" autocomplete="off" required / class="input"></label>
+                <button class="btn">Submit code</button>
               </form>
-              <button class="text-button" id="skip" hidden>Skip this account</button>
+              <button class="btn text-button" id="skip" hidden data-variant="ghost">Skip this account</button>
             </section>
-            <section id="viewer" hidden>
-              <header><h2>Workspace Chrome</h2><button id="close-view">Close display</button></header>
+            <section class="card" id="viewer" hidden>
+              <header><h2>Workspace Chrome</h2><button id="close-view" class="btn" data-variant="outline">Close display</button></header>
               <div id="screen"></div>
             </section>
-            <div class="account-row"><div><h2>Account</h2><p id="identity"></p></div><button id="logout">Sign out</button></div>
+            <div class="account-row card"><div><h2>Account</h2><p id="identity"></p></div><button id="logout" class="btn" data-variant="outline">Sign out</button></div>
           </div>
         </section>
         <section id="settings" class="scroll-area" aria-labelledby="settings-title" hidden>
           <header class="screen-heading"><h1 id="settings-title" tabindex="-1">Settings</h1></header>
           <div class="settings-content">
-            <label for="workspace-access">Workspace access</label>
-            <select id="workspace-access" disabled>
-              <option value="restricted">Restricted · Ask every time</option>
-              <option value="full">Full Access</option>
-            </select>
-            <p>Full Access lets your agent run commands and use your workspace browser without asking.</p>
-            <p id="access-status" role="status"></p>
-            <h2>Provider accounts</h2>
-            <label for="settings-provider">Provider</label>
-            <select id="settings-provider"><option value="codex">OpenAI</option><option value="gemini">Gemini</option><option value="claude">Claude</option></select>
-            <label for="default-profile">Account for new chats</label>
-            <select id="default-profile" disabled></select>
-            <button type="button" id="manage-profile" disabled>Manage connections</button>
-            <button id="add-provider-account" type="button" hidden>Connect another OpenAI account</button>
-            <form id="provider-account-form" hidden>
-              <label for="provider-email">Account email</label>
-              <input id="provider-email" type="email" autocomplete="email" maxlength="254" required>
-              <button type="submit">Continue to sign in</button>
-            </form>
-            <a id="connect-google" class="primary" hidden>Connect another Google account</a>
-            <p>Choose an account for each new chat. Manage its provider sign-ins in Connections.</p>
-            <p id="profile-status" role="status"></p>
+            <div class="card settings-group">
+              <label for="workspace-access">Workspace access</label>
+              <select id="workspace-access" disabled class="select">
+                <option value="restricted">Restricted · Ask every time</option>
+                <option value="full">Full Access</option>
+              </select>
+              <p>Full Access lets your agent run commands and use your workspace browser without asking.</p>
+              <p id="access-status" role="status"></p>
+            </div>
+            <div class="card settings-group">
+              <h2>Provider accounts</h2>
+              <label for="settings-provider">Provider</label>
+              <select id="settings-provider" class="select"><option value="codex">OpenAI</option><option value="gemini">Gemini</option><option value="claude">Claude</option></select>
+              <label for="default-profile">Account for new chats</label>
+              <select id="default-profile" disabled class="select"></select>
+              <button type="button" id="manage-profile" disabled class="btn" data-variant="outline">Manage connections</button>
+              <button id="add-provider-account" type="button" hidden class="btn" data-variant="outline">Connect another OpenAI account</button>
+              <form id="provider-account-form" hidden>
+                <label for="provider-email">Account email</label>
+                <input id="provider-email" type="email" autocomplete="email" maxlength="254" required class="input">
+                <button type="submit" class="btn">Continue to sign in</button>
+              </form>
+              <a id="connect-google" class="btn primary" hidden>Connect another Google account</a>
+              <p>Choose an account for each new chat. Manage its provider sign-ins in Connections.</p>
+              <p id="profile-status" role="status"></p>
+            </div>
           </div>
         </section>
         <nav id="destinations" aria-label="Workspace">
-          <button id="nav-chats" aria-current="page"><svg aria-hidden="true"><use href="#i-chats"/></svg>Chats</button>
-          <button id="nav-connections"><svg aria-hidden="true"><use href="#i-connect"/></svg>Connections</button>
-          <button id="nav-settings"><svg aria-hidden="true"><use href="#i-settings"/></svg>Settings</button>
+          <button id="nav-chats" aria-current="page" class="btn" data-variant="ghost"><svg aria-hidden="true"><use href="#i-chats"/></svg>Chats</button>
+          <button id="nav-connections" class="btn" data-variant="ghost"><svg aria-hidden="true"><use href="#i-connect"/></svg>Connections</button>
+          <button id="nav-settings" class="btn" data-variant="ghost"><svg aria-hidden="true"><use href="#i-settings"/></svg>Settings</button>
         </nav>
       </div>
     </main>

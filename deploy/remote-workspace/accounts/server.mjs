@@ -10,6 +10,8 @@ import { WorkspaceError } from './broker-client.mjs';
 
 const staticFiles = new Map([
   ['/', ['web/index.html', 'text/html']],
+  ['/iphone.css', ['public/iphone.css', 'text/css']],
+  ['/iphone-notices.txt', ['public/iphone-notices.txt', 'text/plain']],
   ['/chat.js', ['web/chat.js', 'text/javascript']],
   ['/account.js', ['web/account.js', 'text/javascript']],
   ['/account.css', ['web/account.css', 'text/css']],
@@ -109,7 +111,10 @@ export function accountServer({ origin, accounts, google, broker, admit = () => 
         token = jar.get(prefix + 'session');
       if (req.method === 'GET' && staticFiles.has(path)) {
         const [file, type] = staticFiles.get(path);
-        const bytes = readFileSync(new URL(file, import.meta.url));
+        // PhoneUI is a presentation capability. All clients use the same authenticated routes.
+        const phone = path === '/' && /(?:^|\s)KolmogorPhoneUI\/1(?:\s|$)/.test(req.headers['user-agent'] || '');
+        if (path === '/') res.setHeader('Vary', 'User-Agent');
+        const bytes = readFileSync(new URL(phone ? 'public/iphone.html' : file, import.meta.url));
         res.writeHead(200, { 'Content-Type': type + '; charset=utf-8' });
         return res.end(bytes);
       }
