@@ -1,5 +1,6 @@
 import { renderReply } from './reply-markdown.js';
 import { phoneUsage } from './usage.js';
+import { installEdgeBack } from './iphone-edge-back.js';
 
 const $ = (id) => document.getElementById(id);
 const sourceName = model => model?.startsWith('gemini/') ? 'Gemini' : model?.startsWith('claude/') ? 'Claude' : 'Codex';
@@ -745,6 +746,11 @@ export function openChats(account) {
 
   $('first-chat').onclick = $('new-chat').onclick = () => select('');
   $('all-chats').onclick = () => select(null, true);
+  if (phone) installEdgeBack($('chats'), () => {
+    if (selected === null || $('chats').closest('[hidden]') || $('usage-detail').matches(':popover-open')) return;
+    if (signInDialog.open) return { button: signInDialog.querySelector('form[method="dialog"] button'), version: signInAttempt };
+    return { button: $('all-chats'), version: generation };
+  });
   $('more-chats').onclick = $('older-turns').onclick = () => refresh(true);
   input.oninput = () => {
     sizeInput();
