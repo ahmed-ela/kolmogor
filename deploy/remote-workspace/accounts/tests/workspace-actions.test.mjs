@@ -256,3 +256,29 @@ test('an explicit resend uses a fresh offer once and consecutive turns share the
   }
   db.close();
 });
+
+for (const selected of ['fixture', 'gemini/fixture','claude/fixture']) {
+  test(selected+' uses the same browser method offers and stops at the code field', async () => {
+    const db=new DatabaseSync(':memory:'), thread=randomUUID(), tab={tab:'original',url:'https://example.com/login'};
+    const read={tool:'browser_read',...tab};
+    const choice=step=>({tool:'browser_choose_method',...tab,ref:step+'.offer'});
+    const actions=[read,choice('menu'),read,choice('sms'),read];
+    const dispatched=[];
+    const chats=new WorkspaceChats(db,async (_ns,args)=>{
+      const action=actions.shift();
+      return action ? {status:'action',thread,model:selected,action} :
+        {status:'completed',thread,model:selected,reply:'Enter the code in the original tab.'};
+    },async (_ns,action)=>{
+      dispatched.push(action.tool);
+      if(action.tool!=='browser_read') return {ok:true,output:'Activated observed control.'};
+      if(dispatched.length===5) return {ok:false,signInRequired:true,output:'Code field ready.'};
+      return {ok:true,signInChoice:choice(dispatched.length===1?'menu':'sms'),output:'Fresh choice'};
+    });
+    chats.actions.setMode('alice','full');
+    const request=randomUUID(), chat=chats.send('alice',null,request,'Sign in using text messages.',selected,'primary','primary').id;
+    await tick();
+    assert.deepEqual(dispatched,['browser_read','browser_choose_method','browser_read','browser_choose_method','browser_read']);
+    assert.equal(chats.read('alice',chat,Number.MAX_SAFE_INTEGER).turns.at(-1).state,'completed');
+    db.close();
+  });
+}

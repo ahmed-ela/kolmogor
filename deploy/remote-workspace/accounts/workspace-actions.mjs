@@ -6,7 +6,7 @@ const names = new Map([
   ['connections', []], ['terminal', ['command']], ['browser_tabs', []],
   ['imessage_send', ['recipient','text']], ['imessage_status', []],
   ['browser_open', ['url']], ['browser_read', ['tab','url']],
-  ['browser_choose_account', ['tab','url','ref']],
+  ['browser_choose_account', ['tab','url','ref']], ['browser_choose_method', ['tab','url','ref']],
   ['browser_resume_sms', ['tab','url','ref']], ['browser_resend_sms', ['tab','url','ref']],
   ['browser_click', ['tab', 'url', 'ref', 'label']],
   ['browser_fill', ['tab', 'url', 'ref', 'label', 'text']],

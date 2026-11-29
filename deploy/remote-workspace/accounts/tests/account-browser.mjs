@@ -972,6 +972,51 @@ try {
   await otherSignIn.close();
   await fixturePage.close();
   await remoteChrome.route('**/*', (route) => route.fulfill({ contentType: 'text/html', body: '<main>Fixture</main>' }));
+  // Use two independent relying parties and different verification routes. Neither
+  // flow has a previous SMS page in history.
+  for (const [origin,path] of [['https://signin-fixture.example','/account/mfa'],['https://different.example','/auth/challenge']]) {
+    const entry=origin+'/login', challenge=origin+path+'/methods', choose=origin+path+'/sms/confirm', code=origin+path+'/sms';
+    const opened=JSON.parse((await browserAction(remoteChrome,{tool:'browser_open',url:entry})).output);
+    const tab=remoteChrome.pages().find(p=>p.url()===entry);
+    const read=()=>browserAction(remoteChrome,{tool:'browser_read',...opened});
+    const opts='<button type="button" aria-expanded="false" onclick="this.setAttribute(\'aria-expanded\',\'true\');document.querySelector(\'nav\').hidden=false">More options</button>';
+    const link='<a href="'+choose+'">SMS Code</a>';
+    await remoteChrome.route(choose,r=>r.fulfill({contentType:'text/html',body:'<form method="post" action="'+code+'"><button>Send code</button></form>'}));
+    let sends=0;
+    await remoteChrome.route(code,r=>{if (r.request().method()==='POST') sends++; return r.fulfill({contentType:'text/html',body:'<input autocomplete="one-time-code" value="not-for-the-model">'});});
+    await tab.goto(challenge);
+    await tab.setContent(opts+'<nav hidden>'+link+'</nav>');
+    const menu=(await read()).signInChoice;
+    assert.match(menu.ref,/^menu\./);
+    assert.equal(await tab.locator('nav').isVisible(),false);
+    assert.equal((await browserAction(remoteChrome,{...menu,ref:menu.ref+'stale'})).ok,false);
+    assert.equal((await browserAction(remoteChrome,menu)).ok,true);
+    assert.equal(await tab.locator('nav').isVisible(),true);
+    assert.equal((await browserAction(remoteChrome,menu)).ok,false);
+    const stale=(await read()).signInChoice;
+    assert.match(stale.ref,/^sms\./);
+    await tab.locator('a').evaluate(e=>e.replaceWith(e.cloneNode(true)));
+    assert.equal((await browserAction(remoteChrome,stale)).ok,false);
+    await tab.locator('a').evaluate(link=>link.setAttribute('href','https://other.example/mfa/sms'));
+    assert.equal((await read()).signInChoice,undefined);
+    await tab.setContent(link+link);
+    assert.equal((await read()).signInChoice,undefined);
+    await tab.setContent(link);
+    assert.equal((await browserAction(remoteChrome,(await read()).signInChoice)).ok,true);
+    await tab.waitForURL(choose);
+    const confirm=(await read()).signInChoice;
+    assert.match(confirm.ref,/^send\./);
+    assert.equal(sends,0);
+    await browserAction(remoteChrome,confirm);
+    await tab.waitForURL(code);
+    const field=await read();
+    assert.equal(field.signInRequired,true);
+    assert.equal(field.signInChoice,undefined);
+    assert.ok(!JSON.stringify(field).includes('not-for-the-model'));
+    assert.equal((await browserAction(remoteChrome,confirm)).ok,false);
+    assert.equal(sends,1);
+    await tab.close();
+  }
   const github = await browserAction(remoteChrome,{tool:'browser_open',url:'https://github.com/login'});
   const gh = JSON.parse(github.output);
   const gp = remoteChrome.pages().find(page=>page.url()===gh.url);
