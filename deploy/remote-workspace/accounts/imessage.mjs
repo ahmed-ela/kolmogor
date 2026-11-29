@@ -1,6 +1,8 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { EventEmitter, once } from 'node:events';
 
+import { isContactsTool, validContactsAction, contactsResult } from './apple-contacts.mjs';
+
 const digest = token => createHash('sha256').update(token).digest('hex');
 const offline = {ok:false, output:'The workspace Mac is offline or has no Messages worker waiting. Nothing was sent.'};
 const outcomes = new Map([
@@ -39,6 +41,12 @@ export class MessagesBridge {
     return !!this.db.prepare('SELECT 1 FROM imessage_devices WHERE owner=?').get(owner);
   }
 
+  supportsContacts(owner) {
+    const last = this.lastPoll.get(owner);
+    return !!last?.contacts && Date.now() - last.time < 60_000 &&
+      this.db.prepare('SELECT token FROM imessage_devices WHERE owner=?').get(owner)?.token === last.hash;
+  }
+
   status(owner) {
     const token = this.db.prepare('SELECT token FROM imessage_devices WHERE owner=?').get(owner)?.token;
     const ready = !!token && this.waiting.get(owner)?.hash === token;
@@ -66,9 +74,10 @@ export class MessagesBridge {
       };
       const close = () => finish(null);
       const timer = setTimeout(close,15_000);
-      this.waiting.set(owner,{hash,finish});
+      const contacts = req.headers['x-kolmogor-contacts'] === '1';
+      this.waiting.set(owner,{hash,finish,contacts});
       res.once('close',close);
-      this.lastPoll.set(owner,Date.now());
+      this.lastPoll.set(owner,{time:Date.now(),hash,contacts});
       this.polls.emit(owner);
       return;
     }
@@ -77,39 +86,59 @@ export class MessagesBridge {
     let bytes = 0;
     for await (const chunk of req) {
       bytes += chunk.length;
-      if (bytes > 512) return json(413,{});
+      if (bytes > 12000) return json(413,{});
       chunks.push(chunk);
     }
     let receipt;
     try { receipt = JSON.parse(Buffer.concat(chunks)); } catch { return json(400,{}); }
-    if (!receipt || !(outcomes.has(receipt.status) || receipt.status === 'uncertain')) return json(400,{});
+    if (!receipt || typeof receipt.id !== 'string') return json(400,{});
     const job = this.active.get(receipt.id);
     if (!job || job.owner !== owner || job.hash !== hash) return json(409,{});
-    job.finish(receipt.status);
+    if (isContactsTool(job.action.tool)) {
+      const result = contactsResult(receipt,job.action);
+      if (!result) return json(400,{});
+      job.finish(result);
+    } else {
+      if (!outcomes.has(receipt.status) && receipt.status !== 'uncertain') return json(400,{});
+      job.finish(outcomes.get(receipt.status));
+    }
     return json(200,{accepted:true});
   }
 
   async send(owner, {recipient, text}) {
     if (!validRecipient(recipient) || typeof text !== 'string' || !text.trim() || Buffer.byteLength(text) > 4096)
       throw Error('Invalid iMessage');
+    return this.dispatch(owner,{tool:'imessage_send',recipient,text});
+  }
+
+  async contacts(owner, action) {
+    if (!validContactsAction(action)) throw Error('Invalid Contacts request');
+    return this.dispatch(owner,action);
+  }
+
+  async dispatch(owner, action) {
+    const contacts = isContactsTool(action.tool);
     // A healthy guest renews its long poll after each idle interval and receipt.
-    if (!this.waiting.has(owner) && Date.now() - this.lastPoll.get(owner) < 20_000) {
+    if (!this.waiting.has(owner) && Date.now() - this.lastPoll.get(owner)?.time < 20_000) {
       try { await once(this.polls,owner,{signal:AbortSignal.timeout(2000)}); }
       catch (error) { if (error.name !== 'AbortError') throw error; }
     }
     const poll = this.waiting.get(owner);
-    if (!poll || this.db.prepare('SELECT token FROM imessage_devices WHERE owner=?').get(owner)?.token !== poll.hash) return offline;
+    if (!poll || this.db.prepare('SELECT token FROM imessage_devices WHERE owner=?').get(owner)?.token !== poll.hash || (contacts && !poll.contacts))
+      return contacts ? {ok:false,output:'A connected Contacts-capable Mac worker is required.'} : offline;
     const id = randomUUID();
     return new Promise((resolve,reject) => {
-      const finish = status => {
+      const finish = result => {
         clearTimeout(timer);
         this.active.delete(id);
-        if (outcomes.has(status)) resolve(outcomes.get(status));
+        if (result) resolve(result);
+        else if (contacts) resolve({ok:false,output:'The Contacts lookup timed out on the paired Mac.'});
         else reject(Error('Unconfirmed Messages submission'));
       };
-      const timer = setTimeout(() => finish('uncertain'),this.receiptTimeout);
-      this.active.set(id,{owner,hash:poll.hash,finish});
-      poll.finish({id,recipient,text});
+      const timer = setTimeout(() => finish(null),this.receiptTimeout);
+      this.active.set(id,{owner,hash:poll.hash,action,finish});
+      // Keep the original send wire format for already-installed guests.
+      poll.finish(contacts ? {id,action} : {id,recipient:action.recipient,text:action.text});
     });
   }
 }

@@ -247,7 +247,7 @@ def gemini_models(ns):
 
 
 def chat_reply(ns, turn, on_delta):
-    if not isinstance(turn, dict) or not {"thread", "prompt"} <= set(turn) <= {"thread", "prompt", "model", "context","workspaceTools","expectedEmail","imessage"}:
+    if not isinstance(turn, dict) or not {"thread", "prompt"} <= set(turn) <= {"thread", "prompt", "model", "context","workspaceTools","expectedEmail","imessage","contacts"}:
         raise ValueError("Invalid chat turn.")
     if "model" in turn and (not isinstance(turn["model"], str) or
                             not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,119}", turn["model"])):
@@ -277,13 +277,16 @@ def chat_reply(ns, turn, on_delta):
     turn.pop("context", None)
     tools_enabled = turn.pop("workspaceTools", False)
     imessage = turn.pop("imessage", False)
+    contacts = turn.pop("contacts", False)
+    if type(contacts) is not bool or (contacts and not imessage):
+        raise ValueError("Invalid Contacts mode.")
     if type(imessage) is not bool or (imessage and not tools_enabled):
         raise ValueError("Invalid Messages mode.")
     if type(tools_enabled) is not bool or (tools_enabled and not model):
         raise ValueError("Invalid tool mode.")
     protocol = tool_runner.ActionProtocol(on_delta) if tools_enabled else None
     if protocol:
-        turn["prompt"] = protocol.prompt(turn["prompt"], imessage=imessage)
+        turn["prompt"] = protocol.prompt(turn["prompt"], imessage=imessage, contacts=contacts)
     # User input is stdin data. Neither the executable nor its arguments come from the HTTP client.
     cmd = container(ns, provider, "node", "-e", GEMINI_WORKER if gemini else CLAUDE_WORKER if claude else CHAT_WORKER, interactive=True)
     with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,

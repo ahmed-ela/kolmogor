@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { validRecipient } from './imessage.mjs';
+import { isContactsTool, validContactsAction } from './apple-contacts.mjs';
 
 const names = new Map([
   ['connections', []], ['terminal', ['command']], ['browser_tabs', []],
@@ -11,7 +12,9 @@ const names = new Map([
 ]);
 
 function valid(action) {
-  if (!action || !Object.hasOwn(action, 'tool') || !names.has(action.tool)) return false;
+  if (!action || !Object.hasOwn(action, 'tool')) return false;
+  if (isContactsTool(action.tool)) return validContactsAction(action);
+  if (!names.has(action.tool)) return false;
   const fields = names.get(action.tool);
   if (Object.keys(action).length !== fields.length + 1) return false;
   if (action.tool === 'imessage_send' && (!validRecipient(action.recipient) ||
@@ -90,7 +93,7 @@ export class WorkspaceActions {
     }
     notify();
     try {
-      const ownerScoped = ['terminal','imessage_send','imessage_status'].includes(action.tool);
+      const ownerScoped = ['terminal','imessage_send','imessage_status'].includes(action.tool) || isContactsTool(action.tool);
       const result = await this.dispatch(ownerScoped ? owner : profileWorkspace, action);
       if (!result || typeof result.ok !== 'boolean' || typeof result.output !== 'string') throw Error('Invalid action receipt');
       update(result.ok ? 'completed' : 'failed');

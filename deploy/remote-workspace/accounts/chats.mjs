@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 
 import { LiveReply, serveReply } from './reply-stream.mjs';
 import { WorkspaceActions } from './workspace-actions.mjs';
+import { isContactsTool } from './apple-contacts.mjs';
 import { MessagesBridge } from './imessage.mjs';
 import { ConnectionProfiles, primaryProfile, modelProvider as providerOf } from './profiles.mjs';
 
@@ -60,6 +61,7 @@ export class WorkspaceChats {
     `);
     this.messages = new MessagesBridge(db);
     this.actions = new WorkspaceActions(db, (workspace, action) => {
+      if (isContactsTool(action.tool)) return this.messages.contacts(workspace, action);
       if (action.tool === 'imessage_send') return this.messages.send(workspace, action);
       if (action.tool === 'imessage_status') return this.messages.status(workspace);
       return dispatch(workspace, action);
@@ -208,7 +210,8 @@ export class WorkspaceChats {
     try {
       const profileWorkspace = this.profiles.namespace(owner,chat.profile ?? primaryProfile);
       const identity = expectedEmail ? {expectedEmail} : {};
-      const tools = {workspaceTools:true, ...(this.messages.paired(owner) && {imessage:true})};
+      const tools = {workspaceTools:true, ...(this.messages.paired(owner) && {imessage:true}),
+        ...(this.messages.supportsContacts(owner) && {contacts:true})};
       const sent = new Set();
       result = await this.run(profileWorkspace, { ...identity, thread: previousThread, prompt, ...(model && {model,...tools}),
         ...(switching && {context:transferredHistory(this.db,owner,chat.id)}) }, (delta) => live.append(delta));
@@ -218,6 +221,10 @@ export class WorkspaceChats {
           throw Error('Unverified tool request');
         previousThread = result.thread;
         if (++count > 32) { result = {status:'action_limit'}; break; }
+        if (isContactsTool(result.action?.tool) && !tools.contacts) {
+          result = {status:'action_stopped',explanation:'A connected Contacts-capable Mac worker is required.'};
+          break;
+        }
         if (['imessage_send','imessage_status'].includes(result.action?.tool) && !tools.imessage) {
           result = {status:'action_stopped',explanation:'This workspace has no paired Messages worker.'};
           break;

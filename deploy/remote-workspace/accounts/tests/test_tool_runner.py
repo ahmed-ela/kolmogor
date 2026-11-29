@@ -12,6 +12,11 @@ class WorkspaceToolTests(unittest.TestCase):
         self.assertIn('imessage_send', paired)
         self.assertIn('imessage_status', paired)
         self.assertNotIn('macos_shell', paired)
+        self.assertNotIn('contacts_list', paired)
+        guide = protocol.prompt('hello', imessage=True, contacts=True)
+        self.assertIn('contacts_list', guide)
+        self.assertIn('contacts_get', guide)
+        self.assertNotIn('contacts_delete', guide)
 
     def test_only_verified_complete_requests_are_routed_and_never_streamed(self):
         shown=[]
