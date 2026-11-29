@@ -123,6 +123,14 @@ function websiteChatHeaderPresentation(value, negativeCompact = false) {
   const normalized = websiteModelNormalize(value);
   const canonical = websiteChatPowers.find(power => power.label === normalized);
   if (canonical) return { kind: 'canonical', power: canonical };
+  // The Chat picker also renders "6.2 Medium". Its version is a constraint on
+  // the checked family, never a substitute for reading the numbered radio.
+  const versioned = /^(?:(Thinking effort)( ?))?([0-9.]+) (.+)$/.exec(normalized);
+  const joined = versioned?.[1] && !versioned[2];
+  if (versioned && (!joined || negativeCompact) && websiteChatFamilyVersion('GPT-' + versioned[3])) {
+    const power = websiteChatPowers.find(item => item.label === versioned[4]);
+    if (power) return { kind: joined ? 'versioned_power_compact' : 'versioned_power', family: 'GPT-' + versioned[3], power };
+  }
   const composite = websiteChatPowers.find(power => 'Thinking effort ' + power.label === normalized);
   if (composite) return { kind: 'generic_power', power: composite };
   // Historical textContent reconstruction can lose rendered block separators.
@@ -130,9 +138,6 @@ function websiteChatHeaderPresentation(value, negativeCompact = false) {
   const compact = negativeCompact && websiteChatPowers.find(power => 'Thinking effort' + power.label === normalized);
   if (compact) return { kind: 'generic_power_compact', power: compact };
   return { kind: normalized === '' ? 'empty' : normalized === 'Thinking effort' ? 'generic' : 'unknown', power: null };
-}
-function websiteChatHeaderPower(trigger) {
-  return websiteChatHeaderPresentation(trigger?.innerText).power;
 }
 function websiteChatHeaderTextShape(value) {
   const present = typeof value === 'string';
@@ -151,6 +156,7 @@ function websiteChatHeaderTextShape(value) {
 // continuity after a full associated-menu proof on this exact owned header.
 function websiteChatClosedHeaderMatches(state, power, pin = globalThis.__computaChatPresetPin) {
   if (!state.closedPresentation || !websiteChatPowerValid(power)) return false;
+  if (state.headerFamily && state.headerFamily !== pin?.selection?.family?.key) return false;
   if (state.headerPower) return state.headerPower.key === power.key;
   return state.headerPresentation && pin?.genericHeaderVerified === state.trigger
     && pin.headerTrigger === state.trigger && pin.owner === globalThis.__computaModelOwner
@@ -158,15 +164,16 @@ function websiteChatClosedHeaderMatches(state, power, pin = globalThis.__computa
 }
 // The optional predecessor is private to one fresh Power-step rendering wait.
 // Established selections always pass only their single pinned expected power.
-function websiteChatHeaderMutationMismatch(records, trigger, expected, diagnostic = null, previous = null) {
+function websiteChatHeaderMutationMismatch(records, trigger, expected, diagnostic = null, previous = null, family = null) {
   if (!trigger || !expected) return false;
   const fail = (stage, rule) => {
     if (diagnostic && diagnostic.rule == null) { diagnostic.stage = stage; diagnostic.rule = rule; }
     return true;
   };
   const different = value => {
-    const power = websiteChatHeaderPresentation(value, true).power;
-    return !!power && power.key !== expected.key && power.key !== previous?.key;
+    const caption = websiteChatHeaderPresentation(value, true);
+    return !!(caption.family && family && caption.family !== family)
+      || !!caption.power && caption.power.key !== expected.key && caption.power.key !== previous?.key;
   };
   if (different(trigger.innerText)) return fail('current', 'current_power');
   // Current ancestry loses an attached header child that changed and detached
@@ -288,7 +295,7 @@ function websiteChatObservePinnedHeader(pin, trigger, records) {
   if (globalThis.__computaChatPresetPin !== pin || pin.owner !== globalThis.__computaModelOwner
     || pin.document !== document || window !== window.top || location.origin !== 'https://chatgpt.com') return;
   const diagnostic = {};
-  if (websiteChatHeaderMutationMismatch(records, trigger, pin.selection.power, diagnostic))
+  if (websiteChatHeaderMutationMismatch(records, trigger, pin.selection.power, diagnostic, null, pin.selection.family.key))
     websiteChatInvalidatePin(pin, 'header_mutation', Object.freeze(diagnostic), 'pinned_header');
 }
 function websiteChatDrainPinnedMutations(pin) {
@@ -419,7 +426,8 @@ function websiteChatPickerState() {
     || !['true', 'false'].includes(control.node.getAttribute('aria-checked'))
     || /^GPT-[0-9]+(?:\.[0-9]+)*$/.test(control.choice.label) && !websiteChatFamilyVersion(control.choice.label))
     || sliders.length > 1 || powerItems.length > 1 || !!slider && recognizedPowerIndex === null;
-  const headerPower = enabled(trigger) ? websiteChatHeaderPower(trigger) : null;
+  const caption = enabled(trigger) ? websiteChatHeaderPresentation(trigger.innerText) : null;
+  const headerPower = caption?.power ?? null;
   const closedPresentation = enabled(trigger) && !topMenu && allMenus.length === 0
     && [null, 'false'].includes(trigger.getAttribute('aria-expanded'))
     && [null, 'closed'].includes(trigger.getAttribute('data-state'));
@@ -428,7 +436,7 @@ function websiteChatPickerState() {
     && physicalSlider.closest('[role="menuitem"][aria-label="Power"]') === physicalPowerItem
     && physicalSlider.closest('[role="menu"]') === topMenu ? physicalSlider : null;
   return { provider: 'chatgpt', trigger, triggerCount: triggers.length, triggerCandidates, topMenu, secondary,
-    headerPower, headerPresentation, closedPresentation, semanticSlider,
+    headerPower, headerFamily: caption?.family ?? null, headerPresentation, closedPresentation, semanticSlider,
     nestedMenu: familyRows.length ? topMenu : null, menus: topMenu ? [topMenu] : [], allMenus, physicalMenus,
     controls: familyControls.filter(control => control.choice), choices: [], selected: null, evidence: null,
     familyControls, offered: plain.map(choice => choice.label), newest,
@@ -614,7 +622,7 @@ async function websiteChatObserveSelection(request, expected, freshGuard = null,
     && (!mutable || freshGuard(false) === true);
   let trigger = null, selectionChanged = false, dismissedPopup = null, readStage = 'initial_observation';
   let primaryOpened = false, secondaryOpened = false, closeAttempted = false, observedProof = false;
-  let headerExpected = null, proofLocked = false, headerObserved = false, finalPowerState = null;
+  let verifiedFamily = null, headerExpected = null, proofLocked = false, headerObserved = false, finalPowerState = null;
   let remount = null, remountClaimed = false;
   let prepareOpening = null, insertOpening = null, genericPowerRecheck = false;
   let firstVerificationOpeningDiagnostic = null;
@@ -677,7 +685,7 @@ async function websiteChatObserveSelection(request, expected, freshGuard = null,
   const tracked = new Map();
   const observeHeader = records => {
     const diagnostic = {};
-    if (websiteChatHeaderMutationMismatch(records, trigger, headerExpected, diagnostic, changingPowerHeader)) {
+    if (websiteChatHeaderMutationMismatch(records, trigger, headerExpected, diagnostic, changingPowerHeader, verifiedFamily || globalThis.__computaChatPresetPin?.selection?.family?.key)) {
       selectionChanged = true;
       if (remount && owned()) websiteChatInvalidatePin(remount.pin, 'header_mutation', Object.freeze(diagnostic), 'remount_header');
     }
@@ -758,6 +766,8 @@ async function websiteChatObserveSelection(request, expected, freshGuard = null,
       headerObserved = true;
       headerObserver.observe(trigger, { subtree: true, childList: true, characterData: true, characterDataOldValue: true });
     }
+    const expectedFamily = verifiedFamily || pin?.selection?.family?.key;
+    if (expectedFamily && current.headerFamily && current.headerFamily !== expectedFamily) throw failure('model_mismatch');
     if (headerExpected && current.headerPower && current.headerPower.key !== headerExpected.key
       && current.headerPower.key !== changingPowerHeader?.key) throw failure('model_mismatch');
     if (headerExpected && current.closedPresentation && !current.headerPower && !current.headerPresentation)
@@ -1502,6 +1512,7 @@ async function websiteChatObserveSelection(request, expected, freshGuard = null,
     }
     if (!familyState.checkedFamily || familyState.checkedFamily.key !== familyState.newest.key) return failure('model_mismatch');
     const family = familyState.checkedFamily, offered = familyState.offered;
+    verifiedFamily = family.key;
     const portalPath = websiteChatPopupPath(familyState.topMenu);
     if (genericHeader && mutable) { observer.takeRecords?.(); tracked.clear(); }
     proofLocked = true;

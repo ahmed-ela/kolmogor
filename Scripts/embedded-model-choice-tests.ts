@@ -12,7 +12,7 @@ export function defineWebsiteModelChoiceTests(provider: 'chatgpt' | 'gemini' | '
   // Model-only ChatGPT and Gemini reads prove selection once in the final guard.
   const modelOnlyOpens = provider === 'claude' ? 2 : 1;
   const proofOpenings = (action: string) => action === 'verifyModel' && modelOnlyOpens === 1 ? [1] : [1, 2];
-  const setup = (owned = false, behavior: { genericHeader?: boolean; closedGenericHeader?: boolean; closedCompositeHeader?: boolean; resetToPowerOnClose?: boolean; unmountMenus?: boolean; replacePrimaryOnSecondary?: boolean;
+  const setup = (owned = false, behavior: { genericHeader?: boolean; closedGenericHeader?: boolean; closedCompositeHeader?: boolean; versionedHeader?: boolean; resetToPowerOnClose?: boolean; unmountMenus?: boolean; replacePrimaryOnSecondary?: boolean;
     geminiMenuitemMarkers?: boolean; escapeOnlyClose?: boolean; inlineFamilyPanel?: boolean; parentReturnAfterSelection?: boolean } = {}) => {
     const f = make(owned);
     if (provider === 'chatgpt') f.composer.focus = () => { f.document.activeElement = f.composer; };
@@ -752,6 +752,22 @@ export function defineWebsiteModelChoiceTests(provider: 'chatgpt' | 'gemini' | '
       const result = await advance(f, 'discoverModels');
       expect(result.error).toBeUndefined(); expect(result.modelChoices).toContainEqual(choice('Opus 5.5'));
       expect(opus.clicks).toBe(0); expect(f.send.clicks).toBe(0);
+    });
+
+    if (provider === 'chatgpt') test('a versioned caption is checked against the independently observed family and power', async () => {
+      const { f, picker } = setup(false, { versionedHeader: true });
+      const result = await advance(f, 'selectModel', { modelChoice: choice('Medium') });
+      expect(result.modelEvidence?.chatSelection.family.label).toBe('GPT-6.2');
+      expect(result.modelEvidence?.chatSelection.power.label).toBe('Medium');
+      expect(picker.primary.text).toBe('6.2 Medium');
+      picker.primary.text = '5.5 Medium';
+      expect((await f.run('verifyModel', { expectedModelChoice: choice('Medium') })).error).toBe('model_mismatch');
+      expect(f.composer.textContent).toBe('');
+
+      const other = setup(false, { versionedHeader: true });
+      other.picker.primary.text = '6.2 High';
+      expect((await advance(other.f, 'discoverModels')).error).toBeDefined();
+      expect(other.f.composer.textContent).toBe('');
     });
 
     if (provider === 'chatgpt') test('a checked Latest alias requires selecting and verifying the newest numbered family', async () => {
