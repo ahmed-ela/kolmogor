@@ -18,6 +18,8 @@ When the first lookup opens the macOS permission dialog in the guest, grant acce
 
 To upgrade a paired guest, rebuild the version 2 helper and run the same installer from its signed-in session. It reuses the existing pairing and self-address. The server advertises Contacts only while that workspace’s paired worker reports support. An older helper continues to handle iMessages.
 
+On November 29, 2026, the paired macOS guest was upgraded from helper version 1 to version 2 using its existing pairing. The first lookup reached the guest and returned a permission error. After approval in macOS, a fresh Codex chat found a known contact, and a separate chat retrieved one selected contact’s details. Gemini and Claude each searched for a synthetic name and correctly reported no matches. The workspace recorded a completed Contacts action for each successful lookup.
+
 To run the native fixture without accessing an address book, from this directory run:
 
 ```sh
