@@ -42,6 +42,8 @@ is stored in SQLite and shared by the user's devices. Codex, Gemini, and Claude 
 connection statuses, run Bash commands, and list, open, read and interact with
 ordinary web pages in workspace Chrome.
 
+For a secondary model account, **Browser for next message** can use that account’s Chrome or the owner’s Primary Chrome. A sent message saves this choice for later turns in that chat. Models and earlier sign-in windows keep their original accounts. On sites using Google for basic identity, a chat can select the verified account on Google’s account chooser. Additional scopes, consent, passwords and verification use the private sign-in window.
+
 The account service binds each decision to the owner, chat, turn and complete action.
 Pending approvals survive closing and reopening a client. They expire after five
 minutes or a service restart. An uncertain result stops the turn. Changing to Full

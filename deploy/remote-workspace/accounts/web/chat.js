@@ -51,6 +51,10 @@ export function openChats(account) {
   const phone = document.documentElement.dataset.ui === 'iphone';
   let workingRequest, pausePosting, pauseRequested = false;
   const sendButton = $('chat-send');
+  const browserChoices = new Map();
+  const browserPicker = $('chat-browser');
+  browserPicker.onchange = () => browserChoices.set(selected,browserPicker.value);
+  let savedBrowserMode = 'model';
   const drafts = new Map();
   const choices = new Map();
   const picker = $('chat-model');
@@ -198,6 +202,9 @@ export function openChats(account) {
     $('destinations').hidden = visible;
     picker.hidden = !visible;
     usage?.select(selected,catalogProfile,picker.value,picker.selectedOptions[0]?.text);
+    $('browser-profile-choice').hidden = !visible || !catalogProfile || catalogProfile === 'primary';
+    browserPicker.value = browserChoices.get(selected) ?? savedBrowserMode;
+    browserPicker.disabled = !historyReady || working || sending || Boolean(retry && retry.prompt === input.value);
     profilePicker.disabled = sending || Boolean(retry && retry.prompt === input.value);
     providerPicker.disabled = profilePicker.disabled;
     picker.disabled = !historyReady || !catalog.length || sending || working || Boolean(retry && retry.prompt === input.value);
@@ -260,6 +267,7 @@ export function openChats(account) {
     profilePicker.hidden = true;
     if (id === '' && !drafts.has('')) { draftProfile = undefined; providerPicker.value = 'codex'; choices.delete(''); }
     storedModel = undefined;
+    savedBrowserMode = 'model';
     historyReady = id === '';
     if (id) localStorage.setItem(key, id);
     else localStorage.removeItem(key);
@@ -348,12 +356,14 @@ export function openChats(account) {
           a.tool === 'imessage_send' ? 'To: ' + a.recipient + '\n' + a.text : a.tool === 'imessage_status' ? 'Check the paired Mac’s Messages worker' :
           Object.entries(a).filter(([k])=>k !== 'tool').map(([k,v])=>k + ': ' + v).join('\n') || 'List workspace browser tabs';
         card.append(title,details);
-        if (a.tool === 'browser_read' && ['sign_in_required','failed'].includes(item.state)) {
+        const selectedAccount = a.tool === 'browser_choose_account' && item.state === 'completed';
+        if (selectedAccount || (a.tool === 'browser_read' && ['sign_in_required','failed'].includes(item.state))) {
           const button = document.createElement('button'), chat = selected;
           button.type = 'button';
           button.className = 'btn';
           button.dataset.variant = 'outline';
-          button.textContent = item.state === 'sign_in_required' ? 'Continue sign-in' : 'Check for sign-in tab';
+          button.textContent = selectedAccount ? 'Continue in browser' :
+            item.state === 'sign_in_required' ? 'Continue sign-in' : 'Check for sign-in tab';
           if (item.state === 'sign_in_required') title.textContent = 'Browser · Sign-in needed';
           button.onclick = () => openSignIn(chat,turn.request,item.id);
           card.append(button);
@@ -459,6 +469,8 @@ export function openChats(account) {
         cache.set(id, row);
       }
       if (selected) {
+        if (!older) savedBrowserMode = page.browserMode ?? 'model';
+        controls();
         const latestTurn = incoming.at(-1);
         const currentModel = !older && latestTurn?.state === 'working' ? latestTurn.requestedModel || page.model : page.model;
         if (!historyReady || (!older && storedModel !== currentModel)) {
@@ -521,7 +533,8 @@ export function openChats(account) {
     event.preventDefault();
     const prompt = $('chat-input').value;
     if (working || sendButton.disabled) return;
-    if (!retry || retry.prompt !== prompt) retry = { prompt, model: picker.value, profile:catalogProfile, request: crypto.randomUUID() };
+    if (!retry || retry.prompt !== prompt) retry = { prompt, model: picker.value, profile:catalogProfile,
+      browserMode:catalogProfile === 'primary' ? 'model' : browserPicker.value, request: crypto.randomUUID() };
     generation++;
     busyRead = false;
     sending = true;
@@ -531,6 +544,8 @@ export function openChats(account) {
       const result = await api(selected ? '/' + selected : '', retry);
       const same = selected === result.id;
       drafts.delete(selected);
+      savedBrowserMode = retry.browserMode;
+      browserChoices.delete(selected);
       choices.delete(selected);
       storedModel = retry.model;
       followReply = true;

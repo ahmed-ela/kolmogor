@@ -141,3 +141,92 @@ test('changing the default preserves account routing, approvals and file ownersh
   assert.deepEqual(routes,['alice',ns,ns,ns,ns]);
   db.close();
 });
+
+test('browser choice binds each turn to its Chrome without changing model or previous handoffs', async () => {
+  const db = new DatabaseSync(':memory:'), routes = [], browsers = [], thread = randomUUID();
+  const read = {tool:'browser_read',tab:'tab',url:'https://example.org/login'};
+  const followups = [];
+  const run = async (ns, turn) => {
+    routes.push(ns);
+    if (turn.prompt.startsWith('Kolmogor tool result')) {
+      followups.push(turn.prompt);
+      return {status:'completed',model,thread,reply:'done'};
+    }
+    return {status:'action',model,thread,action:read};
+  };
+  const dispatch = async (ns, action) => { browsers.push([ns,action]); return {ok:false,output:'Tab unavailable'}; };
+  const chats = new WorkspaceChats(db,run,dispatch);
+  const owner = 'alice', primaryEmail = 'first@example.invalid';
+  chats.actions.setMode(owner,'full');
+  const p = chats.profiles.add(owner,'Second'), ns = chats.profiles.namespace(owner,p.id);
+  const a = chats.send(owner,null,randomUUID(),'one',model,p.id);
+  await tick();
+  const b = chats.send(owner,a.id,randomUUID(),'two',model,p.id,'primary',primaryEmail);
+  await tick();
+  assert.equal(chats.read(owner,a.id,1e9).browserMode,'primary');
+  assert.equal(chats.browserForTurn(owner,a.id,a.request),p.id);
+  assert.equal(chats.browserForTurn(owner,a.id,b.request),'primary');
+  assert.throws(()=>chats.browserForTurn('other',a.id,b.request),{status:404});
+  assert.deepEqual(chats.send(owner,a.id,b.request,'two',model,p.id,'primary',primaryEmail),b);
+  assert.throws(()=>chats.send(owner,a.id,b.request,'two',model,p.id,'model',primaryEmail),{status:409});
+  assert.throws(()=>chats.send(owner,a.id,randomUUID(),'two',model,p.id,'other-namespace'),{status:400});
+  const reopened = new WorkspaceChats(db,run,dispatch);
+  reopened.send(owner,a.id,randomUUID(),'three',model,p.id,undefined,primaryEmail);
+  await tick();
+  assert.deepEqual(routes,Array(6).fill(ns));
+  assert.deepEqual(followups.map(text=>text.includes('different Chrome profile')),[false,true,true]);
+  assert.deepEqual(browsers,[[ns,read],[owner,{...read,verifiedGoogleEmail:primaryEmail}],[owner,{...read,verifiedGoogleEmail:primaryEmail}]]);
+  assert.deepEqual(reopened.read(owner,a.id,1e9).turns[1].actions[0].action,read);
+  db.close();
+});
+
+test('only the chooser action from the immediately preceding browser receipt can run', async () => {
+  const db = new DatabaseSync(':memory:'), thread = randomUUID(), executions = [];
+  const tab = {tab:'observed-tab',url:'https://example.org/login'};
+  const next = {tool:'browser_choose_account',...tab,ref:'observed.doc'};
+  const read = {tool:'browser_read',...tab};
+  let step, proposed;
+  const chats = new WorkspaceChats(db,async (_ns, turn) => {
+    if (step === 1) {
+      assert.match(turn.prompt,/verified identity for Primary Chrome/);
+      assert.ok(!turn.prompt.includes('verified@example.invalid'));
+    }
+    const action = step++ === 0 ? read : step === 2 ? proposed : undefined;
+    return action ? {status:'action',action,thread,model} : {status:'completed',model,thread,reply:'done'};
+  }, async (_ns,action) => {
+    executions.push(action.tool);
+    return action.tool === 'browser_read' ? {ok:true,accountChoice:next,output:'choice available'} : {ok:true,output:'selected'};
+  });
+  chats.actions.setMode('alice','full');
+  for (const [action,expected] of [[{...next,ref:'stale'},['browser_read']], [{...next,verifiedGoogleEmail:'wrong@example.invalid'},['browser_read']], [next,['browser_read','browser_choose_account']]]) {
+    step = 0; proposed = action; executions.length = 0;
+    const {id} = chats.send('alice',null,randomUUID(),'Sign in',model,'primary','model','verified@example.invalid');
+    await tick();
+    assert.deepEqual(executions,expected);
+    assert.equal(chats.read('alice',id,1e9).turns[0].state === 'completed',action === next);
+  }
+  db.close();
+});
+
+test('a malformed model request can be corrected once with no dispatch or replay', async () => {
+  for (const repeat of [false,true]) {
+    const db = new DatabaseSync(':memory:'), thread = randomUUID(), dispatched = [];
+    let calls = 0;
+    const chats = new WorkspaceChats(db, async (_workspace, args) => {
+      calls++;
+      if (calls === 1 || (calls === 2 && repeat)) return {status:'invalid_action_format',model,thread};
+      assert.equal(args.thread,thread);
+      if (calls === 2) {
+        assert.match(args.prompt,/never dispatched/);
+        return {status:'action', model,thread,action:{tool:'browser_tabs'}};
+      }
+      return {status:'completed',model,thread,reply:'Done.'};
+    }, async (_workspace, action) => { dispatched.push(action.tool); return {ok:true,output:'[]'}; });
+    chats.actions.setMode('alice','full');
+    const {read} = send(chats);
+    await tick();
+    assert.equal(read().state, repeat ? 'failed' : 'completed');
+    assert.deepEqual(dispatched, repeat ? [] : ['browser_tabs']);
+    db.close();
+  }
+});

@@ -215,9 +215,11 @@ export function accountServer({ origin, accounts, google, broker, admit = () => 
       const signIn = /^\/api\/chats\/([a-f0-9-]{36})\/turns\/([a-f0-9-]{36})\/actions\/([a-f0-9-]{36})\/sign-in$/.exec(path);
       if (post && signIn) {
         const [,chat,request,id] = signIn;
-        const profile = chats.profileForChat(workspace,chat);
+        const profile = chats.browserForTurn(workspace,chat,request);
         const item = chats.actions.list(workspace,chat,request).find(item => item.id === id);
-        if (item?.action.tool !== 'browser_read' || !['failed','sign_in_required'].includes(item.state))
+        const redirectedRead = item?.action.tool === 'browser_read' && ['failed','sign_in_required'].includes(item.state);
+        const selectedAccount = item?.action.tool === 'browser_choose_account' && item.state === 'completed';
+        if (!redirectedRead && !selectedAccount)
           return fail(404,'Sign-in action not found.');
         const target = profiles.namespace(workspace,profile);
         const {tab,url} = item.action;
@@ -272,7 +274,7 @@ export function accountServer({ origin, accounts, google, broker, admit = () => 
         return json(200,{models,providers,profile,profileLabel:binding?.email ?? choices.find(p=>p.id===profile)?.label,profiles:choices});
       }
       if (path === '/api/chats' || path.startsWith('/api/chats/'))
-        return await chatRoute({ chats, workspace, req, res, url, json, authorized: () => Boolean(currentUser(token)) });
+        return await chatRoute({ chats, workspace, req, res, url, json, primaryGoogleEmail:user.email, authorized: () => Boolean(currentUser(token)) });
       if (post && path === '/auth/logout') {
         accounts.logout(token);
         res.setHeader('Set-Cookie',[cookie('session','',0),cookie('connect','',0)]);
