@@ -1728,7 +1728,10 @@ final class AppState {
 
     private func restoreThinkingSelection(_ task: inout AgentTask) {
         guard let thread = task.runtimeThreadID, let saved = threadThinkingSelections[thread.lowercased()],
-              saved.model == task.model || (InstalledCodexCLI.slug(saved.model) != nil && InstalledCodexCLI.slug(task.model) != nil) else { return }
+              saved.model == task.model
+                || (InstalledCodexCLI.slug(saved.model) != nil && InstalledCodexCLI.slug(task.model) != nil)
+                || (ProviderCLI(modelID: saved.model) != nil && ProviderCLI(modelID: saved.model) == ProviderCLI(modelID: task.model))
+        else { return }
         task.model = saved.model
         task.thinkingEffort = saved.effort
     }

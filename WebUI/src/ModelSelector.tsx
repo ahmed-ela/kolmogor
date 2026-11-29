@@ -85,7 +85,8 @@ export function groupModelOptions(options: ModelOption[], model: string, setups:
 }
 
 function effortLabel(value: string): string {
-  return value === 'xhigh' ? 'Extra high' : value.charAt(0).toUpperCase() + value.slice(1);
+  if (value === 'xhigh') return 'Extra high';
+  return value.split(/[_-]/).filter(Boolean).map((part) => part.charAt(0).toUpperCase() + part.slice(1)).join(' ');
 }
 
 function ThinkingEffortSubmenu({ option, selected, effort, disabled, onSelect }: {
