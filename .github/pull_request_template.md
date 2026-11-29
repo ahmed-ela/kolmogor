@@ -8,6 +8,7 @@
 
 ## App version
 
-<!-- Choose major, minor, patch, or alpha build only. Give the reason in one sentence.
-For a bump, include the old and new versions and run bun Scripts/version.ts check.
+<!-- For each affected app (macOS and iOS), choose major, minor, patch, or build only.
+Include changes delivered through the hosted workspace. Give the old and new versions
+and a reason. Run bun Scripts/version.ts check for macOS or bun Scripts/version.ts ios check for iOS.
 See https://github.com/ahmed-ela/kolmogor/blob/kolmogor/docs/VERSIONING.md#version-decision-for-each-pr -->

@@ -6,7 +6,7 @@ contract. Published artifacts are immutable.
 
 ## Version decision for each PR
 
-Compare what users and integrations can do before and after the PR. Choose
+Apply the same rules to macOS and iOS. Compare what users and integrations can do before and after the PR. Choose
 the highest applicable change and record the decision and reason in the PR
 description, including when the alpha build number alone is sufficient.
 
@@ -17,16 +17,16 @@ description, including when the alpha build number alone is sufficient.
 | Patch | A backward-compatible fix restores or corrects existing behavior. | Fixing a provider sign-in regression or centering a misaligned status badge. |
 | Alpha build only | The shipped app's behavior and supported interfaces stay the same. | Changing documentation, adding test coverage, or refactoring without a behavior change. |
 
-Include one app version bump in the PR for a major, minor, or patch decision.
+Record a decision per affected platform. Include one app version bump in the PR for a major, minor, or patch decision.
 For example, a PR that adds a sidebar and corrects its badge alignment takes
 one minor bump. Before squash merge, check the decision against the current
 `kolmogor` branch in case another PR changed the base version. The release
-worker assigns the alpha build number automatically.
+worker assigns the macOS alpha build number automatically.
 
 ## Shared source
 
 [`Config/Version.xcconfig`](../Config/Version.xcconfig) is the authoritative
-app version and build number. Xcode's Debug and Release configurations read it
+macOS version and build baseline. Xcode's Debug and Release configurations read it
 directly. The Rust bundler reads it and refuses a mismatch with its compiled
 Cargo version or source workspace version. The native runtime handshake reads
 the version from its own built bundle.
@@ -40,12 +40,33 @@ The same commit always yields the same build. Xcode receives that value as
 `CURRENT_PROJECT_VERSION` when building the release. It increases across
 marketing-version bumps. Builds are integers from 1 through 9999.
 
-This repository currently contains **only a macOS app**. An iOS target added
-here should reference this same xcconfig in both configurations and use the
-same plist substitutions; no iOS app has been built or validated by this change.
 Apple documents the two fields separately:
 [app version](https://developer.apple.com/documentation/bundleresources/information-property-list/cfbundleshortversionstring)
 and [build number](https://developer.apple.com/documentation/bundleresources/information-property-list/cfbundleversion).
+
+## iOS and TestFlight
+
+The iPhone and iPad app has its own release sequence in
+[`Mobile/Version.xcconfig`](../Mobile/Version.xcconfig). Both Debug and Release
+read it. The Mac and iOS can ship at different times and use the same major,
+minor and patch criteria above. Count changes to the hosted workspace that
+people experience in the app. For example, the first TestFlight release
+covering workspace chats, streaming and model selection advances iOS from
+`0.1.0 (2)` to `0.2.0 (3)`. A sign-in correction alone calls for a patch.
+If several changes ship together, use the highest applicable bump once.
+
+Run `bun Scripts/version.ts ios bump minor` (or `major` or `patch`) to advance
+the marketing version and increment the TestFlight build together. Use
+`ios bump build` for a rebuild with the same user-facing behavior. Each new
+upload gets a higher integer build number, including after a marketing bump.
+Check the latest pilot build in App Store Connect before preparing the archive.
+
+Run `bun Scripts/version.ts ios check` to read the source version. After
+archiving the Kolmogor scheme for iOS, run
+`bun Scripts/version.ts ios verify-archive path/to/Kolmogor.xcarchive` before
+uploading. This checks the archived app's identifier, platform, marketing
+version and build against the source. Set `manageAppVersionAndBuildNumber`
+to `false` when exporting so the uploaded build keeps those verified values.
 
 ## Commands
 
@@ -62,7 +83,7 @@ bun Scripts/version.ts alpha-tag
 For a version bump, run the chosen `bump` command once and then run `check`.
 For an alpha-build-only PR, run `check` and keep the version files as they are.
 
-The bump command checks consistency first, then updates the xcconfig, Cargo
+The macOS bump command checks consistency first, then updates the xcconfig, Cargo
 workspace version, and only the workspace packages in `Cargo.lock`. Dependency
 versions, runtime/source pins, lock hashes, protocol/schema versions, website
 and WebUI package versions remain independent. The command does not create a commit, tag or release, sign,
