@@ -1,3 +1,5 @@
+import { renderReply } from './reply-markdown.js';
+
 const $ = (id) => document.getElementById(id);
 const sourceName = model => model?.startsWith('gemini/') ? 'Gemini' : model?.startsWith('claude/') ? 'Claude' : 'Codex';
 
@@ -140,7 +142,7 @@ export function openChats(account) {
     if (!line) return;
     const atEnd = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 48;
     line.hidden = !preview;
-    line.lastElementChild.textContent = preview;
+    renderReply(line.lastElementChild, preview);
     if (atEnd) scroller.scrollTop = scroller.scrollHeight;
   }
 
@@ -281,7 +283,8 @@ export function openChats(account) {
       li.className = role === 'You' ? 'user-message' : 'agent-message';
       if (role === 'Codex' || role === 'Gemini') who.append(icon('brand'));
       who.append(modelLabel || role);
-      content.textContent = text;
+      if (role === 'You' || role === 'Workspace') content.textContent = text;
+      else renderReply(content, text);
       li.append(who, content);
       messages.push(li);
       return li;

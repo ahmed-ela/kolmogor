@@ -25,12 +25,12 @@
   .primary, #authorize { text-decoration: none; }
   h1 { font-size: 1.875rem; line-height: 1.2; font-weight: 650; letter-spacing: -.04em; }
   h2 { font-weight: 600; }
-  .brand, .agent-message strong svg { color: var(--foreground); background: var(--muted); }
+  .brand, .agent-message > strong svg { color: var(--foreground); background: var(--muted); }
   .brand { border: 1px solid var(--border); border-radius: var(--radius); }
   .screen-heading { padding-block: 16px; }
   #entry .btn, #chat-empty .btn { padding-inline: 18px; }
   #entry p, .chevron, .chat-glyph, #provider-health, #status, #instructions p,
-  #identity, #thread-profile, #chat-status, #draft-greeting label, #messages strong,
+  #identity, #thread-profile, #chat-status, #draft-greeting label, #messages > li > strong,
   #device-help summary, #pairing-code > span, #providers small { color: var(--muted-foreground); }
   #chat-list button { border-radius: var(--radius); }
   .chat-glyph { border-radius: var(--radius); }
