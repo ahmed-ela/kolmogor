@@ -20,7 +20,7 @@ Codex uses its device approval flow. Claude opens its official sign-in page and 
 
 ## Workspace chats
 
-The **Chats** section in the iOS workspace and the Mac **Manage account** window opens the same account-owned history. Choose **New chat**, send a message, and open it again from **All chats**. The first message creates the chat. A workspace starts with an empty list. Existing desktop chats and third-party transcripts stay local until an explicit import is implemented.
+The **Chats** section in the iOS workspace and the Mac **Manage account** window opens the same account-owned history. Choose **New chat**, send a message, and open it again from **All chats**. The first message creates the chat. A workspace starts with an empty list. From the Mac app, **Import all to workspace** copies local official Codex Desktop chats into `workspace_chats` and `workspace_turns` once per `(owner, source_owner, source_thread)`. The first reply on an imported chat transfers bounded completed history into the selected Codex, Gemini, or Claude worker session.
 
 U01 runs one account service and one private SQLite database in WAL mode on durable node storage. The `workspace_chats` and `workspace_turns` tables use the server-derived workspace identity. Reads, pagination, and continuation check ownership. Store the chat title, prompts, replies, send receipts and provider-thread binding there. Each connected provider runs in its own isolated CLI worker. Its persistent volume holds its credentials and provider sessions. Keep backing up both the SQLite file using an online SQLite backup and the workspace PVC. Stopping a phone or refreshing the page does not cancel an accepted turn.
 

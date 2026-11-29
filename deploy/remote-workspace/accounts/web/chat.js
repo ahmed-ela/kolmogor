@@ -535,7 +535,7 @@ export function openChats(account) {
       return li;
     };
     for (const turn of turns) {
-      line('You', turn.prompt);
+      if (turn.prompt) line('You', turn.prompt);
       const signIns = new Map();
       for (const item of turn.actions || []) {
         const a = item.action;
