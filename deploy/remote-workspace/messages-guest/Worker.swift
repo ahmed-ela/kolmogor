@@ -13,8 +13,9 @@ private final class NoRedirects: NSObject, URLSessionTaskDelegate {
 
 private struct Message: Decodable {
     let id: UUID
-    let recipient: String
-    let text: String
+    let recipient: String?
+    let text: String?
+    let action: ContactsAction?
 }
 
 // The program is constant. Recipient and body are Apple event text descriptors, never source code.
@@ -45,13 +46,14 @@ end submitmessage
 
 @MainActor
 private func submit(_ message: Message, ownAddress: String) -> String {
-    let address = message.recipient == "self" ? ownAddress : message.recipient
+    guard let recipient = message.recipient, let text = message.text else { return "invalid_recipient" }
+    let address = recipient == "self" ? ownAddress : recipient
     guard (address as NSString).range(of: #"^(?:\+[1-9][0-9]{6,14}|[A-Za-z0-9.!#$%&'*+_=\-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)$"#,
                                       options: .regularExpression).length == (address as NSString).length,
           !address.isEmpty, address.utf8.count <= 254,
-          !message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-          message.text.utf8.count <= 4096 else { return "invalid_recipient" }
-    return invoke("submitmessage", arguments: [address, message.text])
+          !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+          text.utf8.count <= 4096 else { return "invalid_recipient" }
+    return invoke("submitmessage", arguments: [address, text])
 }
 
 @MainActor
@@ -86,10 +88,12 @@ private struct Worker {
         config.urlCredentialStorage = nil
         config.timeoutIntervalForRequest = 25
         let client = URLSession(configuration: config, delegate: NoRedirects(), delegateQueue: nil)
+        let contacts = AppleContacts()
         func post(_ path: String, data: Data? = nil) async throws -> (Data, Int) {
             var req = URLRequest(url: origin.appending(path: path))
             req.httpMethod = "POST"
             req.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
+            if path == "poll" { req.setValue("1", forHTTPHeaderField: "X-Kolmogor-Contacts") }
             req.httpBody = data
             let (body, response) = try await client.data(for: req)
             return (body, (response as? HTTPURLResponse)?.statusCode ?? 0)
@@ -100,8 +104,13 @@ private struct Worker {
                 if status == 403 { return }
                 guard status == 200 else { throw URLError(.badServerResponse) }
                 guard let message = try JSONDecoder().decode(Message?.self, from: data) else { continue }
-                let result = submit(message, ownAddress: ownAddress)
-                let receipt = try JSONEncoder().encode(["id":message.id.uuidString.lowercased(), "status":result])
+                let result: GuestReceipt
+                if let action = message.action {
+                    result = contacts.read(action, job: message.id)
+                } else {
+                    result = GuestReceipt(id: message.id, status: submit(message, ownAddress: ownAddress))
+                }
+                let receipt = try JSONEncoder().encode(result)
                 // Retrying a receipt must never run Messages a second time.
                 for _ in 0..<3 {
                     if let (_, code) = try? await post("receipt", data: receipt), [200,403,409].contains(code) { break }

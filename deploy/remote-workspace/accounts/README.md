@@ -71,6 +71,6 @@ From this directory run `npm ci`, `npm test`, `python3 -m unittest discover -s t
 
 [Google web authorization](https://developers.google.com/identity/protocols/oauth2/web-server) · [Cloudflare named tunnels](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/do-more-with-tunnels/local-management/create-local-tunnel/)
 
-## Paired macOS Messages
+## Paired Apple Contacts and Messages
 
-See the [Messages worker setup](../messages-guest/README.md) to pair one Mac with a workspace and verify an iMessage from a model.
+See the [Messages worker setup](../messages-guest/README.md) to pair one Mac, enable read-only contact lookup and verify iMessage submission from a workspace model.
