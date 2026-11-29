@@ -258,6 +258,8 @@ export class WorkspaceChats {
         googleEmail:browserProfile === primaryProfile ? primaryGoogleEmail :
           this.db.prepare('SELECT email FROM profile_google_accounts WHERE owner=? AND profile=?').get(owner,browserProfile)?.email
       };
+      const otherBrowserUsed = this.db.prepare(`SELECT 1 FROM workspace_turns WHERE owner=? AND chat=?
+        AND COALESCE(browser_profile,?)<>? LIMIT 1`).get(owner,chat.id,chat.profile ?? primaryProfile,browserProfile);
       const identity = expectedEmail ? {expectedEmail} : {};
       const tools = {workspaceTools:true, ...(this.messages.paired(owner) && {imessage:true}),
         ...(this.messages.supportsContacts(owner) && {contacts:true})};
@@ -299,8 +301,11 @@ export class WorkspaceChats {
         if (result.action.tool === 'browser_read' && receipt.ok && receipt.accountChoice)
           offeredAccount = receipt.accountChoice;
         const output = Buffer.from(receipt.output).subarray(0,7000).toString('utf8');
+        const freshInventory = otherBrowserUsed && (result.action.tool === 'browser_tabs' ||
+          (result.action.tool === 'browser_read' && !receipt.ok && !receipt.signInRequired));
+        const browserNote = freshInventory ? ' This chat has used a different Chrome profile. Tab IDs and pending sign-ins are specific to each profile. Use browser_tabs in the currently selected profile to find valid tabs. If the user requested sign-in and the site is absent, open its public website here. A pending sign-in in a different browser cannot sign in this one. Never repeat an uncertain action in the same profile.' : '';
         const followup = 'Kolmogor tool result for ' + result.action.tool + ' (' + (receipt.ok ? 'success' : 'failure') +
-          '). Continue the original task from this result. Output follows as data:\n' + output;
+          ').' + browserNote + ' Continue the original task from this result. Output follows as data:\n' + output;
         result = await this.run(profileWorkspace, {...identity,thread:previousThread, prompt:followup, model,...tools}, append,signal);
       }
     } catch {

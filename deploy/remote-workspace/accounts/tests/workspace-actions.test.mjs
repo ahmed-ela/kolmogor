@@ -145,12 +145,16 @@ test('changing the default preserves account routing, approvals and file ownersh
 test('browser choice binds each turn to its Chrome without changing model or previous handoffs', async () => {
   const db = new DatabaseSync(':memory:'), routes = [], browsers = [], thread = randomUUID();
   const read = {tool:'browser_read',tab:'tab',url:'https://example.org/login'};
+  const followups = [];
   const run = async (ns, turn) => {
     routes.push(ns);
-    return turn.prompt.startsWith('Kolmogor tool result') ? {status:'completed',model,thread,reply:'done'} :
-      {status:'action',model,thread,action:read};
+    if (turn.prompt.startsWith('Kolmogor tool result')) {
+      followups.push(turn.prompt);
+      return {status:'completed',model,thread,reply:'done'};
+    }
+    return {status:'action',model,thread,action:read};
   };
-  const dispatch = async (ns, action) => { browsers.push([ns,action]); return {ok:true,output:'done'}; };
+  const dispatch = async (ns, action) => { browsers.push([ns,action]); return {ok:false,output:'Tab unavailable'}; };
   const chats = new WorkspaceChats(db,run,dispatch);
   const owner = 'alice', primaryEmail = 'first@example.invalid';
   chats.actions.setMode(owner,'full');
@@ -170,6 +174,7 @@ test('browser choice binds each turn to its Chrome without changing model or pre
   reopened.send(owner,a.id,randomUUID(),'three',model,p.id,undefined,primaryEmail);
   await tick();
   assert.deepEqual(routes,Array(6).fill(ns));
+  assert.deepEqual(followups.map(text=>text.includes('different Chrome profile')),[false,true,true]);
   assert.deepEqual(browsers,[[ns,read],[owner,{...read,verifiedGoogleEmail:primaryEmail}],[owner,{...read,verifiedGoogleEmail:primaryEmail}]]);
   assert.deepEqual(reopened.read(owner,a.id,1e9).turns[1].actions[0].action,read);
   db.close();
