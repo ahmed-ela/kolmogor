@@ -176,7 +176,19 @@ a, .text-button { color: var(--accent); }
 #instructions label { display: grid; gap: 6px; }
 #instructions input { width: 100%; min-height: 44px; border: 1px solid var(--line); border-radius: 9px; padding: 6px 10px; background: var(--page); }
 #instructions form button { margin-block: 6px; background: var(--ink); color: var(--page); }
-#chat-sign-in { width: min(95vw, 850px); box-sizing: border-box; background: var(--background); color: var(--foreground); }
+#chat-sign-in { width: min(calc(100vw - 2rem), 25rem); padding: 1.1rem; border: 1px solid var(--line); border-radius: 16px; box-sizing: border-box; background: var(--background); color: var(--foreground); }
+#chat-sign-in.display-open { width: min(95vw, 850px); }
+#chat-sign-in [role=status] { line-height: 1.45; }
+#chat-sign-in .sign-in-controls { display: flex; flex-wrap: wrap; gap: .5rem; }
+#chat-sign-in [hidden] { display: none; }
+#chat-sign-in::backdrop { background: rgb(0 0 0 / 30%); }
+@media (max-width: 600px) {
+  html[data-ui=iphone] #chat-sign-in:not(.display-open) {
+    width: auto; max-width: none; margin: auto .65rem max(.65rem, env(safe-area-inset-bottom));
+    inset: auto 0 0; max-height: 76dvh; overflow: auto;
+    box-shadow: 0 5px 22px rgb(0 0 0 / 16%);
+  }
+}
 #chat-sign-in header { display: flex; align-items: center; justify-content: space-between; gap: .75rem; }
 #chat-sign-in .browser-display:empty { display: none; }
 #screen, #chat-sign-in .browser-display { height: clamp(155px, 52vw, 390px); background: #191919; }

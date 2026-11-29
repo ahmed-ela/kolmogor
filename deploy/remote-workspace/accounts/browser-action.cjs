@@ -83,6 +83,37 @@ async function googleAccountChoice(item, action, email) {
     message:'Use this action to select the verified account for the requested sign-in.'})};
 }
 
+// This receipt is available only to the authenticated chat UI. Never include
+// private form contents, query strings, callback URLs or viewer credentials.
+function privateSignInStep(url) {
+  if (url.protocol !== 'https:') return;
+  const host = url.hostname;
+  if (url.origin === 'https://github.com' && /^\/sessions\/two-factor\/(?:passkey|webauthn)(?:\/|$)/.test(url.pathname))
+    return {host,step:'github-passkey'};
+  if ((url.origin === 'https://auth.openai.com' || url.origin === 'https://chatgpt.com') &&
+      url.pathname === '/codex/device' && !url.search && !url.hash)
+    return {host,step:'codex-device'};
+  return {host,step:'provider'};
+}
+
+async function githubReturn(item, observedURL) {
+  if (new URL(observedURL).origin !== 'https://github.com') return;
+  const history = await item.cdp.send('Page.getNavigationHistory');
+  if (history.currentIndex < 2) return;
+  const entry = history.entries[history.currentIndex];
+  if (entry.url !== item.page.url() || new URL(entry.url).origin !== 'https://github.com') return;
+  let i = history.currentIndex - 1;
+  for (; i >= 0; --i) {
+    try { webURL(history.entries[i].url); break; }
+    catch (error) { if (!(error instanceof AuthorizationPage)) return; }
+  }
+  if (i === history.currentIndex - 1 || history.entries[i]?.url !== observedURL) return;
+  const login = await item.page.evaluate(expected => location.href === expected && location.origin === 'https://github.com'
+    ? document.querySelector('meta[name="user-login"]')?.content : null, entry.url);
+  if (/^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?$/i.test(login || '') && item.page.url() === entry.url)
+    return {host:'github.com',step:'signed-in',login};
+}
+
 async function browserAction(context, action) {
   const result = (ok, output) => ({ok, output: typeof output === 'string' ? output : JSON.stringify(output)});
   const target = async page => {
@@ -100,7 +131,7 @@ async function browserAction(context, action) {
   const tabs = [];
   let selected;
   const signIns = [];
-  const checkSignIn = ['browser_read','focus_sign_in','browser_choose_account'].includes(action.tool);
+  const checkSignIn = ['browser_read','focus_sign_in','inspect_sign_in','browser_choose_account'].includes(action.tool);
   for (const page of context.pages()) {
     try { webURL(page.url()); }
     catch (error) {
@@ -124,6 +155,22 @@ async function browserAction(context, action) {
     const fromOpener = item.id !== action.tab;
     if (fromOpener && selected?.page.url() !== action.url) continue;
     if (await continuesSignIn(item,action.url,fromOpener)) matching.push(item);
+  }
+  if (action.tool === 'inspect_sign_in') {
+    if (matching.length === 1) {
+      const page = matching[0].page, url = new URL(page.url());
+      // Recheck history after capturing the URL in case the target navigated.
+      const fromOpener = matching[0].id !== action.tab;
+      if ((!fromOpener || selected?.page.url() === action.url) &&
+          await continuesSignIn(matching[0],action.url,fromOpener) && page.url() === url.href) {
+        const status = privateSignInStep(url);
+        if (status) return {ok:true,status};
+      }
+    } else if (!matching.length && selected) {
+      const status = await githubReturn(selected,action.url);
+      if (status) return {ok:true,status};
+    }
+    return result(false,'Sign-in tab unavailable.');
   }
   if (matching.length === 1) {
     if (action.tool === 'focus_sign_in') {
