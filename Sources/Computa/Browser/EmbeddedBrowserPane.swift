@@ -28,6 +28,25 @@ enum BrowserChromeMetrics {
         guard showsNewTabButton, availableHeight > 0 else { return false }
         return verticalRailInlineHeight(tabCount: tabCount, showsNewTabButton: true) > availableHeight
     }
+
+    // Matches WebUI/src/styles.css (--surface-selected / --surface-hover) used by AI chat tabs.
+    static func tabSelectedFill(for colorScheme: ColorScheme) -> Color {
+        colorScheme == .dark
+            ? Color(.sRGB, red: 0x30 / 255.0, green: 0x30 / 255.0, blue: 0x35 / 255.0, opacity: 1) // #303035
+            : Color(.sRGB, red: 0xea / 255.0, green: 0xea / 255.0, blue: 0xed / 255.0, opacity: 1) // #eaeaed
+    }
+
+    static func tabHoverFill(for colorScheme: ColorScheme) -> Color {
+        colorScheme == .dark
+            ? Color(.sRGB, red: 0x29 / 255.0, green: 0x29 / 255.0, blue: 0x2d / 255.0, opacity: 1) // #29292d
+            : Color(.sRGB, red: 0xf0 / 255.0, green: 0xf0 / 255.0, blue: 0xf1 / 255.0, opacity: 1) // #f0f0f1
+    }
+
+    static func tabFill(selected: Bool, hovered: Bool, colorScheme: ColorScheme) -> Color {
+        if selected { return tabSelectedFill(for: colorScheme) }
+        if hovered { return tabHoverFill(for: colorScheme) }
+        return .clear
+    }
 }
 
 /// A presentation-only component. The injected session owns tab lifetimes, so
@@ -59,7 +78,9 @@ struct EmbeddedBrowserPane: View {
     @State private var addressFocusRequest = 0
     @State private var addressBlurRequest = 0
     @State private var railHovered = false
+    @State private var newTabHovered = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
 
     private var vertical: Bool { !usesSidebarTabs && workspace?.state.usesVerticalBrowserTabs == true }
 
@@ -238,8 +259,13 @@ struct EmbeddedBrowserPane: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .background(.clear, in: RoundedRectangle(cornerRadius: 7 * scale))
-        .overlay(RoundedRectangle(cornerRadius: 7 * scale).strokeBorder(.primary.opacity(0.06)))
+        .background(
+            BrowserChromeMetrics.tabFill(selected: false, hovered: newTabHovered, colorScheme: colorScheme),
+            in: RoundedRectangle(cornerRadius: 7 * scale)
+        )
+        .contentShape(RoundedRectangle(cornerRadius: 7 * scale))
+        .onHover { newTabHovered = $0 }
+        .onDisappear { newTabHovered = false }
         .contextMenu {
             Button("New Mobile Tab") { createTab(requestsMobileSite: true) }
         }
@@ -505,6 +531,8 @@ private struct EmbeddedBrowserTabButton: View {
     }
 
     private let scale = BrowserChromeMetrics.tabScale
+    @State private var hovered = false
+    @Environment(\.colorScheme) private var colorScheme
 
     @ViewBuilder private var favicon: some View {
         if tab.isFaviconLoading {
@@ -524,7 +552,7 @@ private struct EmbeddedBrowserTabButton: View {
                     if !compact {
                         if pinned { Image(systemName: "pin.fill").font(.system(size: 10 * scale)).accessibilityLabel("Pinned") }
                         Text(displayTitle)
-                            .font(.system(size: 12 * scale))
+                            .font(.system(size: 12 * scale, weight: selected ? .medium : .regular))
                             .lineLimit(1)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
@@ -550,8 +578,13 @@ private struct EmbeddedBrowserTabButton: View {
         .padding(.horizontal, compact ? 0 : 8 * scale)
         .frame(width: compact ? BrowserChromeMetrics.addressHeight : BrowserChromeMetrics.tabWidth,
                height: BrowserChromeMetrics.addressHeight)
-        .background(selected ? Color(nsColor: .controlBackgroundColor) : .clear, in: RoundedRectangle(cornerRadius: 7 * scale))
-        .overlay(RoundedRectangle(cornerRadius: 7 * scale).strokeBorder(.primary.opacity(selected ? 0.12 : 0.04)))
+        .background(
+            BrowserChromeMetrics.tabFill(selected: selected, hovered: hovered, colorScheme: colorScheme),
+            in: RoundedRectangle(cornerRadius: 7 * scale)
+        )
+        .contentShape(RoundedRectangle(cornerRadius: 7 * scale))
+        .onHover { hovered = $0 }
+        .onDisappear { hovered = false }
         .accessibilityIdentifier("browser-tab-\(tab.id.uuidString)")
     }
 }

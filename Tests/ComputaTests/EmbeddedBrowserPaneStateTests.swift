@@ -3754,6 +3754,50 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
             XCTAssertEqual(sample.blueComponent, railBg.blueComponent, accuracy: 0.02, "Unexpected horizontal divider pixel in vertical rail at y=\(py)")
         }
 
+        // Tab selection and hover fills match AI chat sidebar tokens (--surface-selected / --surface-hover) in both modes.
+        let lightSelected = try XCTUnwrap(NSColor(BrowserChromeMetrics.tabFill(selected: true, hovered: false, colorScheme: .light)).usingColorSpace(.sRGB))
+        let lightSelectedHover = try XCTUnwrap(NSColor(BrowserChromeMetrics.tabFill(selected: true, hovered: true, colorScheme: .light)).usingColorSpace(.sRGB))
+        let lightHover = try XCTUnwrap(NSColor(BrowserChromeMetrics.tabFill(selected: false, hovered: true, colorScheme: .light)).usingColorSpace(.sRGB))
+        let darkSelected = try XCTUnwrap(NSColor(BrowserChromeMetrics.tabFill(selected: true, hovered: false, colorScheme: .dark)).usingColorSpace(.sRGB))
+        let darkHover = try XCTUnwrap(NSColor(BrowserChromeMetrics.tabFill(selected: false, hovered: true, colorScheme: .dark)).usingColorSpace(.sRGB))
+        let idleFill = try XCTUnwrap(NSColor(BrowserChromeMetrics.tabFill(selected: false, hovered: false, colorScheme: .light)).usingColorSpace(.sRGB))
+        XCTAssertEqual(lightSelected.redComponent, 0xea / 255.0, accuracy: 0.005)
+        XCTAssertEqual(lightSelected.greenComponent, 0xea / 255.0, accuracy: 0.005)
+        XCTAssertEqual(lightSelected.blueComponent, 0xed / 255.0, accuracy: 0.005)
+        XCTAssertEqual(lightSelectedHover.redComponent, lightSelected.redComponent, accuracy: 0.001)
+        XCTAssertEqual(lightHover.redComponent, 0xf0 / 255.0, accuracy: 0.005)
+        XCTAssertEqual(lightHover.greenComponent, 0xf0 / 255.0, accuracy: 0.005)
+        XCTAssertEqual(lightHover.blueComponent, 0xf1 / 255.0, accuracy: 0.005)
+        XCTAssertEqual(darkSelected.redComponent, 0x30 / 255.0, accuracy: 0.005)
+        XCTAssertEqual(darkSelected.greenComponent, 0x30 / 255.0, accuracy: 0.005)
+        XCTAssertEqual(darkSelected.blueComponent, 0x35 / 255.0, accuracy: 0.005)
+        XCTAssertEqual(darkHover.redComponent, 0x29 / 255.0, accuracy: 0.005)
+        XCTAssertEqual(darkHover.greenComponent, 0x29 / 255.0, accuracy: 0.005)
+        XCTAssertEqual(darkHover.blueComponent, 0x2d / 255.0, accuracy: 0.005)
+        XCTAssertEqual(idleFill.alphaComponent, 0, accuracy: 0.001)
+
+        // Rendered pixel check: selected tab (third) uses the highlighted grey fill, unselected tab (first) has no outline or fill.
+        let isDarkPane = pane.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let expectedSelected = isDarkPane ? darkSelected : lightSelected
+        let firstInPane = firstAnchor.convert(firstAnchor.bounds, to: pane)
+        let thirdInPane = thirdAnchor.convert(thirdAnchor.bounds, to: pane)
+        let selectedSampleX = Int(round(thirdInPane.midX * scaleX))
+        let selectedSampleY = Int(round((pane.bounds.height - (thirdInPane.maxY - 3)) * scaleY))
+        let selectedPixel = try XCTUnwrap(paneBitmap.colorAt(x: selectedSampleX, y: selectedSampleY)?.usingColorSpace(.sRGB))
+        XCTAssertEqual(selectedPixel.redComponent, expectedSelected.redComponent, accuracy: 0.03)
+        XCTAssertEqual(selectedPixel.greenComponent, expectedSelected.greenComponent, accuracy: 0.03)
+        XCTAssertEqual(selectedPixel.blueComponent, expectedSelected.blueComponent, accuracy: 0.03)
+
+        let railBgSRGB = try XCTUnwrap(paneBitmap.colorAt(x: railMidPixelX, y: bgSampleY)?.usingColorSpace(.sRGB))
+        let unselectedSampleX = Int(round(firstInPane.midX * scaleX))
+        for offsetFromTop: CGFloat in [0.5, 3.0] {
+            let py = Int(round((pane.bounds.height - (firstInPane.maxY - offsetFromTop)) * scaleY))
+            let px = try XCTUnwrap(paneBitmap.colorAt(x: unselectedSampleX, y: py)?.usingColorSpace(.sRGB))
+            XCTAssertEqual(px.redComponent, railBgSRGB.redComponent, accuracy: 0.02, "Unselected tab should have no outline or background fill")
+            XCTAssertEqual(px.greenComponent, railBgSRGB.greenComponent, accuracy: 0.02, "Unselected tab should have no outline or background fill")
+            XCTAssertEqual(px.blueComponent, railBgSRGB.blueComponent, accuracy: 0.02, "Unselected tab should have no outline or background fill")
+        }
+
         // Verify exact sticky threshold math.
         XCTAssertFalse(BrowserChromeMetrics.verticalRailPinsNewTab(tabCount: 2, showsNewTabButton: true, availableHeight: 700))
         XCTAssertTrue(BrowserChromeMetrics.verticalRailPinsNewTab(tabCount: 20, showsNewTabButton: true, availableHeight: 700))
