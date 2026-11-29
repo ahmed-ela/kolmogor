@@ -341,7 +341,7 @@ export function openChats(account) {
     };
     for (const turn of turns) {
       line('You', turn.prompt);
-      const replySignIns = [];
+      const signIns = new Map();
       for (const item of turn.actions || []) {
         const a = item.action;
         const card = document.createElement('li');
@@ -357,17 +357,17 @@ export function openChats(account) {
           Object.entries(a).filter(([k])=>k !== 'tool').map(([k,v])=>k + ': ' + v).join('\n') || 'List workspace browser tabs';
         card.append(title,details);
         const selectedAccount = a.tool === 'browser_choose_account' && item.state === 'completed';
-        if (selectedAccount || (a.tool === 'browser_read' && ['sign_in_required','failed'].includes(item.state))) {
+        if (selectedAccount || (a.tool === 'browser_read' && item.state === 'sign_in_required')) {
+          if (!selectedAccount) title.textContent = 'Browser · Sign-in needed';
+          signIns.set(JSON.stringify([a.tab, a.url]), {item, card});
+        } else if (a.tool === 'browser_read' && item.state === 'failed') {
           const button = document.createElement('button'), chat = selected;
           button.type = 'button';
           button.className = 'btn';
           button.dataset.variant = 'outline';
-          button.textContent = selectedAccount ? 'Continue in browser' :
-            item.state === 'sign_in_required' ? 'Continue sign-in' : 'Check for sign-in tab';
-          if (item.state === 'sign_in_required') title.textContent = 'Browser · Sign-in needed';
+          button.textContent = 'Check for sign-in tab';
           button.onclick = () => openSignIn(chat,turn.request,item.id);
           card.append(button);
-          if (item.state === 'sign_in_required') replySignIns.push(item.id);
         }
         if (item.state === 'pending') {
           const buttons = document.createElement('div'), error = document.createElement('p');
@@ -398,16 +398,7 @@ export function openChats(account) {
       if (turn.state === 'completed') {
         const label = turn.model && (turn.requestedModel && turn.requestedModel !== turn.model
           ? turn.model + ' (requested ' + turn.requestedModel + ')' : turn.model.replace(/^gemini\//,''));
-        const reply = line(sourceName(turn.model), turn.reply, label);
-        if (replySignIns.length === 1) {
-          const button = document.createElement('button'), chat = selected;
-          button.type = 'button';
-          button.className = 'btn';
-          button.dataset.variant = 'primary';
-          button.textContent = 'Open sign-in window';
-          button.onclick = () => openSignIn(chat,turn.request,replySignIns[0]);
-          reply.append(button);
-        }
+        line(sourceName(turn.model), turn.reply, label);
       }
       if (turn.state === 'working' && !turn.pauseRequested) {
         const text = streamRequest === turn.request ? preview : '';
@@ -416,6 +407,25 @@ export function openChats(account) {
         live.hidden = !text;
       }
       if (turn.error) line('Workspace', turn.error);
+      for (const {item, card} of signIns.values()) {
+        const chat = selected, button = document.createElement('button');
+        const url = URL.canParse(item.action.url) ? new URL(item.action.url) : null;
+        const host = url?.protocol === 'https:' ? url.hostname : '';
+        const label = item.state === 'sign_in_required' ? 'Continue sign-in' : 'Check sign-in';
+        button.type = 'button';
+        button.className = 'btn';
+        button.dataset.variant = 'primary';
+        button.textContent = host ? label + ' for ' + host : label;
+        button.onclick = () => openSignIn(chat,turn.request,item.id);
+        if (signIns.size === 1) {
+          const li = document.createElement('li');
+          li.className = 'sign-in-action';
+          li.append(button);
+          messages.push(li);
+        } else {
+          card.append(button);
+        }
+      }
     }
     working = turns.at(-1)?.state === 'working';
     $('messages').replaceChildren(...messages);

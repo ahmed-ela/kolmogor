@@ -42,6 +42,7 @@ let sendCount = 0, push;
 let executed = 0;
 const observedTab = {tab:'fixture-observed-id',url:'https://fixture.example.org/login'};
 const handoffs = [];
+const finishRedirectedTurn = Promise.withResolvers();
 
 const server = accountServer({
   origin,
@@ -145,7 +146,10 @@ const server = accountServer({
         if (prompt === 'Check Primary Chrome') return {status:'action',model,account:expectedEmail,thread,action:{tool:'browser_tabs'}};
         if (prompt.includes('primary-browser-inventory')) return {status:'completed',model,account:expectedEmail,thread,reply:'Checked Primary Chrome.'};
         if (prompt === 'Check the redirected tab') return {status:'action',model,account:expectedEmail,thread,action:{tool:'browser_read',...observedTab}};
-        if (prompt.startsWith('Kolmogor tool result')) return {status:'completed',model,account:expectedEmail,thread,reply:'Finish the sign-in.'};
+        if (prompt.startsWith('Kolmogor tool result')) {
+          await finishRedirectedTurn.promise;
+          return {status:'completed',model,account:expectedEmail,thread,reply:'Finish the sign-in.'};
+        }
         return {status:'completed',thread:thread || crypto.randomUUID(),model,account:expectedEmail,reply:'Reply from '+model};
       }
       if (prompt === 'Confirm second profile') {
@@ -487,9 +491,11 @@ try {
     if (provider === 'codex') {
       await input.fill('Check the redirected tab');
       await send.click();
-      await page.getByText('Finish the sign-in.',{exact:true}).waitFor();
-      const handoff = page.locator('.agent-message').getByRole('button',{name:'Open sign-in window',exact:true});
-      await page.locator('.action-card').getByRole('button',{name:'Continue sign-in',exact:true}).waitFor();
+      const handoffName = 'Continue sign-in for fixture.example.org';
+      const handoff = page.locator('.sign-in-action').getByRole('button',{name:handoffName,exact:true});
+      await handoff.waitFor();
+      assert.equal(await page.getByText('Finish the sign-in.',{exact:true}).count(),0);
+      assert.equal(await page.getByRole('button',{name:handoffName,exact:true}).count(),1);
       const launch = page.waitForResponse(r => r.url().endsWith('/sign-in') && r.request().method() === 'POST');
       await handoff.click();
       const launchURL = (await launch).url();
@@ -501,6 +507,9 @@ try {
       await page.waitForFunction(() => document.querySelector('#chat-sign-in canvas'));
       assert.deepEqual(handoffs,[namespace]);
       await page.getByRole('button',{name:'Back to chat'}).click();
+      finishRedirectedTurn.resolve();
+      await page.getByText('Finish the sign-in.',{exact:true}).waitFor();
+      await handoff.waitFor();
       // A different browser selection applies to the next turn, never old handoffs.
       await page.getByLabel('Browser for next message').selectOption('primary');
       await input.fill('Check Primary Chrome');
@@ -513,7 +522,7 @@ try {
       accounts.db.prepare("UPDATE workspace_actions SET state='failed' WHERE id=?").run(oldAction);
       await page.reload();
       await page.getByRole('button',{name:'Check for sign-in tab'}).waitFor();
-      assert.equal(await page.getByRole('button',{name:'Open sign-in window'}).count(),0);
+      assert.equal(await page.locator('.sign-in-action').count(),0);
       await page.getByRole('button',{name:'Check for sign-in tab'}).click();
       await page.getByRole('dialog').getByText(/That sign-in tab is no longer available/).waitFor();
       await page.getByRole('button',{name:'Back to chat'}).click();
@@ -522,10 +531,25 @@ try {
       accounts.db.prepare("UPDATE workspace_actions SET action=?,state='completed' WHERE id=?").run(
         JSON.stringify({tool:'browser_choose_account',tab:priorAction.tab,url:priorAction.url,ref:'fixture.doc'}),oldAction);
       await page.reload();
-      await page.getByRole('button',{name:'Continue in browser',exact:true}).click();
+      await page.locator('.sign-in-action').getByRole('button',{name:'Check sign-in for fixture.example.org',exact:true}).click();
       await page.getByRole('dialog').getByText(/That sign-in tab is no longer available/).waitFor();
       await page.getByRole('button',{name:'Back to chat'}).click();
       assert.deepEqual(handoffs,[namespace,namespace,namespace]);
+      // Repeated observations of one tab yield one handoff. Distinct tabs retain their own controls.
+      const duplicate = crypto.randomUUID();
+      accounts.db.prepare(`INSERT INTO workspace_actions(id,owner,request,action,state)
+        SELECT ?,owner,request,action,state FROM workspace_actions WHERE id=?`).run(duplicate,oldAction);
+      const chooserName = 'Check sign-in for fixture.example.org';
+      await page.reload();
+      await page.locator('.sign-in-action').getByRole('button',{name:chooserName}).waitFor();
+      assert.equal(await page.getByRole('button',{name:chooserName}).count(),1);
+      const otherTab = {...priorAction,tab:'second-observed-id',url:'https://other.example.org/login'};
+      accounts.db.prepare("UPDATE workspace_actions SET action=?,state='sign_in_required' WHERE id=?")
+        .run(JSON.stringify(otherTab),duplicate);
+      await page.reload();
+      await page.locator('.action-card').getByRole('button',{name:'Continue sign-in for other.example.org'}).waitFor();
+      await page.locator('.action-card').getByRole('button',{name:chooserName}).waitFor();
+      assert.equal(await page.locator('.sign-in-action').count(),0);
     }
     await back.click();
   }
