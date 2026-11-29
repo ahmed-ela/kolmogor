@@ -1,5 +1,5 @@
 const $ = (id) => document.getElementById(id);
-const sourceName = model => model?.startsWith('gemini/') ? 'Gemini' : 'Codex';
+const sourceName = model => model?.startsWith('gemini/') ? 'Gemini' : model?.startsWith('claude/') ? 'Claude' : 'Codex';
 
 function icon(name, className) {
   const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
@@ -240,7 +240,7 @@ export function openChats(account) {
         who = document.createElement('strong'),
         content = document.createElement('div');
       li.className = role === 'You' ? 'user-message' : 'agent-message';
-      if (role === 'Codex' || role === 'Gemini') who.append(icon('brand'));
+      if (role === 'Codex' || role === 'Gemini' || role === 'Claude') who.append(icon('brand'));
       who.append(modelLabel || role);
       content.textContent = text;
       li.append(who, content);
@@ -248,10 +248,10 @@ export function openChats(account) {
       return li;
     };
     for (const turn of turns) {
-      line('You', turn.prompt);
+      if (turn.prompt) line('You', turn.prompt);
       if (turn.state === 'completed') {
         const label = turn.model && (turn.requestedModel && turn.requestedModel !== turn.model
-          ? turn.model + ' (requested ' + turn.requestedModel + ')' : turn.model.replace(/^gemini\//,''));
+          ? turn.model + ' (requested ' + turn.requestedModel + ')' : turn.model.replace(/^(?:gemini|claude)\//,''));
         line(sourceName(turn.model), turn.reply, label);
       }
       if (turn.state === 'working') {

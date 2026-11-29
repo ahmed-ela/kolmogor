@@ -8,6 +8,14 @@ final class CodexImportStore {
         let title: String
         let model: String
         let pages: [Data]
+        let updatedAt: Double
+
+        init(title: String, model: String, pages: [Data], updatedAt: Double = 0) {
+            self.title = title
+            self.model = model
+            self.pages = pages
+            self.updatedAt = updatedAt
+        }
     }
     struct Row: Decodable {
         let id: String

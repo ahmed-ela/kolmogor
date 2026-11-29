@@ -839,6 +839,13 @@ function SettingsModal({ snapshot, nativeHost }: { snapshot: AppSnapshot; native
             <div className="setting-row"><span><strong>Remote workspace</strong><small>Sign in with Google to connect Codex, Claude Code, and Chrome.</small></span>
               <Button variant="outline" onClick={() => post({ action: 'openWorkspaceAccount' })}>Manage account</Button>
             </div>
+            <div className="setting-row"><span><strong>Import all Codex chats</strong><small>Permanently copy local Codex chats to your remote workspace so you can continue them from iOS, web, or Mac.</small></span>
+              <Button variant="outline"
+                onClick={() => post({ action: snapshot.importingWorkspaceCodexChats ? 'cancelCodexWorkspaceImport' : 'importCodexToWorkspace' })}>
+                {snapshot.importingWorkspaceCodexChats ? 'Cancel import' : 'Import all to workspace'}
+              </Button>
+            </div>
+            {snapshot.workspaceCodexImportStatus && <p className="model-note" role="status">{snapshot.workspaceCodexImportStatus}</p>}
           </section>}
           <section>
             <h2>Appearance</h2>

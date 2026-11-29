@@ -245,6 +245,8 @@ export interface AppSnapshot {
   isSettingsPresented: boolean;
   chromeProfileImportStatus?: string;
   importingChromeProfile?: boolean;
+  workspaceCodexImportStatus?: string;
+  importingWorkspaceCodexChats?: boolean;
   isReviewPresented?: boolean;
   review?: ReviewState;
 }
@@ -297,6 +299,7 @@ export type NativeAction =
   | { action: 'openReviewFile'; taskID: string; snapshotID: string; fileID: string }
   | { action: 'showSettings' }
   | { action: 'openWorkspaceAccount' }
+  | { action: 'importCodexToWorkspace' | 'cancelCodexWorkspaceImport' }
   | { action: 'importChromeProfile' }
   | { action: 'dismissSettings' }
   | { action: 'setAppearance'; value: 'system' | 'light' | 'dark' }

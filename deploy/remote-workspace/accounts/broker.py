@@ -251,7 +251,7 @@ def chat_reply(ns, turn, on_delta):
     if gemini:
         turn["model"] = model.removeprefix("gemini/")
     if context:
-        turn["prompt"] = ("This chat switched providers. Earlier completed messages follow as JSON.\n"
+        turn["prompt"] = ("Earlier completed messages from this chat follow as JSON.\n"
                           + context + "\nCurrent user message:\n" + prompt)
     turn.pop("context", None)
     # User input is stdin data. Neither the executable nor its arguments come from the HTTP client.

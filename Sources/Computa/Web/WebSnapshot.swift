@@ -96,6 +96,8 @@ struct WebUISnapshot: Codable, Equatable, Sendable {
     let review: AppReviewState?
     let chromeProfileImportStatus: String?
     let importingChromeProfile: Bool
+    let workspaceCodexImportStatus: String?
+    let importingWorkspaceCodexChats: Bool
     let isSettingsPresented: Bool
     let promptReceipts: [PromptReceipt]
 
@@ -206,6 +208,8 @@ struct WebUISnapshot: Codable, Equatable, Sendable {
         review = state.review
         chromeProfileImportStatus = state.chromeProfileImportStatus
         importingChromeProfile = state.importingChromeProfile
+        workspaceCodexImportStatus = state.workspaceCodexImportStatus
+        importingWorkspaceCodexChats = state.importingWorkspaceCodexChats
         isSettingsPresented = state.presentedSheet == .settings
         promptReceipts = state.promptReceipts
     }

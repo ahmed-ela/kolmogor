@@ -8,13 +8,32 @@ import WebKit
 @MainActor
 final class WorkspaceAccountWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, ASWebAuthenticationPresentationContextProviding {
     static let shared = WorkspaceAccountWindow()
-    private let origin = URL(string: "https://accounts.kolmogor.com")!
+    nonisolated static let dataStoreIdentifier = UUID(uuidString: "55E68BF1-A880-4C3C-A0DE-039D23F04A84")!
+    nonisolated static let defaultOrigin = URL(string: "https://accounts.kolmogor.com")!
+    private let origin = WorkspaceAccountWindow.defaultOrigin
     private func makeWebView() -> WKWebView {
         let configuration = WKWebViewConfiguration()
-        configuration.websiteDataStore = WKWebsiteDataStore(forIdentifier: UUID(uuidString: "55E68BF1-A880-4C3C-A0DE-039D23F04A84")!)
+        configuration.websiteDataStore = WKWebsiteDataStore(forIdentifier: Self.dataStoreIdentifier)
         let view = WKWebView(frame: .zero, configuration: configuration)
         view.navigationDelegate = self
         return view
+    }
+
+    static func sessionCookieHeader(for origin: URL = defaultOrigin) async -> String? {
+        guard let host = origin.host?.lowercased() else { return nil }
+        let local = origin.scheme == "http" && host == "127.0.0.1"
+        let expectedName = local ? "kg_local_session" : "__Host-kg_session"
+        let store = WKWebsiteDataStore(forIdentifier: dataStoreIdentifier)
+        let cookies = await store.httpCookieStore.allCookies()
+        let now = Date()
+        guard let cookie = cookies.first(where: { cookie in
+            cookie.name == expectedName &&
+            cookie.domain.lowercased() == host &&
+            (local || cookie.isSecure) &&
+            (cookie.expiresDate.map { $0 > now } ?? true) &&
+            !cookie.value.isEmpty
+        }) else { return nil }
+        return "\(cookie.name)=\(cookie.value)"
     }
     private var web: WKWebView?
     private lazy var window: NSWindow = {

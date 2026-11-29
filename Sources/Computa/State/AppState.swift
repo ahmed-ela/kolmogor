@@ -144,6 +144,23 @@ final class AppState {
     var chromeProfileImportStatus: String?
     var importingChromeProfile = false
     @ObservationIgnored var chromeImportSourceRoot = ChromeProfileLibrary.chromeRoot
+    var workspaceCodexImportStatus: String?
+    var importingWorkspaceCodexChats = false
+    @ObservationIgnored private var workspaceCodexImportTask: Task<Void, Never>?
+    @ObservationIgnored private var lastWorkspaceCodexImportProgress: WorkspaceCodexImportProgress?
+    @ObservationIgnored private var lastWorkspaceCodexImportPublish: ContinuousClock.Instant?
+    @ObservationIgnored var makeWorkspaceCodexImportClient: @MainActor () -> CodexDesktopSidebarClient = {
+        CodexDesktopSidebarClient(
+            candidates: InstalledCodexCLI.candidateURLs,
+            home: FileManager.default.homeDirectoryForCurrentUser,
+            codexHome: InstalledCodexCLI.userProfile
+        )
+    }
+    @ObservationIgnored var makeWorkspaceCodexImportTransport: @MainActor () -> any WorkspaceCodexImportTransport = {
+        RemoteWorkspaceImportTransport(origin: WorkspaceAccountWindow.defaultOrigin) {
+            await WorkspaceAccountWindow.sessionCookieHeader()
+        }
+    }
     let desktopSidebar: CodexSidebarSync?
     let workspaceLayout: WorkspaceLayout
     var mixesBrowserTabsInSidebar: Bool { workspaceLayout.mixesBrowserTabs }
@@ -2364,6 +2381,55 @@ final class AppState {
         guard !isShuttingDown else { return }
         saveWorkspace(includingOpenWindows: true)
         isShuttingDown = true
+        workspaceCodexImportTask?.cancel()
+    }
+
+    func startWorkspaceCodexImport() {
+        guard !isShuttingDown, !importingWorkspaceCodexChats else { return }
+        importingWorkspaceCodexChats = true
+        workspaceCodexImportStatus = "Checking Codex chats…"
+        lastWorkspaceCodexImportProgress = nil
+        lastWorkspaceCodexImportPublish = nil
+        let client = makeWorkspaceCodexImportClient()
+        let transport = makeWorkspaceCodexImportTransport()
+        let clock = ContinuousClock()
+        let publishProgress: @Sendable (WorkspaceCodexImportProgress) async -> Void = { @MainActor [weak self] progress in
+            guard let self, !self.isShuttingDown else { return }
+            self.lastWorkspaceCodexImportProgress = progress
+            let now = clock.now
+            if self.lastWorkspaceCodexImportPublish == nil || now - self.lastWorkspaceCodexImportPublish! >= .milliseconds(250) || progress.completed == progress.total {
+                self.lastWorkspaceCodexImportPublish = now
+                self.workspaceCodexImportStatus = progress.statusText(inProgress: true)
+            }
+        }
+        workspaceCodexImportTask = Task { @MainActor [weak self] in
+            defer {
+                self?.importingWorkspaceCodexChats = false
+                self?.workspaceCodexImportTask = nil
+                self?.lastWorkspaceCodexImportProgress = nil
+                self?.lastWorkspaceCodexImportPublish = nil
+            }
+            do {
+                let result = try await WorkspaceCodexImporter.importAll(client: client, transport: transport, onProgress: publishProgress)
+                guard let self, !self.isShuttingDown else { return }
+                self.workspaceCodexImportStatus = result.statusText(inProgress: false)
+            } catch is CancellationError {
+                guard let self, !self.isShuttingDown else { return }
+                if let saved = self.lastWorkspaceCodexImportProgress?.imported, saved > 0 {
+                    let noun = saved == 1 ? "chat" : "chats"
+                    self.workspaceCodexImportStatus = "Import canceled after saving \(saved) Codex \(noun) to your workspace."
+                } else {
+                    self.workspaceCodexImportStatus = "Codex workspace import canceled."
+                }
+            } catch {
+                guard let self, !self.isShuttingDown else { return }
+                self.workspaceCodexImportStatus = error.localizedDescription
+            }
+        }
+    }
+
+    func cancelWorkspaceCodexImport() {
+        workspaceCodexImportTask?.cancel()
     }
 
     func shutdownRuntime() async -> RuntimeShutdownReport {

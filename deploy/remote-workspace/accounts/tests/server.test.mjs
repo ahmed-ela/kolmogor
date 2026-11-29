@@ -241,3 +241,61 @@ test('only the owner can subscribe to a turn and sign-out stops further preview 
   assert.equal(leaked,'');
   finish.resolve();
 });
+
+test('chat import HTTP endpoints enforce auth, origin, validation and per-workspace deduplication', async (t) => {
+  const { request, sign, session, calls } = await fixture(t);
+  const alice = session(await sign('alice'));
+  const bob = session(await sign('bob'));
+  const sourceOwner = 'c'.repeat(64);
+  const sourceThread = '20000000-0000-4000-8000-000000000001';
+  const payload = JSON.stringify({
+    sourceOwner,
+    sourceThread,
+    title: 'Imported via HTTP',
+    model: 'gpt-5.4',
+    turns: [{ prompt: 'hello from codex', reply: 'saved on server', model: 'gpt-5.4' }],
+  });
+
+  assert.equal((await request('/api/chats/imports?sourceOwner=' + sourceOwner)).status, 401);
+  assert.equal(
+    (await request('/api/chats/import', { method: 'POST', headers: { origin, 'content-type': 'application/json' }, data: payload })).status,
+    401,
+  );
+  assert.equal(
+    (await request('/api/chats/import', { method: 'POST', headers: { origin: 'https://elsewhere.invalid', cookie: alice, 'content-type': 'application/json' }, data: payload })).status,
+    403,
+  );
+  assert.equal(
+    (await request('/api/chats/import', { method: 'POST', headers: { origin, cookie: alice, 'content-type': 'text/plain' }, data: payload })).status,
+    415,
+  );
+  assert.equal((await request('/api/chats/imports?sourceOwner=bad', { headers: { cookie: alice } })).status, 400);
+
+  const created = await request('/api/chats/import', {
+    method: 'POST',
+    headers: { origin, cookie: alice, 'content-type': 'application/json' },
+    data: payload,
+  });
+  assert.equal(created.status, 201);
+  const imported = JSON.parse(created.body);
+  assert.equal(imported.created, true);
+
+  const duplicate = await request('/api/chats/import', {
+    method: 'POST',
+    headers: { origin, cookie: alice, 'content-type': 'application/json' },
+    data: payload,
+  });
+  assert.equal(duplicate.status, 200);
+  assert.deepEqual(JSON.parse(duplicate.body), { id: imported.id, created: false });
+
+  assert.deepEqual(
+    JSON.parse((await request('/api/chats/imports?sourceOwner=' + sourceOwner, { headers: { cookie: alice } })).body),
+    { threads: [sourceThread] },
+  );
+  assert.deepEqual(
+    JSON.parse((await request('/api/chats/imports?sourceOwner=' + sourceOwner, { headers: { cookie: bob } })).body),
+    { threads: [] },
+  );
+  assert.equal((await request('/api/chats/' + imported.id, { headers: { cookie: bob } })).status, 404);
+  assert.equal(calls.length, 0);
+});
