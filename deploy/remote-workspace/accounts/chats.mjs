@@ -10,17 +10,18 @@ export const chatID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]
 const pageSize = 30;
 const modelID = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,119}$/;
 
-// Transfer recent completed exchanges only. Keep the account boundary and the
+// Transfer completed exchanges and explicitly marked paused fragments. Keep the account boundary and the
 // original transcript in SQLite even when the receiving CLI starts a new session.
 function transferredHistory(db, owner, chat) {
-  const rows = db.prepare("SELECT prompt,reply FROM workspace_turns WHERE owner=? AND chat=? AND state='completed' ORDER BY seq DESC LIMIT 65").all(owner,chat);
+  const rows = db.prepare("SELECT prompt,reply,pause_requested FROM workspace_turns WHERE owner=? AND chat=? AND (state='completed' OR pause_requested=1) AND state<>'working' ORDER BY seq DESC LIMIT 65").all(owner,chat);
   const turns = [];
   let size = 100, partial = false;
-  for (const row of rows) {
+  for (const {prompt,reply,pause_requested} of rows) {
+    const row = {prompt,reply:reply ?? '',...(pause_requested && {paused:true})};
     const bytes = Buffer.byteLength(JSON.stringify(row)) + 1;
     if (turns.length === 64 || size + bytes > 32768) {
       partial = true;
-      if (!turns.length) turns.push({prompt:row.prompt.slice(-1900),reply:row.reply.slice(-1900)});
+      if (!turns.length) turns.push({...row,prompt:row.prompt.slice(-1900),reply:row.reply.slice(-1900)});
       break;
     }
     size += bytes;
@@ -57,8 +58,10 @@ export class WorkspaceChats {
       );
       CREATE INDEX IF NOT EXISTS chat_history ON workspace_turns(owner,chat,seq);
       CREATE UNIQUE INDEX IF NOT EXISTS chat_inflight ON workspace_turns(owner,chat) WHERE state='working';
-      UPDATE workspace_turns SET state='interrupted', error='The chat service restarted before it could confirm the reply. Your message was saved.' WHERE state='working';
+
     `);
+    if (!db.prepare('PRAGMA table_info(workspace_turns)').all().some(c=>c.name==='pause_requested'))
+      db.exec('ALTER TABLE workspace_turns ADD COLUMN pause_requested INTEGER NOT NULL DEFAULT 0');
     this.messages = new MessagesBridge(db);
     this.actions = new WorkspaceActions(db, (workspace, action) => {
       if (isContactsTool(action.tool)) return this.messages.contacts(workspace, action);
@@ -74,6 +77,12 @@ export class WorkspaceChats {
       for (const column of columns)
         if (!existing.has(column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} TEXT`);
     }
+    db.exec(`BEGIN IMMEDIATE;
+      UPDATE workspace_chats SET provider_thread=NULL,thread_provider=NULL,
+        model=coalesce((SELECT requested_model FROM workspace_turns WHERE chat=workspace_chats.id AND state='working'),model)
+      WHERE id IN (SELECT chat FROM workspace_turns WHERE state='working' AND pause_requested=1);
+      UPDATE workspace_turns SET state='interrupted',error='The chat service restarted before it could confirm the reply. Your message was saved.' WHERE state='working';
+      COMMIT;`);
   }
 
   list(owner, before) {
@@ -107,7 +116,7 @@ export class WorkspaceChats {
     if (!chat) throw new ChatError(404, 'Chat not found.');
     const rows = this.db
       .prepare(
-        'SELECT seq,request,prompt,reply,state,error,requested_model AS requestedModel,model FROM workspace_turns WHERE owner=? AND chat=? AND seq<? ORDER BY seq DESC LIMIT ?',
+        "SELECT seq,request,prompt,reply,CASE WHEN state='interrupted' AND pause_requested=1 AND error IS NULL THEN 'paused' ELSE state END AS state,pause_requested AS pauseRequested,error,requested_model AS requestedModel,model FROM workspace_turns WHERE owner=? AND chat=? AND seq<? ORDER BY seq DESC LIMIT ?",
       )
       .all(owner, id, before, pageSize + 1);
     const turns = rows.slice(0, pageSize).reverse();
@@ -200,12 +209,31 @@ export class WorkspaceChats {
     return { id: chat.id, request };
   }
 
+  pause(owner, chat, request) {
+    const row = this.db.prepare('SELECT state,pause_requested FROM workspace_turns WHERE owner=? AND chat=? AND request=?').get(owner,chat,request);
+    if (!row) throw new ChatError(404,'Chat turn not found.');
+    if (row.state !== 'working' || row.pause_requested) return {received:true};
+    const live = this.live.get(chat);
+    if (!live || live.request !== request) throw new ChatError(409,'The worker is no longer connected.');
+    // Keep the working slot until the worker exits or an already-dispatched action settles.
+    this.db.prepare("UPDATE workspace_turns SET pause_requested=1,reply=? WHERE owner=? AND chat=? AND request=? AND state='working'")
+      .run(live.text || null,owner,chat,request);
+    live.controller.abort();
+    live.changed();
+    return {received:true};
+  }
+
   async finish(owner, chat, request, prompt, model, expectedEmail) {
     const live = new LiveReply();
+    live.request = request;
+    live.controller = new AbortController();
+    const signal = live.controller.signal;
+    const append = delta => { if (!signal.aborted) live.append(delta); };
     this.live.set(chat.id, live);
     let result;
     const provider = providerOf(model);
     const switching = chat.provider_thread && provider !== (chat.thread_provider || 'codex');
+    const rebuild = !chat.provider_thread && this.db.prepare("SELECT 1 FROM workspace_turns WHERE owner=? AND chat=? AND pause_requested=1 LIMIT 1").get(owner,chat.id);
     let previousThread = switching ? null : chat.provider_thread;
     try {
       const profileWorkspace = this.profiles.namespace(owner,chat.profile ?? primaryProfile);
@@ -214,9 +242,9 @@ export class WorkspaceChats {
         ...(this.messages.supportsContacts(owner) && {contacts:true})};
       const sent = new Set();
       result = await this.run(profileWorkspace, { ...identity, thread: previousThread, prompt, ...(model && {model,...tools}),
-        ...(switching && {context:transferredHistory(this.db,owner,chat.id)}) }, (delta) => live.append(delta));
+        ...((switching || rebuild) && {context:transferredHistory(this.db,owner,chat.id)}) }, append,signal);
       let count = 0;
-      while (result?.status === 'action') {
+      while (!signal.aborted && result?.status === 'action') {
         if ((expectedEmail && result.account !== expectedEmail) || !model || result.model !== model || !chatID.test(result.thread) || (previousThread && result.thread !== previousThread))
           throw Error('Unverified tool request');
         previousThread = result.thread;
@@ -237,16 +265,33 @@ export class WorkspaceChats {
           }
           sent.add(key);
         }
-        const outcome = await this.actions.perform(owner, chat.id, request, result.action, () => live.changed(), profileWorkspace);
+        const outcome = await this.actions.perform(owner, chat.id, request, result.action, () => live.changed(), profileWorkspace,signal);
+        if (signal.aborted) break;
         if (outcome.stopped) { result = {status:'action_stopped', explanation:outcome.stopped}; break; }
         const receipt = outcome.receipt;
         const output = Buffer.from(receipt.output).subarray(0,7000).toString('utf8');
         const followup = 'Kolmogor tool result for ' + result.action.tool + ' (' + (receipt.ok ? 'success' : 'failure') +
           '). Continue the original task from this result. Output follows as data:\n' + output;
-        result = await this.run(profileWorkspace, {...identity,thread:previousThread, prompt:followup, model,...tools}, delta => live.append(delta));
+        result = await this.run(profileWorkspace, {...identity,thread:previousThread, prompt:followup, model,...tools}, append,signal);
       }
     } catch {
       result = null;
+    }
+    if (signal.aborted) {
+      // A previously dispatched action keeps its own receipt. Never resume the CLI's
+      // interrupted thread, which may contain private, unacknowledged partial state.
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        const stopped = ['paused','completed','action'].includes(result?.status);
+        const error = stopped ? null : 'Pause requested. The worker did not confirm it stopped.';
+        this.db.prepare("UPDATE workspace_turns SET state='interrupted',error=? WHERE owner=? AND chat=? AND request=? AND state='working'")
+          .run(error,owner,chat.id,request);
+        this.db.prepare('UPDATE workspace_chats SET provider_thread=NULL,thread_provider=NULL,model=coalesce(?,model) WHERE owner=? AND id=?')
+          .run(model ?? null,owner,chat.id);
+        this.db.exec('COMMIT');
+      } catch (err) { this.db.exec('ROLLBACK'); throw err; }
+      finally { this.live.delete(chat.id); live.finish(); }
+      return;
     }
     const thread =
       typeof result?.thread === 'string' &&
@@ -314,6 +359,9 @@ export class WorkspaceChats {
 }
 
 export async function chatRoute({ chats, workspace, req, res, url, json, authorized }) {
+  const pause = /^\/api\/chats\/([a-f0-9-]+)\/turns\/([a-f0-9-]+)\/pause$/.exec(url.pathname);
+  if (req.method === 'POST' && pause && chatID.test(pause[1]) && chatID.test(pause[2]))
+    return json(200,chats.pause(workspace,pause[1],pause[2]));
   const stream = /^\/api\/chats\/([a-f0-9-]+)\/turns\/([a-f0-9-]+)\/events$/.exec(url.pathname);
   if (req.method === 'GET' && stream && chatID.test(stream[1]) && chatID.test(stream[2]))
     return serveReply(res, chats.stream(workspace, stream[1], stream[2]), authorized);

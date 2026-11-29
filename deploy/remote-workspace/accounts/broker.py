@@ -1,5 +1,7 @@
 """Local, fixed-operation broker. The account service cannot supply commands or Kubernetes manifests."""
 import base64
+from contextlib import contextmanager
+import select
 from concurrent.futures import ThreadPoolExecutor
 import pwd
 import json
@@ -246,7 +248,36 @@ def gemini_models(ns):
     return {"models": list(models.values())}
 
 
-def chat_reply(ns, turn, on_delta):
+TURN_INPUT = (ROOT / "turn-input.cjs").read_text()
+
+
+@contextmanager
+def watch_chat_peer(peer, proc):
+    # Only the account service owns this socket. Closing an iPhone's SSE stream
+    # does not touch it. Wake the watcher on normal completion as well.
+    if peer is None:
+        yield
+        return
+    done, wake = socket.socketpair()
+    def watch():
+        readable, _, _ = select.select([peer, done], [], [])
+        if peer in readable and done not in readable:
+            try:
+                proc.stdin.write(b"pause\n")
+                proc.stdin.flush()
+            except (ValueError, OSError):
+                pass  # Worker already finished.
+    with done, wake:
+        watcher = threading.Thread(target=watch, daemon=True)
+        watcher.start()
+        try:
+            yield
+        finally:
+            wake.sendall(b"x")
+            watcher.join()
+
+
+def chat_reply(ns, turn, on_delta, peer=None):
     if not isinstance(turn, dict) or not {"thread", "prompt"} <= set(turn) <= {"thread", "prompt", "model", "context","workspaceTools","expectedEmail","imessage","contacts"}:
         raise ValueError("Invalid chat turn.")
     if "model" in turn and (not isinstance(turn["model"], str) or
@@ -272,7 +303,7 @@ def chat_reply(ns, turn, on_delta):
     if gemini or claude:
         turn["model"] = model.split("/",1)[1]
     if context:
-        turn["prompt"] = ("This chat switched providers. Earlier completed messages follow as JSON.\n"
+        turn["prompt"] = ("Earlier exchanges follow as JSON. A paused exchange is incomplete. Do not replay its actions.\n"
                           + context + "\nCurrent user message:\n" + prompt)
     turn.pop("context", None)
     tools_enabled = turn.pop("workspaceTools", False)
@@ -288,27 +319,19 @@ def chat_reply(ns, turn, on_delta):
     if protocol:
         turn["prompt"] = protocol.prompt(turn["prompt"], imessage=imessage, contacts=contacts)
     # User input is stdin data. Neither the executable nor its arguments come from the HTTP client.
-    cmd = container(ns, provider, "node", "-e", GEMINI_WORKER if gemini else CLAUDE_WORKER if claude else CHAT_WORKER, interactive=True)
+    if peer is not None and select.select([peer], [], [], 0)[0]:
+        return {"status": "paused"}
+    worker = GEMINI_WORKER if gemini else CLAUDE_WORKER if claude else CHAT_WORKER
+    cmd = container(ns, provider, "node", "-e", worker + "\n" + TURN_INPUT, "workspace-chat", interactive=True)
     with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL) as proc:
         deadline = threading.Timer(125, proc.kill)
         deadline.start()
         try:
-            proc.stdin.write(json.dumps(turn).encode())
-            proc.stdin.close()
-            result = None
-            size = 0
-            while line := proc.stdout.readline(640 * 1024 + 1):
-                if len(line) > 640 * 1024 or not line.endswith(b"\n") or result is not None:
-                    raise ValueError("Invalid chat response.")
-                frame = json.loads(line)
-                if isinstance(frame, dict) and set(frame) == {"delta"} and isinstance(frame["delta"], str):
-                    size += len(frame["delta"].encode())
-                    if size > 98304:
-                        raise ValueError("Chat response too large.")
-                    (protocol.delta if protocol else on_delta)(frame["delta"])
-                else:
-                    result = frame
+            proc.stdin.write(json.dumps(turn).encode() + b"\n")
+            proc.stdin.flush()
+            with watch_chat_peer(peer, proc):
+                result = read_chat_frames(proc, protocol, on_delta)
             if proc.wait() == 0 and isinstance(result, dict) and "status" in result:
                 if (gemini or claude) and result.get("status") in ("completed", "action"):
                     if result.get("model") != turn["model"]:
@@ -322,7 +345,24 @@ def chat_reply(ns, turn, on_delta):
                 proc.kill()
 
 
-def dispatch(ns, action, provider=None, code=None, turn=None, on_delta=lambda _text: None):
+def read_chat_frames(proc, protocol, on_delta):
+    result = None
+    size = 0
+    while line := proc.stdout.readline(640 * 1024 + 1):
+        if len(line) > 640 * 1024 or not line.endswith(b"\n") or result is not None:
+            raise ValueError("Invalid chat response.")
+        frame = json.loads(line)
+        if isinstance(frame, dict) and set(frame) == {"delta"} and isinstance(frame["delta"], str):
+            size += len(frame["delta"].encode())
+            if size > 98304:
+                raise ValueError("Chat response too large.")
+            (protocol.delta if protocol else on_delta)(frame["delta"])
+        else:
+            result = frame
+    return result
+
+
+def dispatch(ns, action, provider=None, code=None, turn=None, on_delta=lambda _text: None, peer=None):
     if not isinstance(ns, str) or not NAMESPACE.fullmatch(ns):
         raise ValueError("Invalid workspace.")
     if (action == "switch" and provider not in ("codex", "claude")) or (action == "authorize" and provider not in DEPLOYMENTS):
@@ -364,7 +404,7 @@ def dispatch(ns, action, provider=None, code=None, turn=None, on_delta=lambda _t
                       data=json.dumps({"operation": "models"}))
         return json.loads(process.stdout)
     if action == "chat":
-        return chat_reply(ns, turn, on_delta) if ready else {"status": "capacity"}
+        return chat_reply(ns, turn, on_delta, peer) if ready else {"status": "capacity"}
     if action == "ensure" or not ready:
         return {"ready": ready}
     if action == "display":
@@ -442,7 +482,7 @@ class Handler(socketserver.StreamRequestHandler):
                 self.wfile.write(json.dumps({"delta": text}, ensure_ascii=False).encode() + b"\n")
 
             result = dispatch(msg.get("workspace"), msg.get("action"), msg.get("provider"),
-                              msg.get("code"), msg.get("turn"), on_delta=delta)
+                              msg.get("code"), msg.get("turn"), on_delta=delta, peer=self.request)
             if msg.get("action") == "display" and result is None:
                 self.wfile.write(b'{"display":true}\n')
                 subprocess.run(container(msg["workspace"], "chrome", "node", "-e", RFB, interactive=True),

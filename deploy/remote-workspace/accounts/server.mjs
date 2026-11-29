@@ -40,7 +40,7 @@ async function body(req) {
 }
 
 export function accountServer({ origin, accounts, google, broker, admit = () => true }) {
-  const chats = new WorkspaceChats(accounts.db, (owner, turn, onDelta) => broker.chat(owner, turn, onDelta),
+  const chats = new WorkspaceChats(accounts.db, (owner, turn, onDelta, signal) => broker.chat(owner, turn, onDelta, signal),
     (owner, action) => broker.tool(owner, action));
   const readUsage = workspaceUsage(broker);
   const base = new URL(origin),

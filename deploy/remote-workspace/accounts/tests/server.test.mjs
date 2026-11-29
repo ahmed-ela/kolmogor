@@ -78,6 +78,20 @@ async function fixture(t, chatWorker) {
   return { request, sign, session, calls, port: server.address().port };
 }
 
+test('pausing a turn requires its owner and a same-origin POST', async t => {
+  const { request,sign,session }=await fixture(t);
+  const alice=session(await sign('alice')), bob=session(await sign('bob'));
+  const key='20000000-0000-4000-8000-000000000012';
+  const sent=await request('/api/chats',{method:'POST',headers:{origin,cookie:alice,'content-type':'application/json'},
+    data:JSON.stringify({request:key,prompt:'Hi'})});
+  assert.equal(sent.status,202);
+  const path='/api/chats/'+JSON.parse(sent.body).id+'/turns/'+key+'/pause';
+  assert.equal((await request(path,{method:'POST',headers:{origin}})).status,401);
+  assert.equal((await request(path,{method:'POST',headers:{origin,cookie:bob}})).status,404);
+  assert.equal((await request(path,{method:'POST',headers:{origin:'https://example.invalid',cookie:alice}})).status,403);
+  assert.equal((await request(path,{method:'POST',headers:{origin,cookie:alice}})).status,200);
+});
+
 test('owner is determined on the server at every provider and workspace route', async (t) => {
   const { request, sign, session, calls } = await fixture(t);
   for (const who of ['alice', 'bob']) {

@@ -66,7 +66,7 @@ class BrokerTests(unittest.TestCase):
             seen = []
             self.assertEqual(broker.dispatch(ns, "chat", turn=message, on_delta=seen.append), {"status": "interrupted"})
             self.assertEqual(seen, ["first"])
-            self.assertEqual(launch.call_args.args[0], broker.container(ns, "codex", "node", "-e", broker.CHAT_WORKER, interactive=True))
+            self.assertEqual(launch.call_args.args[0], broker.container(ns, "codex", "node", "-e", broker.CHAT_WORKER + "\n" + broker.TURN_INPUT, "workspace-chat", interactive=True))
             self.assertEqual(broker.json.loads(proc.stdin.write.call_args.args[0]), message)
 
     def test_catalog_uses_only_the_authenticated_workspace_codex_worker(self):

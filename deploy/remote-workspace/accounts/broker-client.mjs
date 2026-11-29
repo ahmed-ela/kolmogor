@@ -14,11 +14,16 @@ export class WorkspaceError extends Error {
 }
 
 export function workspaceBroker(path) {
-  function request(workspace, action, provider, code, turn, onDelta) {
+  function request(workspace, action, provider, code, turn, onDelta, signal) {
     const socket = connect(path);
-    socket.on('connect', () =>
-      socket.write(JSON.stringify({ workspace, action, provider, code, turn }) + '\n')
-    );
+    // A write-side EOF interrupts this exact invocation. Keep the read side
+    // open for the broker's terminal receipt.
+    const interrupt = () => { if (!socket.connecting) socket.end(); };
+    socket.once('connect', () => {
+      socket.write(JSON.stringify({ workspace, action, provider, code, turn }) + '\n');
+      if (signal?.aborted) socket.end();
+    });
+    signal?.addEventListener('abort',interrupt,{once:true});
     return new Promise((resolve, reject) => {
       const maxBytes = action === 'chat' ? 640 * 1024 : ['chat-models','chat-usage','tool'].includes(action) ? 256 * 1024 : 8192;
       let response = Buffer.alloc(0);
@@ -29,6 +34,7 @@ export function workspaceBroker(path) {
       };
       const timeout = setTimeout(fail, 150_000);
       const finish = () => {
+        signal?.removeEventListener('abort',interrupt);
         clearTimeout(timeout);
         socket.off('error', fail);
         socket.off('end', fail);
@@ -75,7 +81,7 @@ export function workspaceBroker(path) {
       socket.on('data', read);
     });
   }
-  return { call: request, chat: (workspace, turn, onDelta) => request(workspace, 'chat', undefined, undefined, turn, onDelta),
+  return { call: request, chat: (workspace, turn, onDelta, signal) => request(workspace, 'chat', undefined, undefined, turn, onDelta, signal),
     tool: (workspace, action) => request(workspace, 'tool', undefined, undefined, action),
     display: (workspace) => request(workspace, 'display') };
 }

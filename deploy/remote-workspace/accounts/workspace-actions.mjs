@@ -69,7 +69,8 @@ export class WorkspaceActions {
     return true;
   }
 
-  async perform(owner, chat, request, action, notify, profileWorkspace = owner) {
+  async perform(owner, chat, request, action, notify, profileWorkspace = owner, signal) {
+    signal?.throwIfAborted();
     if (!valid(action)) throw Error('Invalid workspace action');
     const id = randomUUID();
     const restricted = this.mode(owner) === 'restricted';
@@ -78,12 +79,23 @@ export class WorkspaceActions {
     const update = state => this.db.prepare('UPDATE workspace_actions SET state=? WHERE id=?').run(state,id);
     if (restricted) {
       let timer;
+      const cancel = () => {
+        this.pending.get(id)?.resolve(null);
+        this.pending.delete(id);
+      };
       const decision = await new Promise(resolve => {
         this.pending.set(id, {owner,chat,request,resolve});
+        signal?.addEventListener('abort',cancel,{once:true});
         timer = setTimeout(() => { this.pending.delete(id); resolve(null); },this.timeout);
         notify();
       });
       clearTimeout(timer);
+      signal?.removeEventListener('abort',cancel);
+      if (signal?.aborted) {
+        update('cancelled');
+        notify();
+        return {stopped:'Approval cancelled.'};
+      }
       if (decision !== true) {
         update(decision === false ? 'denied' : 'expired');
         notify();

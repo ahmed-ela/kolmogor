@@ -115,7 +115,14 @@ const server = accountServer({
       executed++;
       return {ok:true,output:'terminal-receipt-39'};
     },
-    async chat(owner,{thread,prompt,model,context,expectedEmail}, onDelta) {
+    async chat(owner,{thread,prompt,model,context,expectedEmail}, onDelta,signal) {
+      if (prompt === 'Pause the fixture') {
+        onDelta('Saved partial text');
+        await new Promise(resolve=>signal.addEventListener('abort',resolve,{once:true}));
+        onDelta(' late');
+        return {status:'paused'};
+      }
+      if (prompt === 'After pausing') return {status:'completed',model,thread:crypto.randomUUID(),reply:'Continued'};
       if (slot(owner)) {
         assert.equal(expectedEmail,connectedSlots.get(owner));
         return {status:'completed',thread:thread || crypto.randomUUID(),model,account:expectedEmail,reply:'Reply from '+model};
@@ -459,6 +466,26 @@ try {
     await back.click();
   }
   assert.equal(connectedSlots.size,2);
+  if (phone) {
+    for (const provider of ['codex','gemini','claude']) {
+      await newChat.click();
+      await page.getByLabel('Chat provider').selectOption(provider);
+      await accountPicker.selectOption('primary');
+      await input.fill('Pause the fixture');
+      await send.click();
+      await page.locator('#live-reply').getByText('Saved partial text').waitFor();
+      const pause=page.getByRole('button',{name:'Pause reply'});
+      assert.equal(await pause.locator('use').getAttribute('href'),'#i-pause');
+      await pause.tap();
+      await page.getByText('Reply paused.',{exact:true}).waitFor();
+      await page.reload();
+      await page.getByText('Saved partial text',{exact:true}).waitFor();
+      await input.fill('After pausing');
+      await send.tap();
+      await page.getByText('Continued',{exact:true}).waitFor();
+      await back.click();
+    }
+  }
   await connections.click();
   console.log('Verified two scoped browser displays, provider authorization, account-specific catalogs, default selection, reply routing and reopened chat bindings.');
   await page.getByRole('button', { name: 'Sign out' }).click();
