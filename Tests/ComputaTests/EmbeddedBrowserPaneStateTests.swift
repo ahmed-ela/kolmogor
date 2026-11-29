@@ -3538,6 +3538,76 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
     }
 
     @MainActor
+    func testSidePaneBrowserAddressSelectsAllOnClickAndStartsTyping() async throws {
+        let session = EmbeddedBrowserSession(persistent: false)
+        defer { session.shutdown() }
+        let url = try XCTUnwrap(URL(string: "https://example.com/search?q=kolmogor+browser+address+bar+select+all+test"))
+        let tabID = try session.createTab(url: url)
+        let web = try XCTUnwrap(session.webView(for: tabID))
+        let hosting = NSHostingView(rootView: EmbeddedBrowserPane(session: session, onCloseTab: { _ in }, onClose: {})
+            .environment(\.colorScheme, .light))
+        hosting.frame = NSRect(x: 0, y: 0, width: 480, height: 520)
+        let window = NSWindow(contentRect: hosting.frame, styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = hosting
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+        await settleLayout(hosting)
+
+        let field = try XCTUnwrap(nativeViews(in: hosting).compactMap { $0 as? NSTextField }
+            .first { $0.isEditable && ($0.placeholderString == "Search or enter a website address"
+                || $0.accessibilityIdentifier() == "browser-address") })
+        let unfocusedFrame = field.convert(field.bounds, to: nil)
+        let expectedRange = NSRange(location: 0, length: url.absoluteString.utf16.count)
+
+        let targets: [(String, NSPoint)] = [
+            ("left-edge", NSPoint(x: unfocusedFrame.minX + 8, y: unfocusedFrame.midY)),
+            ("middle", NSPoint(x: unfocusedFrame.midX, y: unfocusedFrame.midY)),
+            ("far-right", NSPoint(x: unfocusedFrame.maxX - 8, y: unfocusedFrame.midY)),
+            ("capsule-top-padding", NSPoint(x: unfocusedFrame.midX, y: unfocusedFrame.maxY + 5)),
+            ("leading-icon", NSPoint(x: unfocusedFrame.minX - 10, y: unfocusedFrame.midY)),
+        ]
+        for (name, point) in targets {
+            window.makeFirstResponder(web)
+            await settleLayout(hosting)
+            try await clickInWindow(at: point, window: window, throughApplication: true)
+            let editor = try XCTUnwrap(window.firstResponder as? NSTextView, "Expected field editor for \(name)")
+            XCTAssertTrue(editor.isFieldEditor, "Expected field editor for \(name)")
+            XCTAssertTrue(field.currentEditor() === editor, "Expected address field to own editor for \(name)")
+            XCTAssertEqual(field.convert(field.bounds, to: nil), unfocusedFrame, "Address field must not shift on focus for \(name)")
+            XCTAssertEqual(editor.string, url.absoluteString, "Unexpected address text for \(name)")
+            XCTAssertEqual(editor.selectedRange(), expectedRange, "Expected full URL selected on first click for \(name)")
+        }
+
+        // A second click while already focused places the caret instead of re-selecting all.
+        // Deliver directly to the field editor because NSTextView.acceptsFirstMouse is false in an inactive test app.
+        let focusedEditor = try XCTUnwrap(window.firstResponder as? NSTextView)
+        let secondPoint = NSPoint(x: unfocusedFrame.minX + 36, y: unfocusedFrame.midY)
+        let secondDown = try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseDown, location: secondPoint, modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+            context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
+        let secondUp = try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseUp, location: secondPoint, modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime + 0.01, windowNumber: window.windowNumber,
+            context: nil, eventNumber: 2, clickCount: 1, pressure: 0))
+        NSApp.postEvent(secondUp, atStart: true)
+        focusedEditor.mouseDown(with: secondDown)
+        await settleLayout(hosting)
+        XCTAssertEqual(focusedEditor.selectedRange().length, 0)
+
+        // Unfocus, click once, then type: typing replaces the entire URL.
+        window.makeFirstResponder(web)
+        await settleLayout(hosting)
+        try await clickInWindow(at: NSPoint(x: unfocusedFrame.maxX - 8, y: unfocusedFrame.midY), window: window, throughApplication: true)
+        let replaceEditor = try XCTUnwrap(window.firstResponder as? NSTextView)
+        XCTAssertEqual(replaceEditor.selectedRange(), expectedRange)
+        let key = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+            characters: "g", charactersIgnoringModifiers: "g", isARepeat: false, keyCode: 5))
+        window.sendEvent(key)
+        XCTAssertEqual(replaceEditor.string, "g")
+    }
+
+    @MainActor
     private func nativeViews(in root: NSView) -> [NSView] {
         var pending = [root]
         var result: [NSView] = []

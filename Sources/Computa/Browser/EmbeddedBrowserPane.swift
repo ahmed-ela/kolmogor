@@ -27,7 +27,9 @@ struct EmbeddedBrowserPane: View {
 
     @State private var address = ""
     @State private var addressError: String?
-    @FocusState private var addressFocused: Bool
+    @State private var addressFocused = false
+    @State private var addressFocusRequest = 0
+    @State private var addressBlurRequest = 0
 
     private var selectedTab: EmbeddedBrowserTab? {
         if let workspace {
@@ -119,7 +121,7 @@ struct EmbeddedBrowserPane: View {
         .accessibilityIdentifier("embedded-browser-pane")
         .focusedSceneValue(\.browserZoomTabID, selectedTab?.id)
         .focusedValue(\.browserPaneFocused, true)
-        .focusedSceneValue(\.focusBrowserAddress, { addressFocused = true })
+        .focusedSceneValue(\.focusBrowserAddress, focusAddressAndSelectAll)
         .onAppear { synchronizeAddress() }
         .onChange(of: selectedTab?.id) { _, _ in
             addressError = nil
@@ -127,10 +129,10 @@ struct EmbeddedBrowserPane: View {
         }
         .onChange(of: selectedTab?.url) { _, _ in synchronizeAddress() }
         .onChange(of: addressFocused) { _, focused in
-            if focused { selectAddressOnFirstClick() } else { synchronizeAddress() }
+            if !focused { synchronizeAddress() }
         }
         .onChange(of: isInteractionBlocked) { _, blocked in
-            if blocked { addressFocused = false }
+            if blocked { blurAddress() }
         }
     }
 
@@ -222,22 +224,35 @@ struct EmbeddedBrowserPane: View {
             BrowserHistoryButtons(session: session, selectedTab: selectedTab)
 
             HStack(spacing: 7) {
-                Image(systemName: addressFocused || address.isEmpty ? "magnifyingglass" : "globe")
-                    .foregroundStyle(.secondary)
-                    .accessibilityHidden(true)
-                TextField("Search or enter a website address", text: $address)
-                    .textFieldStyle(.plain)
-                    .focused($addressFocused)
-                    .onSubmit(navigate)
-                    .onExitCommand { addressFocused = false }
-                    .accessibilityLabel("Website address")
-                    .accessibilityIdentifier("browser-address")
-                if addressFocused {
-                    Button(action: navigate) { Image(systemName: "arrow.right") }
-                        .disabled(address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                        .help("Go to address")
-                        .accessibilityLabel("Go to address")
+                HStack(spacing: 7) {
+                    Image(systemName: addressFocused || address.isEmpty ? "magnifyingglass" : "globe")
+                        .frame(width: 16)
+                        .foregroundStyle(.secondary)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                    EmbeddedBrowserAddressField(
+                        text: $address,
+                        isFocused: $addressFocused,
+                        focusRequest: addressFocusRequest,
+                        blurRequest: addressBlurRequest,
+                        placeholder: "Search or enter a website address",
+                        onSubmit: navigate,
+                        onCancel: blurAddress
+                    )
                 }
+                .frame(maxHeight: .infinity)
+                .background {
+                    AddressFieldClickTarget {
+                        focusAddressAndSelectAll()
+                    }
+                }
+                Button(action: navigate) { Image(systemName: "arrow.right") }
+                    .disabled(!addressFocused || address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .opacity(addressFocused ? 1 : 0)
+                    .allowsHitTesting(addressFocused)
+                    .accessibilityHidden(!addressFocused)
+                    .help("Go to address")
+                    .accessibilityLabel("Go to address")
             }
             .padding(.horizontal, 12)
             .frame(height: 34)
@@ -270,24 +285,14 @@ struct EmbeddedBrowserPane: View {
         .background(Color(nsColor: .textBackgroundColor))
     }
 
-    private func selectAddressOnFirstClick() {
-        // Preserve native drag/word selections and focus restored by an agent's background page.
-        guard let click = NSApp.currentEvent, click.type == .leftMouseUp || click.type == .leftMouseDown,
-              click.clickCount == 1, click.modifierFlags.isDisjoint(with: [.shift, .command, .option, .control]),
-              let tab = selectedTab, let window = session.webView(for: tab.id)?.window, window === click.window,
-              let editor = window.firstResponder as? NSTextView, editor.isFieldEditor,
-              let field = editor.delegate as? NSTextField,
-              editor.bounds.contains(editor.convert(click.locationInWindow, from: nil))
-        else { return }
-        // AppKit places the caret during mouse tracking, sometimes after SwiftUI reports focus.
-        let addressAtClick = editor.string
-        RunLoop.main.perform(inModes: [.default, .modalPanel]) { [weak editor, weak field] in
-            MainActor.assumeIsolated {
-                guard let editor, let field, field.currentEditor() === editor, editor.window?.firstResponder === editor,
-                      editor.string == addressAtClick, editor.selectedRange().length == 0, !editor.hasMarkedText() else { return }
-                editor.selectAll(nil)
-            }
-        }
+    private func focusAddressAndSelectAll() {
+        guard !isInteractionBlocked else { return }
+        addressFocusRequest &+= 1
+    }
+
+    private func blurAddress() {
+        addressBlurRequest &+= 1
+        addressFocused = false
     }
 
     private func synchronizeAddress() {
@@ -305,7 +310,7 @@ struct EmbeddedBrowserPane: View {
             addressError = nil
             address = ""
             // Only an explicit human new-tab action changes editor focus.
-            addressFocused = true
+            addressFocusRequest &+= 1
         } catch { addressError = error.localizedDescription }
     }
 
@@ -319,7 +324,7 @@ struct EmbeddedBrowserPane: View {
                 _ = try session.createTab(url: url)
             }
             addressError = nil
-            addressFocused = false
+            blurAddress()
         } catch { addressError = error.localizedDescription }
     }
 }
@@ -517,4 +522,207 @@ final class EmbeddedModelRenderContainer: NSView {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
     func detach() { session?.removeModelRenderHost(self) }
+}
+
+@MainActor
+private struct EmbeddedBrowserAddressField: NSViewRepresentable {
+    @Binding var text: String
+    @Binding var isFocused: Bool
+    let focusRequest: Int
+    let blurRequest: Int
+    let placeholder: String
+    let onSubmit: () -> Void
+    let onCancel: () -> Void
+
+    final class Field: NSTextField {
+        var lastFocusRequest = 0
+        var lastBlurRequest = 0
+        var onFocusChange: ((Bool) -> Void)?
+        private var selectAllAfterFirstMouseDown = false
+
+        override func becomeFirstResponder() -> Bool {
+            let accepted = super.becomeFirstResponder()
+            guard accepted else { return false }
+            selectAllAfterFirstMouseDown = true
+            RunLoop.main.perform(inModes: [.default, .modalPanel]) { [weak self] in
+                MainActor.assumeIsolated { self?.selectAllAfterFirstMouseDown = false }
+            }
+            onFocusChange?(true)
+            return true
+        }
+
+        override func mouseDown(with event: NSEvent) {
+            let isFirstClick = selectAllAfterFirstMouseDown
+            selectAllAfterFirstMouseDown = false
+            super.mouseDown(with: event)
+            // Select the full URL after AppKit finishes mouse tracking for an unmodified
+            // first click, while preserving drag selections, double-clicks, and restored focus.
+            guard isFirstClick,
+                  event.clickCount == 1,
+                  event.modifierFlags.isDisjoint(with: [.shift, .command, .option, .control]),
+                  let editor = currentEditor() as? NSTextView,
+                  window?.firstResponder === editor,
+                  editor.selectedRange().length == 0,
+                  !editor.hasMarkedText() else { return }
+            editor.selectAll(nil)
+        }
+
+        override func selectText(_ sender: Any?) {
+            super.selectText(sender)
+            selectAllAfterFirstMouseDown = false
+            if let editor = currentEditor(), window?.firstResponder === editor {
+                onFocusChange?(true)
+            }
+        }
+
+        override func textDidEndEditing(_ notification: Notification) {
+            selectAllAfterFirstMouseDown = false
+            super.textDidEndEditing(notification)
+            onFocusChange?(false)
+        }
+
+        func focusAndSelect() {
+            guard let window else { return }
+            if let editor = currentEditor() as? NSTextView, window.firstResponder === editor {
+                if !editor.hasMarkedText() { editor.selectAll(nil) }
+            } else {
+                window.makeFirstResponder(self)
+                selectText(nil)
+            }
+        }
+
+        func blurIfFocused() {
+            guard let window, let editor = currentEditor(), window.firstResponder === editor else { return }
+            window.makeFirstResponder(nil)
+        }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, NSTextFieldDelegate {
+        var parent: EmbeddedBrowserAddressField
+        var lastPublishedText: String
+
+        init(_ parent: EmbeddedBrowserAddressField) {
+            self.parent = parent
+            self.lastPublishedText = parent.text
+        }
+
+        func controlTextDidChange(_ notification: Notification) {
+            guard let sender = notification.object as? NSTextField else { return }
+            lastPublishedText = sender.stringValue
+            parent.text = sender.stringValue
+        }
+
+        func control(_ control: NSControl, textView: NSTextView, doCommandBy command: Selector) -> Bool {
+            guard !textView.hasMarkedText() else { return false }
+            switch command {
+            case #selector(NSResponder.insertNewline(_:)):
+                lastPublishedText = textView.string
+                parent.text = textView.string
+                parent.onSubmit()
+                return true
+            case #selector(NSResponder.cancelOperation(_:)):
+                parent.onCancel()
+                return true
+            default:
+                return false
+            }
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeNSView(context: Context) -> Field {
+        let field = Field()
+        field.isBordered = false
+        field.drawsBackground = false
+        field.focusRingType = .none
+        field.usesSingleLineMode = true
+        field.cell?.isScrollable = true
+        field.cell?.wraps = false
+        field.lineBreakMode = .byClipping
+        field.font = .systemFont(ofSize: NSFont.systemFontSize)
+        field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        field.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        field.setContentHuggingPriority(.required, for: .vertical)
+        field.placeholderString = placeholder
+        field.setAccessibilityLabel("Website address")
+        field.setAccessibilityIdentifier("browser-address")
+        field.identifier = NSUserInterfaceItemIdentifier("browser-address")
+        field.stringValue = text
+        field.lastFocusRequest = focusRequest
+        field.lastBlurRequest = blurRequest
+        field.delegate = context.coordinator
+        field.onFocusChange = { [weak field] focused in
+            DispatchQueue.main.async {
+                guard let field else { return }
+                let active = field.currentEditor() != nil && field.window?.firstResponder === field.currentEditor()
+                if active == focused { context.coordinator.parent.isFocused = focused }
+            }
+        }
+        return field
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: Field, context: Context) -> CGSize? {
+        let height = nsView.intrinsicContentSize.height
+        return CGSize(width: proposal.width ?? nsView.intrinsicContentSize.width, height: height)
+    }
+
+    func updateNSView(_ field: Field, context: Context) {
+        context.coordinator.parent = self
+        if text != context.coordinator.lastPublishedText {
+            context.coordinator.lastPublishedText = text
+            if field.stringValue != text {
+                field.stringValue = text
+                if let editor = field.currentEditor() as? NSTextView, editor.string != text {
+                    editor.string = text
+                }
+            }
+        }
+        if field.lastFocusRequest != focusRequest {
+            field.lastFocusRequest = focusRequest
+            field.focusAndSelect()
+        }
+        if field.lastBlurRequest != blurRequest {
+            field.lastBlurRequest = blurRequest
+            field.blurIfFocused()
+        }
+    }
+}
+
+@MainActor
+private struct AddressFieldClickTarget: NSViewRepresentable {
+    let onPress: () -> Void
+
+    final class ClickView: NSView {
+        var onPress: (() -> Void)?
+
+        override init(frame frameRect: NSRect) {
+            super.init(frame: frameRect)
+            setAccessibilityElement(false)
+        }
+
+        required init?(coder: NSCoder) { return nil }
+
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+        override func mouseDown(with event: NSEvent) {
+            guard event.clickCount == 1,
+                  event.modifierFlags.isDisjoint(with: [.shift, .command, .option, .control]) else {
+                super.mouseDown(with: event)
+                return
+            }
+            onPress?()
+        }
+    }
+
+    func makeNSView(context: Context) -> ClickView {
+        let view = ClickView()
+        view.onPress = onPress
+        return view
+    }
+
+    func updateNSView(_ view: ClickView, context: Context) {
+        view.onPress = onPress
+    }
 }
