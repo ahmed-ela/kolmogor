@@ -858,6 +858,16 @@ try {
   assert.equal(await gp.locator('input:focus').count(),0,'Inspecting a tab never interacts with it');
   assert.equal((await browserAction(remoteChrome,{tool:'focus_sign_in',...gh})).ok,true);
   assert.equal(await gp.locator('input[name=sms_otp]:focus').count(),1);
+  const originalRead = {tool:'browser_read',...gh};
+  assert.equal((await browserAction(remoteChrome,originalRead)).signInRequired,true);
+  await gp.goto(factor);
+  const resume = (await browserAction(remoteChrome,originalRead)).signInChoice;
+  assert.equal(resume.tool,'browser_resume_sms');
+  assert.equal((await browserAction(remoteChrome,{...resume,ref:resume.ref+'changed'})).ok,false);
+  assert.equal(gp.url(),factor);
+  assert.equal((await browserAction(remoteChrome,resume)).ok,true);
+  assert.equal(gp.url(),smsURL);
+  assert.equal((await browserAction(remoteChrome,resume)).ok,false,'A consumed SMS choice cannot run twice');
   await gp.locator('input').evaluate(el=>el.hidden=true);
   assert.deepEqual(await status(),{ok:true,status:{host:'github.com',step:'provider'}});
   await gp.setContent('<main>'+smsField+smsField+'</main>');

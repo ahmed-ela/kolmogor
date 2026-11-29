@@ -113,6 +113,36 @@ async function privateSignInStep(page,url) {
   return {host,step:'provider'};
 }
 
+// Return only to a previously visited SMS form in this same GitHub login. This
+// operation cannot start a challenge, resend a code, or navigate to an arbitrary URL.
+async function githubSmsChoice(item,action) {
+  if (item.id !== action.tab || action.url !== 'https://github.com/login') return;
+  const currentURL = item.page.url(), current = new URL(currentURL);
+  const sms = 'https://github.com/sessions/two-factor/sms';
+  if (current.origin !== 'https://github.com') return;
+  if (action.tool === 'browser_read' && githubSmsURL(current) && await item.page.evaluate(gitHubSmsField,false))
+    return {ok:false,signInRequired:true,output:'GitHub’s SMS code field is ready in the original tab. Ask the user to open Continue sign-in in this chat and enter the code on GitHub.'};
+  if (!['https://github.com/sessions/two-factor/webauthn','https://github.com/sessions/two-factor/passkey'].includes(currentURL)) return;
+  const {entries,currentIndex} = await item.cdp.send('Page.getNavigationHistory');
+  const from = entries[currentIndex], to = entries[currentIndex-1];
+  if (from?.url !== currentURL || to?.url !== sms) return;
+  const {frameTree:{frame}} = await item.cdp.send('Page.getFrameTree');
+  if (frame.url !== currentURL || item.page.url() !== currentURL) return;
+  const choice = {tool:'browser_resume_sms',tab:action.tab,url:action.url,ref:[item.id,frame.loaderId,from.id,to.id].join('.')};
+  if (action.tool === 'browser_read')
+    return {ok:true,signInChoice:choice,output:JSON.stringify({nextAction:choice,
+      message:'GitHub previously displayed its SMS form in this exact tab. If the user requested SMS, use nextAction once to return to it.'})};
+  if (action.ref !== choice.ref) return;
+  await item.cdp.send('Page.navigateToHistoryEntry',{entryId:to.id});
+  try {
+    await item.page.waitForURL(sms,{waitUntil:'commit',timeout:5000});
+    await item.page.waitForFunction(gitHubSmsField,false,{timeout:5000});
+  } catch { return {ok:false,output:'GitHub did not confirm the SMS field. Check the original tab. Do not repeat the action.'}; }
+  if (item.page.url() !== sms || !await continuesSignIn(item,action.url,false))
+    return {ok:false,output:'The original sign-in changed. Do not repeat the action.'};
+  return {ok:true,output:'GitHub’s editable SMS field is ready in the original tab. No new code was requested. Ask the user to open Continue sign-in in this chat and enter their code on GitHub.'};
+}
+
 async function githubReturn(item, observedURL) {
   if (new URL(observedURL).origin !== 'https://github.com') return;
   const history = await item.cdp.send('Page.getNavigationHistory');
@@ -148,7 +178,7 @@ async function browserAction(context, action) {
   const tabs = [];
   let selected;
   const signIns = [];
-  const checkSignIn = ['browser_read','focus_sign_in','inspect_sign_in','browser_choose_account'].includes(action.tool);
+  const checkSignIn = ['browser_read','focus_sign_in','inspect_sign_in','browser_choose_account','browser_resume_sms'].includes(action.tool);
   for (const page of context.pages()) {
     try { webURL(page.url()); }
     catch (error) {
@@ -201,11 +231,17 @@ async function browserAction(context, action) {
       if (page.url() !== url) return result(false,'The sign-in tab changed.');
       return result(true,'Sign-in tab selected.');
     }
+    if (action.tool === 'browser_read' || action.tool === 'browser_resume_sms') {
+      const sms = await githubSmsChoice(matching[0],action);
+      if (sms) return sms;
+    }
+    if (action.tool === 'browser_resume_sms') return result(false,'The SMS choice has changed. Read the original tab again.');
     const choice = await googleAccountChoice(matching[0],action,action.verifiedGoogleEmail);
     if (choice) return choice;
     return {ok:false, signInRequired:true, output:'This tab opened a private sign-in page. Ask the user to choose Continue sign-in on this browser read in the chat. After they finish, read the tab list and verify the signed-in website.'};
   }
   if (action.tool === 'focus_sign_in') return result(false,'The sign-in tab is no longer available.');
+  if (action.tool === 'browser_resume_sms') return result(false,'The original SMS choice is unavailable.');
   if (action.tool === 'browser_choose_account') return result(false,'The account chooser changed. Check the original website.');
   if (!selected) return result(false,'Tab unavailable. Read the tab list again.');
   const {page,cdp} = selected;
