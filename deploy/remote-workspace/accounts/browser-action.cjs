@@ -359,6 +359,60 @@ async function microsoftIdentifier(item, action, email) {
 }
 
 // Only disclose the kind of visible control, never field values or private URLs.
+// Used exclusively by the authenticated human sign-in routes. Chrome owns the saved
+// credential. The worker observes the browser's autofill state, never the field value.
+async function outlookSavedLogin(item,action) {
+  const unavailable = () => ({ok:false});
+  if (item.id !== action.tab || !['https://outlook.office.com','https://outlook.cloud.microsoft','https://outlook.live.com'].includes(new URL(webURL(action.url)).origin)) return unavailable();
+  const address=item.page.url(), request=new URL(address);
+  if (request.origin!=='https://login.microsoftonline.com' || request.username || request.password || request.hash ||
+      !/^\/(?:common|organizations|consumers|[a-f\d-]{36})\/oauth2\/(?:v2\.0\/)?authorize\/?$/i.test(request.pathname)) return unavailable();
+  const callbacks=request.searchParams.getAll('redirect_uri'),clients=request.searchParams.getAll('client_id');
+  if (callbacks.length!==1 || !URL.canParse(callbacks[0]) || clients.length!==1 ||
+      !['9199bf20-a13f-4107-85dc-02114787ef48','00000002-0000-0ff1-ce00-000000000000'].includes(clients[0].toLowerCase())) return unavailable();
+  const callback=new URL(callbacks[0]);
+  if (!['https://outlook.office.com','https://outlook.cloud.microsoft','https://outlook.live.com'].includes(callback.origin) ||
+      !['/','/owa/','/mail/'].includes(callback.pathname) || callback.username || callback.password || callback.search || callback.hash) return unavailable();
+  const frame=(await item.cdp.send('Page.getFrameTree')).frameTree.frame;
+  if (frame.url !== address || (action.document && frame.loaderId !== action.document)) return unavailable();
+  const {executionContextId}=await item.cdp.send('Page.createIsolatedWorld',{frameId:frame.id,worldName:'Kolmogor approved Chrome AutoFill'});
+  function check(url,operation,expected,ticket) {
+    if (self!==top || location.href!==url || location.origin!=='https://login.microsoftonline.com') return;
+    const visible=e=>e?.isConnected && e.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}) &&
+      e.getBoundingClientRect().height>0 && !e.closest('[inert],[aria-hidden=true]');
+    const formFields=[...document.querySelectorAll('input[type=password],iframe,textarea,[contenteditable=true],input[autocomplete=one-time-code]')].filter(visible);
+    if (formFields.length!==1) return;
+    const field=formFields[0], form=field.form, button=document.getElementById('idSIButton9'), label=document.getElementById('displayName');
+    if (!field.matches('input[type=password][name=passwd]') || field.disabled || field.readOnly || !form || !visible(label) ||
+        form.method!=='post' || new URL(form.action).origin!==location.origin || !['','_self'].includes(form.target.toLowerCase()) ||
+        button?.form!==form || !visible(button) || !button.matches('input[type=submit],button[type=submit]') ||
+        button.matches(':disabled,[aria-disabled=true],[formaction],[formtarget],[formmethod]') ||
+        (button.innerText||button.value||'').trim().toLowerCase()!=='sign in') return;
+    const account=label.textContent.trim().toLowerCase();
+    if (!/^[a-z0-9.!#$%&'*+/=?^_{}|~-]+@[a-z0-9.-]+\.[a-z]{2,63}$/.test(account) || account.length>254) return;
+    const ready=field.matches(':-webkit-autofill');
+    if (operation==='submit_saved_login') {
+      const pending=globalThis.kolmogorSavedLogin;
+      delete globalThis.kolmogorSavedLogin;
+      if (!ready || account!==expected || !pending || pending.ticket!==ticket || pending.account!==account ||
+          performance.now()>=pending.deadline || pending.field!==field || pending.form!==form || pending.button!==button || pending.label!==label ||
+          pending.action!==form.action || pending.href!==location.href) return;
+      button.click();
+      return {submitted:true};
+    }
+    if (operation==='prepare_saved_login' && ready)
+      globalThis.kolmogorSavedLogin={ticket,account,field,form,button,label,action:form.action,href:location.href,deadline:performance.now()+90000};
+    return {account,ready};
+  }
+  const r=await item.cdp.send('Runtime.callFunctionOn',{executionContextId,functionDeclaration:check.toString(),
+    arguments:[address,action.tool,action.account||'',action.ticket||''].map(value=>({value})),returnByValue:true});
+  const data=r.result?.value;
+  if (r.exceptionDetails || !data) return unavailable();
+  if (action.tool==='submit_saved_login') return {ok:data.submitted===true};
+  if (item.page.url()!==address || (await item.cdp.send('Page.getFrameTree')).frameTree.frame.loaderId!==frame.loaderId) return unavailable();
+  return {ok:true,status:{ready:data.ready===true,account:data.account,document:frame.loaderId}};
+}
+
 async function signInHandoff(item, action) {
   const location = item.page.url();
   let message = 'This tab opened a private sign-in page.';
@@ -571,7 +625,8 @@ async function browserAction(context, action) {
   const tabs = [];
   let selected;
   const signIns = [];
-  const checkSignIn = ['browser_read','focus_sign_in','inspect_sign_in','browser_choose_method','browser_choose_account','browser_enter_identifier','browser_resume_sms','browser_resend_sms'].includes(action.tool);
+  const savedLogin = ['inspect_saved_login','prepare_saved_login','submit_saved_login'].includes(action.tool);
+  const checkSignIn = savedLogin || ['browser_read','focus_sign_in','inspect_sign_in','browser_choose_method','browser_choose_account','browser_enter_identifier','browser_resume_sms','browser_resend_sms'].includes(action.tool);
   for (const page of context.pages()) {
     try { webURL(page.url()); }
     catch (error) {
@@ -596,6 +651,7 @@ async function browserAction(context, action) {
     if (fromOpener && selected?.page.url() !== action.url) continue;
     if (await continuesSignIn(item,action.url,fromOpener)) matching.push(item);
   }
+  if (savedLogin) return matching.length===1 ? outlookSavedLogin(matching[0],action) : {ok:false};
   if (action.tool === 'inspect_sign_in') {
     if (matching.length === 1) {
       const page = matching[0].page, url = new URL(page.url());
