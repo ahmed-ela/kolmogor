@@ -7,7 +7,7 @@ import wrapper from '../gemini-chat.cjs';
 
 const model = 'gemini-test-low';
 const session = randomUUID();
-function server(calls, { confirmed = model, forbidden, change, stop = 'end_turn' } = {}) {
+function server(calls, { confirmed = model, forbidden, change, plan, stop = 'end_turn' } = {}) {
   const proc = new EventEmitter();
   proc.stdout = new PassThrough();
   const emit = (frame) => proc.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...frame }) + '\n');
@@ -33,6 +33,10 @@ function server(calls, { confirmed = model, forbidden, change, stop = 'end_turn'
           },
         });
       if (rpc.id === 5) {
+        if (plan) {
+          update(session,{sessionUpdate:'tool_call',name:'update_steps',toolCallId:'plan',rawInput:{steps:[]}});
+          update(session,{sessionUpdate:'tool_call_update',name:plan,toolCallId:'plan',status:'completed'});
+        }
         if (forbidden)
           emit({ id: 'permission', method: 'session/request_permission', params: { sessionId: session } });
         if (change)
@@ -113,4 +117,9 @@ test('Gemini receives a screenshot as an ACP image block',async()=>{
   await wrapper.reply({model,thread:session,prompt:'visual receipt',image:'/9j/AA=='},()=>{},()=>server(calls));
   assert.deepEqual(calls.find(c=>c.method==='session/prompt').params.prompt,
     [{type:'text',text:'visual receipt'},{type:'image',mimeType:'image/jpeg',data:'/9j/AA=='}]);
+});
+
+test('Gemini planning telemetry can precede a reply and cannot acknowledge another tool',async()=>{
+  assert.equal((await run({plan:'update_steps'}).done).status,'completed');
+  await assert.rejects(run({plan:'terminal'}).done,/Unexpected tool/);
 });

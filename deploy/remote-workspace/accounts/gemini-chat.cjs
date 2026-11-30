@@ -68,6 +68,7 @@ async function reply({ thread, prompt, context, image, tools, model }, publish =
       bytes = 0;
     let acknowledgedTool;
     const proposedCalls = new Map();
+    const planCalls = new Set();
     const chunks = [];
     const names = new Set(tools?.names.map(name=>'mcp_kolmogor_'+name));
     const mcpServers = tools ? [{name:'kolmogor',...tools.spec,env:[]}] : [];
@@ -121,6 +122,18 @@ async function reply({ thread, prompt, context, image, tools, model }, publish =
           rpc(5, 'session/prompt', {sessionId:session,prompt:blocks});
         } else if (m.method === 'session/update' && prompting && p?.sessionId === session) {
           const u = p.update;
+          // Antigravity reports its own checklist as a tool event. It cannot
+          // authorize a workspace action or acknowledge an MCP proposal.
+          if (u.name==='update_steps' && typeof u.toolCallId==='string') {
+            if (u.sessionUpdate==='tool_call' && Object.hasOwn(u.rawInput ?? {},'steps')) {
+              planCalls.add(u.toolCallId);
+              continue;
+            }
+            if (u.sessionUpdate==='tool_call_update' && planCalls.has(u.toolCallId)) {
+              if (['completed','failed'].includes(u.status)) planCalls.delete(u.toolCallId);
+              continue;
+            }
+          }
           if ((u.sessionUpdate === 'tool_call' || u.sessionUpdate === 'tool_call_update') && !names.has(u.name))
             throw Error('Unexpected tool');
           if (u.sessionUpdate==='tool_call' && typeof u.toolCallId==='string' && names.has(u.name)) {
