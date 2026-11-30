@@ -29,7 +29,17 @@ final class WorkspaceUITests: XCTestCase {
         web.buttons["Connections"].tap()
         XCTAssertTrue(web.buttons["Connect all accounts"].waitForExistence(timeout: 10))
         web.buttons["Chats"].tap()
-        XCTAssertTrue(web.buttons["New chat"].waitForExistence(timeout: 10))
+        let newChat = web.buttons["New chat"]
+        XCTAssertTrue(newChat.waitForExistence(timeout: 10))
+        newChat.tap()
+        let composer = web.textViews["Message"]
+        XCTAssertTrue(composer.waitForExistence(timeout: 10))
+        composer.tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+        let formControls = NSPredicate(format: "label IN %@", ["Previous", "Next", "Done"])
+        XCTAssertEqual(app.toolbars.buttons.matching(formControls).count, 0)
+        back.tap()
+        XCTAssertTrue(newChat.waitForExistence(timeout: 5))
     }
 
     @MainActor

@@ -10,14 +10,15 @@ struct KolmogorApp: App {
 
 struct WorkspaceScreen: View {
     @Environment(\.webAuthenticationSession) private var authentication
-    @State private var web = WKWebView(frame: .zero, configuration: configuration(for: UIDevice.current.userInterfaceIdiom))
+    @State private var web = makeWebView(for: UIDevice.current.userInterfaceIdiom)
 
-    static func configuration(for idiom: UIUserInterfaceIdiom) -> WKWebViewConfiguration {
+    static func makeWebView(for idiom: UIUserInterfaceIdiom) -> WKWebView {
         let config = WKWebViewConfiguration()
         let phoneUI = idiom == .phone ? "KolmogorPhoneUI/1" : nil
         config.applicationNameForUserAgent = [config.applicationNameForUserAgent, "KolmogorProviderSheet/1", phoneUI]
             .compactMap { $0 }.joined(separator: " ")
-        return config
+        if idiom == .phone { return PhoneWorkspaceWebView(frame: .zero, configuration: config) }
+        return WKWebView(frame: .zero, configuration: config)
     }
     @State private var signingIn = false
     @State private var failure: String?
@@ -66,6 +67,10 @@ struct WorkspaceScreen: View {
             }
         }
     }
+}
+
+private final class PhoneWorkspaceWebView: WKWebView {
+    override var inputAccessoryView: UIView? { nil }
 }
 
 private struct WorkspacePage: UIViewRepresentable {
