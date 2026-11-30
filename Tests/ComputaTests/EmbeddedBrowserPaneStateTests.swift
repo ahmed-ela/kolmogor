@@ -1606,6 +1606,91 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
     }
 
     @MainActor
+    func testHumanBrowserVisitsRecordFrecencyAndDriveSidePaneAutocompleteAndInlineAutofill() async throws {
+        let storage = try PersistentBrowserTestStorage(testCase: self)
+        let prefs = isolatedTestPreferences()
+        let profile = UUID()
+        let site = try InitialRequestHTTPFixture(finalStatus: 200, finalHTML: "<title>Kolmogor Docs</title>", iconPath: "/favicon.ico")
+        let otherSite = try InitialRequestHTTPFixture(finalStatus: 200, finalHTML: "<title>Other Fixture</title>", iconPath: "/favicon.ico")
+        defer { site.stop(); otherSite.stop() }
+        let docsURL = try await site.start().appendingPathComponent("human/final")
+        let otherURL = try await otherSite.start().appendingPathComponent("human/final")
+
+        let session = storage.session(profileID: profile, defaults: prefs)
+        defer { session.shutdown() }
+        session.enableWorkspaceFavicons()
+
+        // Navigate a human tab via the address bar and wait for load + favicon + background history write.
+        let tabID = try session.createTab(url: nil)
+        try session.navigate(tabID: tabID, to: docsURL, fromAddressBar: true)
+        let web = try XCTUnwrap(session.webView(for: tabID))
+        let loaded = await waitForScriptBool(on: web, script: "document.title === 'Kolmogor Docs' && document.readyState === 'complete'")
+        XCTAssertTrue(loaded)
+        let tab = try XCTUnwrap(session.humanTab(id: tabID))
+        let faviconDeadline = ContinuousClock.now + .seconds(5)
+        while tab.favicon == nil, .now < faviconDeadline { try await Task.sleep(for: .milliseconds(25)) }
+
+        // Model/tool tabs must NOT pollute browsing history.
+        let modelID = try session.createModelTab(url: otherURL)
+        let modelWeb = try XCTUnwrap(session.webView(for: modelID))
+        let modelLoaded = await waitForScriptBool(on: modelWeb, script: "document.title === 'Other Fixture'")
+        XCTAssertTrue(modelLoaded)
+        await session.flushHistoryWrites()
+
+        let library = try XCTUnwrap(session.historyLibrary)
+        let recorded = try library.matches("Kolmogor Docs")
+        XCTAssertEqual(recorded.first?.url, docsURL)
+        XCTAssertEqual(recorded.first?.title, "Kolmogor Docs")
+        XCTAssertTrue(try library.matches("Other Fixture").isEmpty, "Model-owned tabs must not record into browsing history")
+        XCTAssertEqual(try library.topSites(limit: 4).first?.url, docsURL)
+
+        // Mount EmbeddedBrowserPane on a fresh blank tab and verify side-pane inline autofill + keyboard selection.
+        let blankID = try session.createTab(url: nil)
+        session.selectTab(blankID)
+        let hosting = NSHostingView(rootView: EmbeddedBrowserPane(session: session, onCloseTab: { _ in }, onClose: {})
+            .environment(\.colorScheme, .light))
+        hosting.frame = NSRect(x: 0, y: 0, width: 520, height: 560)
+        let window = NSWindow(contentRect: hosting.frame, styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = hosting
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+        await settleLayout(hosting)
+
+        let field = try XCTUnwrap(nativeViews(in: hosting).compactMap { $0 as? NSTextField }
+            .first { $0.isEditable && $0.identifier?.rawValue == "browser-address" })
+        let fieldFrame = field.convert(field.bounds, to: nil)
+        try await clickInWindow(at: NSPoint(x: fieldFrame.midX, y: fieldFrame.midY), window: window, throughApplication: true)
+        let editor = try XCTUnwrap(window.firstResponder as? NSTextView)
+
+        // Type "127.0" and verify inline autofill proposes "127.0.0.1:<port>" with the suffix selected.
+        editor.insertText("127.0", replacementRange: editor.selectedRange())
+        let expectedHostPort = "127.0.0.1:\(try XCTUnwrap(docsURL.port))"
+        let fillDeadline = ContinuousClock.now + .seconds(3)
+        while editor.string != expectedHostPort, .now < fillDeadline {
+            try await Task.sleep(for: .milliseconds(25))
+            hosting.layoutSubtreeIfNeeded()
+        }
+        XCTAssertEqual(editor.string, expectedHostPort, "Address bar should inline-autofill top frecency host:port")
+        XCTAssertEqual(editor.selectedRange(), NSRange(location: 5, length: expectedHostPort.utf16.count - 5))
+
+        // Backspace deletes only the selected autofill suffix and stays suppressed rather than fighting the user.
+        editor.doCommand(by: #selector(NSResponder.deleteBackward(_:)))
+        try await Task.sleep(for: .milliseconds(200))
+        hosting.layoutSubtreeIfNeeded()
+        XCTAssertEqual(editor.string, "127.0", "Backspace should leave typed prefix without re-autofilling")
+
+        // Arrow down selects the dropdown suggestion and Return navigates the blank tab directly to docsURL.
+        editor.doCommand(by: #selector(NSResponder.moveDown(_:)))
+        await settleLayout(hosting)
+        editor.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+        let blankWeb = try XCTUnwrap(session.webView(for: blankID))
+        let navigated = await waitForScriptBool(on: blankWeb, script: "document.title === 'Kolmogor Docs'")
+        XCTAssertTrue(navigated)
+        XCTAssertEqual(blankWeb.url, docsURL)
+    }
+
+    @MainActor
     func testTitlebarSharesBrowserTabsAndSidebarAcrossPaneChanges() async throws {
         let session = EmbeddedBrowserSession(persistent: false)
         defer { session.shutdown() }

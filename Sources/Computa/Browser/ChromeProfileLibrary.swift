@@ -44,6 +44,8 @@ struct ChromeProfileLibrary: Sendable {
 
     static let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
     static let chromeRoot = support.appendingPathComponent("Google/Chrome", isDirectory: true)
+    static let maxHistoryRows = 10_000
+    private static let chromeEpochOffsetSeconds: Double = 11_644_473_600
     let database: URL
     init(database: URL) { self.database = database }
     init?(profile: UUID?) {
@@ -85,6 +87,66 @@ struct ChromeProfileLibrary: Sendable {
         return url
     }
 
+    private static func recordableURL(_ url: URL) -> URL? {
+        guard let safe = safeURL(url.absoluteString), !EmbeddedBrowserURLPolicy.isSignInAddress(safe) else { return nil }
+        return safe
+    }
+
+    private static func sanitizedTitle(_ raw: String?, for url: URL) -> String {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty, trimmed != "New tab", trimmed != url.host else { return "" }
+        return String(trimmed.prefix(512))
+    }
+
+    private static func chromeTimestamp(fromUnix seconds: Double) -> Int64 {
+        guard seconds.isFinite, seconds > 0 else { return 0 }
+        return Int64((seconds + chromeEpochOffsetSeconds) * 1_000_000)
+    }
+
+    private static func unixTimestamp(fromChrome microseconds: Int64) -> Double {
+        guard microseconds > 0 else { return 0 }
+        let seconds = (Double(microseconds) / 1_000_000.0) - chromeEpochOffsetSeconds
+        return seconds > 0 ? seconds : 0
+    }
+
+    private static func ensureSchema(in target: Connection) throws {
+        try target.execute("""
+            CREATE TABLE IF NOT EXISTS places(
+                url TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                bookmark TEXT,
+                term TEXT NOT NULL DEFAULT '',
+                visited INTEGER NOT NULL DEFAULT 0,
+                visit_count INTEGER NOT NULL DEFAULT 0,
+                typed_count INTEGER NOT NULL DEFAULT 0,
+                last_visit_at REAL NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS bookmark_locations(
+                url TEXT NOT NULL, folder TEXT NOT NULL, title TEXT NOT NULL, PRIMARY KEY(url,folder,title)
+            )
+            """)
+        let columns = try tableColumns("places", in: target)
+        if !columns.contains("visit_count") {
+            try target.execute("ALTER TABLE places ADD COLUMN visit_count INTEGER NOT NULL DEFAULT 0")
+        }
+        if !columns.contains("typed_count") {
+            try target.execute("ALTER TABLE places ADD COLUMN typed_count INTEGER NOT NULL DEFAULT 0")
+        }
+        if !columns.contains("last_visit_at") {
+            try target.execute("ALTER TABLE places ADD COLUMN last_visit_at REAL NOT NULL DEFAULT 0")
+        }
+    }
+
+    private static func tableColumns(_ table: String, in connection: Connection) throws -> Set<String> {
+        let info = try connection.statement("PRAGMA table_info(\(table))")
+        var columns = Set<String>()
+        while try info.next() {
+            let name = info.text(1)
+            if !name.isEmpty { columns.insert(name) }
+        }
+        return columns
+    }
+
     func importPlaces(from profile: Profile, categories: Categories) throws -> Counts {
         var counts = Counts()
         guard categories.bookmarks || categories.history else { return counts }
@@ -93,30 +155,37 @@ struct ChromeProfileLibrary: Sendable {
         let target = try Connection(database, readOnly: false)
         try target.execute("BEGIN IMMEDIATE")
         defer { try? target.execute("ROLLBACK") }
-        try target.execute("""
-            CREATE TABLE IF NOT EXISTS places(
-                url TEXT PRIMARY KEY, title TEXT NOT NULL, bookmark TEXT, term TEXT NOT NULL DEFAULT '', visited INTEGER NOT NULL DEFAULT 0
-            );
-            CREATE TABLE IF NOT EXISTS bookmark_locations(
-                url TEXT NOT NULL, folder TEXT NOT NULL, title TEXT NOT NULL, PRIMARY KEY(url,folder,title)
-            )
-            """)
+        try Self.ensureSchema(in: target)
         if categories.history, let file = try Self.source("History", in: profile.folder) {
             let source = try Connection(file, readOnly: true)
+            let urlColumns = try Self.tableColumns("urls", in: source)
+            let visitCountExpr = urlColumns.contains("visit_count") ? "MAX(1, COALESCE(visit_count, 1))" : "1"
+            let typedCountExpr = urlColumns.contains("typed_count") ? "MAX(0, COALESCE(typed_count, 0))" : "0"
             let hasTerms = try source.statement("SELECT 1 FROM sqlite_master WHERE type='table' AND name='keyword_search_terms'")
             let term = try hasTerms.next() ? "COALESCE((SELECT term FROM keyword_search_terms WHERE url_id=urls.id LIMIT 1),'')" : "''"
-            let rows = try source.statement("SELECT url,title,last_visit_time," + term + " FROM urls WHERE hidden=0")
+            let rows = try source.statement("SELECT url,title,last_visit_time," + term + "," + visitCountExpr + "," + typedCountExpr + " FROM urls WHERE hidden=0")
             let save = try target.statement("""
-                INSERT INTO places(url,title,visited,term) VALUES(?,?,?,?)
-                ON CONFLICT(url) DO UPDATE SET title=excluded.title,visited=excluded.visited,term=excluded.term
-                WHERE excluded.visited >= places.visited
+                INSERT INTO places(url,title,visited,term,visit_count,typed_count,last_visit_at) VALUES(?,?,?,?,?,?,?)
+                ON CONFLICT(url) DO UPDATE SET
+                    title = CASE WHEN excluded.visited >= places.visited AND excluded.title != '' THEN excluded.title ELSE places.title END,
+                    visited = MAX(places.visited, excluded.visited),
+                    term = CASE WHEN excluded.term != '' THEN excluded.term ELSE places.term END,
+                    visit_count = MAX(places.visit_count, excluded.visit_count),
+                    typed_count = MAX(places.typed_count, excluded.typed_count),
+                    last_visit_at = MAX(places.last_visit_at, excluded.last_visit_at)
                 """)
             while try rows.next() {
                 guard let url = Self.safeURL(rows.text(0)) else { continue }
+                let visitedChrome = sqlite3_column_int64(rows.handle, 2)
+                let visitCount = max(1, sqlite3_column_int64(rows.handle, 4))
+                let typedCount = max(0, sqlite3_column_int64(rows.handle, 5))
                 try save.bind(url.absoluteString, 1)
                 try save.bind(String(rows.text(1).prefix(2048)), 2)
-                guard sqlite3_bind_int64(save.handle, 3, sqlite3_column_int64(rows.handle, 2)) == SQLITE_OK else { throw Failure.database }
+                try save.bindInt64(visitedChrome, 3)
                 try save.bind(String(rows.text(3).prefix(2048)), 4)
+                try save.bindInt64(visitCount, 5)
+                try save.bindInt64(typedCount, 6)
+                try save.bindDouble(Self.unixTimestamp(fromChrome: visitedChrome), 7)
                 try save.write()
                 counts.history += 1
             }
@@ -152,34 +221,305 @@ struct ChromeProfileLibrary: Sendable {
         return counts
     }
 
-    func matches(_ query: String) throws -> [Suggestion] {
-        let query = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty, FileManager.default.fileExists(atPath: database.path) else { return [] }
-        let db = try Connection(database, readOnly: true)
-        let rows = try db.statement("""
-            SELECT url,COALESCE(NULLIF(bookmark,''),NULLIF(title,''),url),bookmark IS NOT NULL FROM places
-            WHERE instr(lower(url || ' ' || COALESCE(bookmark,'') || ' ' || title || ' ' || term),lower(?)) > 0
-            OR url IN (SELECT url FROM bookmark_locations WHERE instr(lower(folder || ' ' || title), lower(?1)) > 0)
-            ORDER BY bookmark IS NOT NULL DESC,visited DESC,url LIMIT 5
+    /// Record a committed human browser visit with frecency metadata (`visit_count`, `typed_count`, `last_visit_at`).
+    func recordVisit(url: URL, title: String? = nil, typed: Bool = false, at now: Date = Date(), maxHistoryRows: Int = ChromeProfileLibrary.maxHistoryRows) throws {
+        guard let safe = Self.recordableURL(url) else { return }
+        try FileManager.default.createDirectory(at: database.deletingLastPathComponent(), withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        let target = try Connection(database, readOnly: false)
+        try target.execute("BEGIN IMMEDIATE")
+        defer { try? target.execute("ROLLBACK") }
+        try Self.ensureSchema(in: target)
+        let unix = now.timeIntervalSince1970
+        let chrome = Self.chromeTimestamp(fromUnix: unix)
+        let cleanedTitle = Self.sanitizedTitle(title, for: safe)
+        let save = try target.statement("""
+            INSERT INTO places(url,title,visited,visit_count,typed_count,last_visit_at) VALUES(?,?,?,1,?,?)
+            ON CONFLICT(url) DO UPDATE SET
+                title = CASE WHEN excluded.title != '' THEN excluded.title ELSE places.title END,
+                visited = MAX(places.visited, excluded.visited),
+                visit_count = places.visit_count + 1,
+                typed_count = places.typed_count + excluded.typed_count,
+                last_visit_at = MAX(places.last_visit_at, excluded.last_visit_at)
             """)
-        try rows.bind(query, 1)
-        var matches: [Suggestion] = []
-        while try rows.next() {
-            if let url = Self.safeURL(rows.text(0)) {
-                matches.append(.init(url: url, title: rows.text(1), bookmark: sqlite3_column_int(rows.handle, 2) != 0))
+        try save.bind(safe.absoluteString, 1)
+        try save.bind(cleanedTitle, 2)
+        try save.bindInt64(chrome, 3)
+        try save.bindInt64(typed ? 1 : 0, 4)
+        try save.bindDouble(unix, 5)
+        try save.write()
+        try Self.pruneHistoryIfNeeded(in: target, maxHistoryRows: max(1, maxHistoryRows))
+        try target.execute("COMMIT")
+    }
+
+    /// Update the stored title for an already-recorded visit (e.g., when a SPA sets `document.title` post-load).
+    func updateTitle(_ title: String, for url: URL) throws {
+        guard let safe = Self.recordableURL(url), FileManager.default.fileExists(atPath: database.path) else { return }
+        let cleaned = Self.sanitizedTitle(title, for: safe)
+        guard !cleaned.isEmpty else { return }
+        let target = try Connection(database, readOnly: false)
+        try target.execute("BEGIN IMMEDIATE")
+        defer { try? target.execute("ROLLBACK") }
+        try Self.ensureSchema(in: target)
+        let update = try target.statement("UPDATE places SET title = ? WHERE url = ?")
+        try update.bind(cleaned, 1)
+        try update.bind(safe.absoluteString, 2)
+        try update.write()
+        try target.execute("COMMIT")
+    }
+
+    /// Remove a single URL from browsing history (preserves bookmarks by clearing only visit counters if bookmarked).
+    func remove(url: URL) throws {
+        guard let safe = Self.safeURL(url.absoluteString), FileManager.default.fileExists(atPath: database.path) else { return }
+        let target = try Connection(database, readOnly: false)
+        try target.execute("BEGIN IMMEDIATE")
+        defer { try? target.execute("ROLLBACK") }
+        try Self.ensureSchema(in: target)
+        let deleteHistory = try target.statement("DELETE FROM places WHERE url = ? AND bookmark IS NULL")
+        try deleteHistory.bind(safe.absoluteString, 1)
+        try deleteHistory.write()
+        let clearBookmarkVisits = try target.statement("UPDATE places SET visited = 0, visit_count = 0, typed_count = 0, last_visit_at = 0 WHERE url = ? AND bookmark IS NOT NULL")
+        try clearBookmarkVisits.bind(safe.absoluteString, 1)
+        try clearBookmarkVisits.write()
+        try target.execute("COMMIT")
+    }
+
+    /// Remove all non-bookmarked browsing history and reset visit counters on bookmarks.
+    func clearHistory() throws {
+        guard FileManager.default.fileExists(atPath: database.path) else { return }
+        let target = try Connection(database, readOnly: false)
+        try target.execute("BEGIN IMMEDIATE")
+        defer { try? target.execute("ROLLBACK") }
+        try Self.ensureSchema(in: target)
+        try target.execute("DELETE FROM places WHERE bookmark IS NULL")
+        try target.execute("UPDATE places SET visited = 0, visit_count = 0, typed_count = 0, last_visit_at = 0 WHERE bookmark IS NOT NULL")
+        try target.execute("COMMIT")
+    }
+
+    private static func pruneHistoryIfNeeded(in target: Connection, maxHistoryRows: Int) throws {
+        let counter = try target.statement("SELECT COUNT(*) FROM places WHERE bookmark IS NULL")
+        guard try counter.next() else { return }
+        let total = Int(sqlite3_column_int64(counter.handle, 0))
+        guard total > maxHistoryRows else { return }
+        let prune = try target.statement("""
+            DELETE FROM places WHERE bookmark IS NULL AND url NOT IN (
+                SELECT url FROM places WHERE bookmark IS NULL
+                ORDER BY last_visit_at DESC, visit_count DESC, visited DESC, url ASC
+                LIMIT ?
+            )
+            """)
+        try prune.bindInt64(Int64(maxHistoryRows), 1)
+        try prune.write()
+    }
+
+    static func frecencyScore(visitCount: Int, typedCount: Int, lastVisitAt: Double, visitedChrome: Int64, bookmark: Bool, now: Double) -> Double {
+        let effectiveLastVisit = lastVisitAt > 0 ? lastVisitAt : unixTimestamp(fromChrome: visitedChrome)
+        let totalVisits = max(visitCount, visitedChrome > 0 ? 1 : 0)
+        let weightedVisits = Double(totalVisits) + 4.0 * Double(max(0, typedCount))
+        let recency: Double
+        if effectiveLastVisit > 0 {
+            let ageDays = max(0, (now - effectiveLastVisit) / 86_400.0)
+            recency = pow(0.5, ageDays / 14.0)
+        } else {
+            recency = 0.15
+        }
+        let historyScore = weightedVisits * (0.2 + 0.8 * recency)
+        return historyScore + (bookmark ? 20.0 : 0.0)
+    }
+
+    private static func matchTier(queryLower: String, url: URL, title: String) -> Int {
+        let host = (url.host ?? "").lowercased()
+        let bareHost = host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
+        if host.hasPrefix(queryLower) || bareHost.hasPrefix(queryLower) { return 3 }
+        let strippedURL = strippedDisplayURL(url).lowercased()
+        let bareURL = strippedURL.hasPrefix("www.") ? String(strippedURL.dropFirst(4)) : strippedURL
+        if strippedURL.hasPrefix(queryLower) || bareURL.hasPrefix(queryLower) || url.absoluteString.lowercased().hasPrefix(queryLower) {
+            return 2
+        }
+        let lowerTitle = title.lowercased()
+        if lowerTitle.hasPrefix(queryLower) || lowerTitle.contains(" " + queryLower) || host.contains(queryLower) {
+            return 1
+        }
+        return 0
+    }
+
+    private static func strippedDisplayURL(_ url: URL) -> String {
+        let raw = url.absoluteString
+        if raw.lowercased().hasPrefix("https://") { return String(raw.dropFirst(8)) }
+        if raw.lowercased().hasPrefix("http://") { return String(raw.dropFirst(7)) }
+        return raw
+    }
+
+    /// Compute Safari/Chrome-style inline host/path autofill for an address bar prefix.
+    /// Returns the full completed string (starting with the user's exact typed prefix), or `nil`.
+    static func inlineCompletion(for query: String, from suggestions: [Suggestion]) -> String? {
+        guard !query.isEmpty, !query.contains(where: \.isWhitespace) else { return nil }
+        let lowerQuery = query.lowercased()
+        let wantsScheme = lowerQuery.hasPrefix("https://") || lowerQuery.hasPrefix("http://")
+        let wantsPath = wantsScheme
+            ? lowerQuery.dropFirst(lowerQuery.hasPrefix("https://") ? 8 : 7).contains("/")
+            : lowerQuery.contains("/")
+
+        for suggestion in suggestions {
+            let url = suggestion.url
+            guard let host = url.host, !host.isEmpty else { continue }
+            let scheme = (url.scheme ?? "https").lowercased()
+            let defaultPort = scheme == "http" ? 80 : 443
+            let portSuffix = url.port.flatMap { $0 == defaultPort ? nil : ":\($0)" } ?? ""
+            let hostWithPort = host + portSuffix
+            let bareHostWithPort = hostWithPort.lowercased().hasPrefix("www.") ? String(hostWithPort.dropFirst(4)) : hostWithPort
+
+            let candidates: [String]
+            if wantsScheme {
+                let full = url.absoluteString
+                let origin = "\(scheme)://\(hostWithPort)"
+                candidates = wantsPath ? [full] : [origin, full]
+            } else if wantsPath {
+                let stripped = strippedDisplayURL(url)
+                let bareStripped = stripped.lowercased().hasPrefix("www.") ? String(stripped.dropFirst(4)) : stripped
+                candidates = [bareStripped, stripped]
+            } else {
+                candidates = [bareHostWithPort, hostWithPort]
+            }
+
+            for candidate in candidates {
+                let lowerCandidate = candidate.lowercased()
+                if lowerCandidate.hasPrefix(lowerQuery), candidate.count > query.count {
+                    let suffixStart = candidate.index(candidate.startIndex, offsetBy: query.count)
+                    return query + String(candidate[suffixStart...])
+                }
             }
         }
-        return matches
+        return nil
+    }
+
+    func matches(_ query: String, limit: Int = 5, now: Date = Date()) throws -> [Suggestion] {
+        let query = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty, limit > 0, FileManager.default.fileExists(atPath: database.path) else { return [] }
+        let db = try Connection(database, readOnly: true)
+        let columns = try Self.tableColumns("places", in: db)
+        let visitCol = columns.contains("visit_count") ? "visit_count" : "0"
+        let typedCol = columns.contains("typed_count") ? "typed_count" : "0"
+        let lastVisitCol = columns.contains("last_visit_at") ? "last_visit_at" : "0.0"
+        let rows = try db.statement("""
+            SELECT url,COALESCE(NULLIF(bookmark,''),NULLIF(title,''),url),bookmark IS NOT NULL,visited,\(visitCol),\(typedCol),\(lastVisitCol) FROM places
+            WHERE instr(lower(url || ' ' || COALESCE(bookmark,'') || ' ' || title || ' ' || term),lower(?)) > 0
+            OR url IN (SELECT url FROM bookmark_locations WHERE instr(lower(folder || ' ' || title), lower(?1)) > 0)
+            LIMIT 250
+            """)
+        try rows.bind(query, 1)
+        let lowerQuery = query.lowercased()
+        let nowSeconds = now.timeIntervalSince1970
+        struct Ranked {
+            let suggestion: Suggestion
+            let tier: Int
+            let score: Double
+            let visited: Int64
+        }
+        var ranked: [Ranked] = []
+        while try rows.next() {
+            guard let url = Self.safeURL(rows.text(0)) else { continue }
+            let title = rows.text(1)
+            let isBookmark = sqlite3_column_int(rows.handle, 2) != 0
+            let visited = sqlite3_column_int64(rows.handle, 3)
+            let visitCount = Int(sqlite3_column_int64(rows.handle, 4))
+            let typedCount = Int(sqlite3_column_int64(rows.handle, 5))
+            let lastVisitAt = sqlite3_column_double(rows.handle, 6)
+            let suggestion = Suggestion(url: url, title: title, bookmark: isBookmark)
+            let tier = Self.matchTier(queryLower: lowerQuery, url: url, title: title)
+            let score = Self.frecencyScore(visitCount: visitCount, typedCount: typedCount,
+                                           lastVisitAt: lastVisitAt, visitedChrome: visited,
+                                           bookmark: isBookmark, now: nowSeconds)
+            ranked.append(Ranked(suggestion: suggestion, tier: tier, score: score, visited: visited))
+        }
+        ranked.sort { lhs, rhs in
+            if lhs.tier != rhs.tier { return lhs.tier > rhs.tier }
+            if abs(lhs.score - rhs.score) > 0.0001 { return lhs.score > rhs.score }
+            if lhs.visited != rhs.visited { return lhs.visited > rhs.visited }
+            return lhs.suggestion.url.absoluteString < rhs.suggestion.url.absoluteString
+        }
+        return Array(ranked.prefix(limit).map(\.suggestion))
+    }
+
+    /// Return the top frequently visited distinct origins (for New Tab / empty state shortcuts).
+    func topSites(limit: Int = 8, now: Date = Date()) throws -> [Suggestion] {
+        guard limit > 0, FileManager.default.fileExists(atPath: database.path) else { return [] }
+        let db = try Connection(database, readOnly: true)
+        let columns = try Self.tableColumns("places", in: db)
+        let visitCol = columns.contains("visit_count") ? "visit_count" : "0"
+        let typedCol = columns.contains("typed_count") ? "typed_count" : "0"
+        let lastVisitCol = columns.contains("last_visit_at") ? "last_visit_at" : "0.0"
+        let rows = try db.statement("""
+            SELECT url,COALESCE(NULLIF(bookmark,''),NULLIF(title,''),url),bookmark IS NOT NULL,visited,\(visitCol),\(typedCol),\(lastVisitCol)
+            FROM places
+            WHERE visited > 0 OR \(visitCol) > 0
+            ORDER BY \(lastVisitCol) DESC, \(visitCol) DESC, visited DESC
+            LIMIT 300
+            """)
+        let nowSeconds = now.timeIntervalSince1970
+        struct Bucket {
+            var totalScore: Double
+            var bestSuggestion: Suggestion
+            var bestRowScore: Double
+            var bestIsRoot: Bool
+        }
+        var byOrigin: [String: Bucket] = [:]
+        while try rows.next() {
+            guard let url = Self.safeURL(rows.text(0)),
+                  !EmbeddedBrowserURLPolicy.isSignInAddress(url),
+                  let origin = Self.originIdentifier(for: url) else { continue }
+            let title = rows.text(1)
+            let isBookmark = sqlite3_column_int(rows.handle, 2) != 0
+            let visited = sqlite3_column_int64(rows.handle, 3)
+            let visitCount = Int(sqlite3_column_int64(rows.handle, 4))
+            let typedCount = Int(sqlite3_column_int64(rows.handle, 5))
+            let lastVisitAt = sqlite3_column_double(rows.handle, 6)
+            let score = Self.frecencyScore(visitCount: visitCount, typedCount: typedCount,
+                                           lastVisitAt: lastVisitAt, visitedChrome: visited,
+                                           bookmark: isBookmark, now: nowSeconds)
+            let suggestion = Suggestion(url: url, title: title, bookmark: isBookmark)
+            let isRoot = (url.path.isEmpty || url.path == "/") && url.query == nil
+            if var existing = byOrigin[origin] {
+                existing.totalScore += score
+                let preferThis = (isRoot && !existing.bestIsRoot && score >= existing.bestRowScore * 0.5)
+                    || (isRoot == existing.bestIsRoot && score > existing.bestRowScore)
+                    || (!existing.bestIsRoot && !isRoot && score > existing.bestRowScore)
+                if preferThis {
+                    existing.bestSuggestion = suggestion
+                    existing.bestRowScore = score
+                    existing.bestIsRoot = isRoot
+                }
+                byOrigin[origin] = existing
+            } else {
+                byOrigin[origin] = Bucket(totalScore: score, bestSuggestion: suggestion, bestRowScore: score, bestIsRoot: isRoot)
+            }
+        }
+        return byOrigin.values
+            .sorted { lhs, rhs in
+                if abs(lhs.totalScore - rhs.totalScore) > 0.0001 { return lhs.totalScore > rhs.totalScore }
+                return lhs.bestSuggestion.url.absoluteString < rhs.bestSuggestion.url.absoluteString
+            }
+            .prefix(limit)
+            .map(\.bestSuggestion)
+    }
+
+    private static func originIdentifier(for url: URL) -> String? {
+        guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let scheme = parts.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              let host = parts.host?.lowercased(), !host.isEmpty else { return nil }
+        let defaultPort = scheme == "http" ? 80 : 443
+        let portSuffix = parts.port.flatMap { $0 == defaultPort ? nil : ":\($0)" } ?? ""
+        return "\(scheme)://\(host)\(portSuffix)"
     }
 
     struct Results {
         var query = ""
         var entries: [Suggestion] = []
-        static func search(_ text: String, in library: ChromeProfileLibrary?) async -> Results {
+        static func search(_ text: String, in library: ChromeProfileLibrary?, limit: Int = 5) async -> Results {
             let query = text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !query.isEmpty, let library else { return Results() }
-            do { try await Task.sleep(for: .milliseconds(100)) } catch { return Results() }
-            let entries = await Task.detached(priority: .userInitiated) { (try? library.matches(query)) ?? [] }.value
+            do { try await Task.sleep(for: .milliseconds(75)) } catch { return Results() }
+            let entries = await Task.detached(priority: .userInitiated) { (try? library.matches(query, limit: limit)) ?? [] }.value
             return Results(query: text, entries: entries)
         }
     }
@@ -199,6 +539,10 @@ struct ChromeProfileLibrary: Sendable {
             handle = raw
             sqlite3_busy_timeout(raw, 1500)
             try execute("PRAGMA trusted_schema=OFF")
+            if !readOnly {
+                try? execute("PRAGMA journal_mode=WAL")
+                try? execute("PRAGMA synchronous=NORMAL")
+            }
         }
         deinit { sqlite3_close_v2(handle) }
         func execute(_ sql: String) throws {
@@ -220,6 +564,12 @@ struct ChromeProfileLibrary: Sendable {
         func text(_ index: Int32) -> String { sqlite3_column_text(handle, index).map { String(cString: $0) } ?? "" }
         func bind(_ value: String, _ index: Int32) throws {
             guard sqlite3_bind_text(handle, index, value, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self)) == SQLITE_OK else { throw Failure.database }
+        }
+        func bindInt64(_ value: Int64, _ index: Int32) throws {
+            guard sqlite3_bind_int64(handle, index, value) == SQLITE_OK else { throw Failure.database }
+        }
+        func bindDouble(_ value: Double, _ index: Int32) throws {
+            guard sqlite3_bind_double(handle, index, value) == SQLITE_OK else { throw Failure.database }
         }
         func next() throws -> Bool {
             switch sqlite3_step(handle) {
