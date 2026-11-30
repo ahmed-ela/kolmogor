@@ -70,7 +70,8 @@ struct ChromeProfileLibrary: Sendable {
                   let attrs = try? folder.resourceValues(forKeys: [.isDirectoryKey,.isSymbolicLinkKey]),
                   attrs.isDirectory == true, attrs.isSymbolicLink != true else { return nil }
             var label = id
-            if let file = try? source("Preferences", in: folder), let data = try? Data(contentsOf: file),
+            if let file = try? source("Preferences", in: folder),
+               let data = try? ChromeDatabaseSnapshot.readRegularFile(file, maxBytes: ChromeDatabaseSnapshot.maxJSONBytes),
                let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                let profile = object["profile"] as? [String: Any], let name = profile["name"] as? String, !name.isEmpty {
                 label = name == id ? id : "\(name) (\(id))"
@@ -78,7 +79,8 @@ struct ChromeProfileLibrary: Sendable {
             return Profile(folder: folder, name: label)
         }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
         // Chrome's last-used profile is only a hint for ordering among directories verified above, never a path.
-        guard let file = try? source("Local State", in: root), let data = try? Data(contentsOf: file),
+        guard let file = try? source("Local State", in: root),
+              let data = try? ChromeDatabaseSnapshot.readRegularFile(file, maxBytes: ChromeDatabaseSnapshot.maxJSONBytes),
               let state = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let preferences = state["profile"] as? [String: Any], let lastUsed = preferences["last_used"] as? String,
               let preferred = profiles.first(where: { $0.folder.lastPathComponent == lastUsed }) else { return profiles }
@@ -86,12 +88,12 @@ struct ChromeProfileLibrary: Sendable {
     }
 
     private static func source(_ name: String, in folder: URL) throws -> URL? {
-        let file = folder.appendingPathComponent(name)
-        guard FileManager.default.fileExists(atPath: file.path) else { return nil }
-        let attrs = try file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
-        guard attrs.isRegularFile == true, attrs.isSymbolicLink != true,
-              (name == "History" || (attrs.fileSize ?? Int.max) <= 64 * 1024 * 1024) else { throw Failure.read }
-        return file
+        let limit = name == "History" ? ChromeDatabaseSnapshot.maxHistoryDatabaseBytes : ChromeDatabaseSnapshot.maxJSONBytes
+        do {
+            return try ChromeDatabaseSnapshot.existing(name, in: folder, maxBytes: limit)
+        } catch {
+            throw Failure.read
+        }
     }
 
     private static func safeURL(_ string: String) -> URL? {
@@ -172,9 +174,10 @@ struct ChromeProfileLibrary: Sendable {
         if categories.history, let file = try Self.source("History", in: profile.folder) {
             // Chrome holds an exclusive lock on History while it runs, so read a private copy instead.
             let snapshot: ChromeDatabaseSnapshot
-            do { snapshot = try ChromeDatabaseSnapshot.make(of: file) } catch { throw Failure.read }
+            do { snapshot = try ChromeDatabaseSnapshot.make(of: file, maxBytes: ChromeDatabaseSnapshot.maxHistoryDatabaseBytes) } catch { throw Failure.read }
             defer { snapshot.remove() }
             let source = try Connection(snapshot.database, readOnly: false, tuneJournal: false)
+            try source.execute("PRAGMA query_only=ON")
             let urlColumns = try Self.tableColumns("urls", in: source)
             let visitCountExpr = urlColumns.contains("visit_count") ? "MAX(1, COALESCE(visit_count, 1))" : "1"
             let typedCountExpr = urlColumns.contains("typed_count") ? "MAX(0, COALESCE(typed_count, 0))" : "0"
@@ -212,7 +215,9 @@ struct ChromeProfileLibrary: Sendable {
             var seen = Set<[String]>()
             for name in ["Bookmarks", "AccountBookmarks"] {
                 guard let file = try Self.source(name, in: profile.folder) else { continue }
-                let json = try JSONSerialization.jsonObject(with: Data(contentsOf: file))
+                let data: Data
+                do { data = try ChromeDatabaseSnapshot.readRegularFile(file, maxBytes: ChromeDatabaseSnapshot.maxJSONBytes) } catch { throw Failure.read }
+                let json = try JSONSerialization.jsonObject(with: data)
                 guard let object = json as? [String: Any], let roots = object["roots"] as? [String: Any] else { throw Failure.read }
                 let save = try target.statement("""
                     INSERT INTO places(url,title,bookmark) VALUES(?,'',?)
@@ -562,8 +567,9 @@ struct ChromeProfileLibrary: Sendable {
             }
             handle = raw
             sqlite3_busy_timeout(raw, 1500)
-            try execute("PRAGMA trusted_schema=OFF")
+            guard ChromeDatabaseSnapshot.harden(raw) else { throw Failure.database }
             if !readOnly && tuneJournal {
+                _ = chmod(path, 0o600)
                 try? execute("PRAGMA journal_mode=WAL")
                 try? execute("PRAGMA synchronous=NORMAL")
             }

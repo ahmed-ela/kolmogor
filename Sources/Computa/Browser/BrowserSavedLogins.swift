@@ -53,12 +53,14 @@ struct BrowserSavedLogins: Sendable {
         let limit = 16 * 1024 * 1024
         let frame: DataFrame
         do {
-            guard file.isFileURL, try file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true
-            else { throw Failure.file }
-            let handle = try FileHandle(forReadingFrom: file)
-            defer { try? handle.close() }
-            guard let data = try handle.read(upToCount: limit + 1) else { throw Failure.file }
-            guard data.count <= limit else { throw Failure.tooLarge }
+            let data: Data
+            do {
+                data = try ChromeDatabaseSnapshot.readRegularFile(file, maxBytes: limit, requireOwnership: false)
+            } catch let error as CocoaError where error.code == .fileReadTooLarge {
+                throw Failure.tooLarge
+            } catch {
+                throw Failure.file
+            }
             let columns = ["url", "username", "password"]
             frame = try DataFrame(csvData: data, columns: columns, types: Dictionary(uniqueKeysWithValues: columns.map { ($0, CSVType.string) }),
                                   options: CSVReadingOptions(nilEncodings: []))
@@ -77,12 +79,20 @@ struct BrowserSavedLogins: Sendable {
     /// username are preserved.
     func importLogins(_ logins: [ChromePasswordSource.Login]) -> ImportResult {
         var result = ImportResult()
-        for login in logins {
-            guard let origin = Self.origin(for: URL(string: login.url)), !login.password.isEmpty else { result.skipped += 1; continue }
-            let password = login.password
+        for login in logins.prefix(ChromePasswordSource.maxLogins) {
+            guard let origin = Self.origin(for: URL(string: login.url)),
+                  !login.password.isEmpty,
+                  !login.password.utf8.contains(0),
+                  login.username.utf8.count <= ChromePasswordSource.maxUsernameBytes,
+                  login.password.utf8.count <= ChromePasswordSource.maxBlobBytes else {
+                result.skipped += 1
+                continue
+            }
+            var secretData = Data(login.password.utf8)
+            defer { ChromeDatabaseSnapshot.wipe(&secretData) }
             var item = query(origin)
             item[kSecAttrAccount as String] = login.username
-            item[kSecValueData as String] = Data(password.utf8)
+            item[kSecValueData as String] = secretData
             item[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
             item[kSecAttrLabel as String] = "Kolmogor · " + origin
             switch SecItemAdd(item as CFDictionary, nil) {
@@ -111,7 +121,9 @@ struct BrowserSavedLogins: Sendable {
         item[kSecReturnData as String] = true
         var value: CFTypeRef?
         guard SecItemCopyMatching(item as CFDictionary, &value) == errSecSuccess,
-              let data = value as? Data, let password = String(data: data, encoding: .utf8) else { throw Failure.keychain }
+              var data = value as? Data else { throw Failure.keychain }
+        defer { ChromeDatabaseSnapshot.wipe(&data) }
+        guard let password = String(data: data, encoding: .utf8) else { throw Failure.keychain }
         return password
     }
 

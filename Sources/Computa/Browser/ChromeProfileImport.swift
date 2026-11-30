@@ -1,4 +1,5 @@
 import AppKit
+import LocalAuthentication
 import SwiftUI
 
 @MainActor
@@ -33,7 +34,7 @@ enum ChromeProfileImport {
                     .pickerStyle(.radioGroup)
                     .labelsHidden()
                     if categories.passwordSource == .chrome {
-                        Text("macOS will ask you to allow Kolmogor to use “Chrome Safe Storage”. Enter your Mac password and choose Allow. Imported passwords stay in this Mac’s Keychain.")
+                        Text("You’ll confirm with Touch ID or your Mac password, then allow macOS Keychain access to “Chrome Safe Storage”. Imported passwords stay in this Mac’s Keychain.")
                             .font(.callout).foregroundStyle(.secondary)
                     } else {
                         Text("In Chrome Password Manager → Settings, export passwords for this profile. You’ll choose the CSV next. Delete the export after importing.")
@@ -82,11 +83,17 @@ enum ChromeProfileImport {
         return result
     }
 
+    private static func authenticateOwner(for profileName: String) async throws -> Bool {
+        try await LAContext().evaluatePolicy(.deviceOwnerAuthentication,
+                                             localizedReason: "Import saved passwords from Chrome (\(profileName))")
+    }
+
     static func run(in window: NSWindow, state: AppState, root: URL = ChromeProfileLibrary.chromeRoot,
                     library: ChromeProfileLibrary, vault: BrowserSavedLogins,
                     passwords source: ChromePasswordSource = .chrome,
                     chooseProfile: (NSWindow, [Profile]) async -> Selection? = choose,
-                    chooseCSV: (NSWindow) async -> URL? = BrowserLoginControls.chooseCSV) async {
+                    chooseCSV: (NSWindow) async -> URL? = BrowserLoginControls.chooseCSV,
+                    authenticate: @Sendable (String) async throws -> Bool = authenticateOwner) async {
         func eligible() -> Bool { state.presentedSheet == .settings && !state.approvalGateBlocksInteraction }
         guard eligible(), !state.importingChromeProfile else { return }
         state.importingChromeProfile = true
@@ -127,21 +134,50 @@ enum ChromeProfileImport {
                     catch { return (error as? BrowserSavedLogins.Failure ?? .file).localizedDescription }
                 }.value)
             } else {
-                state.chromeProfileImportStatus = (parts + ["Waiting for you to allow access to Chrome’s saved passwords…"])
-                    .joined(separator: " ")
                 let folder = selection.profile.folder
-                parts.append(await Task.detached { () -> String in
-                    do {
-                        let found = try source.read(profile: folder)
-                        if found == ChromePasswordSource.Result() { return "No saved passwords were found in this Chrome profile." }
-                        var result = vault.importLogins(found.logins)
-                        result.skipped += found.skipped
-                        result.undecryptable += found.undecryptable
-                        return result.summary
-                    } catch {
-                        return (error as? ChromePasswordSource.Failure ?? .unreadable).localizedDescription
+                do {
+                    // Stage encrypted rows first so profiles with no saved passwords never prompt for authentication,
+                    // and temporary SQLite snapshots are removed before any approval prompt appears.
+                    let staged = try await Task.detached { try source.stage(profile: folder) }.value
+                    if staged.isEmpty {
+                        parts.append("No saved passwords were found in this Chrome profile.")
+                    } else if !staged.hasEncryptedPasswords {
+                        var result = BrowserSavedLogins.ImportResult()
+                        result.skipped = staged.skipped
+                        parts.append(result.summary)
+                    } else {
+                        state.chromeProfileImportStatus = (parts + ["Confirm with Touch ID or your Mac password to import Chrome’s saved passwords…"])
+                            .joined(separator: " ")
+                        let approved: Bool
+                        do {
+                            approved = try await authenticate(selection.profile.name)
+                        } catch let error as LAError where [.userCancel, .systemCancel, .appCancel].contains(error.code) {
+                            approved = false
+                        } catch {
+                            approved = false
+                        }
+                        guard approved, eligible() else {
+                            parts.append("Passwords weren’t imported because Mac authentication wasn’t completed.")
+                            state.chromeProfileImportStatus = parts.joined(separator: " ")
+                            return
+                        }
+                        state.chromeProfileImportStatus = (parts + ["Waiting for you to allow access to Chrome’s saved passwords…"])
+                            .joined(separator: " ")
+                        parts.append(await Task.detached { () -> String in
+                            do {
+                                let found = try source.decrypt(staged)
+                                var result = vault.importLogins(found.logins)
+                                result.skipped += found.skipped
+                                result.undecryptable += found.undecryptable
+                                return result.summary
+                            } catch {
+                                return (error as? ChromePasswordSource.Failure ?? .unreadable).localizedDescription
+                            }
+                        }.value)
                     }
-                }.value)
+                } catch {
+                    parts.append((error as? ChromePasswordSource.Failure ?? .unreadable).localizedDescription)
+                }
             }
         }
         state.chromeProfileImportStatus = parts.joined(separator: " ")

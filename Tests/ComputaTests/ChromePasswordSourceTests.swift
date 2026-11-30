@@ -195,9 +195,82 @@ final class ChromePasswordSourceTests: XCTestCase {
         let chosen = try XCTUnwrap(ChromeProfileLibrary.profiles(in: root).first)
         XCTAssertEqual(try library.importPlaces(from: chosen, categories: .init(history: true, bookmarks: false)).history, 1)
         XCTAssertEqual(try library.matches("Locked History").first?.title, "Locked History Page")
-        let leftovers = try FileManager.default.contentsOfDirectory(atPath: FileManager.default.temporaryDirectory.path)
+        let staging = try ChromeDatabaseSnapshot.privateStagingDirectory()
+        let attrs = try FileManager.default.attributesOfItem(atPath: staging.path)
+        XCTAssertEqual((attrs[.posixPermissions] as? NSNumber)?.intValue, 0o700, "staging directory must be owner-only")
+        let leftovers = try FileManager.default.contentsOfDirectory(atPath: staging.path)
             .filter { $0.hasPrefix(ChromeDatabaseSnapshot.folderPrefix) }
         XCTAssertEqual(leftovers, [], "snapshots must be removed after import")
+    }
+
+    func testSecurityHardeningRejectsSymlinksNulBytesAndOversizedFields() throws {
+        let root = try temporaryFolder()
+        let profile = root.appendingPathComponent("Default")
+        try FileManager.default.createDirectory(at: profile, withIntermediateDirectories: true)
+
+        // 1. Symlink Login Data is rejected.
+        let realDB = root.appendingPathComponent("real-login-data")
+        try writeLoginDatabase(realDB, rows: [Row(url: "https://sym.example.invalid/", username: "u", password: chromeBlob("S"))])
+        let symlinkDB = profile.appendingPathComponent("Login Data")
+        try FileManager.default.createSymbolicLink(at: symlinkDB, withDestinationURL: realDB)
+        XCTAssertThrowsError(try source().read(profile: profile)) {
+            XCTAssertEqual($0 as? ChromePasswordSource.Failure, .unreadable)
+        }
+        try FileManager.default.removeItem(at: symlinkDB)
+
+        // 2. Symlink -journal sidecar is rejected and leaves no snapshot behind.
+        try FileManager.default.copyItem(at: realDB, to: symlinkDB)
+        let decoy = root.appendingPathComponent("decoy")
+        try Data("x".utf8).write(to: decoy)
+        let journalLink = profile.appendingPathComponent("Login Data-journal")
+        try FileManager.default.createSymbolicLink(at: journalLink, withDestinationURL: decoy)
+        XCTAssertThrowsError(try source().read(profile: profile)) {
+            XCTAssertEqual($0 as? ChromePasswordSource.Failure, .unreadable)
+        }
+        try FileManager.default.removeItem(at: journalLink)
+        let staging = try ChromeDatabaseSnapshot.privateStagingDirectory()
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: staging.path)
+            .filter { $0.hasPrefix(ChromeDatabaseSnapshot.folderPrefix) }, [])
+
+        // 3. Symlink Bookmarks and symlink CSV export are rejected.
+        let realMarks = root.appendingPathComponent("real-bookmarks")
+        try #"{"roots":{"bookmark_bar":{"type":"folder","children":[]}}}"#.write(to: realMarks, atomically: true, encoding: .utf8)
+        let marksLink = profile.appendingPathComponent("Bookmarks")
+        try FileManager.default.createSymbolicLink(at: marksLink, withDestinationURL: realMarks)
+        let library = ChromeProfileLibrary(database: root.appendingPathComponent("destination/places.sqlite"))
+        let chosen = try XCTUnwrap(ChromeProfileLibrary.profiles(in: root).first)
+        XCTAssertThrowsError(try library.importPlaces(from: chosen, categories: .init(history: false, bookmarks: true)))
+        try FileManager.default.removeItem(at: marksLink)
+
+        let realCSV = root.appendingPathComponent("real.csv")
+        try "url,username,password\nhttps://sym.example.invalid/,u,p\n".write(to: realCSV, atomically: true, encoding: .utf8)
+        let csvLink = root.appendingPathComponent("link.csv")
+        try FileManager.default.createSymbolicLink(at: csvLink, withDestinationURL: realCSV)
+        let store = BrowserSavedLogins(servicePrefix: "test.kolmogor.sym." + UUID().uuidString + ".")
+        XCTAssertThrowsError(try store.importCSV(at: csvLink)) {
+            XCTAssertEqual($0 as? BrowserSavedLogins.Failure, .file)
+        }
+
+        // 4. Decrypted plaintext containing a NUL byte is rejected, and oversized fields are skipped.
+        let nulBlob = chromeBlob("bad\0secret")
+        let hugeURL = "https://huge.example.invalid/" + String(repeating: "a", count: ChromePasswordSource.maxURLBytes + 16)
+        let hugeUser = String(repeating: "u", count: ChromePasswordSource.maxUsernameBytes + 16)
+        try FileManager.default.removeItem(at: symlinkDB)
+        try writeLoginDatabase(symlinkDB, rows: [
+            Row(url: "https://valid.example.invalid/", username: "ok", password: chromeBlob("Good-Secret")),
+            Row(url: "https://nul.example.invalid/", username: "nul", password: nulBlob),
+            Row(url: hugeURL, username: "u", password: chromeBlob("Huge-URL")),
+            Row(url: "https://huge-user.example.invalid/", username: hugeUser, password: chromeBlob("Huge-User")),
+        ])
+        let read = try source().read(profile: profile)
+        XCTAssertEqual(read.logins, [.init(url: "https://valid.example.invalid/", username: "ok", password: "Good-Secret")])
+        XCTAssertEqual(read.undecryptable, 1)
+        XCTAssertEqual(read.skipped, 2)
+
+        // 5. Wipe clears sensitive bytes before releasing.
+        var secretBuffer = Data("top-secret-key-material".utf8)
+        ChromeDatabaseSnapshot.wipe(&secretBuffer)
+        XCTAssertTrue(secretBuffer.isEmpty)
     }
 
     func testProfilesPreferChromesLastUsedProfileAndMergeAccountBookmarks() throws {
@@ -246,13 +319,15 @@ final class ChromePasswordSourceTests: XCTestCase {
         defer { window.close() }
         let library = ChromeProfileLibrary(database: root.appendingPathComponent("destination/places.sqlite"))
         let calls = LockedCounter()
-        func run() async {
+        let authCalls = LockedCounter()
+        func run(approve: Bool = true) async {
             await ChromeProfileImport.run(in: window, state: state, root: root, library: library, vault: store,
                                          passwords: source(counting: calls),
                                          chooseProfile: { _, profiles in
                                              .init(profile: profiles[0], categories: .init(history: false, bookmarks: false))
                                          },
-                                         chooseCSV: { _ in XCTFail("Direct import must not ask for a CSV"); return nil })
+                                         chooseCSV: { _ in XCTFail("Direct import must not ask for a CSV"); return nil },
+                                         authenticate: { _ in authCalls.increment(); return approve })
         }
         state.presentedSheet = .settings
         await run()
@@ -263,11 +338,31 @@ final class ChromePasswordSourceTests: XCTestCase {
         XCTAssertEqual(try store.accounts(for: "https://insecure.example.invalid"), [])
         await run()
         XCTAssertEqual(state.chromeProfileImportStatus, "Imported 0 saved logins. 2 already saved. 1 missing a password or supported HTTPS address.")
+        XCTAssertEqual(authCalls.value, 2, "each direct password import requires fresh Mac owner authentication")
         XCTAssertEqual(calls.value, 2, "each import asks macOS for approval again")
+
+        // Canceling Mac authentication aborts before touching Chrome Safe Storage and preserves existing logins.
+        await run(approve: false)
+        XCTAssertEqual(authCalls.value, 3)
+        XCTAssertEqual(calls.value, 2, "canceled Mac auth must not touch Keychain")
+        XCTAssertEqual(state.chromeProfileImportStatus, "Passwords weren’t imported because Mac authentication wasn’t completed.")
+        XCTAssertEqual(try store.accounts(for: site), ["direct-user"])
+
+        // Closing Settings during Mac authentication must abort before decrypting or reading Keychain.
+        await ChromeProfileImport.run(in: window, state: state, root: root, library: library, vault: store,
+                                     passwords: source(counting: calls),
+                                     chooseProfile: { _, profiles in .init(profile: profiles[0], categories: .init(history: false, bookmarks: false)) },
+                                     authenticate: { _ in
+                                         await MainActor.run { state.presentedSheet = nil }
+                                         return true
+                                     })
+        XCTAssertEqual(calls.value, 2, "closing Settings during auth must abort Keychain access")
+        state.presentedSheet = .settings
 
         let denied = ChromePasswordSource(secret: { throw ChromePasswordSource.Failure.denied })
         await ChromeProfileImport.run(in: window, state: state, root: root, library: library, vault: store, passwords: denied,
-                                     chooseProfile: { _, profiles in .init(profile: profiles[0], categories: .init()) })
+                                     chooseProfile: { _, profiles in .init(profile: profiles[0], categories: .init()) },
+                                     authenticate: { _ in true })
         XCTAssertEqual(state.chromeProfileImportStatus,
                        "Imported or updated 0 history entries and 0 bookmarks. " + ChromePasswordSource.Failure.denied.localizedDescription)
         XCTAssertEqual(try store.accounts(for: site), ["direct-user"])
@@ -276,7 +371,8 @@ final class ChromePasswordSourceTests: XCTestCase {
         try FileManager.default.createDirectory(at: empty.appendingPathComponent("Default"), withIntermediateDirectories: true)
         await ChromeProfileImport.run(in: window, state: state, root: empty, library: library, vault: store,
                                      passwords: source(counting: calls),
-                                     chooseProfile: { _, profiles in .init(profile: profiles[0], categories: .init(history: false, bookmarks: false)) })
+                                     chooseProfile: { _, profiles in .init(profile: profiles[0], categories: .init(history: false, bookmarks: false)) },
+                                     authenticate: { _ in XCTFail("profile without saved passwords must not trigger owner auth"); return false })
         XCTAssertEqual(state.chromeProfileImportStatus, "No saved passwords were found in this Chrome profile.")
         XCTAssertEqual(calls.value, 2, "a profile without saved passwords must not trigger the Keychain prompt")
     }
