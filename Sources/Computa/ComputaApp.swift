@@ -125,7 +125,8 @@ struct WorkspaceCommands: Commands {
     }
 
     var body: some Commands {
-        let tabs = state.commandTabs(inBrowserPane: usesBrowserShortcuts)
+        let tabNavigationInBrowserPane = state.tabNavigationTargetsBrowserPane
+        let navigationTabs = state.commandTabs(inBrowserPane: tabNavigationInBrowserPane)
         CommandGroup(replacing: .newItem) {
             Button("New Window") { open(.window) }
                 .keyboardShortcut("n", modifiers: .command)
@@ -187,22 +188,26 @@ struct WorkspaceCommands: Commands {
                 .keyboardShortcut("l", modifiers: .command)
                 .disabled(workspaceUnavailable || (tabWorkspace?.primaryBrowserID == nil && focusBrowserAddress == nil))
             Group {
-                Button("Select Previous Workspace Tab") { state.selectAdjacentWorkspaceTab(.previous, inBrowserPane: usesBrowserShortcuts) }
+                Button(tabNavigationInBrowserPane ? "Select Previous Browser Tab" : "Select Previous Workspace Tab") {
+                    tabWorkspace?.selectAdjacentWorkspaceTab(.previous, inBrowserPane: tabNavigationInBrowserPane)
+                }
                     .keyboardShortcut("[", modifiers: [.command, .shift])
-                Button("Select Next Workspace Tab") { state.selectAdjacentWorkspaceTab(.next, inBrowserPane: usesBrowserShortcuts) }
+                Button(tabNavigationInBrowserPane ? "Select Next Browser Tab" : "Select Next Workspace Tab") {
+                    tabWorkspace?.selectAdjacentWorkspaceTab(.next, inBrowserPane: tabNavigationInBrowserPane)
+                }
                     .keyboardShortcut("]", modifiers: [.command, .shift])
             }
-            .disabled(workspaceUnavailable || tabs.isEmpty)
-            Menu("Select Tab") {
+            .disabled(workspaceUnavailable || tabWorkspace == nil || browserPageCommandsAllowed != true || navigationTabs.isEmpty)
+            Menu(tabNavigationInBrowserPane ? "Select Browser Tab" : "Select Tab") {
                 ForEach(1...9, id: \.self) { number in
                     Button(number == 9 ? "Last Tab" : "Tab \(number)") {
-                        tabWorkspace?.selectNumberedWorkspaceTab(number, inBrowserPane: usesBrowserShortcuts)
+                        tabWorkspace?.selectNumberedWorkspaceTab(number, inBrowserPane: tabNavigationInBrowserPane)
                     }
                     .keyboardShortcut(KeyEquivalent(Character(String(number))), modifiers: .command)
-                    .disabled(number != 9 && number > tabs.count)
+                    .disabled(number != 9 && number > navigationTabs.count)
                 }
             }
-            .disabled(workspaceUnavailable || tabWorkspace == nil || browserPageCommandsAllowed != true || tabs.isEmpty)
+            .disabled(workspaceUnavailable || tabWorkspace == nil || browserPageCommandsAllowed != true || navigationTabs.isEmpty)
         }
     }
 }
