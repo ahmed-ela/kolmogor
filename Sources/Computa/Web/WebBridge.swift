@@ -262,7 +262,7 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKScriptMessageHandlerW
             }
 
         case "showDesktopChats", "browseCodexImports", "closeCodexImports", "openDesktopChat", "setDesktopSectionCollapsed":
-            guard let source = state.desktopSidebar, !windowTabs.isClosed, !windowTabs.isAPIProvidersPresented,
+            guard state.codexImportAndSyncEnabled, let source = state.desktopSidebar, !windowTabs.isClosed, !windowTabs.isAPIProvidersPresented,
                   !state.approvalGateBlocksInteraction, state.presentedSheet == nil else { return }
             if action == "showDesktopChats", let enabled = body["enabled"] as? Bool {
                 windowTabs.showsDesktopChats = enabled
@@ -476,7 +476,7 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKScriptMessageHandlerW
             WorkspaceAccountWindow.shared.open()
 
         case "importCodexToWorkspace", "cancelCodexWorkspaceImport":
-            guard Set(body.keys) == ["action"], !windowTabs.isClosed, !state.approvalGateBlocksInteraction,
+            guard state.codexImportAndSyncEnabled, Set(body.keys) == ["action"], !windowTabs.isClosed, !state.approvalGateBlocksInteraction,
                   !windowTabs.isAPIProvidersPresented,
                   (state.presentedSheet == .settings || (state.presentedSheet == nil && windowTabs.showsDesktopChats))
             else { return }

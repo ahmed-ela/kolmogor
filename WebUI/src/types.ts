@@ -245,6 +245,7 @@ export interface AppSnapshot {
   isSettingsPresented: boolean;
   chromeProfileImportStatus?: string;
   importingChromeProfile?: boolean;
+  codexImportAndSyncEnabled?: boolean;
   workspaceCodexImportStatus?: string;
   importingWorkspaceCodexChats?: boolean;
   isReviewPresented?: boolean;

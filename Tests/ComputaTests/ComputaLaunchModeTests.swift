@@ -76,6 +76,42 @@ final class ComputaLaunchModeTests: XCTestCase {
         XCTAssertEqual(loadCount, 1)
         _ = await state.shutdownRuntime()
     }
+
+    func testCodexImportAndSyncAreFlaggedOffByDefaultInApplicationMode() async {
+        XCTAssertFalse(ComputaFeatureFlags.codexImportAndSyncEnabled)
+        let preferences = isolatedTestPreferences()
+        WorkspaceTabs(defaults: preferences).save(SavedWorkspace(
+            showsImportedChats: true,
+            order: [],
+            selectedAgent: nil,
+            drafts: [:],
+            pages: [],
+            browserIsPrimary: false,
+            showsBrowserPane: false
+        ))
+        let state = ComputaLaunchMode.application.makeState(
+            runtimeFactory: { LaunchModeRuntimeSpy() },
+            preferencesFactory: { preferences },
+            unreadCompletionStoreFactory: { nil },
+            queuedPromptStoreFactory: { nil },
+            queueSyncTransportFactory: { nil }
+        )
+        XCTAssertFalse(state.codexImportAndSyncEnabled)
+        XCTAssertNil(state.desktopSidebar)
+        XCTAssertFalse(state.workspaceTabs.showsDesktopChats, "Persisted Imports tab state should reset when Codex import/sync is flagged off")
+
+        let snapshot = WebUISnapshot(state: state)
+        XCTAssertFalse(snapshot.codexImportAndSyncEnabled)
+        XCTAssertNil(snapshot.desktopSections)
+        XCTAssertFalse(snapshot.showsDesktopChats)
+        XCTAssertFalse(snapshot.importingWorkspaceCodexChats)
+        XCTAssertNil(snapshot.workspaceCodexImportStatus)
+
+        state.startWorkspaceCodexImport()
+        XCTAssertFalse(state.importingWorkspaceCodexChats)
+        XCTAssertNil(state.workspaceCodexImportStatus)
+        _ = await state.shutdownRuntime()
+    }
 }
 
 private actor LaunchModeRuntimeSpy: AgentRuntimeClient {

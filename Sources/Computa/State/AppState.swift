@@ -23,6 +23,12 @@ private struct ActiveTurnTiming {
     let startedAt: Date
 }
 
+enum ComputaFeatureFlags {
+    /// Gates Codex Desktop chat import/sync and the Agents/Imports sidebar switcher
+    /// while Kolmogor transitions toward persistent bots/agents (see issue #205).
+    static let codexImportAndSyncEnabled = false
+}
+
 @MainActor
 @Observable
 final class AppState {
@@ -174,6 +180,7 @@ final class AppState {
             await WorkspaceAccountWindow.sessionCookieHeader()
         }
     }
+    let codexImportAndSyncEnabled: Bool
     let desktopSidebar: CodexSidebarSync?
     let workspaceLayout: WorkspaceLayout
     var mixesBrowserTabsInSidebar: Bool { workspaceLayout.mixesBrowserTabs }
@@ -292,6 +299,7 @@ final class AppState {
         queueSyncTransport: (any WorkspaceQueueSyncTransport)? = nil,
         browserSession: EmbeddedBrowserSession? = nil,
         desktopSidebar: CodexSidebarSync? = nil,
+        codexImportAndSyncEnabled: Bool? = nil,
         workspaceLayout: WorkspaceLayout = .chatListWithSidePane,
         websiteModelDiscovery: (@MainActor (String) async throws -> [WebsiteModelChoice])? = nil,
         websiteModeDiscovery: (@MainActor (String) async throws -> [WebsiteModeChoice])? = nil,
@@ -307,9 +315,14 @@ final class AppState {
         keepsVerticalBrowserTabsExpanded = preferences.bool(forKey: Self.verticalBrowserTabsExpandedKey)
         browserAddressPlacement = preferences.string(forKey: Self.addressPlacementKey)
             .flatMap(BrowserAddressPlacement.init(rawValue:)) ?? .titleBar
-        self.desktopSidebar = desktopSidebar
+        let codexImportsEnabled = codexImportAndSyncEnabled ?? (desktopSidebar != nil)
+        self.codexImportAndSyncEnabled = codexImportsEnabled
+        self.desktopSidebar = codexImportsEnabled ? desktopSidebar : nil
         self.workspaceLayout = workspaceLayout
         workspaceWindows = WorkspaceWindows(defaults: preferences)
+        if !codexImportsEnabled {
+            workspaceWindows.primary.showsDesktopChats = false
+        }
         workspaceWindows.primary.isSidebarCollapsed = preferences.bool(forKey: Self.sidebarCollapsedKey)
         self.unreadCompletionStore = unreadCompletionStore
         do { unreadCompletions = try unreadCompletionStore?.load() ?? [:] }
@@ -2442,7 +2455,7 @@ final class AppState {
     }
 
     func startWorkspaceCodexImport() {
-        guard !isShuttingDown, !importingWorkspaceCodexChats else { return }
+        guard codexImportAndSyncEnabled, !isShuttingDown, !importingWorkspaceCodexChats else { return }
         importingWorkspaceCodexChats = true
         workspaceCodexImportStatus = "Checking Codex chats…"
         lastWorkspaceCodexImportProgress = nil
