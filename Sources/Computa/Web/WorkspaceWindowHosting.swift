@@ -153,6 +153,10 @@ final class WorkspaceWindowHosting: NSObject {
     enum ReservedBrowserShortcut: Equatable {
         case previousTab
         case nextTab
+        case moveTabPrevious
+        case moveTabNext
+        case navigateBack
+        case navigateForward
         case selectTab(Int)
         case closeTab
         case reopenClosedTab
@@ -166,12 +170,17 @@ final class WorkspaceWindowHosting: NSObject {
             let mods = event.modifierFlags
                 .intersection(.deviceIndependentFlagsMask)
                 .subtracting([.capsLock, .numericPad, .function])
-            guard mods.contains(.command),
-                  !mods.contains(.option),
-                  !mods.contains(.control)
-            else { return nil }
+            guard mods.contains(.command), !mods.contains(.option) else { return nil }
 
             let chars = event.charactersIgnoringModifiers ?? ""
+            if mods == [.command, .control, .shift] {
+                switch chars {
+                case "[", "{": return .moveTabPrevious
+                case "]", "}": return .moveTabNext
+                default: return nil
+                }
+            }
+            guard !mods.contains(.control) else { return nil }
             if mods == [.command, .shift] {
                 switch chars.lowercased() {
                 case "[", "{": return .previousTab
@@ -188,6 +197,8 @@ final class WorkspaceWindowHosting: NSObject {
                 return .selectTab(Int(scalar.value - UnicodeScalar("0").value))
             }
             switch chars.lowercased() {
+            case "[": return .navigateBack
+            case "]": return .navigateForward
             case "w": return .closeTab
             case "r": return .reloadPage
             case "+", "=": return .zoom(.zoomIn)
@@ -236,6 +247,20 @@ final class WorkspaceWindowHosting: NSObject {
                 return true
             case .nextTab:
                 state.selectAdjacentWorkspaceTab(.next, inBrowserPane: true)
+                return true
+            case .moveTabPrevious:
+                state.moveSelectedWorkspaceTab(.previous, inBrowserPane: true)
+                return true
+            case .moveTabNext:
+                state.moveSelectedWorkspaceTab(.next, inBrowserPane: true)
+                return true
+            case .navigateBack:
+                guard state.shouldPresentBrowserPane, let tab = state.displayedBrowserTab else { return false }
+                if tab.canGoBack { state.browserSession.goBack(tabID: tab.id) }
+                return true
+            case .navigateForward:
+                guard state.shouldPresentBrowserPane, let tab = state.displayedBrowserTab else { return false }
+                if tab.canGoForward { state.browserSession.goForward(tabID: tab.id) }
                 return true
             case .selectTab(let number):
                 state.selectNumberedWorkspaceTab(number, inBrowserPane: true)

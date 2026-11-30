@@ -456,12 +456,31 @@ extension AppState {
         return tab.id
     }
 
-    /// In the default agent-sidebar + browser-pane layout, tab-switching shortcuts
-    /// (`Cmd+Shift+[`/`]` and `Cmd+1..9`) always target browser tabs.
+    /// In the default agent-sidebar + browser-pane layout, tab-switching and reordering
+    /// shortcuts (`Cmd+Shift+[`/`]`, `Cmd+Ctrl+Shift+[`/`]`, and `Cmd+1..9`) always target browser tabs.
     var tabNavigationTargetsBrowserPane: Bool { !mixesBrowserTabsInSidebar }
 
     func commandTabs(inBrowserPane: Bool) -> [WorkspaceTabID] {
         inBrowserPane ? windowBrowserTabs.map { .browser($0.workspaceID) } : openWorkspaceTabs
+    }
+
+    /// Moves the currently selected tab one slot backward (up/left) or forward (down/right),
+    /// clamping at the section ends and preserving the pinned/unpinned boundary.
+    @discardableResult
+    func moveSelectedWorkspaceTab(_ direction: TabDirection, inBrowserPane: Bool = false) -> Bool {
+        guard !workspaceTabs.isClosed, !approvalGateBlocksInteraction, presentedSheet == nil else { return false }
+        let tabs = commandTabs(inBrowserPane: inBrowserPane)
+        guard let current = commandTab(inBrowserPane: inBrowserPane),
+              let index = tabs.firstIndex(of: current) else { return false }
+        if inBrowserPane && !isBrowserPresented { isBrowserPresented = true }
+        let targetIndex = index + direction.rawValue
+        guard tabs.indices.contains(targetIndex) else { return false }
+        let target = tabs[targetIndex]
+        guard let from = workspaceTabs.order.firstIndex(of: current),
+              let to = workspaceTabs.order.firstIndex(of: target),
+              (from < workspaceTabs.pinnedCount) == (to < workspaceTabs.pinnedCount) else { return false }
+        workspaceTabs.move(current, to: target)
+        return true
     }
 
     func selectNumberedWorkspaceTab(_ number: Int, inBrowserPane: Bool = false) {
