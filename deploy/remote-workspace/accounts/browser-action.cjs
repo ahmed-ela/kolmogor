@@ -390,6 +390,13 @@ async function outlookSavedLogin(item,action) {
         (button.innerText||button.value||'').trim().toLowerCase()!=='sign in') return;
     const account=label.textContent.trim().toLowerCase();
     if (!/^[a-z0-9.!#$%&'*+/=?^_{}|~-]+@[a-z0-9.-]+\.[a-z]{2,63}$/.test(account) || account.length>254) return;
+    // Microsoft may carry the sign-in identity in both login and loginfmt.
+    // Check the fields actually associated with this form each time, including
+    // immediately before submitting. Never inspect a password field's value.
+    const identifiers=[...form.elements].filter(el=>
+      ['login','loginfmt'].includes(el.name) && !el.matches(':disabled'));
+    if (!identifiers.length || !identifiers.every(el=>el instanceof HTMLInputElement &&
+        ['hidden','text','email'].includes(el.type) && el.value.trim().toLowerCase()===account)) return;
     const ready=field.matches(':-webkit-autofill');
     if (operation==='submit_saved_login') {
       const pending=globalThis.kolmogorSavedLogin;

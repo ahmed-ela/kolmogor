@@ -59,6 +59,20 @@ try {
   await page.locator('form').evaluate(f=>{f.target='_top';});
   let args=await issue();
   assert.equal((await execute(...args,{account:'other@example.invalid'})).ok,false);
+  args=await issue();
+  await page.locator('input[name=loginfmt]').evaluate(el=>{el.value='other@example.invalid';});
+  assert.equal((await execute(...args)).ok,false);
+  await page.locator('input[name=loginfmt]').evaluate((el,value)=>{el.value=value;},account);
+  args=await issue();
+  await page.locator('form').evaluate(form=>{
+    const second=document.createElement('input');
+    second.name='login';second.type='hidden';second.value='other@example.invalid';form.append(second);
+  });
+  assert.equal((await execute(...args)).ok,false);
+  await page.locator('input[name=login]').evaluate(el=>el.remove());
+  await page.locator('input[name=loginfmt]').evaluate(el=>{el.disabled=true;});
+  assert.equal((await observe()).ok,false);
+  await page.locator('input[name=loginfmt]').evaluate(el=>{el.disabled=false;});
   args=await issue(); await page.reload();
   assert.equal((await execute(...args)).ok,false);
   await page.locator('input[name=passwd]:-webkit-autofill').waitFor();
