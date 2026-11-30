@@ -1,4 +1,5 @@
 import AuthenticationServices
+import LocalAuthentication
 import SafariServices
 import SwiftUI
 import WebKit
@@ -15,13 +16,14 @@ struct WorkspaceScreen: View {
     static func makeWebView(for idiom: UIUserInterfaceIdiom) -> WKWebView {
         let config = WKWebViewConfiguration()
         let phoneUI = idiom == .phone ? "KolmogorPhoneUI/1" : nil
-        config.applicationNameForUserAgent = [config.applicationNameForUserAgent, "KolmogorProviderSheet/1", phoneUI]
+        config.applicationNameForUserAgent = [config.applicationNameForUserAgent, "KolmogorProviderSheet/1", "KolmogorSavedLogin/1", phoneUI]
             .compactMap { $0 }.joined(separator: " ")
         if idiom == .phone { return PhoneWorkspaceWebView(frame: .zero, configuration: config) }
         return WKWebView(frame: .zero, configuration: config)
     }
     @State private var signingIn = false
     @State private var failure: String?
+    @State private var loginNotice: String?
 
     var body: some View {
         Group {
@@ -39,6 +41,14 @@ struct WorkspaceScreen: View {
                 }
             }
         }
+        .alert("Workspace Chrome sign-in", isPresented: Binding(get: { loginNotice != nil }, set: { if !$0 { loginNotice = nil } })) {
+            Button("OK") {}
+        } message: { Text(loginNotice ?? "") }
+        .task {
+            #if DEBUG
+            try? ChromeLoginApproval.prepareEnrollment()
+            #endif
+        }
         .alert("Workspace unavailable", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {
             Button("Try again") { loadHome() }
             Button("Cancel", role: .cancel) {}
@@ -46,7 +56,7 @@ struct WorkspaceScreen: View {
     }
 
     private var workspace: some View {
-        WorkspacePage(web: web, signIn: signIn, failed: { failure = $0 })
+        WorkspacePage(web: web, signIn: signIn, loginResult: { loginNotice = $0 }, failed: { failure = $0 })
     }
 
     private func loadHome() { web.load(URLRequest(url: WorkspaceSignIn.origin)) }
@@ -76,6 +86,7 @@ private final class PhoneWorkspaceWebView: WKWebView {
 private struct WorkspacePage: UIViewRepresentable {
     let web: WKWebView
     let signIn: () -> Void
+    let loginResult: (String) -> Void
     let failed: (String) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
@@ -88,6 +99,7 @@ private struct WorkspacePage: UIViewRepresentable {
 
     @MainActor
     final class Coordinator: NSObject, WKNavigationDelegate {
+        var approving = false
         var page: WorkspacePage
         init(_ page: WorkspacePage) { self.page = page }
 
@@ -97,6 +109,22 @@ private struct WorkspacePage: UIViewRepresentable {
             let source = action.sourceFrame.securityOrigin
             let tapped = action.navigationType == .linkActivated && action.sourceFrame.isMainFrame
                 && source.protocol == "https" && source.host == WorkspaceSignIn.origin.host && source.port == 0
+            if let path = ChromeLoginChallenge.actionPath(url) {
+                guard tapped, !approving else { return .cancel }
+                approving = true
+                Task { @MainActor in
+                    defer { approving = false }
+                    do {
+                        try await ChromeLoginApproval.perform(in: webView, path: path, context: LAContext())
+                        page.loginResult("Chrome submitted your saved login. Check the original tab for Microsoft’s next step.")
+                    } catch ChromeLoginFailure.uncertain {
+                        page.loginResult("The submission could not be confirmed. Check the original Microsoft tab before trying again.")
+                    } catch {
+                        page.loginResult("No approval was sent. Check the original tab and try again when your saved login is ready.")
+                    }
+                }
+                return .cancel
+            }
             if url.host == WorkspaceSignIn.origin.host, action.targetFrame?.isMainFrame == true {
                 if url.path == "/auth/google" {
                     if tapped { page.signIn() }
