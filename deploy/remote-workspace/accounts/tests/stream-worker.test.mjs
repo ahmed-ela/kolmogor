@@ -132,3 +132,10 @@ test('Codex user input stays literal when a resumed thread has browser metadata'
   assert.equal(params.baseInstructions,undefined);
   assert.equal(params.developerInstructions,undefined);
 });
+
+test('Codex delivers screenshot pixels as an image on the original thread',async()=>{
+  const thread=randomUUID(),calls=[];
+  await worker.reply({thread,prompt:'visual receipt',image:'/9j/AA=='},()=>fakeServer(thread,true,{calls}),()=>{});
+  assert.deepEqual(calls.find(c=>c.method==='turn/start').params.input,
+    [{type:'text',text:'visual receipt'},{type:'image',url:'data:image/jpeg;base64,/9j/AA=='}]);
+});

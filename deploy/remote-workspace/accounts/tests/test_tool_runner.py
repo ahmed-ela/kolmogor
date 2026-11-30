@@ -1,10 +1,19 @@
 import json
 import unittest
 from unittest.mock import Mock
-from tool_runner import terminal
+from tool_runner import execute, terminal
 
 
 class WorkspaceToolTests(unittest.TestCase):
+    def test_visual_and_identifier_requests_route_to_tenant_chrome(self):
+        for name in ['browser_screenshot', 'browser_click_at', 'browser_press_at', 'browser_enter_identifier']:
+            with self.subTest(name=name):
+                container = Mock(return_value=['fixture-browser'])
+                run = Mock(return_value=Mock(stdout='{"ok":true,"output":"fixture"}'))
+                self.assertTrue(execute('tenant', {'tool': name}, kubectl=None, run=run, container=container, status=None)['ok'])
+                self.assertEqual(container.call_args.args[:2], ('tenant', 'chrome'))
+                self.assertEqual(json.loads(run.call_args.kwargs['data']), {'tool': name})
+
     def test_jobs_use_only_owner_volume_drop_privileges_and_do_not_retry(self):
         ns='tenant'
         policy={'spec':{'podSelector':{'matchLabels':{'app':'workspace-terminal'}},'policyTypes':['Ingress','Egress']}}

@@ -6,8 +6,12 @@ const names = new Map([
   ['connections', []], ['terminal', ['command']], ['browser_tabs', []],
   ['imessage_send', ['recipient','text']], ['imessage_status', []],
   ['browser_open', ['url']], ['browser_read', ['tab','url']],
+  ['browser_enter_identifier', ['tab','url','ref']],
   ['browser_choose_account', ['tab','url','ref']], ['browser_choose_method', ['tab','url','ref']],
   ['browser_resume_sms', ['tab','url','ref']], ['browser_resend_sms', ['tab','url','ref']],
+  ['browser_screenshot', ['tab','url']],
+  ['browser_click_at', ['tab','url','ref','x','y']],
+  ['browser_press_at', ['tab','url','ref','x','y','key']],
   ['browser_click', ['tab', 'url', 'ref', 'label']],
   ['browser_fill', ['tab', 'url', 'ref', 'label', 'text']],
   ['browser_press', ['tab', 'url', 'ref', 'label', 'key']],
@@ -21,7 +25,11 @@ function valid(action) {
   if (Object.keys(action).length !== fields.length + 1) return false;
   if (action.tool === 'imessage_send' && (!validRecipient(action.recipient) ||
       typeof action.text !== 'string' || !action.text.trim())) return false;
-  return fields.every(key => Object.hasOwn(action, key) && typeof action[key] === 'string' &&
+  if (action.tool === 'browser_click_at' || action.tool === 'browser_press_at') {
+    if (![action.x,action.y].every(n=>Number.isInteger(n) && n>=0 && n<4096) ||
+        !/^[a-f0-9]{64}$/.test(action.ref)) return false;
+  }
+  return fields.filter(key => key!=='x' && key!=='y').every(key => Object.hasOwn(action, key) && typeof action[key] === 'string' &&
     (key === 'label' || key === 'text' || action[key].trim()) &&
     !/[\u0000-\u0008\u000b-\u001f\u007f\u202a-\u202e\u2066-\u2069]/u.test(action[key]) &&
     Buffer.byteLength(action[key]) <= 4096);
@@ -108,6 +116,11 @@ export class WorkspaceActions {
     }
     notify();
     try {
+      if (['browser_click_at','browser_press_at'].includes(action.tool) &&
+          (!Number.isFinite(browser.visualExpires) || Date.now()>browser.visualExpires)) {
+        update('failed');
+        return {receipt:{ok:false,output:'The screenshot expired before dispatch. Get a fresh screenshot.'}};
+      }
       const ownerScoped = ['terminal','imessage_send','imessage_status'].includes(action.tool) || isContactsTool(action.tool);
       const target = action.tool.startsWith('browser_') ? browser.workspace ?? profileWorkspace : ownerScoped ? owner : profileWorkspace;
       const canChoose = ['browser_read','browser_choose_account'].includes(action.tool) && browser.googleEmail;
@@ -121,6 +134,7 @@ export class WorkspaceActions {
         }
       }
       const result = await this.dispatch(target,{...action,...(canChoose && {verifiedGoogleEmail:browser.googleEmail}),
+        ...(['browser_read','browser_enter_identifier'].includes(action.tool) && browser.outlookEmail && {requestedOutlookEmail:browser.outlookEmail}),
         ...(action.tool==='browser_read' && browser.resendRequested && {offerSmsResend:true})});
       if (!result || typeof result.ok !== 'boolean' || typeof result.output !== 'string') throw Error('Invalid action receipt');
       const signInRequired = action.tool === 'browser_read' && result.signInRequired === true;

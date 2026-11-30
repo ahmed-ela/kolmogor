@@ -45,7 +45,7 @@ function failureStatus(error) {
   }
 }
 
-async function reply({ thread, prompt, context, tools, model, operation, expectedEmail }, start = launch, publish = output, signal) {
+async function reply({ thread, prompt, context, image, tools, model, operation, expectedEmail }, start = launch, publish = output, signal) {
   const proc = start(tools);
   const stop = () => {
     if (proc.pid && proc.exitCode === null && proc.signalCode === null) {
@@ -128,6 +128,7 @@ async function reply({ thread, prompt, context, tools, model, operation, expecte
             proc.stdin.end();
           } else {
             const params = {threadId:session, input:[...(context ? [{type:'text',text:context}] : []),{type:'text',text:prompt}]};
+            if (image) params.input.push({type:'image',url:'data:image/jpeg;base64,'+image});
             if (model) params.model = model;
             send({id:3, method:'turn/start', params});
           }

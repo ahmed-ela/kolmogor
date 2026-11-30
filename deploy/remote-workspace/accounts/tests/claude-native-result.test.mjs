@@ -41,7 +41,15 @@ function fixture(thread, variant, inputs) {
           const receipt=JSON.parse(reply.result.content[0].text);
           assert.equal(receipt.output,'fixture receipt');
           assert.equal(reply.result.isError,variant==='tool error');
-          const content=variant==='wrong output'?[{type:'text',text:'{}'}]:reply.result.content;
+          let content=variant==='wrong output'?[{type:'text',text:'{}'}]:reply.result.content;
+          if (variant.includes('image')) {
+            const picture=content[1];
+            assert.deepEqual(picture,{type:'image',mimeType:'image/jpeg',data:'/9j/AA=='});
+            content=[content[0],{type:'image',source:{type:'base64',media_type:picture.mimeType,
+              data:variant==='wrong image'?'altered':picture.data}}];
+            content.push({type:'text',text:'[Image: source: /home/node/.claude/projects/-tmp/'+
+              (variant==='wrong image path'?randomUUID():thread)+'/tool-results/mcp-workspace-blob-12345678-test.jpg]'});
+          }
           emit({type:'user',session_id:thread,message:{content:[{type:'tool_result',tool_use_id:
             variant==='wrong ID'?'other-call':'call-one',is_error:reply.result.isError,content}]}});
           assistant([{type:'text',text:receipt.output}]);
@@ -54,13 +62,13 @@ function fixture(thread, variant, inputs) {
     return proc;
   };
 }
-for (const variant of ['success','tool error','wrong tool','wrong ID','wrong output']) {
+for (const variant of ['success','tool error','wrong tool','wrong ID','wrong output','image','wrong image','wrong image path']) {
   test('Claude native receipt — '+variant,async()=>{
     const thread=randomUUID(),inputs=[],proposals=[],deltas=[];
     const tools={catalog:mcp.definitions({}),async request(frame) {
       assert.deepEqual(frame,{thread,account,model,action:{tool:'connections'}});
       proposals.push(frame);
-      return {tool:'connections',ok:variant!=='tool error',output:'fixture receipt'};
+      return {tool:'connections',ok:variant!=='tool error',output:'fixture receipt',...(variant.includes('image') && {image:'/9j/AA=='})};
     }};
     const pending=claude.reply({thread,model,prompt:'check',expectedEmail:account,tools},
       fixture(thread,variant,inputs),t=>deltas.push(t));

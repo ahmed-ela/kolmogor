@@ -877,6 +877,41 @@ try {
   await remoteChrome.route('https://fixture.example.org/**',route=>route.fulfill({contentType:'text/html',
     body:'<title>Test document title</title><label>Name<input id="name"></label><button onclick="document.querySelector(\'p\').textContent=document.querySelector(\'input\').value">Apply</button><p>Ready</p>'}));
   const {browserAction}=actions;
+  {
+    const url='https://fixture.example.org/visual';
+    await remoteChrome.route(url,r=>r.fulfill({contentType:'text/html',body:
+      '<canvas tabindex="0" style="position:fixed;left:10px;top:10px" width="180" height="80"></canvas><script>'+
+      'const c=document.querySelector("canvas"); const g=c.getContext("2d");g.fillStyle="blue";g.fillRect(85,25,30,30);'+
+      'window.hits=[];c.onclick=e=>window.hits.push([e.offsetX,e.offsetY,e.isTrusted]);c.onkeydown=e=>window.hits.push(e.key);</script>'}));
+    const opened=JSON.parse((await browserAction(remoteChrome,{tool:'browser_open',url})).output);
+    const page=remoteChrome.pages().find(p=>p.url()===url);
+    const capture=()=>browserAction(remoteChrome,{tool:'browser_screenshot',...opened});
+    const act=(name,ref,args={})=>browserAction(remoteChrome,{tool:name,...opened,ref,x:104,y:54,...args});
+    const screen=await capture();
+    assert.equal(screen.ok,true,screen.output);
+    assert.ok(screen.image.startsWith('/9j/') && screen.image.length<=56000);
+    assert.equal(JSON.parse(screen.output).ref,screen.ref);
+    assert.ok(!screen.output.includes(screen.image));
+    assert.equal((await act('browser_click_at',screen.ref)).ok,true);
+    const next=await capture();
+    assert.equal((await act('browser_press_at',next.ref,{key:'ArrowRight'})).ok,true);
+    assert.deepEqual(await page.evaluate(()=>window.hits),[[94,44,true],'ArrowRight']);
+    const prior=await capture();
+    await page.evaluate(()=>{document.querySelector('canvas').getContext('2d').fillRect(0,0,50,50);});
+    assert.equal((await act('browser_click_at',prior.ref)).ok,false);
+    assert.equal((await act('browser_click_at',(await capture()).ref,{x:4095})).ok,false);
+    await page.reload();
+    assert.equal((await act('browser_click_at',screen.ref)).ok,false);
+    await page.evaluate(()=>{const outer=document.createElement('div');document.body.append(outer);
+      outer.attachShadow({mode:'closed'}).innerHTML='<input type=password>';});
+    assert.equal((await capture()).image,undefined);
+    await page.reload();
+    await page.evaluate(()=>document.body.append(document.createElement('iframe')));
+    assert.equal((await capture()).image,undefined);
+    await page.close();
+    console.log('Verified pixel input and trusted key delivery on a canvas, stale frames, bounds, private fields, and embedded documents.');
+  }
+
   const opened=JSON.parse((await browserAction(remoteChrome,{tool:'browser_open',url:'https://fixture.example.org/'})).output);
   const readPage=async()=>JSON.parse((await browserAction(remoteChrome,{tool:'browser_read',...opened})).output);
   const snapshot=await readPage();
@@ -941,6 +976,34 @@ try {
   assert.equal((await browserAction(remoteChrome,{tool:'browser_click',...opened,...apply})).ok,false);
   await assert.rejects(browserAction(remoteChrome,{tool:'browser_open',url:'https://accounts.kolmogor.com'}));
   console.log('Verified trusted mouse and keyboard input, stale and covered controls, redirected focus, and replacement sign-in documents.');
+  {
+    const start='https://outlook.office.com/mail/';
+    const login='https://login.microsoftonline.com/fixture/identifier';
+    const email='sample@example.invalid';
+    const form='<form method="POST" target="_top"><input type=email name=loginfmt><input id=idSIButton9 type=submit value=Next></form>';
+    await remoteChrome.route(start,r=>r.fulfill({contentType:'text/html',body:'<a href="'+login+'">Sign in</a>'}));
+    await remoteChrome.route(login,r=>r.fulfill({contentType:'text/html',body:form}));
+    const target=JSON.parse((await browserAction(remoteChrome,{tool:'browser_open',url:start})).output);
+    const page=remoteChrome.pages().find(p=>p.url()===start);
+    await page.getByRole('link').click();
+    const read=hint=>browserAction(remoteChrome,{tool:'browser_read',...target,requestedOutlookEmail:hint});
+    assert.equal((await read()).signInRequired,true);
+    const action=(await read(email)).signInChoice;
+    assert.equal(action.tool,'browser_enter_identifier');
+    assert.ok(!JSON.stringify(action).includes(email));
+    assert.equal((await browserAction(remoteChrome,{...action,ref:'expired',requestedOutlookEmail:email})).ok,false);
+    await page.setContent(form+'<input type=password>');
+    assert.equal((await read(email)).signInRequired,true);
+    await page.setContent(form);
+    await page.locator('form').evaluate(form=>form.onsubmit=e=>{
+      e.preventDefault();window.chosen=form.elements.loginfmt.value;document.body.innerHTML='<input type=password>';
+    });
+    assert.equal((await browserAction(remoteChrome,{...action,requestedOutlookEmail:email})).ok,true);
+    assert.equal(await page.evaluate(()=>window.chosen),email);
+    assert.match((await read(email)).output,/Microsoft is asking for a password/);
+    assert.equal((await browserAction(remoteChrome,{...action,requestedOutlookEmail:email})).ok,false);
+    await page.close();
+  }
   const privateURL = 'https://accounts.google.com/v3/signin/identifier?code=fixture-private';
   const returnedURL = 'https://fixture.example.org/signed-in';
   await remoteChrome.route(returnedURL, r => r.fulfill({contentType:'text/html',body:'<h1>Signed in as Fixture User</h1>'}));

@@ -272,3 +272,50 @@ for (const selected of ['fixture', 'gemini/fixture','claude/fixture']) {
     db.close();
   });
 }
+
+test('visual input uses a one-use screenshot from this turn and browser',async()=>{
+  const db=new DatabaseSync(':memory:'), thread=randomUUID(), executed=[], ref='a'.repeat(64);
+  const tab={tab:'fixture-tab',url:'https://fixture.example.org/'};
+  const capture={tool:'browser_screenshot',...tab};
+  const click={tool:'browser_click_at',...tab,ref,x:21,y:41};
+  const plan=[click,capture,{...click,tab:'another-tab'},capture,click,click];
+  const replies=[];
+  const chats=new WorkspaceChats(db,async (_ns,turn)=>{
+    if (turn.toolResult) replies.push(turn.toolResult);
+    const action=plan.shift();
+    return action?{status:'action',thread,model,action}:{status:'completed',thread,model,reply:'done'};
+  },async (ns,a)=>{
+    assert.equal(ns,'alice'); executed.push(a.tool);
+    return a.tool==='browser_screenshot'?{ok:true,output:'snapshot metadata',image:'/9j/AA==',ref}:{ok:true,output:'delivered'};
+  });
+  chats.actions.setMode('alice','full');
+  const chat=chats.send('alice',null,randomUUID(),'check the page',model);
+  await tick();
+  assert.deepEqual(executed,['browser_screenshot','browser_screenshot','browser_click_at']);
+  assert.deepEqual(replies.map(r=>r.ok),[false,true,false,true,true,false]);
+  assert.equal(replies[1].image,'/9j/AA==');
+  assert.ok(!JSON.stringify(chats.read('alice',chat.id,1e9)).includes('/9j/AA=='));
+  db.close();
+});
+
+test('only an explicitly named Outlook account can advance the Microsoft email step',async()=>{
+  const db=new DatabaseSync(':memory:'), thread=randomUUID(), actions=[];
+  const read={tool:'browser_read',tab:'outlook-tab',url:'https://outlook.office.com/mail/'};
+  const next={...read,tool:'browser_enter_identifier',ref:'identifier.fixture'};
+  const chats=new WorkspaceChats(db,async(_ws,turn)=>{
+    if (!turn.toolResult) return {status:'action',thread,model,action:read};
+    if (turn.toolResult.nextAction) return {status:'action',thread,model,action:next};
+    return {status:'completed',model,thread,reply:'done'};
+  },async (_ws,a)=>{
+    actions.push(a);
+    return {ok:true,output:'fixture',...(a.tool==='browser_read' && a.requestedOutlookEmail && {signInChoice:next})};
+  });
+  chats.actions.setMode('alice','full');
+  for (const prompt of ['Open Outlook','Sign in to Outlook as a@example.org or b@example.org','Sign in to Outlook as a@example.org']) {
+    chats.send('alice',null,randomUUID(),prompt,model);
+    await tick();
+  }
+  assert.deepEqual(actions.map(a=>[a.tool,a.requestedOutlookEmail]),[
+    ['browser_read',undefined],['browser_read',undefined],['browser_read','a@example.org'],['browser_enter_identifier','a@example.org']]);
+  db.close();
+});
