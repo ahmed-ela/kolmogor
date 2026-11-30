@@ -297,3 +297,25 @@ test('visual input uses a one-use screenshot from this turn and browser',async()
   assert.ok(!JSON.stringify(chats.read('alice',chat.id,1e9)).includes('/9j/AA=='));
   db.close();
 });
+
+test('only an explicitly named Outlook account can advance the Microsoft email step',async()=>{
+  const db=new DatabaseSync(':memory:'), thread=randomUUID(), actions=[];
+  const read={tool:'browser_read',tab:'outlook-tab',url:'https://outlook.office.com/mail/'};
+  const next={...read,tool:'browser_enter_identifier',ref:'identifier.fixture'};
+  const chats=new WorkspaceChats(db,async(_ws,turn)=>{
+    if (!turn.toolResult) return {status:'action',thread,model,action:read};
+    if (turn.toolResult.nextAction) return {status:'action',thread,model,action:next};
+    return {status:'completed',model,thread,reply:'done'};
+  },async (_ws,a)=>{
+    actions.push(a);
+    return {ok:true,output:'fixture',...(a.tool==='browser_read' && a.requestedOutlookEmail && {signInChoice:next})};
+  });
+  chats.actions.setMode('alice','full');
+  for (const prompt of ['Open Outlook','Sign in to Outlook as a@example.org or b@example.org','Sign in to Outlook as a@example.org']) {
+    chats.send('alice',null,randomUUID(),prompt,model);
+    await tick();
+  }
+  assert.deepEqual(actions.map(a=>[a.tool,a.requestedOutlookEmail]),[
+    ['browser_read',undefined],['browser_read',undefined],['browser_read','a@example.org'],['browser_enter_identifier','a@example.org']]);
+  db.close();
+});

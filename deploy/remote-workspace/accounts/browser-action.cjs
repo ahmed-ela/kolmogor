@@ -303,6 +303,61 @@ async function verificationMethod(item, action) {
     method:result.kind})};
 }
 
+// Use only a non-secret identifier that the user explicitly named for Outlook
+// in this turn. The CLI gets a one-use reference, never access to the form.
+async function microsoftIdentifier(item, action, email) {
+  if (!email || email.length>254 || !/^[\w.+-]+@[\w.-]+\.[a-z]{2,63}$/i.test(email) ||
+      item.id!==action.tab || !['browser_read','browser_enter_identifier'].includes(action.tool) ||
+      !['https://outlook.office.com','https://outlook.cloud.microsoft','https://outlook.live.com'].includes(new URL(action.url).origin)) return;
+  const current=item.page.url();
+  if (new URL(current).origin!=='https://login.microsoftonline.com') return;
+  const {frameTree:{frame}}=await item.cdp.send('Page.getFrameTree');
+  if (frame.url!==current) return;
+  const ref='identifier.'+frame.loaderId;
+  const reading=action.tool==='browser_read';
+  if (!reading && action.ref!==ref) return;
+  const {executionContextId}=await item.cdp.send('Page.createIsolatedWorld',{frameId:frame.id,worldName:'Kolmogor Microsoft identifier'});
+  function formStep(expected,email,submit) {
+    if (window!==top || location.href!==expected) return false;
+    const visible=el=>el.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}) && el.getBoundingClientRect().height>0;
+    const visibleFields=()=>[...document.querySelectorAll('input:not([type=hidden]),textarea,iframe')].filter(visible)
+      .filter(e=>!e.matches('input[type=submit],input[type=button],input[type=checkbox]'));
+    const fields=visibleFields();
+    if (fields.length!==1) return false;
+    const field=fields[0],form=field.form;
+    if (!field.matches('input[type=email][name=loginfmt]') || field.readOnly || field.disabled ||
+        (field.value && field.value.toLowerCase()!==email.toLowerCase()) || !form ||
+        form.method!=='post' || new URL(form.action).origin!==location.origin ||
+        !['','_self','_top','_parent'].includes(form.target.toLowerCase())) return false;
+    const button=document.getElementById('idSIButton9');
+    const available=()=>location.href===expected && visibleFields().length===1 && new URL(form.action).origin===location.origin &&
+      ['','_self','_top','_parent'].includes(form.target.toLowerCase()) && button?.isConnected && button.form===form && field.form===form &&
+      visible(button) && visible(field) && !button.matches(':disabled,[aria-disabled=true],[formtarget],[formaction]') &&
+      button.type==='submit' && (button.innerText||button.value||'').trim()==='Next';
+    if (!available()) return false;
+    if (submit) {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(field,email);
+      field.dispatchEvent(new Event('input',{bubbles:true}));
+      field.dispatchEvent(new Event('change',{bubbles:true}));
+      if (!available() || field.value!==email) return false;
+      button.click();
+    }
+    return true;
+  }
+  const out=await item.cdp.send('Runtime.callFunctionOn',{executionContextId,functionDeclaration:formStep.toString(),
+    arguments:[current,email,!reading].map(value=>({value})),returnByValue:true});
+  if (out.exceptionDetails && !reading) throw Error('Identifier submission outcome unconfirmed');
+  if (out.result.value!==true) return;
+  if (!reading) {
+    // The identity service can replace its form in place after an asynchronous check.
+    await item.page.waitForFunction(() => !document.querySelector('input[name=loginfmt]')?.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}),
+      undefined,{timeout:3500}).catch(()=>{});
+    return {ok:true,output:'Submitted the requested Outlook email. Read the original tab to verify the next step.'};
+  }
+  const signInChoice={tool:'browser_enter_identifier',tab:action.tab,url:action.url,ref};
+  return {ok:true,signInChoice,output:JSON.stringify({nextAction:signInChoice,step:'Microsoft is asking for the Outlook email named in this request.'})};
+}
+
 // Only disclose the kind of visible control, never field values or private URLs.
 async function signInHandoff(item, action) {
   const location = item.page.url();
@@ -466,6 +521,19 @@ async function visualAction(page, cdp, frame, action) {
     const before = await state();
     if (!before) return blocked();
     const [width,height] = before;
+    const {x,y}=action;
+    let target;
+    if (action.tool!=='browser_screenshot') {
+      if (![x,y].every(Number.isInteger) || x<0 || x>=width || y<0 || y>=height) return failure('Point outside the observed viewport.');
+      const hit=await cdp.send('DOM.getNodeForLocation',{x,y});
+      if (hit.frameId!==frame.id || !hit.backendNodeId) return expired();
+      // A glyph can hit a DOM Text node. Hold its owning element through the
+      // second capture; replacing even a pixel-identical element invalidates input.
+      const {result}=await cdp.send('Runtime.callFunctionOn',{executionContextId,
+        functionDeclaration:'function(x,y){return document.elementFromPoint(x,y);}',arguments:[{value:x},{value:y}]});
+      target=result.objectId;
+      if (!target) return expired();
+    }
     let pixels;
     for (const quality of [60,28,10]) {
       // Redact editable controls. Chrome's own address bar, prompts, and other
@@ -482,16 +550,7 @@ async function visualAction(page, cdp, frame, action) {
     if (action.tool === 'browser_screenshot') return {ok:true,ref,image:pixels.toString('base64'),
       output:JSON.stringify({tab:action.tab,url:action.url,ref,width,height,origin:'top-left'})};
     if (ref!==action.ref) return expired();
-    const {x,y}=action;
-    if (![x,y].every(Number.isInteger) || x<0 || x>=width || y<0 || y>=height) return failure('Point outside the observed viewport.');
-    const hit = await cdp.send('DOM.getNodeForLocation',{x,y});
-    if (hit.frameId!==frame.id || !hit.backendNodeId || navigated) return expired();
-    // A point on a text glyph may resolve to a DOM Text node. Bind input to
-    // its hit-tested element, which must still own this point at delivery.
-    const {result:element}=await cdp.send('Runtime.callFunctionOn',{executionContextId,
-      functionDeclaration:'function(x,y){return document.elementFromPoint(x,y);}',arguments:[{value:x},{value:y}]});
-    if (!element.objectId || navigated) return expired();
-    return await nativeInput(page,cdp,frame,element.objectId,executionContextId,action,{x,y});
+    return await nativeInput(page,cdp,frame,target,executionContextId,action,{x,y});
   } finally {page.off('framenavigated',invalidate);}
 }
 
@@ -512,7 +571,7 @@ async function browserAction(context, action) {
   const tabs = [];
   let selected;
   const signIns = [];
-  const checkSignIn = ['browser_read','focus_sign_in','inspect_sign_in','browser_choose_method','browser_choose_account','browser_resume_sms','browser_resend_sms'].includes(action.tool);
+  const checkSignIn = ['browser_read','focus_sign_in','inspect_sign_in','browser_choose_method','browser_choose_account','browser_enter_identifier','browser_resume_sms','browser_resend_sms'].includes(action.tool);
   for (const page of context.pages()) {
     try { webURL(page.url()); }
     catch (error) {
@@ -582,12 +641,16 @@ async function browserAction(context, action) {
       if (sms) return sms;
     }
     if (action.tool === 'browser_resume_sms') return result(false,'The SMS choice has changed. The previous reference has expired.');
+    const identifier = await microsoftIdentifier(matching[0],action,action.requestedOutlookEmail);
+    if (identifier) return identifier;
+    if (action.tool === 'browser_enter_identifier') return result(false,'The original identifier form is unavailable.');
     const choice = await googleAccountChoice(matching[0],action,action.verifiedGoogleEmail);
     if (choice) return choice;
     return signInHandoff(matching[0],action);
   }
   if (action.tool === 'focus_sign_in') return result(false,'The sign-in tab is no longer available.');
   if (['browser_choose_method','browser_resume_sms','browser_resend_sms'].includes(action.tool)) return result(false,'The original SMS choice is unavailable.');
+  if (action.tool === 'browser_enter_identifier') return result(false,'The original identifier form is unavailable.');
   if (action.tool === 'browser_choose_account') return result(false,'The account chooser changed. The previous reference has expired.');
   if (!selected) return result(false,'Tab unavailable.');
   const {page,cdp} = selected;

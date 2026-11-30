@@ -24,7 +24,7 @@ function definitions({imessage, contacts}) {
   add('browser_screenshot',{tab:str,url:str},'See the current ordinary page as an image when a page read misses visual controls. Coordinates are viewport pixels from the top left.');
   add('browser_click_at',point,'Click a visible point from the last screenshot in this turn. Refresh the screenshot after an action.');
   add('browser_press_at',{...point,key:{type:'string',enum:['Enter','Escape','Space','ArrowUp','ArrowDown','ArrowLeft','ArrowRight']}},'Press a navigation key on the focusable visual target at this screenshot point.');
-  for (const name of ['browser_choose_account','browser_choose_method','browser_resume_sms','browser_resend_sms'])
+  for (const name of ['browser_choose_account','browser_enter_identifier','browser_choose_method','browser_resume_sms','browser_resend_sms'])
     add(name, ref, 'Sign-in action offered by the current browser read.');
   if (imessage) {
     add('imessage_status', {}, 'Paired Messages worker status.');

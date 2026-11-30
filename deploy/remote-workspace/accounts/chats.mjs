@@ -645,8 +645,12 @@ export class WorkspaceChats {
         expectedEmail = this.confirmedEmail(owner,chat.id,provider)
           ?? (chat.profile === primaryProfile ? this.profiles.primaryEmail(owner,provider) : undefined);
       const resendRequested=/^(?:(?:please|can you|could you|would you)\s+)*(?:resend(?:\s+(?:(?:the|a|my|another|new|github|verification|sms|text)\s+)*(?:code|sms|text|it))?|send (?:me )?(?:another|a new|a fresh) (?:verification |sms |github )?(?:code|text))(?: please)?[.!?]*$/i.test(prompt.trim());
+      // Bind the account hint to this user's explicit request, outside model arguments.
+      const addresses = [...new Set(prompt.match(/[\w.+-]+@[\w.-]+\.[a-z]{2,63}/gi) ?? [])];
+      const specified = /\b(?:sign|log)[ -]?in(?:to)?\s+(?:to\s+)?(?:Microsoft\s+)?Outlook\s+(?:as|using|with)\s+([\w.+-]+@[\w.-]+\.[a-z]{2,63})\b/i.exec(prompt);
+      const outlookEmail = addresses.length===1 && specified?.[1]===addresses[0] ? addresses[0] : undefined;
       const browser = {
-        resendRequested,
+        resendRequested,outlookEmail,
         workspace:this.profiles.namespace(owner,browserProfile),
         googleEmail:browserProfile === primaryProfile ? primaryGoogleEmail :
           this.db.prepare('SELECT email FROM profile_google_accounts WHERE owner=? AND profile=?').get(owner,browserProfile)?.email
@@ -661,7 +665,7 @@ export class WorkspaceChats {
           WHERE t.owner=? AND t.chat=? AND COALESCE(t.browser_profile,?)=?
             AND (? OR json_extract(a.action,'$.url')='https://github.com/login')
             AND ((a.state='sign_in_required' AND json_extract(a.action,'$.tool')='browser_read')
-              OR (a.state='completed' AND json_extract(a.action,'$.tool') IN ('browser_choose_account','browser_resume_sms','browser_resend_sms','browser_choose_method')))
+              OR (a.state='completed' AND json_extract(a.action,'$.tool') IN ('browser_choose_account','browser_resume_sms','browser_resend_sms','browser_choose_method','browser_enter_identifier')))
           ORDER BY t.seq DESC,a.rowid DESC LIMIT 1`).get(owner,chat.id,chat.profile ?? primaryProfile,browserProfile,Number(anySite));
         if (/^[0-9a-f]{32}$/i.test(prior?.tab || ''))
           return {tab:prior.tab,url:prior.url};
@@ -673,7 +677,7 @@ export class WorkspaceChats {
       const previousSignIn = /sign[ -]?in|log[ -]?in|verif|sms|text message|passkey|code/i.test(prompt)
         ? originalLoginReference(!resendRequested) : undefined;
       const methodSteps = new Set();
-      let visualObservation;
+      let visualObservation, identifierSubmitted=false;
       let count = 0, offeredChoice, resumedSms = false, resentSms = false;
       const handleAction = async (result, actionSignal = signal) => {
         actionSignal.throwIfAborted();
@@ -699,18 +703,22 @@ export class WorkspaceChats {
              !['tab','url','ref'].every(k=>result.action[k]===visualObservation[k]))) {
           return {toolResult:{tool:result.action.tool,ok:false,output:'Get a fresh screenshot of that tab before using visual input.'}};
         }
+        const visualExpires=visualObservation?.expires;
         visualObservation = undefined;
-        if (['browser_choose_account','browser_resume_sms','browser_resend_sms','browser_choose_method'].includes(result.action?.tool) && (!offeredChoice ||
+        if (['browser_choose_account','browser_enter_identifier','browser_resume_sms','browser_resend_sms','browser_choose_method'].includes(result.action?.tool) && (!offeredChoice ||
             !['tool','tab','url','ref'].every(key => offeredChoice[key] === result.action[key]) ||
+            (result.action.tool === 'browser_enter_identifier' && (identifierSubmitted || !outlookEmail)) ||
             (result.action.tool === 'browser_choose_method' && methodSteps.has(result.action.ref.split('.')[0])) ||
             (result.action.tool === 'browser_resume_sms' && resumedSms) || (result.action.tool === 'browser_resend_sms' && (!resendRequested || resentSms)))) {
           return {stop:{status:'action_stopped',explanation:'The account selection has expired. Read the sign-in tab again.'}};
         }
         offeredChoice = undefined;
+        if (result.action.tool === 'browser_enter_identifier') identifierSubmitted=true;
+        if (identifierSubmitted && result.action.tool === 'browser_read') browser.outlookEmail=undefined;
         if (result.action.tool === 'browser_choose_method') methodSteps.add(result.action.ref.split('.')[0]);
         if (result.action.tool === 'browser_resume_sms') resumedSms = true;
         if (result.action.tool === 'browser_resend_sms') resentSms = true;
-        const outcome = await this.actions.perform(owner, chat.id, request, result.action, () => live.changed(), profileWorkspace,actionSignal,browser);
+        const outcome = await this.actions.perform(owner, chat.id, request, result.action, () => live.changed(), profileWorkspace,actionSignal,{...browser,visualExpires});
         if (actionSignal.aborted) return {stop:{status:'paused'}};
         if (outcome.stopped) { return {stop:{status:'action_stopped', explanation:outcome.stopped}}; }
         const receipt = outcome.receipt;

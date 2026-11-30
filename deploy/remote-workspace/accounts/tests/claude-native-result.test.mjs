@@ -47,6 +47,8 @@ function fixture(thread, variant, inputs) {
             assert.deepEqual(picture,{type:'image',mimeType:'image/jpeg',data:'/9j/AA=='});
             content=[content[0],{type:'image',source:{type:'base64',media_type:picture.mimeType,
               data:variant==='wrong image'?'altered':picture.data}}];
+            content.push({type:'text',text:'[Image: source: /home/node/.claude/projects/-tmp/'+
+              (variant==='wrong image path'?randomUUID():thread)+'/tool-results/mcp-workspace-blob-12345678-test.jpg]'});
           }
           emit({type:'user',session_id:thread,message:{content:[{type:'tool_result',tool_use_id:
             variant==='wrong ID'?'other-call':'call-one',is_error:reply.result.isError,content}]}});
@@ -60,7 +62,7 @@ function fixture(thread, variant, inputs) {
     return proc;
   };
 }
-for (const variant of ['success','tool error','wrong tool','wrong ID','wrong output','image','wrong image']) {
+for (const variant of ['success','tool error','wrong tool','wrong ID','wrong output','image','wrong image','wrong image path']) {
   test('Claude native receipt — '+variant,async()=>{
     const thread=randomUUID(),inputs=[],proposals=[],deltas=[];
     const tools={catalog:mcp.definitions({}),async request(frame) {

@@ -6,6 +6,7 @@ const names = new Map([
   ['connections', []], ['terminal', ['command']], ['browser_tabs', []],
   ['imessage_send', ['recipient','text']], ['imessage_status', []],
   ['browser_open', ['url']], ['browser_read', ['tab','url']],
+  ['browser_enter_identifier', ['tab','url','ref']],
   ['browser_choose_account', ['tab','url','ref']], ['browser_choose_method', ['tab','url','ref']],
   ['browser_resume_sms', ['tab','url','ref']], ['browser_resend_sms', ['tab','url','ref']],
   ['browser_screenshot', ['tab','url']],
@@ -115,6 +116,11 @@ export class WorkspaceActions {
     }
     notify();
     try {
+      if (['browser_click_at','browser_press_at'].includes(action.tool) &&
+          (!Number.isFinite(browser.visualExpires) || Date.now()>browser.visualExpires)) {
+        update('failed');
+        return {receipt:{ok:false,output:'The screenshot expired before dispatch. Get a fresh screenshot.'}};
+      }
       const ownerScoped = ['terminal','imessage_send','imessage_status'].includes(action.tool) || isContactsTool(action.tool);
       const target = action.tool.startsWith('browser_') ? browser.workspace ?? profileWorkspace : ownerScoped ? owner : profileWorkspace;
       const canChoose = ['browser_read','browser_choose_account'].includes(action.tool) && browser.googleEmail;
@@ -128,6 +134,7 @@ export class WorkspaceActions {
         }
       }
       const result = await this.dispatch(target,{...action,...(canChoose && {verifiedGoogleEmail:browser.googleEmail}),
+        ...(['browser_read','browser_enter_identifier'].includes(action.tool) && browser.outlookEmail && {requestedOutlookEmail:browser.outlookEmail}),
         ...(action.tool==='browser_read' && browser.resendRequested && {offerSmsResend:true})});
       if (!result || typeof result.ok !== 'boolean' || typeof result.output !== 'string') throw Error('Invalid action receipt');
       const signInRequired = action.tool === 'browser_read' && result.signInRequired === true;

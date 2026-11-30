@@ -976,6 +976,34 @@ try {
   assert.equal((await browserAction(remoteChrome,{tool:'browser_click',...opened,...apply})).ok,false);
   await assert.rejects(browserAction(remoteChrome,{tool:'browser_open',url:'https://accounts.kolmogor.com'}));
   console.log('Verified trusted mouse and keyboard input, stale and covered controls, redirected focus, and replacement sign-in documents.');
+  {
+    const start='https://outlook.office.com/mail/';
+    const login='https://login.microsoftonline.com/fixture/identifier';
+    const email='sample@example.invalid';
+    const form='<form method="POST" target="_top"><input type=email name=loginfmt><input id=idSIButton9 type=submit value=Next></form>';
+    await remoteChrome.route(start,r=>r.fulfill({contentType:'text/html',body:'<a href="'+login+'">Sign in</a>'}));
+    await remoteChrome.route(login,r=>r.fulfill({contentType:'text/html',body:form}));
+    const target=JSON.parse((await browserAction(remoteChrome,{tool:'browser_open',url:start})).output);
+    const page=remoteChrome.pages().find(p=>p.url()===start);
+    await page.getByRole('link').click();
+    const read=hint=>browserAction(remoteChrome,{tool:'browser_read',...target,requestedOutlookEmail:hint});
+    assert.equal((await read()).signInRequired,true);
+    const action=(await read(email)).signInChoice;
+    assert.equal(action.tool,'browser_enter_identifier');
+    assert.ok(!JSON.stringify(action).includes(email));
+    assert.equal((await browserAction(remoteChrome,{...action,ref:'expired',requestedOutlookEmail:email})).ok,false);
+    await page.setContent(form+'<input type=password>');
+    assert.equal((await read(email)).signInRequired,true);
+    await page.setContent(form);
+    await page.locator('form').evaluate(form=>form.onsubmit=e=>{
+      e.preventDefault();window.chosen=form.elements.loginfmt.value;document.body.innerHTML='<input type=password>';
+    });
+    assert.equal((await browserAction(remoteChrome,{...action,requestedOutlookEmail:email})).ok,true);
+    assert.equal(await page.evaluate(()=>window.chosen),email);
+    assert.match((await read(email)).output,/Microsoft is asking for a password/);
+    assert.equal((await browserAction(remoteChrome,{...action,requestedOutlookEmail:email})).ok,false);
+    await page.close();
+  }
   const privateURL = 'https://accounts.google.com/v3/signin/identifier?code=fixture-private';
   const returnedURL = 'https://fixture.example.org/signed-in';
   await remoteChrome.route(returnedURL, r => r.fulfill({contentType:'text/html',body:'<h1>Signed in as Fixture User</h1>'}));

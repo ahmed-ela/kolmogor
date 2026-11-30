@@ -8,6 +8,23 @@ const slug = /^claude-[a-z0-9][a-z0-9.-]{0,110}$/;
 function launch(args) {
   return spawn('claude',args,{cwd:'/tmp',env:{...process.env,ENABLE_CLAUDEAI_MCP_SERVERS:'false',KOLMOGOR_TOOL_TURN:''},detached:true,stdio:['pipe','pipe','ignore']});
 }
+// Claude Code can append its own local image-cache annotation to the echoed
+// tool result. Accept only that session's generated filename, alongside the
+// original, byte-identical image. The filename is never opened.
+function echoesReceipt(content, receipt, session) {
+  const {image,...metadata}=receipt;
+  if (!Array.isArray(content) || content[0]?.type!=='text' ||
+      !isDeepStrictEqual(JSON.parse(content[0].text),metadata)) return false;
+  if (!image) return content.length===1;
+  if (content[1]?.type!=='image' || !isDeepStrictEqual(content[1].source,
+      {type:'base64',media_type:'image/jpeg',data:image})) return false;
+  if (content.length===2) return true;
+  const prefix='[Image: source: /home/node/.claude/projects/-tmp/'+session+'/tool-results/';
+  const annotation=content[2]?.text;
+  return content.length===3 && content[2].type==='text' && typeof annotation==='string' &&
+    annotation.startsWith(prefix) && /^mcp-workspace-blob-[a-zA-Z0-9-]{1,96}\.jpg\]$/.test(annotation.slice(prefix.length));
+}
+
 async function reply({operation,thread,prompt,context,tools,model,expectedEmail}, start=launch, publish=()=>{}, signal) {
   const catalogOnly = operation === 'models' || operation === 'account' || operation === 'usage';
   const session = thread || randomUUID(), request = randomUUID();
@@ -110,11 +127,7 @@ async function reply({operation,thread,prompt,context,tools,model,expectedEmail}
           const call=calls.get(block.tool_use_id);
           const content=typeof block.content==='string' ? [{type:'text',text:block.content}] : block.content;
           if (!call?.receipt || call.confirmed || Boolean(block.is_error)===call.receipt.ok) throw Error('Unverified native tool result');
-          const {image,...metadata} = call.receipt;
-          if (content?.length!==(image ? 2 : 1) || content[0].type!=='text' ||
-              !isDeepStrictEqual(JSON.parse(content[0].text),metadata) ||
-              (image && (content[1].type!=='image' || !isDeepStrictEqual(content[1].source,
-                {type:'base64',media_type:'image/jpeg',data:image})))) throw Error('Unverified native tool result');
+          if (!echoesReceipt(content,call.receipt,session)) throw Error('Unverified native tool result');
           call.confirmed=true;
         }
       } else if (sent && event.session_id===session && event.type==='result') {
