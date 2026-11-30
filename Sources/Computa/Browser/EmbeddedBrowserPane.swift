@@ -195,7 +195,6 @@ struct EmbeddedBrowserPane: View {
         }
         .accessibilityIdentifier("embedded-browser-pane")
         .focusedSceneValue(\.browserZoomTabID, selectedTab?.id)
-        .focusedValue(\.browserPaneFocused, true)
         .focusedSceneValue(\.focusBrowserAddress, focusAddressFromCommand)
         .onAppear { synchronizeAddress() }
         .onChange(of: externalAddressFocusRequest, initial: true) { _, request in

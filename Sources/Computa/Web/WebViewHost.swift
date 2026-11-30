@@ -390,6 +390,7 @@ private struct CodexWebView: NSViewRepresentable {
         webView.openTabLauncher = openTabLauncher
         webView.openBrowserAddress = openBrowserAddress
         webView.windowTabs = windowTabs
+        webView.browserCommandsAllowed = sidebarControlsEnabled
         context.coordinator.onComposerReady = { [weak webView] request in
             webView?.deliverComposerInput(for: request)
         }
@@ -421,6 +422,7 @@ private struct CodexWebView: NSViewRepresentable {
         let railWidth = compact ? snapshot.sidebarRail.width : SidebarRail.expandedWidth
         shell?.discardStaleComposerInput()
         shell?.sidebarWidth = railWidth
+        shell?.browserCommandsAllowed = sidebarControlsEnabled
         shell?.trackSidebar(width: snapshot.isTaskSidebarCollapsed && sidebarControlsEnabled ? railWidth : 0)
         webView.needsLayout = true
         context.coordinator.update(snapshot: snapshot)
@@ -451,6 +453,7 @@ private struct CodexWebView: NSViewRepresentable {
 private final class WindowConfiguredWebView: WKWebView {
     weak var windowTabs: WorkspaceTabs?
     var sidebarWidth = SidebarRail.expandedWidth
+    var browserCommandsAllowed = true
     var openTabLauncher: (() -> Void)?
     var openBrowserAddress: (() -> Void)?
     let rail = SidebarRail()
@@ -659,7 +662,13 @@ private final class WindowConfiguredWebView: WKWebView {
         NotificationCenter.default.addObserver(self, selector: #selector(titlebarDidChange(_:)),
                                                name: NSWindow.didUpdateNotification, object: window)
         if let state, let windowTabs {
-            state.windowHosting.attach(window, tabs: windowTabs, sidebar: self, width: { [weak self] in self?.sidebarWidth ?? 0 })
+            state.windowHosting.attach(
+                window,
+                tabs: windowTabs,
+                sidebar: self,
+                width: { [weak self] in self?.sidebarWidth ?? 0 },
+                browserCommandsAllowed: { [weak self] in self?.browserCommandsAllowed ?? false }
+            )
         }
         window.title = "Kolmogor"
         window.titleVisibility = .hidden

@@ -578,4 +578,181 @@ final class WorkspaceWindowTests: XCTestCase {
         let mixed = AppState(tasks: [], preferences: isolatedTestPreferences(), browserSession: session, workspaceLayout: .mixedTabs)
         XCTAssertFalse(mixed.tabNavigationTargetsBrowserPane)
     }
+
+    func testReservedBrowserShortcutsAreNeverStolenByChatAndWorkForDynamicTabs() throws {
+        let prefs = isolatedTestPreferences()
+        let session = EmbeddedBrowserSession(persistent: false, defaults: prefs)
+        defer { session.shutdown() }
+        let agents = (1...3).map { AgentTask(title: "Agent \($0)", summary: "", status: .draft, workspace: "", model: "local") }
+        let state = AppState(tasks: agents, preferences: prefs, browserSession: session)
+        for agent in agents { state.workspaceTabs.open(.agent(agent.id)) }
+        state.selectTask(agents[1].id)
+
+        // Attach the workspace window BEFORE any browser tabs exist (covers dynamic tab creation).
+        let window = showWindow(state.workspaceWindows.primary, state: state)
+        defer { window.close() }
+
+        func keyEvent(_ chars: String, mods: NSEvent.ModifierFlags, keyCode: UInt16 = 0, in target: NSWindow? = nil) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.keyEvent(
+                with: .keyDown,
+                location: .zero,
+                modifierFlags: mods,
+                timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: (target ?? window).windowNumber,
+                context: nil,
+                characters: chars,
+                charactersIgnoringModifiers: chars,
+                isARepeat: false,
+                keyCode: keyCode
+            ))
+        }
+
+        // With zero browser tabs, browser tab shortcuts are still reserved (consumed as no-ops) and never switch or close chats.
+        XCTAssertTrue(state.windowHosting.handleReservedBrowserShortcut(try keyEvent("{", mods: [.command, .shift], keyCode: 33)))
+        XCTAssertTrue(state.windowHosting.handleReservedBrowserShortcut(try keyEvent("}", mods: [.command, .shift], keyCode: 30)))
+        XCTAssertTrue(state.windowHosting.handleReservedBrowserShortcut(try keyEvent("1", mods: .command, keyCode: 18)))
+        XCTAssertTrue(state.windowHosting.handleReservedBrowserShortcut(try keyEvent("w", mods: .command, keyCode: 13)))
+        XCTAssertEqual(state.selectedTaskID, agents[1].id)
+        XCTAssertEqual(state.openWorkspaceTabs.count, 3)
+        XCTAssertTrue(window.isVisible)
+
+        // Open 12 browser tabs dynamically after launch.
+        var browserTabs: [WorkspaceTabID] = []
+        for _ in 1...12 {
+            let id = try XCTUnwrap(state.newWorkspaceBrowserTab(url: URL(string: "https://example.test/\(browserTabs.count + 1)")!))
+            browserTabs.append(.browser(id))
+        }
+        XCTAssertEqual(state.commandTabs(inBrowserPane: true), browserTabs)
+        XCTAssertEqual(state.selectedTaskID, agents[1].id)
+
+        // Cmd+1..8 jump directly to browser tabs 1..8; Cmd+9 jumps to tab 12 (last).
+        for number in 1...8 {
+            XCTAssertTrue(state.windowHosting.handleReservedBrowserShortcut(try keyEvent("\(number)", mods: .command)))
+            XCTAssertEqual(state.commandTab(inBrowserPane: true), browserTabs[number - 1])
+            XCTAssertEqual(state.selectedTaskID, agents[1].id)
+        }
+        XCTAssertTrue(state.windowHosting.handleReservedBrowserShortcut(try keyEvent("9", mods: .command)))
+        XCTAssertEqual(state.commandTab(inBrowserPane: true), browserTabs[11])
+        XCTAssertEqual(state.selectedTaskID, agents[1].id)
+
+        // Cmd+Shift+] wraps from last (12) to first (1); Cmd+Shift+[ wraps back to 12.
+        XCTAssertTrue(state.windowHosting.handleReservedBrowserShortcut(try keyEvent("}", mods: [.command, .shift], keyCode: 30)))
+        XCTAssertEqual(state.commandTab(inBrowserPane: true), browserTabs[0])
+        XCTAssertTrue(state.windowHosting.handleReservedBrowserShortcut(try keyEvent("[", mods: [.command, .shift], keyCode: 33)))
+        XCTAssertEqual(state.commandTab(inBrowserPane: true), browserTabs[11])
+        XCTAssertEqual(state.selectedTaskID, agents[1].id)
+
+        // Cmd+W closes ONLY the active browser tab (never an agent), and Cmd+Shift+T reopens ONLY that browser tab.
+        let closedTab = browserTabs[11]
+        XCTAssertTrue(state.windowHosting.handleReservedBrowserShortcut(try keyEvent("w", mods: .command, keyCode: 13)))
+        XCTAssertEqual(state.windowBrowserTabs.count, 11)
+        XCTAssertEqual(state.openWorkspaceTabs.count, 3)
+        XCTAssertEqual(state.selectedTaskID, agents[1].id)
+        XCTAssertTrue(state.windowHosting.handleReservedBrowserShortcut(try keyEvent("t", mods: [.command, .shift], keyCode: 17)))
+        XCTAssertEqual(state.windowBrowserTabs.count, 12)
+        XCTAssertEqual(state.commandTab(inBrowserPane: true), closedTab)
+
+        // When browser pane is collapsed, Cmd+W does NOT close hidden browser tabs or agents;
+        // Cmd+2 / Cmd+Shift+[ / Cmd+L reveal the browser pane cleanly.
+        state.isBrowserPresented = false
+        XCTAssertTrue(state.windowHosting.handleReservedBrowserShortcut(try keyEvent("w", mods: .command, keyCode: 13)))
+        XCTAssertEqual(state.windowBrowserTabs.count, 12)
+        XCTAssertEqual(state.openWorkspaceTabs.count, 3)
+        XCTAssertTrue(state.windowHosting.handleReservedBrowserShortcut(try keyEvent("2", mods: .command, keyCode: 19)))
+        XCTAssertTrue(state.isBrowserPresented)
+        XCTAssertEqual(state.commandTab(inBrowserPane: true), browserTabs[1])
+        state.isBrowserPresented = false
+        XCTAssertTrue(state.windowHosting.handleReservedBrowserShortcut(try keyEvent("l", mods: .command, keyCode: 37)))
+        XCTAssertTrue(state.isBrowserPresented)
+
+        // Closing the final browser tab when no agents exist must not close the workspace window itself.
+        let freshWindowTabs = state.workspaceWindows.createTemporary()
+        let freshWindow = showWindow(freshWindowTabs, state: state)
+        defer { freshWindow.close() }
+        state.workspaceWindows.withWindow(freshWindowTabs) {
+            _ = state.newWorkspaceBrowserTab()
+        }
+        XCTAssertTrue(state.windowHosting.handleReservedBrowserShortcut(try keyEvent("w", mods: .command, keyCode: 13, in: freshWindow)))
+        XCTAssertTrue(freshWindowTabs.order.isEmpty)
+        XCTAssertTrue(freshWindow.isVisible)
+
+        // Blocking states and foreign windows never intercept.
+        state.presentedSheet = .settings
+        XCTAssertFalse(state.windowHosting.handleReservedBrowserShortcut(try keyEvent("1", mods: .command, keyCode: 18)))
+        state.presentedSheet = nil
+        let foreign = NSWindow(contentRect: .init(x: 0, y: 0, width: 200, height: 120),
+                               styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        foreign.isReleasedWhenClosed = false
+        defer { foreign.close() }
+        XCTAssertFalse(state.windowHosting.handleReservedBrowserShortcut(try keyEvent("w", mods: .command, keyCode: 13, in: foreign)))
+
+        // Non-browser shortcuts (Close Window, Chat Search, Sidebar Toggle, Screenshot, Editing, Option chords) never match.
+        XCTAssertNil(WorkspaceWindowHosting.ReservedBrowserShortcut.match(try keyEvent("w", mods: [.command, .shift])))
+        XCTAssertNil(WorkspaceWindowHosting.ReservedBrowserShortcut.match(try keyEvent("k", mods: .command)))
+        XCTAssertNil(WorkspaceWindowHosting.ReservedBrowserShortcut.match(try keyEvent("b", mods: .command)))
+        XCTAssertNil(WorkspaceWindowHosting.ReservedBrowserShortcut.match(try keyEvent("4", mods: [.command, .shift])))
+        XCTAssertNil(WorkspaceWindowHosting.ReservedBrowserShortcut.match(try keyEvent("1", mods: [.command, .option])))
+        XCTAssertNil(WorkspaceWindowHosting.ReservedBrowserShortcut.match(try keyEvent("c", mods: .command)))
+    }
+
+    func testLocalEventMonitorRoutesBrowserShortcutsEvenWhenChatWebViewIsFirstResponder() throws {
+        let prefs = isolatedTestPreferences()
+        let session = EmbeddedBrowserSession(persistent: false, defaults: prefs)
+        defer { session.shutdown() }
+        let agents = (1...3).map { AgentTask(title: "Agent \($0)", summary: "", status: .draft, workspace: "", model: "local") }
+        let state = AppState(tasks: agents, preferences: prefs, browserSession: session)
+        for agent in agents { state.workspaceTabs.open(.agent(agent.id)) }
+        state.selectTask(agents[0].id)
+
+        // Attach a live workspace window with a focused chat WKWebView before opening any browser tabs.
+        let window = showWindow(state.workspaceWindows.primary, state: state)
+        defer { window.close() }
+        let chatWebView = try XCTUnwrap(window.contentView as? WKWebView)
+        window.makeFirstResponder(chatWebView)
+
+        var browserTabs: [WorkspaceTabID] = []
+        for idx in 1...4 {
+            let id = try XCTUnwrap(state.newWorkspaceBrowserTab(url: URL(string: "https://example.test/live-\(idx)")!))
+            browserTabs.append(.browser(id))
+        }
+        XCTAssertEqual(state.commandTab(inBrowserPane: true), browserTabs[3])
+
+        func send(_ chars: String, mods: NSEvent.ModifierFlags, keyCode: UInt16) throws {
+            let event = try XCTUnwrap(NSEvent.keyEvent(
+                with: .keyDown,
+                location: .zero,
+                modifierFlags: mods,
+                timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: window.windowNumber,
+                context: nil,
+                characters: chars,
+                charactersIgnoringModifiers: chars,
+                isARepeat: false,
+                keyCode: keyCode
+            ))
+            NSApp.sendEvent(event)
+        }
+
+        // Real AppKit event dispatch hits the local event monitor before chat WKWebView or SwiftUI menus.
+        try send("1", mods: .command, keyCode: 18)
+        XCTAssertEqual(state.commandTab(inBrowserPane: true), browserTabs[0])
+        XCTAssertEqual(state.selectedTaskID, agents[0].id)
+
+        try send("}", mods: [.command, .shift], keyCode: 30)
+        XCTAssertEqual(state.commandTab(inBrowserPane: true), browserTabs[1])
+        XCTAssertEqual(state.selectedTaskID, agents[0].id)
+
+        try send("9", mods: .command, keyCode: 25)
+        XCTAssertEqual(state.commandTab(inBrowserPane: true), browserTabs[3])
+        XCTAssertEqual(state.selectedTaskID, agents[0].id)
+
+        try send("{", mods: [.command, .shift], keyCode: 33)
+        XCTAssertEqual(state.commandTab(inBrowserPane: true), browserTabs[2])
+        XCTAssertEqual(state.selectedTaskID, agents[0].id)
+
+        try send("w", mods: .command, keyCode: 13)
+        XCTAssertEqual(state.windowBrowserTabs.count, 3)
+        XCTAssertEqual(state.openWorkspaceTabs.count, 3)
+        XCTAssertEqual(state.selectedTaskID, agents[0].id)
+    }
 }

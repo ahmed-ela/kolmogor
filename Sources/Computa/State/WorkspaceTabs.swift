@@ -551,7 +551,7 @@ extension AppState {
     private var lastClosedTab: WorkspaceTabs.ClosedTab? {
         workspaceTabs.recentlyClosed.last { record in
             switch record.content {
-            case .agent(let id): tasks.contains { $0.id == id }
+            case .agent(let id): mixesBrowserTabsInSidebar && tasks.contains { $0.id == id }
             case .browser: true
             }
         }?.content
