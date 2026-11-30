@@ -4492,6 +4492,213 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
     }
 
     @MainActor
+    func testBrowserTabTitleUsesTrailingFadeMaskWithoutEllipsis() async throws {
+        XCTAssertEqual(BrowserChromeMetrics.tabTitleFadeWidth, 20)
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 760, height: 420),
+            styleMask: [.titled, .closable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.appearance = NSAppearance(named: .aqua)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+
+        // 1. Direct FadingSingleLineText rendering: overflowing text must clip with a smooth
+        // 20pt trailing alpha fade (no ellipsis), while fitting text stays crisp.
+        let boxWidth: CGFloat = 140
+        let boxHeight: CGFloat = 24
+        let overflowingText = String(repeating: "M", count: 40)
+        let fadingHost = NSHostingView(
+            rootView: FadingSingleLineText(
+                text: overflowingText,
+                font: .system(size: BrowserChromeMetrics.textSize)
+            )
+            .foregroundStyle(Color.black)
+            .frame(width: boxWidth, height: boxHeight)
+            .background(Color.white)
+            .environment(\.colorScheme, .light)
+        )
+        fadingHost.frame = NSRect(x: 0, y: 0, width: boxWidth, height: boxHeight)
+        window.contentView = fadingHost
+        window.layoutIfNeeded()
+        await settleLayout(fadingHost)
+
+        let fadeBitmap = try XCTUnwrap(fadingHost.bitmapImageRepForCachingDisplay(in: fadingHost.bounds))
+        fadingHost.cacheDisplay(in: fadingHost.bounds, to: fadeBitmap)
+        let sx = CGFloat(fadeBitmap.pixelsWide) / fadingHost.bounds.width
+
+        func maxDarkness(
+            in bitmap: NSBitmapImageRep,
+            xRange: ClosedRange<CGFloat>,
+            yFractionRange: ClosedRange<CGFloat> = 0.0...1.0
+        ) -> CGFloat {
+            let minX = max(0, Int(floor(xRange.lowerBound * sx)))
+            let maxX = min(bitmap.pixelsWide - 1, Int(ceil(xRange.upperBound * sx)))
+            let minY = max(0, Int(floor(CGFloat(bitmap.pixelsHigh) * yFractionRange.lowerBound)))
+            let maxY = min(bitmap.pixelsHigh - 1, Int(ceil(CGFloat(bitmap.pixelsHigh) * yFractionRange.upperBound)))
+            var peak: CGFloat = 0
+            for py in minY...maxY {
+                for px in minX...maxX {
+                    if let c = bitmap.colorAt(x: px, y: py)?.usingColorSpace(.sRGB) {
+                        let darkness = 1 - (c.redComponent + c.greenComponent + c.blueComponent) / 3
+                        if darkness > peak { peak = darkness }
+                    }
+                }
+            }
+            return peak
+        }
+
+        let solidDarkness = maxDarkness(in: fadeBitmap, xRange: 30...90, yFractionRange: 0.25...0.50)
+        let midFadeUpperDarkness = maxDarkness(in: fadeBitmap, xRange: 126...132, yFractionRange: 0.25...0.50)
+        let midFadeAllDarkness = maxDarkness(in: fadeBitmap, xRange: 126...132)
+        let trailingEdgeDarkness = maxDarkness(in: fadeBitmap, xRange: 138...139.5)
+
+        XCTAssertGreaterThan(solidDarkness, 0.70, "Text in the opaque leading region should render at full contrast")
+        XCTAssertGreaterThan(
+            midFadeUpperDarkness,
+            0.12,
+            "Overflowing text should continue rendering full glyphs into the fade zone rather than replacing them with an ellipsis"
+        )
+        XCTAssertLessThan(
+            midFadeAllDarkness,
+            solidDarkness - 0.12,
+            "Trailing 20pt fade zone should reduce ink opacity compared to the opaque region"
+        )
+        XCTAssertLessThan(
+            trailingEdgeDarkness,
+            0.22,
+            "Far trailing edge should fade smoothly toward transparent"
+        )
+
+        // Fitting text (even extending into the last 20pt of the container) stays unmasked and crisp.
+        let fittingHost = NSHostingView(
+            rootView: FadingSingleLineText(
+                text: "MMMMMMMMMM",
+                font: .system(size: BrowserChromeMetrics.textSize)
+            )
+            .foregroundStyle(Color.black)
+            .frame(width: boxWidth, height: boxHeight)
+            .background(Color.white)
+            .environment(\.colorScheme, .light)
+        )
+        fittingHost.frame = NSRect(x: 0, y: 0, width: boxWidth, height: boxHeight)
+        window.contentView = fittingHost
+        window.layoutIfNeeded()
+        await settleLayout(fittingHost)
+
+        let fittingBitmap = try XCTUnwrap(fittingHost.bitmapImageRepForCachingDisplay(in: fittingHost.bounds))
+        fittingHost.cacheDisplay(in: fittingHost.bounds, to: fittingBitmap)
+        let fittingEndDarkness = maxDarkness(in: fittingBitmap, xRange: 118...134, yFractionRange: 0.25...0.50)
+        XCTAssertGreaterThan(
+            fittingEndDarkness,
+            0.70,
+            "Text that fits inside the available width should remain crisp without fading"
+        )
+
+        // 2. End-to-end EmbeddedBrowserPane check in expanded vertical rail and horizontal tabs:
+        // long tab titles keep exact tab dimensions and fade cleanly without bleeding past the tab.
+        let prefs = isolatedTestPreferences()
+        let session = EmbeddedBrowserSession(persistent: false, defaults: prefs)
+        defer { session.shutdown() }
+        let longHostURL = try XCTUnwrap(URL(string: "https://\(String(repeating: "m", count: 40)).example.com/"))
+        let longTabID = try session.createTab(url: longHostURL)
+        session.selectTab(longTabID)
+
+        let state = AppState(tasks: [], preferences: prefs, browserSession: session)
+        state.usesVerticalBrowserTabs = true
+        state.keepsVerticalBrowserTabsExpanded = true
+        state.isBrowserPresented = true
+
+        let workspaceHost = NSHostingView(
+            rootView: WebWorkspaceView(state: state)
+                .environment(\.colorScheme, .light)
+        )
+        let workspaceWindow = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1_200, height: 740),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        workspaceWindow.appearance = NSAppearance(named: .aqua)
+        workspaceWindow.isReleasedWhenClosed = false
+        workspaceWindow.contentView = workspaceHost
+        workspaceWindow.makeKeyAndOrderFront(nil)
+        defer { workspaceWindow.close() }
+        await settleLayout(workspaceHost)
+
+        let split = try XCTUnwrap(nativeViews(in: workspaceHost).compactMap { $0 as? NSSplitView }.first)
+        let pane = try XCTUnwrap(split.arrangedSubviews.last)
+        let longWorkspaceID = try XCTUnwrap(session.humanTab(id: longTabID)?.workspaceID)
+        let verticalAnchor = try XCTUnwrap(
+            nativeViews(in: pane)
+                .compactMap { $0 as? BrowserTabAnchorView }
+                .first { $0.tab == .browser(longWorkspaceID) }
+        )
+        let verticalRect = verticalAnchor.convert(verticalAnchor.bounds, to: pane)
+        XCTAssertEqual(verticalRect.width, BrowserChromeMetrics.tabWidth, accuracy: 2)
+        XCTAssertEqual(verticalRect.height, BrowserChromeMetrics.verticalTabHeight, accuracy: 1)
+
+        let verticalBitmap = try XCTUnwrap(pane.bitmapImageRepForCachingDisplay(in: pane.bounds))
+        pane.cacheDisplay(in: pane.bounds, to: verticalBitmap)
+        let vsx = CGFloat(verticalBitmap.pixelsWide) / pane.bounds.width
+        let vsy = CGFloat(verticalBitmap.pixelsHigh) / pane.bounds.height
+        let selectedBg = try XCTUnwrap(
+            NSColor(BrowserChromeMetrics.tabSelectedFill(for: .light)).usingColorSpace(.sRGB)
+        )
+
+        func maxContrastAgainstSelectedTab(xRange: ClosedRange<CGFloat>, yInset: CGFloat = 8) -> CGFloat {
+            let minX = max(0, Int(floor(xRange.lowerBound * vsx)))
+            let maxX = min(verticalBitmap.pixelsWide - 1, Int(ceil(xRange.upperBound * vsx)))
+            let topY = pane.bounds.height - (verticalRect.maxY - yInset)
+            let bottomY = pane.bounds.height - (verticalRect.minY + yInset)
+            let minY = max(0, Int(floor(min(topY, bottomY) * vsy)))
+            let maxY = min(verticalBitmap.pixelsHigh - 1, Int(ceil(max(topY, bottomY) * vsy)))
+            var peak: CGFloat = 0
+            for py in minY...maxY {
+                for px in minX...maxX {
+                    if let c = verticalBitmap.colorAt(x: px, y: py)?.usingColorSpace(.sRGB) {
+                        let dr = abs(c.redComponent - selectedBg.redComponent)
+                        let dg = abs(c.greenComponent - selectedBg.greenComponent)
+                        let db = abs(c.blueComponent - selectedBg.blueComponent)
+                        let diff = (dr + dg + db) / 3
+                        if diff > peak { peak = diff }
+                    }
+                }
+            }
+            return peak
+        }
+
+        // Selected vertical tab layout: 8*scale padding + 14*scale favicon + 6*scale spacing on left,
+        // 4*scale spacing + 18*scale close button + 8*scale padding on right (~39.2pt from maxX).
+        let scale = BrowserChromeMetrics.tabScale
+        let titleStartX = verticalRect.minX + (8 + 14 + 6) * scale
+        let titleEndX = verticalRect.maxX - (8 + 18 + 4) * scale
+        let tabSolidContrast = maxContrastAgainstSelectedTab(xRange: (titleStartX + 10)...(titleEndX - 30))
+        let tabTrailingContrast = maxContrastAgainstSelectedTab(xRange: (titleEndX - 2)...(titleEndX - 0.5))
+        XCTAssertGreaterThan(tabSolidContrast, 0.45, "Vertical browser tab title should render crisp ink before the fade")
+        XCTAssertLessThan(
+            tabTrailingContrast,
+            tabSolidContrast * 0.45,
+            "Vertical browser tab title should fade out smoothly before the close button"
+        )
+
+        // Switching to horizontal tabs keeps exact horizontal tab dimensions.
+        state.usesVerticalBrowserTabs = false
+        await settleLayout(workspaceHost)
+
+        let horizontalAnchor = try XCTUnwrap(
+            nativeViews(in: pane)
+                .compactMap { $0 as? BrowserTabAnchorView }
+                .first { $0.tab == .browser(longWorkspaceID) }
+        )
+        let horizontalRect = horizontalAnchor.convert(horizontalAnchor.bounds, to: pane)
+        XCTAssertEqual(horizontalRect.width, BrowserChromeMetrics.horizontalTabWidth, accuracy: 2)
+        XCTAssertEqual(horizontalRect.height, BrowserChromeMetrics.addressHeight, accuracy: 1)
+    }
+
+    @MainActor
     private func nativeViews(in root: NSView) -> [NSView] {
         var pending = [root]
         var result: [NSView] = []

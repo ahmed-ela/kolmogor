@@ -20,6 +20,8 @@ enum BrowserChromeMetrics {
     static let railWidth = verticalTabHeight + 2 * railInset
     static let expandedRailWidth = tabWidth + 2 * railInset
     static let tabSpacing: CGFloat = 4
+    // Matches WebUI/src/styles.css (.task-row-title) trailing fade width on sidebar tabs.
+    static let tabTitleFadeWidth: CGFloat = 20
 
     static func headerHeight(nativeInset: CGFloat, scaled: Bool = true) -> CGFloat {
         guard nativeInset > 0 else { return rowHeight }
@@ -575,15 +577,17 @@ struct EmbeddedBrowserPane: View {
                                     tabSearchFavicon(for: tab)
                                         .frame(width: 14 * scale, height: 14 * scale)
                                     VStack(alignment: .leading, spacing: 1) {
-                                        Text(title)
-                                            .font(.system(size: 13.5, weight: highlighted || isCurrent ? .medium : .regular))
-                                            .lineLimit(1)
-                                            .foregroundStyle(.primary)
+                                        FadingSingleLineText(
+                                            text: title,
+                                            font: .system(size: 13.5, weight: highlighted || isCurrent ? .medium : .regular)
+                                        )
+                                        .foregroundStyle(.primary)
                                         if let host = tab.url?.host, !host.isEmpty {
-                                            Text(host.hasPrefix("www.") ? String(host.dropFirst(4)) : host)
-                                                .font(.system(size: 11))
-                                                .lineLimit(1)
-                                                .foregroundStyle(.secondary)
+                                            FadingSingleLineText(
+                                                text: host.hasPrefix("www.") ? String(host.dropFirst(4)) : host,
+                                                font: .system(size: 11)
+                                            )
+                                            .foregroundStyle(.secondary)
                                         }
                                     }
                                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -684,10 +688,11 @@ struct EmbeddedBrowserPane: View {
                                                 tabSearchFavicon(for: tab)
                                                     .frame(width: 15, height: 15)
                                                 VStack(alignment: .leading, spacing: 1) {
-                                                    Text(title)
-                                                        .font(.system(size: 13.5, weight: highlighted || isCurrent ? .medium : .regular))
-                                                        .lineLimit(1)
-                                                        .foregroundStyle(.primary)
+                                                    FadingSingleLineText(
+                                                        text: title,
+                                                        font: .system(size: 13.5, weight: highlighted || isCurrent ? .medium : .regular)
+                                                    )
+                                                    .foregroundStyle(.primary)
                                                     if let url = tab.url?.absoluteString, !url.isEmpty {
                                                         Text(url)
                                                             .font(.system(size: 11.5))
@@ -1680,6 +1685,56 @@ private struct LoadingFavicon: View {
     }
 }
 
+/// Single-line text that stays crisp when it fits and clips with a smooth
+/// trailing alpha fade instead of an ellipsis when it overflows.
+@MainActor
+struct FadingSingleLineText: View {
+    let text: String
+    let font: Font
+    var fadeWidth: CGFloat = BrowserChromeMetrics.tabTitleFadeWidth
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            Text(text)
+                .font(font)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+            fadingBody
+        }
+        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var fadingBody: some View {
+        Text(text)
+            .font(font)
+            .lineLimit(1)
+            .hidden()
+            .accessibilityHidden(true)
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+            .overlay(alignment: .leading) {
+                Text(text)
+                    .font(font)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+            .clipped()
+            .mask {
+                GeometryReader { proxy in
+                    let fade = min(fadeWidth, proxy.size.width)
+                    HStack(spacing: 0) {
+                        Color.black
+                        LinearGradient(
+                            colors: [.black, .clear],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+                        .frame(width: fade)
+                    }
+                }
+            }
+    }
+}
+
 @MainActor
 private struct EmbeddedBrowserTabButton: View {
     let tab: EmbeddedBrowserTab
@@ -1728,10 +1783,10 @@ private struct EmbeddedBrowserTabButton: View {
                     favicon.frame(width: 14 * scale, height: 14 * scale)
                     if !compact {
                         if pinned { Image(systemName: "pin.fill").font(.system(size: 10 * scale)).accessibilityLabel("Pinned") }
-                        Text(displayTitle)
-                            .font(.system(size: BrowserChromeMetrics.textSize, weight: selected ? .medium : .regular))
-                            .lineLimit(1)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                        FadingSingleLineText(
+                            text: displayTitle,
+                            font: .system(size: BrowserChromeMetrics.textSize, weight: selected ? .medium : .regular)
+                        )
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
