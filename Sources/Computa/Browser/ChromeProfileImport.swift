@@ -262,6 +262,9 @@ enum ChromeProfileImport {
                     parts.append((error as? ChromePasswordSource.Failure ?? .unreadable).localizedDescription)
                 }
             }
+            for tab in state.browserSession.workspaceBrowserTabs {
+                state.browserSession.refreshSavedLogins(for: tab.id)
+            }
         }
         state.chromeProfileImportStatus = parts.joined(separator: " ")
     }

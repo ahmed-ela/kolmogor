@@ -32,6 +32,9 @@ final class EmbeddedBrowserTab: Identifiable {
     fileprivate(set) var error: String?
     fileprivate(set) var isWebInspectorEnabled = false
     fileprivate(set) var isWebInspectorAvailable = false
+    fileprivate(set) var savedLoginOrigin: String?
+    fileprivate(set) var savedLoginAccounts: [String] = []
+    fileprivate(set) var hasLoginForm = false
 
     fileprivate init(id: UUID = UUID(), workspaceID: UUID = UUID(), isPopup: Bool = false, kimiProfileID: UUID? = nil, requestsMobileSite: Bool = false) {
         self.workspaceID = workspaceID
@@ -72,6 +75,189 @@ final class EmbeddedBrowserSession {
             case .inspectionUnavailable: "Web Inspector is unavailable for this tab while a task owns or uses it."
             case .cookieMaintenancePending: "The browser profile is completing a local maintenance operation."
             }
+        }
+    }
+
+    struct PendingLoginSave: Identifiable {
+        let id = UUID()
+        let tabID: UUID
+        let origin: String
+        let username: String
+        let password: String
+        let isUpdate: Bool
+    }
+
+    private(set) var autofillPromptTabID: UUID?
+    private(set) var pendingLoginSave: PendingLoginSave?
+    @ObservationIgnored var savedLoginsVaultOverrideForTesting: BrowserSavedLogins?
+    @ObservationIgnored private var dismissedAutofillDocuments: [UUID: UUID] = [:]
+    @ObservationIgnored private var rememberedLoginUsernames: [UUID: (origin: String, username: String)] = [:]
+    @ObservationIgnored private var neverSaveOriginsInMemory: Set<String> = []
+
+    var savedLoginsVault: BrowserSavedLogins? {
+        savedLoginsVaultOverrideForTesting ?? workspaceProfileID.map(BrowserSavedLogins.forProfile)
+    }
+
+    private var neverSaveOriginsKey: String? {
+        guard let profile = workspaceProfileID ?? profileID else { return nil }
+        return "Computa.BrowserSavedLogins.NeverSave.v1." + profile.uuidString
+    }
+
+    func isNeverSaveOrigin(_ origin: String) -> Bool {
+        if neverSaveOriginsInMemory.contains(origin) { return true }
+        guard let key = neverSaveOriginsKey else { return false }
+        let saved = defaults.stringArray(forKey: key) ?? []
+        return saved.contains(origin)
+    }
+
+    private func addNeverSaveOrigin(_ origin: String) {
+        neverSaveOriginsInMemory.insert(origin)
+        guard let key = neverSaveOriginsKey else { return }
+        var saved = defaults.stringArray(forKey: key) ?? []
+        if !saved.contains(origin) {
+            saved.append(origin)
+            defaults.set(saved, forKey: key)
+        }
+    }
+
+    func refreshSavedLogins(for tabID: UUID) {
+        guard let entry = entries[tabID], !entry.isModelOwned, !entry.isToolOwned else { return }
+        guard entry.view.hasOnlySecureContent,
+              let origin = BrowserSavedLogins.origin(for: entry.view.url),
+              let vault = savedLoginsVault else {
+            entry.tab.savedLoginOrigin = nil
+            entry.tab.savedLoginAccounts = []
+            if autofillPromptTabID == tabID { autofillPromptTabID = nil }
+            return
+        }
+        let accounts = (try? vault.accounts(for: origin)) ?? []
+        entry.tab.savedLoginOrigin = origin
+        entry.tab.savedLoginAccounts = accounts
+        if accounts.isEmpty && autofillPromptTabID == tabID {
+            autofillPromptTabID = nil
+        }
+    }
+
+    func refreshSavedLogins(forOrigin origin: String) {
+        for (id, entry) in entries where !entry.isModelOwned && !entry.isToolOwned {
+            if BrowserSavedLogins.origin(for: entry.view.url) == origin || entry.tab.savedLoginOrigin == origin {
+                refreshSavedLogins(for: id)
+            }
+        }
+    }
+
+    func requestAutofillPrompt(for tabID: UUID) {
+        guard let entry = entries[tabID], !entry.isModelOwned, !entry.isToolOwned else { return }
+        refreshSavedLogins(for: tabID)
+        guard !entry.tab.savedLoginAccounts.isEmpty else { return }
+        dismissedAutofillDocuments.removeValue(forKey: tabID)
+        autofillPromptTabID = tabID
+    }
+
+    func dismissAutofillPrompt(for tabID: UUID, suppressForDocument: Bool = true) {
+        if autofillPromptTabID == tabID { autofillPromptTabID = nil }
+        if suppressForDocument, let docID = entries[tabID]?.tab.documentID {
+            dismissedAutofillDocuments[tabID] = docID
+        }
+    }
+
+    @discardableResult
+    func fillSavedLogin(account: String, in tabID: UUID) async -> String? {
+        guard let entry = entries[tabID], !entry.isModelOwned, !entry.isToolOwned,
+              let vault = savedLoginsVault,
+              entry.view.hasOnlySecureContent,
+              let origin = BrowserSavedLogins.origin(for: entry.view.url) else {
+            return BrowserSavedLogins.Failure.changed.localizedDescription
+        }
+        let page = BrowserLoginControls.Page(tabID: tabID, document: entry.tab.documentID, origin: origin, view: entry.view)
+        do {
+            try await BrowserLoginControls.fillAccount(account, on: page, vault: vault)
+            dismissAutofillPrompt(for: tabID, suppressForDocument: true)
+            focusPageAfterEditing(tabID)
+            return nil
+        } catch {
+            return (error as? BrowserSavedLogins.Failure)?.localizedDescription ?? "Couldn’t fill saved login on this page."
+        }
+    }
+
+    @discardableResult
+    func savePendingLogin(username: String) -> String? {
+        guard let pending = pendingLoginSave, let vault = savedLoginsVault else { return nil }
+        let trimmed = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        do {
+            _ = try vault.saveLogin(username: trimmed, password: pending.password, for: pending.origin)
+            pendingLoginSave = nil
+            refreshSavedLogins(forOrigin: pending.origin)
+            return nil
+        } catch {
+            return (error as? BrowserSavedLogins.Failure)?.localizedDescription ?? "Couldn’t save login to Keychain."
+        }
+    }
+
+    func dismissPendingLoginSave() {
+        pendingLoginSave = nil
+    }
+
+    func neverSavePendingLoginOrigin() {
+        guard let pending = pendingLoginSave else { return }
+        addNeverSaveOrigin(pending.origin)
+        pendingLoginSave = nil
+    }
+
+    fileprivate func receivedLoginMonitorMessage(_ message: WKScriptMessage) {
+        guard message.frameInfo.isMainFrame,
+              let webView = message.webView,
+              let entry = entries.values.first(where: { $0.view === webView }),
+              !entry.isModelOwned, !entry.isToolOwned,
+              webView.hasOnlySecureContent,
+              let body = message.body as? [String: Any],
+              let kind = body["kind"] as? String,
+              let rawOrigin = body["origin"] as? String,
+              let origin = BrowserSavedLogins.origin(for: URL(string: rawOrigin)),
+              BrowserSavedLogins.origin(for: webView.url) == origin
+        else { return }
+
+        let tabID = entry.tab.id
+        switch kind {
+        case "formState":
+            let hasLoginForm = body["hasLoginForm"] as? Bool == true
+            let focusedLoginField = body["focusedLoginField"] as? Bool == true
+            entry.tab.hasLoginForm = hasLoginForm
+            refreshSavedLogins(for: tabID)
+            if focusedLoginField && hasLoginForm && !entry.tab.savedLoginAccounts.isEmpty
+                && dismissedAutofillDocuments[tabID] != entry.tab.documentID
+                && pendingLoginSave?.tabID != tabID {
+                autofillPromptTabID = tabID
+            } else if !hasLoginForm && autofillPromptTabID == tabID {
+                autofillPromptTabID = nil
+            }
+        case "usernameEntered":
+            let username = (body["username"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !username.isEmpty {
+                rememberedLoginUsernames[tabID] = (origin: origin, username: username)
+            }
+        case "credentialSubmitted":
+            guard let password = body["password"] as? String, !password.isEmpty,
+                  !isNeverSaveOrigin(origin),
+                  let vault = savedLoginsVault else { return }
+            var username = (body["username"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if username.isEmpty, let remembered = rememberedLoginUsernames[tabID], remembered.origin == origin {
+                username = remembered.username
+            }
+            rememberedLoginUsernames.removeValue(forKey: tabID)
+            guard let change = try? vault.classify(username: username, password: password, for: origin) else { return }
+            switch change {
+            case .unchanged:
+                return
+            case .new:
+                if autofillPromptTabID == tabID { autofillPromptTabID = nil }
+                pendingLoginSave = PendingLoginSave(tabID: tabID, origin: origin, username: username, password: password, isUpdate: false)
+            case .updated:
+                if autofillPromptTabID == tabID { autofillPromptTabID = nil }
+                pendingLoginSave = PendingLoginSave(tabID: tabID, origin: origin, username: username, password: password, isUpdate: true)
+            }
+        default:
+            break
         }
     }
 
@@ -375,6 +561,7 @@ final class EmbeddedBrowserSession {
         let usesIsolatedChatGPTProfile: Bool
         let navigationChanges = EmbeddedModelChangeChannel(ownerToken: UUID().uuidString)
         let popupOpenerTabID: UUID?
+        let ownsLoginMonitor: Bool
         var awaitingPopupPinAddress = false
         var popupPinNavigation = PopupPinNavigation.pending
         var restoreURL: URL?
@@ -499,7 +686,7 @@ final class EmbeddedBrowserSession {
         var humanCheckpointURL: URL?
 
         init(tab: EmbeddedBrowserTab, view: WKWebView, delegate: EmbeddedBrowserDelegate, isModelOwned: Bool, isToolOwned: Bool = false,
-             popupOpenerTabID: UUID? = nil, usesIsolatedChatGPTProfile: Bool = false) {
+             popupOpenerTabID: UUID? = nil, usesIsolatedChatGPTProfile: Bool = false, ownsLoginMonitor: Bool = false) {
             self.tab = tab
             self.view = view
             self.defaultSchedulingPolicy = view.configuration.preferences.inactiveSchedulingPolicy
@@ -508,6 +695,7 @@ final class EmbeddedBrowserSession {
             self.isToolOwned = isToolOwned
             self.usesIsolatedChatGPTProfile = usesIsolatedChatGPTProfile
             self.popupOpenerTabID = popupOpenerTabID
+            self.ownsLoginMonitor = ownsLoginMonitor
         }
     }
 
@@ -1073,6 +1261,20 @@ final class EmbeddedBrowserSession {
         // Apply before construction/initial navigation for human, tool, model
         // and popup tabs. Keep WebKit's own platform/engine user-agent prefix.
         configuration.applicationNameForUserAgent = EmbeddedBrowserIdentity.currentApplicationName
+        let ownsLoginMonitor = !modelOwned && !toolOwned && popupOpenerTabID == nil
+        if ownsLoginMonitor {
+            configuration.userContentController.addUserScript(WKUserScript(
+                source: BrowserLoginControls.loginMonitorScript,
+                injectionTime: .atDocumentEnd,
+                forMainFrameOnly: true,
+                in: .defaultClient
+            ))
+            configuration.userContentController.add(
+                EmbeddedLoginMonitorHandler(session: self),
+                contentWorld: .defaultClient,
+                name: BrowserLoginControls.loginMonitorHandlerName
+            )
+        }
         let tab = waking ?? EmbeddedBrowserTab(workspaceID: workspaceID, isPopup: popupOpenerTabID != nil, kimiProfileID: kimiProfileID, requestsMobileSite: requestsMobileSite)
         let view: WKWebView
         #if DEBUG
@@ -1099,7 +1301,8 @@ final class EmbeddedBrowserSession {
         view.uiDelegate = delegate
         view.allowsBackForwardNavigationGestures = true
         let entry = Entry(tab: tab, view: view, delegate: delegate, isModelOwned: modelOwned, isToolOwned: toolOwned,
-                          popupOpenerTabID: popupOpenerTabID, usesIsolatedChatGPTProfile: usesIsolatedChatGPTProfile)
+                          popupOpenerTabID: popupOpenerTabID, usesIsolatedChatGPTProfile: usesIsolatedChatGPTProfile,
+                          ownsLoginMonitor: ownsLoginMonitor)
         entries[tab.id] = entry
         tab.isDormant = false
         if waking == nil { tabs.append(tab) }
@@ -1210,6 +1413,16 @@ final class EmbeddedBrowserSession {
         entry.modelChanges?.close()
         entry.navigationChanges.close()
         cancelModelClocks(entry)
+        if entry.ownsLoginMonitor {
+            entry.view.configuration.userContentController.removeScriptMessageHandler(
+                forName: BrowserLoginControls.loginMonitorHandlerName,
+                contentWorld: .defaultClient
+            )
+        }
+        dismissedAutofillDocuments.removeValue(forKey: id)
+        rememberedLoginUsernames.removeValue(forKey: id)
+        if autofillPromptTabID == id { autofillPromptTabID = nil }
+        if pendingLoginSave?.tabID == id { pendingLoginSave = nil }
         if let world = entry.modelSignalWorld {
             entry.view.configuration.userContentController.removeScriptMessageHandler(forName: Self.modelSignalName, contentWorld: world)
             entry.view.configuration.userContentController.removeScriptMessageHandler(forName: Self.modelDiagnosticName, contentWorld: world)
@@ -3923,6 +4136,10 @@ final class EmbeddedBrowserSession {
         cancelModelNativeFocusDiagnostic()
         #endif
         isShutdown = true
+        autofillPromptTabID = nil
+        pendingLoginSave = nil
+        dismissedAutofillDocuments.removeAll()
+        rememberedLoginUsernames.removeAll()
         pressureSource?.cancel()
         pressureSource = nil
         geminiCookieTimeline?.stop()
@@ -4524,6 +4741,9 @@ final class EmbeddedBrowserSession {
         entry.preparedDocumentNavigation = false
         refresh(tabID, view: view)
         entry.tab.isLoading = false
+        if !entry.isModelOwned && !entry.isToolOwned {
+            refreshSavedLogins(for: tabID)
+        }
         if let error, (error as NSError).code != NSURLErrorCancelled {
             report("The page could not load. \(error.localizedDescription)", tabID: tabID)
         }
@@ -4570,6 +4790,18 @@ final class EmbeddedBrowserSession {
         }
         entry.fitPresentedPage(newDocument: true)
         refresh(tabID, view: view, committedNavigation: true)
+        if !entry.isModelOwned && !entry.isToolOwned {
+            entry.tab.hasLoginForm = false
+            if autofillPromptTabID == tabID { autofillPromptTabID = nil }
+            let newOrigin = BrowserSavedLogins.origin(for: view.url)
+            if let pending = pendingLoginSave, pending.tabID == tabID, pending.origin != newOrigin {
+                pendingLoginSave = nil
+            }
+            if let remembered = rememberedLoginUsernames[tabID], remembered.origin != newOrigin {
+                rememberedLoginUsernames.removeValue(forKey: tabID)
+            }
+            refreshSavedLogins(for: tabID)
+        }
         emitGeminiPostBlockNativeEvent(entry, .committed)
     }
 
@@ -4844,6 +5076,16 @@ private final class EmbeddedModelWebView: WKWebView {
 
     private func ownsResponder(_ responder: NSResponder) -> Bool {
         responder === self || (responder as? NSView)?.isDescendant(of: self) == true
+    }
+}
+
+@MainActor
+private final class EmbeddedLoginMonitorHandler: NSObject, WKScriptMessageHandler {
+    private weak var session: EmbeddedBrowserSession?
+
+    init(session: EmbeddedBrowserSession) { self.session = session }
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        session?.receivedLoginMonitorMessage(message)
     }
 }
 
