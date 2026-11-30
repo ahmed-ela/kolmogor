@@ -12,7 +12,7 @@ const profile=mkdtempSync(join(tmpdir(),'kolmogor-chrome-saved-login-'));
 const account='demo@example.invalid';
 const site='https://login.microsoftonline.com', start='https://outlook.office.com/mail/', login=site+'/common/oauth2/v2.0/authorize?client_id=9199bf20-a13f-4107-85dc-02114787ef48&redirect_uri=https%3A%2F%2Foutlook.office.com%2Fmail%2F';
 const dummy=randomBytes(24).toString('hex');
-const form='<div id="displayName">'+account+'</div><form method="post" action="/fixture/complete">'+
+const form='<div id="displayName">'+account+'</div><form method="post" target="_top" action="/fixture/complete">'+
     '<input type="email" name="loginfmt" autocomplete="username" value="'+account+'" style="display:none">'+
     '<input type="password" name="passwd" autocomplete="current-password"><input type="submit" id="idSIButton9" value="Sign in"></form>';
 let ctx,submissions=0;
@@ -54,6 +54,9 @@ try {
     const r=await prepare(ticket);assert.ok(r.ok && r.status.ready);
     return [ticket,r.status.document];
   };
+  await page.locator('form').evaluate(f=>{f.target='_blank';});
+  assert.equal((await observe()).ok,false);
+  await page.locator('form').evaluate(f=>{f.target='_top';});
   let args=await issue();
   assert.equal((await execute(...args,{account:'other@example.invalid'})).ok,false);
   args=await issue(); await page.reload();
@@ -64,6 +67,10 @@ try {
   await page.locator('#idSIButton9').evaluate(b=>b.replaceWith(b.cloneNode(true)));
   assert.equal((await execute(...args)).ok,false);
   args=await issue(); assert.equal(submissions,0);
+  if (process.env.KOLMOGOR_FIXTURE_DEVICE) {
+    const {phoneApproval} = await import('./phone-fixture.mjs');
+    args = await phoneApproval({target,account,prepare});
+  }
   assert.equal((await execute(...args)).ok,true);
   await page.waitForURL(site+'/fixture/complete',{timeout:8000});
   assert.equal(submissions,1);assert.equal((await execute(...args)).ok,false);

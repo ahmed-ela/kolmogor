@@ -384,7 +384,7 @@ async function outlookSavedLogin(item,action) {
     if (formFields.length!==1) return;
     const field=formFields[0], form=field.form, button=document.getElementById('idSIButton9'), label=document.getElementById('displayName');
     if (!field.matches('input[type=password][name=passwd]') || field.disabled || field.readOnly || !form || !visible(label) ||
-        form.method!=='post' || new URL(form.action).origin!==location.origin || !['','_self'].includes(form.target.toLowerCase()) ||
+        form.method!=='post' || new URL(form.action).origin!==location.origin || !['','_self','_top'].includes(form.target.toLowerCase()) ||
         button?.form!==form || !visible(button) || !button.matches('input[type=submit],button[type=submit]') ||
         button.matches(':disabled,[aria-disabled=true],[formaction],[formtarget],[formmethod]') ||
         (button.innerText||button.value||'').trim().toLowerCase()!=='sign in') return;

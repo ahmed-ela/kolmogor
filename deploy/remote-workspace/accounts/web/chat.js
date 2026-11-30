@@ -356,7 +356,7 @@ export function openChats(account) {
           handoff.textContent = 'Approve with Face ID';
           handoff.hidden = false;
         } else if (host === 'login.microsoftonline.com' && step === 'outlook-choose-login') {
-          signInStatus.textContent = 'Choose your saved Microsoft login in workspace Chrome, then tap Check again.';
+          signInStatus.textContent = 'Choose your saved Microsoft login in workspace Chrome, or add it in Chrome Password Manager. Then tap Check again.';
           browser.textContent = 'Open Microsoft sign-in';
         } else if (step === 'codex-device' && ['auth.openai.com','chatgpt.com'].includes(host)) {
           signInStatus.textContent = 'Open the provider’s form on this device and enter your device code there.';
