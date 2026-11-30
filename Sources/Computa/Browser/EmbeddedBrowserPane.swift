@@ -904,6 +904,9 @@ struct EmbeddedBrowserPane: View {
             .onChange(of: selectedTab?.id) { _, id in
                 if let id { scroll.scrollTo(id, anchor: vertical ? nil : .trailing) }
             }
+            .onChange(of: visibleTabs.map(\.id)) { _, _ in
+                if let id = selectedTab?.id { scroll.scrollTo(id, anchor: vertical ? nil : .trailing) }
+            }
             .onChange(of: stickyNewTab) { _, _ in
                 if vertical, let id = selectedTab?.id { scroll.scrollTo(id) }
             }
