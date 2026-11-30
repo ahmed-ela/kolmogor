@@ -253,7 +253,7 @@ struct WebWorkspaceView: View {
                 }
             } else if launcherPresented && launcherAllowed {
                 Color.black.opacity(0.10).onTapGesture { launcherPresented = false }
-                WorkspaceTabLauncher(library: ChromeProfileLibrary(profile: state.browserSession.workspaceProfileID),
+                WorkspaceTabLauncher(library: state.browserSession.historyLibrary,
                                      error: launcherError, protectFocus: { field, active in
                     if let selectedPageID { state.browserSession.protectCommandField(field, on: selectedPageID, active: active) }
                 }, launch: launch, openPage: { url in

@@ -161,7 +161,7 @@ struct BrowserAddressPalette: View {
             }
         }
         .task(id: text) {
-            let results = await ChromeProfileLibrary.Results.search(text, in: ChromeProfileLibrary(profile: state.browserSession.workspaceProfileID))
+            let results = await ChromeProfileLibrary.Results.search(text, in: state.browserSession.historyLibrary)
             if !Task.isCancelled { imported = results }
         }
         .onChange(of: choices.count) { _, count in selectedIndex = min(selectedIndex, max(0, count - 1)) }

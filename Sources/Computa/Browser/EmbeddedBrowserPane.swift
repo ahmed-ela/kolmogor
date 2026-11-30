@@ -74,6 +74,14 @@ struct EmbeddedBrowserPane: View {
     let onClose: () -> Void
 
     @State private var address = ""
+    @State private var addressTypedQuery = ""
+    @State private var addressEdited = false
+    @State private var suppressInlineAutofill = false
+    @State private var addressSuggestions = ChromeProfileLibrary.Results()
+    @State private var selectedSuggestionIndex: Int?
+    @State private var hoveredSuggestionURL: URL?
+    @State private var topSites: [ChromeProfileLibrary.Suggestion] = []
+    @State private var topSitesRevision = 0
     @State private var addressError: String?
     @State private var addressFocused = false
     @State private var addressFocusRequest = 0
@@ -87,6 +95,31 @@ struct EmbeddedBrowserPane: View {
     private var vertical: Bool { !usesSidebarTabs && workspace?.state.usesVerticalBrowserTabs == true }
     private var railPinnedExpanded: Bool { vertical && workspace?.state.keepsVerticalBrowserTabsExpanded == true }
     private var railExpanded: Bool { railPinnedExpanded || railHovered }
+
+    private var visibleAddressSuggestions: [ChromeProfileLibrary.Suggestion] {
+        guard addressFocused, addressEdited,
+              !addressTypedQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              addressSuggestions.query == addressTypedQuery else { return [] }
+        return addressSuggestions.entries
+    }
+
+    private var inlineAddressCompletion: String? {
+        guard addressFocused, addressEdited, !suppressInlineAutofill, selectedSuggestionIndex == nil else { return nil }
+        return ChromeProfileLibrary.inlineCompletion(for: addressTypedQuery, from: visibleAddressSuggestions)
+    }
+
+    private var addressSearchKey: String {
+        addressFocused && addressEdited ? addressTypedQuery : ""
+    }
+
+    private var showsEmptyPage: Bool {
+        guard let tab = selectedTab else { return true }
+        return session.webView(for: tab.id) == nil || (tab.url == nil && !tab.isLoading && !tab.isPopup)
+    }
+
+    private var topSitesLoadKey: String {
+        "\(showsEmptyPage)-\(selectedTab?.id.uuidString ?? "none")-\(topSitesRevision)"
+    }
 
     private var selectedTab: EmbeddedBrowserTab? {
         if let workspace {
@@ -116,6 +149,11 @@ struct EmbeddedBrowserPane: View {
                 .overlay(alignment: .trailing) {
                     if vertical { verticalRail }
                 }
+                .overlay(alignment: .top) {
+                    if !visibleAddressSuggestions.isEmpty {
+                        addressSuggestionsDropdown
+                    }
+                }
                 .animation(reduceMotion ? nil : .easeInOut(duration: 0.14), value: railPinnedExpanded)
         }
         .background(Color(nsColor: .windowBackgroundColor))
@@ -126,14 +164,42 @@ struct EmbeddedBrowserPane: View {
         .onAppear { synchronizeAddress() }
         .onChange(of: selectedTab?.id) { _, _ in
             addressError = nil
+            clearAddressSuggestions()
             address = selectedTab?.url?.absoluteString ?? ""
         }
         .onChange(of: selectedTab?.url) { _, _ in synchronizeAddress() }
         .onChange(of: addressFocused) { _, focused in
-            if !focused { synchronizeAddress() }
+            if !focused {
+                clearAddressSuggestions()
+                synchronizeAddress()
+            }
         }
         .onChange(of: isInteractionBlocked) { _, blocked in
             if blocked { blurAddress() }
+        }
+        .task(id: addressSearchKey) {
+            guard !addressSearchKey.isEmpty else {
+                addressSuggestions = .init()
+                selectedSuggestionIndex = nil
+                return
+            }
+            let results = await ChromeProfileLibrary.Results.search(addressSearchKey, in: session.historyLibrary, limit: 6)
+            if !Task.isCancelled {
+                addressSuggestions = results
+                if let selected = selectedSuggestionIndex, selected >= results.entries.count {
+                    selectedSuggestionIndex = nil
+                }
+            }
+        }
+        .task(id: topSitesLoadKey) {
+            guard showsEmptyPage, let library = session.historyLibrary else {
+                if !showsEmptyPage { topSites = [] }
+                return
+            }
+            let sites = await Task.detached(priority: .userInitiated) {
+                (try? library.topSites(limit: 8)) ?? []
+            }.value
+            if !Task.isCancelled { topSites = sites }
         }
     }
 
@@ -390,7 +456,16 @@ struct EmbeddedBrowserPane: View {
                         focusRequest: addressFocusRequest,
                         blurRequest: addressBlurRequest,
                         placeholder: "Search or enter a website address",
-                        onSubmit: navigate,
+                        typedPrefix: addressTypedQuery,
+                        inlineCompletion: inlineAddressCompletion,
+                        onUserEdit: { value, isDeletion in
+                            addressEdited = true
+                            selectedSuggestionIndex = nil
+                            suppressInlineAutofill = isDeletion
+                            addressTypedQuery = value
+                        },
+                        onMoveSelection: moveSuggestionSelection,
+                        onSubmit: submitAddress,
                         onCancel: blurAddress
                     )
                 }
@@ -400,7 +475,7 @@ struct EmbeddedBrowserPane: View {
                         focusAddressAndSelectAll()
                     }
                 }
-                Button(action: navigate) { Image(systemName: "arrow.right") }
+                Button { submitAddress(address) } label: { Image(systemName: "arrow.right") }
                     .disabled(!addressFocused || address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     .opacity(addressFocused ? 1 : 0)
                     .allowsHitTesting(addressFocused)
@@ -451,25 +526,201 @@ struct EmbeddedBrowserPane: View {
         .buttonStyle(.borderless)
     }
 
+    private var addressSuggestionsDropdown: some View {
+        let items = visibleAddressSuggestions
+        return VStack(alignment: .leading, spacing: 2) {
+            ForEach(Array(items.enumerated()), id: \.element.id) { index, suggestion in
+                let selected = selectedSuggestionIndex == index
+                let hovered = hoveredSuggestionURL == suggestion.url
+                HStack(spacing: 8) {
+                    Button { navigate(to: suggestion.url) } label: {
+                        HStack(spacing: 8) {
+                            cachedSiteIcon(for: suggestion, size: 15)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(suggestion.title)
+                                    .font(.system(size: 12.5, weight: selected ? .medium : .regular))
+                                    .lineLimit(1)
+                                if let host = suggestion.url.host, host != suggestion.title {
+                                    Text(displaySubtitle(for: suggestion.url))
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(suggestion.label)
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                    if !suggestion.bookmark, hovered || selected {
+                        Button { removeHistoryEntry(suggestion.url) } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 20, height: 20)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("Remove from history")
+                        .accessibilityLabel("Remove \(suggestion.title) from history")
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(
+                    BrowserChromeMetrics.tabFill(selected: selected, hovered: hovered, colorScheme: colorScheme),
+                    in: RoundedRectangle(cornerRadius: 7)
+                )
+                .onHover { inside in
+                    if inside { hoveredSuggestionURL = suggestion.url }
+                    else if hoveredSuggestionURL == suggestion.url { hoveredSuggestionURL = nil }
+                }
+            }
+        }
+        .padding(6)
+        .frame(maxWidth: 520, alignment: .leading)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
+        .overlay {
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(Color(nsColor: .separatorColor).opacity(0.6), lineWidth: 1)
+                .allowsHitTesting(false)
+        }
+        .shadow(color: .black.opacity(0.14), radius: 10, y: 4)
+        .padding(.horizontal, 14)
+        .padding(.top, 6)
+        .accessibilityIdentifier("browser-address-suggestions")
+    }
+
+    @ViewBuilder
+    private func cachedSiteIcon(for suggestion: ChromeProfileLibrary.Suggestion, size: CGFloat) -> some View {
+        if let data = session.cachedFavicon(for: suggestion.url), let image = NSImage(data: data) {
+            Image(nsImage: image)
+                .resizable()
+                .scaledToFit()
+                .frame(width: size, height: size)
+                .clipShape(RoundedRectangle(cornerRadius: 3))
+        } else {
+            Image(systemName: suggestion.bookmark ? "bookmark" : "globe")
+                .font(.system(size: size * 0.8))
+                .foregroundStyle(.secondary)
+                .frame(width: size, height: size)
+        }
+    }
+
+    private func displaySubtitle(for url: URL) -> String {
+        let raw = url.absoluteString
+        if raw.lowercased().hasPrefix("https://") { return String(raw.dropFirst(8)) }
+        if raw.lowercased().hasPrefix("http://") { return String(raw.dropFirst(7)) }
+        return raw
+    }
+
+    private func topSiteLabel(for site: ChromeProfileLibrary.Suggestion) -> String {
+        let title = site.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !title.isEmpty, title != site.url.absoluteString { return title }
+        let host = site.url.host ?? site.url.absoluteString
+        return host.lowercased().hasPrefix("www.") ? String(host.dropFirst(4)) : host
+    }
+
     private func emptyPage(hasTab: Bool) -> some View {
-        VStack(spacing: 10) {
-            Image(systemName: "globe").font(.system(size: 32, weight: .light))
-                .foregroundStyle(.secondary)
-            Text(hasTab ? (selectedTab?.requestsMobileSite == true ? "New mobile tab" : "New tab") : "Your browser, inside Kolmogor")
-                .font(.headline)
-            Text("Search or enter a website address to get started.")
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-            if !hasTab {
-                Button("New browser tab") { createTab() }
-                    .buttonStyle(.bordered)
-                    .padding(.top, 4)
+        VStack(spacing: 14) {
+            VStack(spacing: 10) {
+                Image(systemName: "globe").font(.system(size: 32, weight: .light))
+                    .foregroundStyle(.secondary)
+                Text(hasTab ? (selectedTab?.requestsMobileSite == true ? "New mobile tab" : "New tab") : "Your browser, inside Kolmogor")
+                    .font(.headline)
+                Text("Search or enter a website address to get started.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                if !hasTab {
+                    Button("New browser tab") { createTab() }
+                        .buttonStyle(.bordered)
+                        .padding(.top, 4)
+                }
+            }
+            if !topSites.isEmpty {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("Frequently Visited")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(minimum: 72, maximum: 112), spacing: 10), count: min(4, max(1, topSites.count))), spacing: 10) {
+                        ForEach(Array(topSites.enumerated()), id: \.element.id) { index, site in
+                            Button { navigate(to: site.url) } label: {
+                                VStack(spacing: 6) {
+                                    ZStack {
+                                        RoundedRectangle(cornerRadius: 10)
+                                            .fill(BrowserChromeMetrics.tabHoverFill(for: colorScheme))
+                                            .frame(width: 40, height: 40)
+                                        cachedSiteIcon(for: site, size: 20)
+                                    }
+                                    Text(topSiteLabel(for: site))
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 6)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .help(site.url.absoluteString)
+                            .accessibilityIdentifier("browser-top-site-\(index)")
+                            .contextMenu {
+                                if !site.bookmark {
+                                    Button("Remove from Frequently Visited") {
+                                        removeHistoryEntry(site.url)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                .frame(maxWidth: 420)
+                .padding(.top, 8)
+                .accessibilityIdentifier("browser-top-sites")
             }
         }
         .padding(24)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(nsColor: .textBackgroundColor))
+    }
+
+    private func clearAddressSuggestions() {
+        addressEdited = false
+        addressTypedQuery = ""
+        suppressInlineAutofill = false
+        addressSuggestions = .init()
+        selectedSuggestionIndex = nil
+        hoveredSuggestionURL = nil
+    }
+
+    private func moveSuggestionSelection(_ delta: Int) -> Bool {
+        let count = visibleAddressSuggestions.count
+        guard count > 0 else { return false }
+        if let current = selectedSuggestionIndex {
+            let next = current + delta
+            selectedSuggestionIndex = (0..<count).contains(next) ? next : nil
+        } else {
+            selectedSuggestionIndex = delta > 0 ? 0 : count - 1
+        }
+        return true
+    }
+
+    private func removeHistoryEntry(_ url: URL) {
+        addressSuggestions.entries.removeAll { $0.url == url }
+        topSites.removeAll { $0.url == url }
+        if let selected = selectedSuggestionIndex, selected >= visibleAddressSuggestions.count {
+            selectedSuggestionIndex = nil
+        }
+        guard let library = session.historyLibrary else { return }
+        Task { @MainActor in
+            await Task.detached(priority: .utility) {
+                try? library.remove(url: url)
+            }.value
+            topSitesRevision &+= 1
+        }
     }
 
     private func focusAddressAndSelectAll() {
@@ -480,6 +731,7 @@ struct EmbeddedBrowserPane: View {
     private func blurAddress() {
         addressBlurRequest &+= 1
         addressFocused = false
+        clearAddressSuggestions()
     }
 
     private func synchronizeAddress() {
@@ -501,16 +753,29 @@ struct EmbeddedBrowserPane: View {
         } catch { addressError = error.localizedDescription }
     }
 
-    private func navigate() {
+    private func submitAddress(_ rawInput: String) {
+        guard !isInteractionBlocked else { return }
+        if let index = selectedSuggestionIndex, visibleAddressSuggestions.indices.contains(index) {
+            navigate(to: visibleAddressSuggestions[index].url)
+            return
+        }
+        do {
+            let url = try EmbeddedBrowserURLPolicy.normalize(rawInput)
+            navigate(to: url)
+        } catch { addressError = error.localizedDescription }
+    }
+
+    private func navigate(to url: URL) {
         guard !isInteractionBlocked else { return }
         do {
-            let url = try EmbeddedBrowserURLPolicy.normalize(address)
             if let id = selectedTab?.id {
                 try session.navigate(tabID: id, to: url, fromAddressBar: true)
             } else {
-                _ = try session.createTab(url: url)
+                let id = try session.createTab(url: nil)
+                try session.navigate(tabID: id, to: url, fromAddressBar: true)
             }
             addressError = nil
+            address = url.absoluteString
             blurAddress()
         } catch { addressError = error.localizedDescription }
     }
@@ -740,7 +1005,11 @@ private struct EmbeddedBrowserAddressField: NSViewRepresentable {
     let focusRequest: Int
     let blurRequest: Int
     let placeholder: String
-    let onSubmit: () -> Void
+    let typedPrefix: String
+    let inlineCompletion: String?
+    let onUserEdit: (String, Bool) -> Void
+    let onMoveSelection: (Int) -> Bool
+    let onSubmit: (String) -> Void
     let onCancel: () -> Void
 
     final class Field: NSTextField {
@@ -810,6 +1079,7 @@ private struct EmbeddedBrowserAddressField: NSViewRepresentable {
     final class Coordinator: NSObject, NSTextFieldDelegate {
         var parent: EmbeddedBrowserAddressField
         var lastPublishedText: String
+        var pendingDeletion = false
 
         init(_ parent: EmbeddedBrowserAddressField) {
             self.parent = parent
@@ -818,17 +1088,36 @@ private struct EmbeddedBrowserAddressField: NSViewRepresentable {
 
         func controlTextDidChange(_ notification: Notification) {
             guard let sender = notification.object as? NSTextField else { return }
-            lastPublishedText = sender.stringValue
-            parent.text = sender.stringValue
+            let editor = sender.currentEditor() as? NSTextView
+            if editor?.hasMarkedText() == true { return }
+            let value = sender.stringValue
+            let isDeletion = pendingDeletion || value.count < lastPublishedText.count
+            pendingDeletion = false
+            lastPublishedText = value
+            parent.text = value
+            parent.onUserEdit(value, isDeletion)
         }
 
         func control(_ control: NSControl, textView: NSTextView, doCommandBy command: Selector) -> Bool {
             guard !textView.hasMarkedText() else { return false }
             switch command {
+            case #selector(NSResponder.deleteBackward(_:)),
+                 #selector(NSResponder.deleteForward(_:)),
+                 #selector(NSResponder.deleteWordBackward(_:)),
+                 #selector(NSResponder.deleteWordForward(_:)),
+                 #selector(NSResponder.deleteToBeginningOfLine(_:)),
+                 #selector(NSResponder.deleteToEndOfLine(_:)):
+                pendingDeletion = true
+                return false
+            case #selector(NSResponder.moveDown(_:)):
+                return parent.onMoveSelection(1)
+            case #selector(NSResponder.moveUp(_:)):
+                return parent.onMoveSelection(-1)
             case #selector(NSResponder.insertNewline(_:)):
-                lastPublishedText = textView.string
-                parent.text = textView.string
-                parent.onSubmit()
+                let submitted = textView.string
+                lastPublishedText = submitted
+                parent.text = submitted
+                parent.onSubmit(submitted)
                 return true
             case #selector(NSResponder.cancelOperation(_:)):
                 parent.onCancel()
@@ -887,6 +1176,22 @@ private struct EmbeddedBrowserAddressField: NSViewRepresentable {
                     editor.string = text
                 }
             }
+        }
+        if let completion = inlineCompletion,
+           !typedPrefix.isEmpty,
+           completion.hasPrefix(typedPrefix),
+           completion.count > typedPrefix.count,
+           let editor = field.currentEditor() as? NSTextView,
+           field.window?.firstResponder === editor,
+           !editor.hasMarkedText(),
+           editor.string == typedPrefix,
+           editor.selectedRange() == NSRange(location: typedPrefix.utf16.count, length: 0) {
+            editor.string = completion
+            editor.selectedRange = NSRange(
+                location: typedPrefix.utf16.count,
+                length: completion.utf16.count - typedPrefix.utf16.count
+            )
+            context.coordinator.lastPublishedText = completion
         }
         if field.lastFocusRequest != focusRequest {
             field.lastFocusRequest = focusRequest

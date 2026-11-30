@@ -291,6 +291,9 @@ final class EmbeddedBrowserSession {
     @ObservationIgnored private let cookieRetirementDirectory: URL?
     @ObservationIgnored private let faviconCacheDirectory: URL?
     @ObservationIgnored private var faviconCache: BrowserFaviconCache?
+    @ObservationIgnored private let placesDatabaseURL: URL?
+    @ObservationIgnored private var placesLibrary: ChromeProfileLibrary?
+    private static let historyWriteQueue = DispatchQueue(label: "com.ahmedelamin.Kolmogor.BrowserHistoryWrite", qos: .utility)
     @ObservationIgnored private var temporaryCookieRetirement: ChatGPTTemporaryCookieRetirement?
     @ObservationIgnored private var inferenceCookieSeeds: [UUID: ChatGPTInferenceCookieSeed] = [:]
     @ObservationIgnored private var inferenceCookieValidations: [UUID: ChatGPTInferenceCookieValidation] = [:]
@@ -412,6 +415,8 @@ final class EmbeddedBrowserSession {
         var shouldMountInBackground: Bool { needsBackgroundRendering && (presentationHost == nil || !toolRenderLeases.isEmpty) }
         var observations: [NSKeyValueObservation] = []
         var faviconRequestedGeneration: UUID?
+        var pendingTypedNavigationURL: URL?
+        var lastRecordedHistoryURL: URL?
         var navigation: WKNavigation?
         var geminiPostBlockObservation: (lease: GeminiPostBlockNativeLease, callback: @MainActor (GeminiPostBlockNativeEvent) -> Void)?
         var geminiResponseObservationGeneration: UUID?
@@ -509,7 +514,8 @@ final class EmbeddedBrowserSession {
     /// `persistent: false` makes an isolated, nonpersistent test/private session.
     /// An explicit profile ID avoids reading or writing the production preference in tests.
     init(persistent: Bool = true, maximumAgentTabs: Int = 8, maximumPopups: Int = 4, profileID: UUID? = nil, defaults: UserDefaults = .standard,
-         cookieRetirementDirectory: URL? = nil, geminiDiagnosticDirectory: URL? = nil, faviconCacheDirectory: URL? = nil) {
+         cookieRetirementDirectory: URL? = nil, geminiDiagnosticDirectory: URL? = nil, faviconCacheDirectory: URL? = nil,
+         placesDatabaseURL: URL? = nil) {
         self.maximumAgentTabs = max(1, maximumAgentTabs)
         self.maximumPopups = max(1, maximumPopups)
         self.persistent = persistent
@@ -517,6 +523,7 @@ final class EmbeddedBrowserSession {
         self.defaults = defaults
         self.cookieRetirementDirectory = cookieRetirementDirectory
         self.faviconCacheDirectory = faviconCacheDirectory
+        self.placesDatabaseURL = placesDatabaseURL
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
         self.geminiDiagnosticDirectory = geminiDiagnosticDirectory ?? (persistent ? support.appendingPathComponent(
@@ -572,6 +579,31 @@ final class EmbeddedBrowserSession {
         let cache = BrowserFaviconCache(directory: directory)
         faviconCache = cache
         return cache
+    }
+
+    var historyLibrary: ChromeProfileLibrary? { persistentPlacesLibrary() }
+
+    func cachedFavicon(for url: URL) -> Data? {
+        persistentFaviconCache()?.load(for: url)
+    }
+
+    func flushHistoryWrites() async {
+        await withCheckedContinuation { continuation in
+            Self.historyWriteQueue.async { continuation.resume() }
+        }
+    }
+
+    private func persistentPlacesLibrary() -> ChromeProfileLibrary? {
+        guard persistent else { return nil }
+        if let placesLibrary { return placesLibrary }
+        let library: ChromeProfileLibrary?
+        if let placesDatabaseURL {
+            library = ChromeProfileLibrary(database: placesDatabaseURL)
+        } else {
+            library = ChromeProfileLibrary(profile: persistentProfileIdentifier())
+        }
+        placesLibrary = library
+        return library
     }
 
     func isKimiProfileTab(_ id: UUID) -> Bool { entries[id]?.tab.kimiProfileID != nil }
@@ -1224,6 +1256,9 @@ final class EmbeddedBrowserSession {
 
     func navigate(tabID: UUID, to url: URL, fromAddressBar: Bool = false) throws {
         let entry = try entry(tabID)
+        if fromAddressBar {
+            entry.pendingTypedNavigationURL = url
+        }
         if fromAddressBar, entry.tab.isPopup, entry.tab.setupProvider == nil {
             try EmbeddedBrowserURLPolicy.validate(url)
             // Explicitly leaving a sign-in flow starts an independent human navigation in the same tab.
@@ -4080,6 +4115,14 @@ final class EmbeddedBrowserSession {
                 entry.restoreURL = nextRestoreURL
                 if persistent { onWorkspacePageChanged?() }
             }
+            if titleChanged, !view.isLoading, entry.lastRecordedHistoryURL == url,
+               entry.tab.kimiProfileID == nil, entry.tab.setupProvider == nil,
+               let library = persistentPlacesLibrary() {
+                let updatedTitle = entry.tab.title
+                Self.historyWriteQueue.async {
+                    try? library.updateTitle(updatedTitle, for: url)
+                }
+            }
         }
         if entry.isRegularBrowserTab, committedNavigation || !view.isLoading {
             observeHumanVerificationCheckpoint(entry)
@@ -4432,6 +4475,22 @@ final class EmbeddedBrowserSession {
         }
     }
 
+    private func recordHistoryVisitIfEligible(_ entry: Entry, view: WKWebView) {
+        let pendingTyped = entry.pendingTypedNavigationURL
+        entry.pendingTypedNavigationURL = nil
+        guard persistent, !entry.isModelOwned, !entry.isToolOwned,
+              entry.tab.kimiProfileID == nil, entry.tab.setupProvider == nil,
+              let url = view.url, EmbeddedBrowserURLPolicy.workspaceAddress(url) != nil,
+              !EmbeddedBrowserURLPolicy.isSignInAddress(url),
+              let library = persistentPlacesLibrary() else { return }
+        let wasTyped = pendingTyped != nil && pendingTyped?.host?.lowercased() == url.host?.lowercased()
+        let title = (view.title?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? entry.tab.title
+        entry.lastRecordedHistoryURL = url
+        Self.historyWriteQueue.async {
+            try? library.recordVisit(url: url, title: title, typed: wasTyped)
+        }
+    }
+
     fileprivate func completed(_ view: WKWebView, navigation: WKNavigation?, tabID: UUID, error: Error? = nil) {
         guard let entry = entries[tabID], entry.view === view, entry.navigation === navigation else { return }
         defer { applyMemoryPolicy(to: entry) }
@@ -4445,6 +4504,9 @@ final class EmbeddedBrowserSession {
         if error == nil {
             entry.fitPresentedPage()
             readFaviconIfNeeded(entry)
+            recordHistoryVisitIfEligible(entry, view: view)
+        } else {
+            entry.pendingTypedNavigationURL = nil
         }
         entry.navigation = nil
         if error != nil { entry.geminiRecoveryNavigationStart = nil }
