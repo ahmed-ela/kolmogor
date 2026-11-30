@@ -52,7 +52,7 @@ def execute(ns, action, *, kubectl, run, container, status):
         return terminal(ns,action['command'],kubectl,run)
     if tool == 'connections' and set(action) == {'tool'}:
         return {'ok':True,'output':json.dumps(status()['providers'])}
-    if tool not in ('browser_tabs','browser_open','browser_read','browser_click','browser_fill','browser_press','browser_choose_account','browser_choose_method','browser_resume_sms','browser_resend_sms'):
+    if tool not in ('browser_tabs','browser_open','browser_screenshot','browser_click_at','browser_press_at','browser_read','browser_click','browser_fill','browser_press','browser_choose_account','browser_choose_method','browser_resume_sms','browser_resend_sms'):
         raise ValueError('Unknown workspace tool.')
     result = run(container(ns,'chrome','node','-e',BROWSER_RUNNER,interactive=True),data=json.dumps(action),timeout=25)
     return json.loads(result.stdout)

@@ -29,7 +29,7 @@ function controls(options = []) {
   );
 }
 
-async function reply({ thread, prompt, context, tools, model }, publish = () => {}, start = spawn, signal) {
+async function reply({ thread, prompt, context, image, tools, model }, publish = () => {}, start = spawn, signal) {
   if (!gemini.test(model) || (thread && !uuid.test(thread))) return { status: 'model_unavailable' };
   // Keep the user's workspace files and project customizations outside this chat.
   const cwd = fs.mkdtempSync('/tmp/kolmogor-gemini-');
@@ -116,7 +116,9 @@ async function reply({ thread, prompt, context, tools, model }, publish = () => 
             throw Error('Model selection not confirmed');
           expectedControls = controls(m.result.configOptions);
           prompting = true;
-          rpc(5, 'session/prompt', { sessionId: session, prompt: [...(context ? [{type:'text',text:context}] : []),{ type: 'text', text: prompt }] });
+          const blocks = [...(context ? [{type:'text',text:context}] : []),{type:'text',text:prompt}];
+          if (image) blocks.push({type:'image',mimeType:'image/jpeg',data:image});
+          rpc(5, 'session/prompt', {sessionId:session,prompt:blocks});
         } else if (m.method === 'session/update' && prompting && p?.sessionId === session) {
           const u = p.update;
           if ((u.sessionUpdate === 'tool_call' || u.sessionUpdate === 'tool_call_update') && !names.has(u.name))

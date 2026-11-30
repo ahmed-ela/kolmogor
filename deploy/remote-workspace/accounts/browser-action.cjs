@@ -337,11 +337,14 @@ async function githubReturn(item, observedURL) {
 
 // Runs in the isolated world on the exact AX node resolved by Chrome. Input
 // coordinates and keystrokes never come from the foreground desktop.
-function prepareInput(tool, expectedURL, receipt, key) {
+function prepareInput(tool, expectedURL, receipt, key, point) {
   const target = this;
   const sensitive = 'input[type=password],input[type=file],[autocomplete~="one-time-code"],[autocomplete~="current-password"],[autocomplete~="new-password"]';
   function available() {
     const anchor = target.closest('a[href]');
+    if (point && (target.getRootNode()!==document || target.matches('html,body') ||
+        target.closest('iframe,frame,object,embed,input,select,textarea,label,[contenteditable]:not([contenteditable="false"])') ||
+        document.querySelector(sensitive) || document.elementFromPoint(point.x,point.y)!==target)) return false;
     return window === top && target.ownerDocument === document && location.href === expectedURL && target.isConnected &&
       target.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}) &&
       !target.closest('[inert],:disabled,[aria-disabled=true]') && !target.matches(sensitive) &&
@@ -350,13 +353,13 @@ function prepareInput(tool, expectedURL, receipt, key) {
       (!anchor || ['http:', 'https:'].includes(new URL(anchor.href).protocol));
   }
   if (!available()) return;
-  const mouse = tool === 'browser_click';
-  if (mouse) target.scrollIntoView({block:'nearest',inline:'nearest',behavior:'instant'});
-  else target.focus({preventScroll:true});
+  const mouse = tool === 'browser_click' || tool === 'browser_click_at';
+  if (!mouse) target.focus({preventScroll:true});
+  else if (!point) target.scrollIntoView({block:'nearest',inline:'nearest',behavior:'instant'});
   if (!available() || (!mouse && target.getRootNode().activeElement !== target)) return;
   const rect = target.getBoundingClientRect();
-  const x = (Math.max(0,rect.left) + Math.min(innerWidth,rect.right)) / 2;
-  const y = (Math.max(0,rect.top) + Math.min(innerHeight,rect.bottom)) / 2;
+  const x = point?.x ?? (Math.max(0,rect.left) + Math.min(innerWidth,rect.right)) / 2;
+  const y = point?.y ?? (Math.max(0,rect.top) + Math.min(innerHeight,rect.bottom)) / 2;
   if (mouse && !target.contains(target.getRootNode().elementFromPoint(x,y))) return;
   const events = mouse ? ['pointerdown','mousedown','pointerup','mouseup','click'] : ['keydown','keyup'];
   const controller = new AbortController();
@@ -388,8 +391,8 @@ function guardReplacementDocument(name) {
   setTimeout(()=>controller.abort(),5000);
 }
 
-async function nativeInput(page, cdp, frame, objectId, executionContextId, action) {
-  const mouse = action.tool === 'browser_click';
+async function nativeInput(page, cdp, frame, objectId, executionContextId, action, point = null) {
+  const mouse = action.tool === 'browser_click' || action.tool === 'browser_click_at';
   if (!mouse && !['Enter','Escape','Space','ArrowUp','ArrowDown','ArrowLeft','ArrowRight'].includes(action.key)) return {ok:false,output:'Unsupported key.'};
   const name = 'kolmogorInput' + require('node:crypto').randomBytes(12).toString('hex');
   let received = false, navigationGuard;
@@ -406,12 +409,12 @@ async function nativeInput(page, cdp, frame, objectId, executionContextId, actio
     });
     await cdp.send('Runtime.addBinding',{name,executionContextId});
     const ready = await cdp.send('Runtime.callFunctionOn',{objectId,functionDeclaration:prepareInput.toString(),
-      arguments:[action.tool,action.url,name,action.key || ''].map(value=>({value})),returnByValue:true});
-    const point = ready.result.value;
-    if (ready.exceptionDetails || !point) return {ok:false,output:'The observed control is unavailable, covered, or lost focus.'};
+      arguments:[action.tool,action.url,name,action.key || '',point].map(value=>({value})),returnByValue:true});
+    const position = ready.result.value;
+    if (ready.exceptionDetails || !position) return {ok:false,output:'The observed control is unavailable, covered, or lost focus.'};
     const current = (await cdp.send('Page.getFrameTree')).frameTree.frame;
     if (Date.now() > expires - 500 || current.loaderId !== frame.loaderId || current.url !== action.url) return {ok:false,output:'The page changed. Read it again.'};
-    if (mouse) await page.mouse.click(point.x,point.y);
+    if (mouse) await page.mouse.click(position.x,position.y);
     else await page.keyboard.press(action.key);
     // Flush earlier binding notifications even when the action navigated.
     await cdp.send('Page.getFrameTree');
@@ -430,6 +433,66 @@ async function nativeInput(page, cdp, frame, objectId, executionContextId, actio
       arguments:[{value:name}]}).catch(()=>{});
     await cdp.send('Runtime.removeBinding',{name}).catch(()=>{});
   }
+}
+
+// Keep capture in the selected renderer. Its timestamp, pixels and viewport are
+// checked before a gesture. No screenshot or coordinate addresses the OS desktop.
+async function visualAction(page, cdp, frame, action) {
+  const failure = output => ({ok:false,output});
+  const expired = () => failure('The visual observation changed. Get a fresh screenshot.');
+  const blocked = () => failure('Visual control is unavailable on this page. Use browser_read for controls or a sign-in handoff.');
+  if (frame.url !== action.url || /(?:^|[/_.-])(?:log[-_]?in|sign[-_]?in|auth|passkey|password|verify|verification|challenge|recovery)(?:$|[/_.-])/i.test(new URL(frame.url).pathname))
+    return blocked();
+  const {executionContextId} = await cdp.send('Page.createIsolatedWorld',{frameId:frame.id,worldName:'Kolmogor workspace actions'});
+  // Search the browser's DOM, including shadow trees. Never return field values.
+  const privateControls = 'input[type="password"],input[autocomplete~="one-time-code"],input[autocomplete~="current-password"],input[autocomplete~="new-password"],iframe,frame,object,embed';
+  let navigated = false;
+  const invalidate = () => {navigated = true;};
+  page.on('framenavigated',invalidate);
+  async function state() {
+    if (navigated || page.frames().length !== 1 || page.url()!==frame.url) return;
+    const now = (await cdp.send('Page.getFrameTree')).frameTree.frame;
+    if (now.id!==frame.id || now.loaderId!==frame.loaderId || now.url!==frame.url) return;
+    await cdp.send('DOM.getDocument',{depth:0});
+    const {searchId,resultCount} = await cdp.send('DOM.performSearch',{query:privateControls,includeUserAgentShadowDOM:true});
+    await cdp.send('DOM.discardSearchResults',{searchId});
+    if (resultCount) return;
+    const viewport = await cdp.send('Runtime.callFunctionOn',{executionContextId,returnByValue:true,
+      functionDeclaration:'function(){return visualViewport?.scale===1 ? [innerWidth,innerHeight,scrollX,scrollY] : null;}'});
+    const v=viewport.result.value;
+    if (v && v[0]>0 && v[0]<=4096 && v[1]>0 && v[1]<=4096) return v;
+  }
+  try {
+    const before = await state();
+    if (!before) return blocked();
+    const [width,height] = before;
+    let pixels;
+    for (const quality of [60,28,10]) {
+      // Redact editable controls. Chrome's own address bar, prompts, and other
+      // tabs are outside the viewport. The screenshot has one pixel per CSS pixel.
+      pixels = await page.screenshot({type:'jpeg',quality,scale:'css',timeout:3500,
+        mask:[page.locator('input,textarea,select,[contenteditable]:not([contenteditable="false"])')],maskColor:'#404040'});
+      if (pixels.length<=42000) break;
+    }
+    if (pixels.length>42000) return failure('This viewport is too detailed for image delivery. Use the page reader.');
+    const after = await state();
+    if (navigated || !after || before.some((n,i)=>n!==after[i])) return expired();
+    const ref = require('node:crypto').createHash('sha256')
+      .update(JSON.stringify([action.tab,frame.url,frame.loaderId,...after])).update(pixels).digest('hex');
+    if (action.tool === 'browser_screenshot') return {ok:true,ref,image:pixels.toString('base64'),
+      output:JSON.stringify({tab:action.tab,url:action.url,ref,width,height,origin:'top-left'})};
+    if (ref!==action.ref) return expired();
+    const {x,y}=action;
+    if (![x,y].every(Number.isInteger) || x<0 || x>=width || y<0 || y>=height) return failure('Point outside the observed viewport.');
+    const hit = await cdp.send('DOM.getNodeForLocation',{x,y});
+    if (hit.frameId!==frame.id || !hit.backendNodeId || navigated) return expired();
+    // A point on a text glyph may resolve to a DOM Text node. Bind input to
+    // its hit-tested element, which must still own this point at delivery.
+    const {result:element}=await cdp.send('Runtime.callFunctionOn',{executionContextId,
+      functionDeclaration:'function(x,y){return document.elementFromPoint(x,y);}',arguments:[{value:x},{value:y}]});
+    if (!element.objectId || navigated) return expired();
+    return await nativeInput(page,cdp,frame,element.objectId,executionContextId,action,{x,y});
+  } finally {page.off('framenavigated',invalidate);}
 }
 
 async function browserAction(context, action) {
@@ -531,6 +594,8 @@ async function browserAction(context, action) {
   const url = webURL(page.url());
   const {frameTree:{frame}} = await cdp.send('Page.getFrameTree');
   if (new URL(frame.url).origin !== new URL(url).origin || action.url !== url) return result(false,'The page changed.');
+  if (['browser_screenshot','browser_click_at','browser_press_at'].includes(action.tool))
+    return visualAction(page,cdp,frame,action);
   if (action.tool === 'browser_read') {
     const {nodes} = await cdp.send('Accessibility.getFullAXTree',{frameId:frame.id});
     const document = nodes.find(node => !node.ignored && node.role?.value === 'RootWebArea');

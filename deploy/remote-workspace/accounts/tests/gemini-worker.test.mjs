@@ -107,3 +107,10 @@ test('Gemini gets the unchanged user message in its own ACP content block',async
   assert.deepEqual(calls.find(c=>c.method==='session/prompt').params.prompt,[
     {type:'text',text:context},{type:'text',text:prompt}]);
 });
+
+test('Gemini receives a screenshot as an ACP image block',async()=>{
+  const calls=[];
+  await wrapper.reply({model,thread:session,prompt:'visual receipt',image:'/9j/AA=='},()=>{},()=>server(calls));
+  assert.deepEqual(calls.find(c=>c.method==='session/prompt').params.prompt,
+    [{type:'text',text:'visual receipt'},{type:'image',mimeType:'image/jpeg',data:'/9j/AA=='}]);
+});

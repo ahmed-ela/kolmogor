@@ -19,6 +19,11 @@ function definitions({imessage, contacts}) {
   add('browser_click', target, 'Use the Chrome mouse to click an observed control.');
   add('browser_fill', {...target,text:str}, 'Fill an observed editable control.');
   add('browser_press', {...target,key:{enum:['Enter','Escape','Space','ArrowUp','ArrowDown','ArrowLeft','ArrowRight'],type:'string'}}, 'Use the Chrome keyboard on an observed control.');
+  const coordinate = {type:'integer',minimum:0,maximum:4095};
+  const point = {...ref,x:coordinate,y:coordinate};
+  add('browser_screenshot',{tab:str,url:str},'See the current ordinary page as an image when a page read misses visual controls. Coordinates are viewport pixels from the top left.');
+  add('browser_click_at',point,'Click a visible point from the last screenshot in this turn. Refresh the screenshot after an action.');
+  add('browser_press_at',{...point,key:{type:'string',enum:['Enter','Escape','Space','ArrowUp','ArrowDown','ArrowLeft','ArrowRight']}},'Press a navigation key on the focusable visual target at this screenshot point.');
   for (const name of ['browser_choose_account','browser_choose_method','browser_resume_sms','browser_resend_sms'])
     add(name, ref, 'Sign-in action offered by the current browser read.');
   if (imessage) {
@@ -54,7 +59,7 @@ async function serve(dir) {
             !Object.entries(args).every(([key,value])=>{
               if (!Object.hasOwn(spec.properties,key)) return false;
               const field=spec.properties[key];
-              return field.type==='integer' ? Number.isSafeInteger(value) && value>=field.minimum :
+              return field.type==='integer' ? Number.isSafeInteger(value) && value>=field.minimum && (field.maximum===undefined || value<=field.maximum) :
                 typeof value==='string' && (!field.enum || field.enum.includes(value));
             }) ||
             Buffer.byteLength(JSON.stringify(args))>24576) {

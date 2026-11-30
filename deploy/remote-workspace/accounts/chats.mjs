@@ -673,6 +673,7 @@ export class WorkspaceChats {
       const previousSignIn = /sign[ -]?in|log[ -]?in|verif|sms|text message|passkey|code/i.test(prompt)
         ? originalLoginReference(!resendRequested) : undefined;
       const methodSteps = new Set();
+      let visualObservation;
       let count = 0, offeredChoice, resumedSms = false, resentSms = false;
       const handleAction = async (result, actionSignal = signal) => {
         actionSignal.throwIfAborted();
@@ -693,6 +694,12 @@ export class WorkspaceChats {
           }
           sent.add(key);
         }
+        if (['browser_click_at','browser_press_at'].includes(result.action?.tool) &&
+            (!visualObservation || Date.now() > visualObservation.expires ||
+             !['tab','url','ref'].every(k=>result.action[k]===visualObservation[k]))) {
+          return {toolResult:{tool:result.action.tool,ok:false,output:'Get a fresh screenshot of that tab before using visual input.'}};
+        }
+        visualObservation = undefined;
         if (['browser_choose_account','browser_resume_sms','browser_resend_sms','browser_choose_method'].includes(result.action?.tool) && (!offeredChoice ||
             !['tool','tab','url','ref'].every(key => offeredChoice[key] === result.action[key]) ||
             (result.action.tool === 'browser_choose_method' && methodSteps.has(result.action.ref.split('.')[0])) ||
@@ -707,13 +714,21 @@ export class WorkspaceChats {
         if (actionSignal.aborted) return {stop:{status:'paused'}};
         if (outcome.stopped) { return {stop:{status:'action_stopped', explanation:outcome.stopped}}; }
         const receipt = outcome.receipt;
+        let image;
+        if (result.action.tool === 'browser_screenshot' && receipt.ok) {
+          if (!/^[a-f0-9]{64}$/.test(receipt.ref) || typeof receipt.image !== 'string' ||
+              receipt.image.length > 56000 || !/^\/9j\/[A-Za-z0-9+/]*={0,2}$/.test(receipt.image))
+            throw Error('Invalid screenshot receipt');
+          image = receipt.image;
+          visualObservation = {tab:result.action.tab,url:result.action.url,ref:receipt.ref,expires:Date.now()+120000};
+        }
         if (result.action.tool === 'browser_read' && receipt.ok)
           offeredChoice = receipt.accountChoice || receipt.signInChoice;
         const output = Buffer.from(receipt.output).subarray(0,7000).toString('utf8');
         const freshInventory = otherBrowserUsed && (result.action.tool === 'browser_tabs' ||
           (result.action.tool === 'browser_read' && !receipt.ok && !receipt.signInRequired));
         const previousSignIn = result.action.tool === 'browser_tabs' ? originalLoginReference(!resendRequested) : undefined;
-        return {toolResult:{tool:result.action.tool,ok:receipt.ok,output,
+        return {toolResult:{tool:result.action.tool,ok:receipt.ok,output,...(image && {image}),
           ...(offeredChoice && {nextAction:offeredChoice}),
           ...(freshInventory && {browserProfileChanged:true}),
           ...(offeredChoice?.tool === 'browser_choose_account' && {verifiedAccountMatch:true}),

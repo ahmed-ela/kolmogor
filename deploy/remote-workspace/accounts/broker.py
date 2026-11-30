@@ -353,7 +353,14 @@ def chat_reply(ns, turn, on_delta, peer=None):
             raise ValueError("Claude receipts belong to the active tool call.")
         turn["nativeTools"] = True
     if "toolResult" in turn:
-        turn["prompt"] = json.dumps({"toolResult": turn.pop("toolResult")}, ensure_ascii=False)
+        receipt = dict(turn.pop("toolResult"))
+        if "image" in receipt:
+            image = receipt.pop("image")
+            if (receipt["tool"] != "browser_screenshot" or not receipt["ok"] or
+                    not isinstance(image, str) or len(image) > 56000 or not re.fullmatch(r"/9j/[A-Za-z0-9+/]*={0,2}", image)):
+                raise ValueError("Invalid screenshot receipt.")
+            turn["image"] = image
+        turn["prompt"] = json.dumps({"toolResult": receipt}, ensure_ascii=False)
     if "previousSignIn" in turn:
         metadata = {"previousSignIn": turn.pop("previousSignIn")}
         if context:

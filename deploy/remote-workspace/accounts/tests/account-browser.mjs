@@ -877,6 +877,41 @@ try {
   await remoteChrome.route('https://fixture.example.org/**',route=>route.fulfill({contentType:'text/html',
     body:'<title>Test document title</title><label>Name<input id="name"></label><button onclick="document.querySelector(\'p\').textContent=document.querySelector(\'input\').value">Apply</button><p>Ready</p>'}));
   const {browserAction}=actions;
+  {
+    const url='https://fixture.example.org/visual';
+    await remoteChrome.route(url,r=>r.fulfill({contentType:'text/html',body:
+      '<canvas tabindex="0" style="position:fixed;left:10px;top:10px" width="180" height="80"></canvas><script>'+
+      'const c=document.querySelector("canvas"); const g=c.getContext("2d");g.fillStyle="blue";g.fillRect(85,25,30,30);'+
+      'window.hits=[];c.onclick=e=>window.hits.push([e.offsetX,e.offsetY,e.isTrusted]);c.onkeydown=e=>window.hits.push(e.key);</script>'}));
+    const opened=JSON.parse((await browserAction(remoteChrome,{tool:'browser_open',url})).output);
+    const page=remoteChrome.pages().find(p=>p.url()===url);
+    const capture=()=>browserAction(remoteChrome,{tool:'browser_screenshot',...opened});
+    const act=(name,ref,args={})=>browserAction(remoteChrome,{tool:name,...opened,ref,x:104,y:54,...args});
+    const screen=await capture();
+    assert.equal(screen.ok,true,screen.output);
+    assert.ok(screen.image.startsWith('/9j/') && screen.image.length<=56000);
+    assert.equal(JSON.parse(screen.output).ref,screen.ref);
+    assert.ok(!screen.output.includes(screen.image));
+    assert.equal((await act('browser_click_at',screen.ref)).ok,true);
+    const next=await capture();
+    assert.equal((await act('browser_press_at',next.ref,{key:'ArrowRight'})).ok,true);
+    assert.deepEqual(await page.evaluate(()=>window.hits),[[94,44,true],'ArrowRight']);
+    const prior=await capture();
+    await page.evaluate(()=>{document.querySelector('canvas').getContext('2d').fillRect(0,0,50,50);});
+    assert.equal((await act('browser_click_at',prior.ref)).ok,false);
+    assert.equal((await act('browser_click_at',(await capture()).ref,{x:4095})).ok,false);
+    await page.reload();
+    assert.equal((await act('browser_click_at',screen.ref)).ok,false);
+    await page.evaluate(()=>{const outer=document.createElement('div');document.body.append(outer);
+      outer.attachShadow({mode:'closed'}).innerHTML='<input type=password>';});
+    assert.equal((await capture()).image,undefined);
+    await page.reload();
+    await page.evaluate(()=>document.body.append(document.createElement('iframe')));
+    assert.equal((await capture()).image,undefined);
+    await page.close();
+    console.log('Verified pixel input and trusted key delivery on a canvas, stale frames, bounds, private fields, and embedded documents.');
+  }
+
   const opened=JSON.parse((await browserAction(remoteChrome,{tool:'browser_open',url:'https://fixture.example.org/'})).output);
   const readPage=async()=>JSON.parse((await browserAction(remoteChrome,{tool:'browser_read',...opened})).output);
   const snapshot=await readPage();

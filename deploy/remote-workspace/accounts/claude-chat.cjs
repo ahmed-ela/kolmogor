@@ -56,7 +56,10 @@ async function reply({operation,thread,prompt,context,tools,model,expectedEmail}
             deadline(420000);
             call.receipt = await tools.request({action:{...args,tool:name},account,model,thread:session});
             deadline(115000);
-            response = {content:[{type:'text',text:JSON.stringify(call.receipt)}],isError:!call.receipt.ok};
+            const {image,...metadata} = call.receipt;
+            const content = [{type:'text',text:JSON.stringify(metadata)}];
+            if (image) content.push({type:'image',mimeType:'image/jpeg',data:image});
+            response = {content,isError:!call.receipt.ok};
             break;
           }
           default:
@@ -106,9 +109,12 @@ async function reply({operation,thread,prompt,context,tools,model,expectedEmail}
           if (block.type!=='tool_result') continue;
           const call=calls.get(block.tool_use_id);
           const content=typeof block.content==='string' ? [{type:'text',text:block.content}] : block.content;
-          if (!call?.receipt || call.confirmed || Boolean(block.is_error)===call.receipt.ok ||
-              content?.length!==1 || content[0].type!=='text' ||
-              !isDeepStrictEqual(JSON.parse(content[0].text),call.receipt)) throw Error('Unverified native tool result');
+          if (!call?.receipt || call.confirmed || Boolean(block.is_error)===call.receipt.ok) throw Error('Unverified native tool result');
+          const {image,...metadata} = call.receipt;
+          if (content?.length!==(image ? 2 : 1) || content[0].type!=='text' ||
+              !isDeepStrictEqual(JSON.parse(content[0].text),metadata) ||
+              (image && (content[1].type!=='image' || !isDeepStrictEqual(content[1].source,
+                {type:'base64',media_type:'image/jpeg',data:image})))) throw Error('Unverified native tool result');
           call.confirmed=true;
         }
       } else if (sent && event.session_id===session && event.type==='result') {
