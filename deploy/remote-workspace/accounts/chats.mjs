@@ -672,29 +672,24 @@ export class WorkspaceChats {
       const sent = new Set();
       const previousSignIn = /sign[ -]?in|log[ -]?in|verif|sms|text message|passkey|code/i.test(prompt)
         ? originalLoginReference(!resendRequested) : undefined;
-      result = await this.run(profileWorkspace, { ...identity, thread: previousThread, prompt, ...(model && {model,...tools}),
-        ...(previousSignIn && {previousSignIn}),
-        ...((switching || rebuild) && {context:transferredHistory(this.db,owner,chat.id)}) }, append,signal);
       const methodSteps = new Set();
       let count = 0, offeredChoice, resumedSms = false, resentSms = false;
-      while (!signal.aborted && result?.status === 'action') {
+      const handleAction = async (result, actionSignal = signal) => {
+        actionSignal.throwIfAborted();
         if ((expectedEmail && result.account !== expectedEmail) || !model || result.model !== model || !chatID.test(result.thread) || (previousThread && result.thread !== previousThread))
           throw Error('Unverified tool request');
         previousThread = result.thread;
-        if (++count > 32) { result = {status:'action_limit'}; break; }
+        if (++count > 32) return {stop:{status:'action_limit'}};
         if (isContactsTool(result.action?.tool) && !tools.contacts) {
-          result = {status:'action_stopped',explanation:'A connected Contacts-capable Mac worker is required.'};
-          break;
+          return {stop:{status:'action_stopped',explanation:'A connected Contacts-capable Mac worker is required.'}};
         }
         if (['imessage_send','imessage_status'].includes(result.action?.tool) && !tools.imessage) {
-          result = {status:'action_stopped',explanation:'This workspace has no paired Messages worker.'};
-          break;
+          return {stop:{status:'action_stopped',explanation:'This workspace has no paired Messages worker.'}};
         }
         if (result.action?.tool === 'imessage_send') {
           const key = JSON.stringify([result.action.recipient,result.action.text]);
           if (sent.has(key)) {
-            result = {status:'action_stopped',explanation:'This iMessage was already requested in this turn. No second send was attempted.'};
-            break;
+            return {stop:{status:'action_stopped',explanation:'This iMessage was already requested in this turn. No second send was attempted.'}};
           }
           sent.add(key);
         }
@@ -702,16 +697,15 @@ export class WorkspaceChats {
             !['tool','tab','url','ref'].every(key => offeredChoice[key] === result.action[key]) ||
             (result.action.tool === 'browser_choose_method' && methodSteps.has(result.action.ref.split('.')[0])) ||
             (result.action.tool === 'browser_resume_sms' && resumedSms) || (result.action.tool === 'browser_resend_sms' && (!resendRequested || resentSms)))) {
-          result = {status:'action_stopped',explanation:'The account selection has expired. Read the sign-in tab again.'};
-          break;
+          return {stop:{status:'action_stopped',explanation:'The account selection has expired. Read the sign-in tab again.'}};
         }
         offeredChoice = undefined;
         if (result.action.tool === 'browser_choose_method') methodSteps.add(result.action.ref.split('.')[0]);
         if (result.action.tool === 'browser_resume_sms') resumedSms = true;
         if (result.action.tool === 'browser_resend_sms') resentSms = true;
-        const outcome = await this.actions.perform(owner, chat.id, request, result.action, () => live.changed(), profileWorkspace,signal,browser);
-        if (signal.aborted) break;
-        if (outcome.stopped) { result = {status:'action_stopped', explanation:outcome.stopped}; break; }
+        const outcome = await this.actions.perform(owner, chat.id, request, result.action, () => live.changed(), profileWorkspace,actionSignal,browser);
+        if (actionSignal.aborted) return {stop:{status:'paused'}};
+        if (outcome.stopped) { return {stop:{status:'action_stopped', explanation:outcome.stopped}}; }
         const receipt = outcome.receipt;
         if (result.action.tool === 'browser_read' && receipt.ok)
           offeredChoice = receipt.accountChoice || receipt.signInChoice;
@@ -719,11 +713,18 @@ export class WorkspaceChats {
         const freshInventory = otherBrowserUsed && (result.action.tool === 'browser_tabs' ||
           (result.action.tool === 'browser_read' && !receipt.ok && !receipt.signInRequired));
         const previousSignIn = result.action.tool === 'browser_tabs' ? originalLoginReference(!resendRequested) : undefined;
-        const toolResult = {tool:result.action.tool,ok:receipt.ok,output,
+        return {toolResult:{tool:result.action.tool,ok:receipt.ok,output,
           ...(offeredChoice && {nextAction:offeredChoice}),
           ...(freshInventory && {browserProfileChanged:true}),
           ...(offeredChoice?.tool === 'browser_choose_account' && {verifiedAccountMatch:true}),
-          ...(previousSignIn && {previousSignIn})};
+          ...(previousSignIn && {previousSignIn})}};
+      };
+      result = await this.run(profileWorkspace, { ...identity, thread: previousThread, prompt, ...(model && {model,...tools}),
+        ...(previousSignIn && {previousSignIn}),
+        ...((switching || rebuild) && {context:transferredHistory(this.db,owner,chat.id)}) }, append,signal,handleAction);
+      while (!signal.aborted && result?.status === 'action') {
+        const {stop,toolResult} = await handleAction(result);
+        if (stop) { result = stop; break; }
         result = await this.run(profileWorkspace, {...identity,thread:previousThread,toolResult,model,...tools}, append,signal);
       }
     } catch {

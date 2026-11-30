@@ -253,7 +253,7 @@ TURN_INPUT = ("const workspaceMcpSource = " + json.dumps((ROOT / "workspace-mcp.
 
 
 @contextmanager
-def watch_chat_peer(peer, proc):
+def watch_chat_peer(peer, proc, native=False):
     # Only the account service owns this socket. Closing an iPhone's SSE stream
     # does not touch it. Wake the watcher on normal completion as well.
     if peer is None:
@@ -261,13 +261,33 @@ def watch_chat_peer(peer, proc):
         return
     done, wake = socket.socketpair()
     def watch():
-        readable, _, _ = select.select([peer, done], [], [])
-        if peer in readable and done not in readable:
-            try:
-                proc.stdin.write(b"pause\n")
-                proc.stdin.flush()
-            except (ValueError, OSError):
-                pass  # Worker already finished.
+        buffered = bytearray()
+        try:
+            while True:
+                readable, _, _ = select.select([peer, done], [], [])
+                if done in readable:
+                    return
+                chunk = peer.recv(8192) if native else b""
+                if not chunk:
+                    break
+                buffered.extend(chunk)
+                if len(buffered) > 131072:
+                    break
+                while b"\n" in buffered:
+                    line, _, rest = buffered.partition(b"\n")
+                    buffered = bytearray(rest)
+                    frame = json.loads(line)
+                    if not isinstance(frame, dict) or set(frame) != {"id", "toolResult"} or not THREAD_ID.fullmatch(str(frame["id"])):
+                        raise ValueError("Unexpected native continuation")
+                    proc.stdin.write(line + b"\n")
+                    proc.stdin.flush()
+        except (ValueError, OSError):
+            pass
+        try:
+            proc.stdin.write(b"pause\n")
+            proc.stdin.flush()
+        except (ValueError, OSError):
+            pass
     with done, wake:
         watcher = threading.Thread(target=watch, daemon=True)
         watcher.start()
@@ -327,6 +347,11 @@ def chat_reply(ns, turn, on_delta, peer=None):
         raise ValueError("Invalid Messages mode.")
     if type(tools_enabled) is not bool or (tools_enabled and not model):
         raise ValueError("Invalid tool mode.")
+    native = claude and tools_enabled
+    if native:
+        if "toolResult" in turn:
+            raise ValueError("Claude receipts belong to the active tool call.")
+        turn["nativeTools"] = True
     if "toolResult" in turn:
         turn["prompt"] = json.dumps({"toolResult": turn.pop("toolResult")}, ensure_ascii=False)
     if "previousSignIn" in turn:
@@ -343,14 +368,27 @@ def chat_reply(ns, turn, on_delta, peer=None):
     cmd = container(ns, provider, "node", "-e", worker + "\n" + TURN_INPUT, "workspace-chat", interactive=True)
     with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL) as proc:
-        deadline = threading.Timer(125, proc.kill)
+        def forward_tool(request):
+            if (not native or peer is None or not isinstance(request, dict) or
+                    request.get("model") != turn["model"] or not THREAD_ID.fullmatch(str(request.get("id"))) or
+                    not THREAD_ID.fullmatch(str(request.get("thread"))) or (thread and request["thread"] != thread) or
+                    (turn.get("expectedEmail") and request.get("account") != turn["expectedEmail"])):
+                raise ValueError("Invalid native request.")
+            frame = {"toolRequest": dict(request, model=model)}
+            peer.sendall(json.dumps(frame).encode() + b"\n")
+
+        # Restricted approvals can wait for five minutes. The client also enforces
+        # separate deadlines for approval and inference on the open channel.
+        deadline = threading.Timer(1800 if native else 125, proc.kill)
         deadline.start()
         try:
             proc.stdin.write(json.dumps(turn).encode() + b"\n")
             proc.stdin.flush()
-            with watch_chat_peer(peer, proc):
-                result = read_chat_frames(proc, on_delta)
+            with watch_chat_peer(peer, proc, native):
+                result = read_chat_frames(proc, on_delta, forward_tool)
             if proc.wait() == 0 and isinstance(result, dict) and "status" in result:
+                if native and result.get("status") == "action":
+                    return {"status": "interrupted"}
                 if (gemini or claude) and result.get("status") in ("completed", "action"):
                     if result.get("model") != turn["model"]:
                         return {"status": "interrupted"}
@@ -363,7 +401,7 @@ def chat_reply(ns, turn, on_delta, peer=None):
                 proc.kill()
 
 
-def read_chat_frames(proc, on_delta):
+def read_chat_frames(proc, on_delta, on_tool=None):
     result = None
     size = 0
     while line := proc.stdout.readline(640 * 1024 + 1):
@@ -375,6 +413,8 @@ def read_chat_frames(proc, on_delta):
             if size > 98304:
                 raise ValueError("Chat response too large.")
             on_delta(frame["delta"])
+        elif isinstance(frame, dict) and set(frame) == {"toolRequest"} and on_tool and len(line) <= 65536:
+            on_tool(frame["toolRequest"])
         else:
             result = frame
     return result
