@@ -94,6 +94,10 @@ const toolNames: Record<string, string> = {
   agent_list: 'List agents', agent_create: 'Create agent',
   agent_rename: 'Rename agent', agent_delete: 'Delete agent',
   agent_set_avatar: 'Update agent avatar', agent_delete_avatar: 'Remove agent avatar',
+  browser_tab_list: 'List browser tabs', browser_tab_create: 'Open browser tab',
+  browser_tab_select: 'Switch browser tab', browser_tab_close: 'Close browser tab',
+  browser_tab_navigate: 'Navigate browser tab', browser_tab_pin: 'Pin browser tab',
+  browser_pane: 'Toggle browser pane',
 };
 
 function TaskToolbar({ task, snapshot, allowFresh, rowHeight }: { snapshot: AppSnapshot; allowFresh: boolean; task?: TaskSnapshot; rowHeight?: number }) {

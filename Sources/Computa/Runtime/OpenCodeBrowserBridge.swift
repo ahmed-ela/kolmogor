@@ -19,14 +19,24 @@ actor OpenCodeBrowserBridge {
     private var inFlight: (id: Data, operation: Task<[String], Error>)?
     private var dispatched = Set<Data>()
 
-    init(includeBrowserTools: Bool = true, includeAgentManagementTools: Bool = false, call: @escaping Call) {
+    init(
+        includeBrowserTools: Bool = true,
+        includeWorkspaceBrowserTools: Bool = false,
+        includeAgentManagementTools: Bool = false,
+        call: @escaping Call
+    ) {
         var defs: [[String: Any]] = []
         var names = Set<String>()
         var notes: [String] = []
         if includeBrowserTools {
             defs += EmbeddedBrowserTools.definitions()
             names.formUnion(EmbeddedBrowserTools.names)
-            notes.append("browser_* tools control Kolmogor's built-in browser.")
+            notes.append("browser_* tools read and interact with websites inside Kolmogor's built-in browser.")
+        }
+        if includeWorkspaceBrowserTools {
+            defs += WorkspaceBrowserTools.definitions()
+            names.formUnion(WorkspaceBrowserTools.names)
+            notes.append("browser_tab_* and browser_pane tools list, create, select, close, navigate, and pin visible tabs and toggle Kolmogor's built-in browser pane.")
         }
         if includeAgentManagementTools {
             defs += AgentManagementTools.definitions()

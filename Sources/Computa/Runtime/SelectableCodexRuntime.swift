@@ -201,6 +201,11 @@ actor SelectableCodexRuntime: AgentRuntimeClient {
         await bundled.configureEmbeddedBrowserTools(controller)
         await cli.configureEmbeddedBrowserTools(controller)
     }
+    func configureWorkspaceBrowserTools(_ controller: WorkspaceBrowserToolController) async {
+        await providerChats.configureWorkspaceBrowserTools(controller)
+        await bundled.configureWorkspaceBrowserTools(controller)
+        await cli.configureWorkspaceBrowserTools(controller)
+    }
     func configureAgentManagementTools(_ controller: AgentManagementToolController) async {
         await providerChats.configureAgentManagementTools(controller)
         await bundled.configureAgentManagementTools(controller)

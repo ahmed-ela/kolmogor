@@ -228,6 +228,12 @@ final class AppState {
     let agentAvatarStore: AgentAvatarStore
     @ObservationIgnored private lazy var embeddedBrowserTools = EmbeddedBrowserToolController(
         transport: EmbeddedBrowserTabTransport(session: browserSession))
+    @ObservationIgnored private lazy var workspaceBrowserTools = WorkspaceBrowserToolController { [weak self] tool, argumentsData, callingTaskID in
+        guard let self else {
+            throw WorkspaceBrowserTools.ValidationError.invalidArguments("Kolmogor workspace is unavailable.")
+        }
+        return try await self.executeWorkspaceBrowserTool(tool, argumentsData: argumentsData, callingTaskID: callingTaskID)
+    }
     @ObservationIgnored private lazy var agentManagementTools = AgentManagementToolController { [weak self] tool, argumentsData, callingTaskID in
         guard let self else {
             throw AgentManagementTools.ValidationError.invalidArguments("Kolmogor workspace is unavailable.")
@@ -2365,6 +2371,7 @@ final class AppState {
             try await runtime.configureAPIProviders(apiProviders)
             await runtime.configureEmbeddedWebModelTransport(websiteTransport())
             await runtime.configureEmbeddedBrowserTools(embeddedBrowserTools)
+            await runtime.configureWorkspaceBrowserTools(workspaceBrowserTools)
             await runtime.configureAgentManagementTools(agentManagementTools)
             guard !Task.isCancelled, !isShuttingDown else { return }
             let openThreads = workspaceWindows.all.flatMap(\.order).compactMap { tab -> String? in
