@@ -101,6 +101,14 @@ final class EmbeddedBrowserSession {
         return tabs.compactMap { restorablePage(for: $0, pinned: pins.contains(.browser($0.workspaceID))) }
     }
 
+    static func sanitizedRestorableTitle(_ title: String?, for url: URL?) -> String? {
+        guard let url = EmbeddedBrowserURLPolicy.workspaceAddress(url),
+              !EmbeddedBrowserURLPolicy.isSignInAddress(url),
+              let raw = title?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty, raw != "New tab", raw != url.host else { return nil }
+        return String(raw.prefix(200))
+    }
+
     func restorablePage(for tab: EmbeddedBrowserTab, pinned: Bool = false) -> SavedWorkspace.Page? {
         if let provider = tab.setupProvider {
             guard pinned, !tab.isPopup else { return nil }
@@ -112,11 +120,16 @@ final class EmbeddedBrowserSession {
             // A pinned tab keeps its captured address. Ordinary child tabs reopen at
             // their current verified document, just like a directly opened tab.
             guard let url = pinned ? entries[tab.id]?.restoreURL : tab.popupDocumentURL else { return nil }
-            return SavedWorkspace.Page(id: tab.workspaceID, url: url, mobile: tab.requestsMobileSite)
+            let title = tab.url == url ? Self.sanitizedRestorableTitle(tab.title, for: url) : nil
+            return SavedWorkspace.Page(id: tab.workspaceID, url: url, mobile: tab.requestsMobileSite, title: title)
         }
-        if tab.isDormant { return SavedWorkspace.Page(id: tab.workspaceID, url: tab.url, mobile: tab.requestsMobileSite) }
+        if tab.isDormant {
+            return SavedWorkspace.Page(id: tab.workspaceID, url: tab.url, mobile: tab.requestsMobileSite,
+                title: Self.sanitizedRestorableTitle(tab.title, for: tab.url))
+        }
         guard let entry = entries[tab.id], entry.isRestorable else { return nil }
-        return SavedWorkspace.Page(id: tab.workspaceID, url: entry.restoreURL, mobile: tab.requestsMobileSite)
+        let title = tab.url == entry.restoreURL ? Self.sanitizedRestorableTitle(tab.title, for: entry.restoreURL) : nil
+        return SavedWorkspace.Page(id: tab.workspaceID, url: entry.restoreURL, mobile: tab.requestsMobileSite, title: title)
     }
 
     /// A live tab can always join Pinned. Only a verified, standalone destination may be saved.
@@ -179,7 +192,11 @@ final class EmbeddedBrowserSession {
         } else {
             tab.url = EmbeddedBrowserURLPolicy.workspaceAddress(page.url)
         }
-        tab.title = tab.url?.host ?? "New tab"
+        let restoredTitle = page.signIn == nil ? Self.sanitizedRestorableTitle(page.title, for: tab.url) : nil
+        tab.title = restoredTitle ?? tab.url?.host ?? "New tab"
+        if let url = tab.url, tab.kimiProfileID == nil {
+            tab.favicon = persistentFaviconCache()?.load(for: url)
+        }
         return tab
     }
 
@@ -272,6 +289,8 @@ final class EmbeddedBrowserSession {
     @ObservationIgnored private let profileID: UUID?
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private let cookieRetirementDirectory: URL?
+    @ObservationIgnored private let faviconCacheDirectory: URL?
+    @ObservationIgnored private var faviconCache: BrowserFaviconCache?
     @ObservationIgnored private var temporaryCookieRetirement: ChatGPTTemporaryCookieRetirement?
     @ObservationIgnored private var inferenceCookieSeeds: [UUID: ChatGPTInferenceCookieSeed] = [:]
     @ObservationIgnored private var inferenceCookieValidations: [UUID: ChatGPTInferenceCookieValidation] = [:]
@@ -490,13 +509,14 @@ final class EmbeddedBrowserSession {
     /// `persistent: false` makes an isolated, nonpersistent test/private session.
     /// An explicit profile ID avoids reading or writing the production preference in tests.
     init(persistent: Bool = true, maximumAgentTabs: Int = 8, maximumPopups: Int = 4, profileID: UUID? = nil, defaults: UserDefaults = .standard,
-         cookieRetirementDirectory: URL? = nil, geminiDiagnosticDirectory: URL? = nil) {
+         cookieRetirementDirectory: URL? = nil, geminiDiagnosticDirectory: URL? = nil, faviconCacheDirectory: URL? = nil) {
         self.maximumAgentTabs = max(1, maximumAgentTabs)
         self.maximumPopups = max(1, maximumPopups)
         self.persistent = persistent
         self.profileID = profileID
         self.defaults = defaults
         self.cookieRetirementDirectory = cookieRetirementDirectory
+        self.faviconCacheDirectory = faviconCacheDirectory
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
         self.geminiDiagnosticDirectory = geminiDiagnosticDirectory ?? (persistent ? support.appendingPathComponent(
@@ -535,6 +555,23 @@ final class EmbeddedBrowserSession {
         }
         resolvedProfileID = identifier
         return identifier
+    }
+
+    private func persistentFaviconCache() -> BrowserFaviconCache? {
+        guard persistent else { return nil }
+        if let faviconCache { return faviconCache }
+        let profile = persistentProfileIdentifier()
+        let directory: URL
+        if let faviconCacheDirectory {
+            directory = faviconCacheDirectory.appendingPathComponent(profile.uuidString.lowercased(), isDirectory: true)
+        } else {
+            let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+                ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Caches", isDirectory: true)
+            directory = caches.appendingPathComponent("Computa/FaviconCache-v1/" + profile.uuidString.lowercased(), isDirectory: true)
+        }
+        let cache = BrowserFaviconCache(directory: directory)
+        faviconCache = cache
+        return cache
     }
 
     func isKimiProfileTab(_ id: UUID) -> Bool { entries[id]?.tab.kimiProfileID != nil }
@@ -4015,7 +4052,9 @@ final class EmbeddedBrowserSession {
         if entry.inspectorDiagnostic != nil, !Self.inspectorOriginAllowed(view.url) { revokeModelInspector(entry, reason: .origin) }
         if entry.groqFixtureInspectorDiagnostic != nil, !Self.groqFixtureInspectorURLAllowed(view.url) { revokeGroqFixtureInspector(entry, reason: .origin) }
         let title = view.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        entry.tab.title = title.isEmpty ? (view.url?.host ?? "New tab") : String(title.prefix(512))
+        let nextTitle = title.isEmpty ? (view.url?.host ?? "New tab") : String(title.prefix(512))
+        let titleChanged = entry.tab.title != nextTitle
+        entry.tab.title = nextTitle
         // Includes history.pushState/fragment navigation. This is intentionally conservative;
         // a document identity is not proof that arbitrary DOM content has remained unchanged.
         if entry.tab.url?.host != view.url?.host || committedNavigation { entry.tab.favicon = nil }
@@ -4035,10 +4074,12 @@ final class EmbeddedBrowserSession {
         if changedLocation && !committedNavigation { checkSetupLanding(tabID: id) }
         // A provisional load can still expose the old page URL. Observe the
         // committed document or settled native URL without inspecting its DOM.
-        if entry.isRestorable, committedNavigation || !view.isLoading,
-           let url = view.url, entry.restoreURL != url {
-            entry.restoreURL = EmbeddedBrowserURLPolicy.workspaceAddress(url)
-            if persistent { onWorkspacePageChanged?() }
+        if entry.isRestorable, committedNavigation || !view.isLoading, let url = view.url {
+            let nextRestoreURL = EmbeddedBrowserURLPolicy.workspaceAddress(url)
+            if entry.restoreURL != nextRestoreURL || (titleChanged && nextRestoreURL != nil) {
+                entry.restoreURL = nextRestoreURL
+                if persistent { onWorkspacePageChanged?() }
+            }
         }
         if entry.isRegularBrowserTab, committedNavigation || !view.isLoading {
             observeHumanVerificationCheckpoint(entry)
@@ -4377,13 +4418,17 @@ final class EmbeddedBrowserSession {
         let generation = entry.tab.documentGeneration
         entry.faviconRequestedGeneration = generation
         entry.tab.pendingFaviconGeneration = generation
-        Task { @MainActor [weak entry, weak view = entry.view] in
+        Task { @MainActor [weak self, weak entry, weak view = entry.view] in
             guard let view else { return }
             let data = await BrowserFavicon.read(in: view)
             guard let entry, entry.tab.documentGeneration == generation else { return }
             entry.tab.pendingFaviconGeneration = nil
             guard view.url?.host == url.host else { return }
             entry.tab.favicon = data
+            if let self, self.persistent, entry.tab.kimiProfileID == nil, !EmbeddedBrowserURLPolicy.isSignInAddress(url) {
+                if let data { self.persistentFaviconCache()?.store(data, for: url) }
+                else { self.persistentFaviconCache()?.remove(for: url) }
+            }
         }
     }
 
