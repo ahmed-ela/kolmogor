@@ -37,11 +37,13 @@ struct BrowserSavedLogins: Sendable {
         var existing = 0
         var skipped = 0
         var keychainFailure = false
+        var undecryptable = 0
 
         var summary: String {
             var parts = ["Imported \(added) saved \(added == 1 ? "login" : "logins")."]
             if existing > 0 { parts.append("\(existing) already saved.") }
             if skipped > 0 { parts.append("\(skipped) missing a password or supported HTTPS address.") }
+            if undecryptable > 0 { parts.append("\(undecryptable) couldn’t be decrypted.") }
             if keychainFailure { parts.append("Import stopped at a Keychain error. Unlock the Keychain and retry.") }
             return parts.joined(separator: " ")
         }
@@ -51,12 +53,14 @@ struct BrowserSavedLogins: Sendable {
         let limit = 16 * 1024 * 1024
         let frame: DataFrame
         do {
-            guard file.isFileURL, try file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true
-            else { throw Failure.file }
-            let handle = try FileHandle(forReadingFrom: file)
-            defer { try? handle.close() }
-            guard let data = try handle.read(upToCount: limit + 1) else { throw Failure.file }
-            guard data.count <= limit else { throw Failure.tooLarge }
+            let data: Data
+            do {
+                data = try ChromeDatabaseSnapshot.readRegularFile(file, maxBytes: limit, requireOwnership: false)
+            } catch let error as CocoaError where error.code == .fileReadTooLarge {
+                throw Failure.tooLarge
+            } catch {
+                throw Failure.file
+            }
             let columns = ["url", "username", "password"]
             frame = try DataFrame(csvData: data, columns: columns, types: Dictionary(uniqueKeysWithValues: columns.map { ($0, CSVType.string) }),
                                   options: CSVReadingOptions(nilEncodings: []))
@@ -65,13 +69,30 @@ struct BrowserSavedLogins: Sendable {
         } catch let error as Failure { throw error }
         catch { throw Failure.file } // Parser errors can include cell contents.
 
+        return importLogins(frame.rows.map {
+            ChromePasswordSource.Login(url: $0["url"] as? String ?? "", username: $0["username"] as? String ?? "",
+                                       password: $0["password"] as? String ?? "")
+        })
+    }
+
+    /// Saves logins read from a CSV export or directly from Chrome. Existing logins for the same origin and
+    /// username are preserved.
+    func importLogins(_ logins: [ChromePasswordSource.Login]) -> ImportResult {
         var result = ImportResult()
-        for row in frame.rows {
-            guard let address = row["url"] as? String, let origin = Self.origin(for: URL(string: address)),
-                  let password = row["password"] as? String, !password.isEmpty else { result.skipped += 1; continue }
+        for login in logins.prefix(ChromePasswordSource.maxLogins) {
+            guard let origin = Self.origin(for: URL(string: login.url)),
+                  !login.password.isEmpty,
+                  !login.password.utf8.contains(0),
+                  login.username.utf8.count <= ChromePasswordSource.maxUsernameBytes,
+                  login.password.utf8.count <= ChromePasswordSource.maxBlobBytes else {
+                result.skipped += 1
+                continue
+            }
+            var secretData = Data(login.password.utf8)
+            defer { ChromeDatabaseSnapshot.wipe(&secretData) }
             var item = query(origin)
-            item[kSecAttrAccount as String] = row["username"] as? String ?? ""
-            item[kSecValueData as String] = Data(password.utf8)
+            item[kSecAttrAccount as String] = login.username
+            item[kSecValueData as String] = secretData
             item[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
             item[kSecAttrLabel as String] = "Kolmogor · " + origin
             switch SecItemAdd(item as CFDictionary, nil) {
@@ -100,7 +121,9 @@ struct BrowserSavedLogins: Sendable {
         item[kSecReturnData as String] = true
         var value: CFTypeRef?
         guard SecItemCopyMatching(item as CFDictionary, &value) == errSecSuccess,
-              let data = value as? Data, let password = String(data: data, encoding: .utf8) else { throw Failure.keychain }
+              var data = value as? Data else { throw Failure.keychain }
+        defer { ChromeDatabaseSnapshot.wipe(&data) }
+        guard let password = String(data: data, encoding: .utf8) else { throw Failure.keychain }
         return password
     }
 

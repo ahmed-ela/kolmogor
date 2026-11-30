@@ -3775,7 +3775,9 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
             windowNumber: importSheet.windowNumber, context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36))
         importSheet.sendEvent(confirm)
         for _ in 0..<100 where state.importingChromeProfile { try await Task.sleep(for: .milliseconds(30)) }
-        XCTAssertEqual(state.chromeProfileImportStatus, "Imported or updated 0 history entries and 1 bookmark.")
+        // The default selection also reads saved passwords directly; this fixture profile has none, so no Keychain prompt appears.
+        XCTAssertEqual(state.chromeProfileImportStatus,
+                       "Imported or updated 0 history entries and 1 bookmark. No saved passwords were found in this Chrome profile.")
         guard window.attachedSheet == nil else { window.endSheet(importSheet); return }
         state.presentedSheet = nil
         await settleLayout(host)
