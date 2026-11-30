@@ -12,7 +12,7 @@ async function fixture(t, model = 'gemini/test', repeat = false, run) {
   const chats = new WorkspaceChats(db, run ?? (async (_profile, turn) => {
     if (!turn.thread || repeat) return {status:'action', model, thread, action};
     assert.equal(turn.imessage,true);
-    assert.match(turn.prompt,/Delivery has not been verified/);
+    assert.match(turn.toolResult.output,/Delivery has not been verified/);
     return {status:'completed',model,thread,reply:'Submitted to Messages.'};
   }), ()=>assert.fail('Mac tools must never be routed to a CLI or terminal'));
   const bridge = chats.messages;
@@ -123,7 +123,7 @@ for (const [model,restricted] of [['gpt-test',true],['gemini/test',false],['clau
     const run = async (_profile,turn) => {
       assert.equal(turn.contacts,true);
       if (step++ === 0) return {status:'action',model,thread,action:search};
-      const result = JSON.parse(turn.prompt.slice(turn.prompt.indexOf('\n')+1));
+      const result = JSON.parse(turn.toolResult.output);
       if (step === 2) {
         assert.deepEqual(result,{items:[selected],nextOffset:null});
         return {status:'action',model,thread,action:detail};

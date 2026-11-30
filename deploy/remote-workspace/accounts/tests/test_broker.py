@@ -96,6 +96,22 @@ class BrokerTests(unittest.TestCase):
             self.assertEqual(launch.call_args.args[0], broker.container(ns, "codex", "node", "-e", broker.CHAT_WORKER + "\n" + broker.TURN_INPUT, "workspace-chat", interactive=True))
             self.assertEqual(broker.json.loads(proc.stdin.write.call_args.args[0]), message)
 
+    def test_user_text_and_context_reach_each_cli_separately(self):
+        ns = "kolmogor-ws-u-" + "b" * 40
+        message = "  Exact message\nsecond line  "
+        context = '{"partial":false,"turns":[{"prompt":"first","reply":"prior answer"}]}'
+        for model in ("gpt-a", "claude/claude-a", "gemini/gemini-a"):
+            with self.subTest(model=model), patch.object(broker, "provider_state", return_value=True), patch.object(broker.subprocess, "Popen") as launch:
+                proc = launch.return_value.__enter__.return_value
+                proc.stdout = io.BytesIO(b'{"status":"interrupted"}\n')
+                proc.wait.return_value = 0
+                broker.chat_reply(ns, {"thread":None,"prompt":message,"model":model,
+                                     "workspaceTools":True,"context":context}, lambda _text: None)
+                worker_input = broker.json.loads(proc.stdin.write.call_args.args[0])
+                self.assertEqual(worker_input["prompt"], message)
+                self.assertEqual(worker_input["context"], context)
+                self.assertEqual(worker_input["tools"], {"imessage":False,"contacts":False})
+
     def test_catalog_uses_only_the_authenticated_workspace_codex_worker(self):
         ns = "kolmogor-ws-u-" + "b" * 40
         with patch.object(broker, "allocation", return_value=True), patch.object(broker, "provider_state") as signed, patch.object(broker, "run") as run:

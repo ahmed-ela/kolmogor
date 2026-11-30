@@ -79,10 +79,10 @@ async function googleAccountChoice(item, action, email) {
     functionDeclaration:choose.toString(), arguments:[{value:chooser.href},{value:email},{value:!reading}],returnByValue:true});
   if (checked.exceptionDetails && !reading) throw Error('Account selection outcome unconfirmed');
   if (checked.result.value !== true) return;
-  if (!reading) return {ok:true,output:'Selected the verified Google account. Check the original website for the signed-in identity.'};
+  if (!reading) return {ok:true,output:'Selected the verified Google account. The signed-in website identity is unverified.'};
   const accountChoice = {tool:'browser_choose_account',tab:action.tab,url:action.url,ref};
   return {ok:true,accountChoice,output:JSON.stringify({nextAction:accountChoice,
-    message:'Use this action to select the verified account for the requested sign-in.'})};
+    message:'A verified account choice is available.'})};
 }
 
 // Focus is the only interaction with the provider's field. Its value stays on GitHub.
@@ -178,7 +178,7 @@ async function githubResend(item,action) {
   if (reading) {
     const choice={tool:'browser_resend_sms',tab:action.tab,url:action.url,ref};
     return {ok:true,signInRequired:true,signInChoice:choice,output:JSON.stringify({nextAction:choice,
-      message:'GitHub offers Resend SMS for this sign-in. Use nextAction once for the requested new code.'})};
+      message:'GitHub offers Resend SMS for this sign-in.'})};
   }
   if (action.ref!==ref) return;
   const response=item.page.waitForResponse(r=>r.url()===endpoint && r.request().method()==='POST' &&
@@ -187,10 +187,10 @@ async function githubResend(item,action) {
   if (sent && !sent.exceptionDetails && sent.result.value!==true)
     return {ok:false,output:'The observed resend control changed. No resend was dispatched.'};
   const receipt=await response;
-  if (!receipt) return {ok:false,output:'The resend outcome is unconfirmed. Do not retry automatically.'};
+  if (!receipt) return {ok:false,output:'The resend outcome is unconfirmed. Automatic retry is unavailable.'};
   const status=receipt.status();
-  return status>=200 && status<400 ? {ok:true,output:'GitHub received the resend request (HTTP '+status+'). Delivery to the phone is unverified. Enter the newest code on GitHub.'} :
-    {ok:false,output:'GitHub rejected the resend request (HTTP '+status+'). Do not retry automatically.'};
+  return status>=200 && status<400 ? {ok:true,output:'GitHub received the resend request (HTTP '+status+'). Delivery to the phone is unverified. The code field is on GitHub.'} :
+    {ok:false,output:'GitHub rejected the resend request (HTTP '+status+'). Automatic retry is unavailable.'};
 }
 
 // Return only to a previously visited SMS form in this same GitHub login. This
@@ -201,7 +201,7 @@ async function githubSmsChoice(item,action) {
   const sms = 'https://github.com/sessions/two-factor/sms';
   if (current.origin !== 'https://github.com') return;
   if (action.tool === 'browser_read' && githubSmsURL(current) && await item.page.evaluate(gitHubSmsField,false))
-    return {ok:false,signInRequired:true,output:'GitHub’s SMS code field is ready in the original tab. Ask the user to open Continue sign-in in this chat and enter the code on GitHub.'};
+    return {ok:false,signInRequired:true,output:'GitHub’s SMS code field is ready in the original tab. Continue sign-in opens that field in chat.'};
   if (!['https://github.com/sessions/two-factor/webauthn','https://github.com/sessions/two-factor/passkey'].includes(currentURL)) return;
   const {entries,currentIndex} = await item.cdp.send('Page.getNavigationHistory');
   const from = entries[currentIndex], to = entries[currentIndex-1];
@@ -211,16 +211,16 @@ async function githubSmsChoice(item,action) {
   const choice = {tool:'browser_resume_sms',tab:action.tab,url:action.url,ref:[item.id,frame.loaderId,from.id,to.id].join('.')};
   if (action.tool === 'browser_read')
     return {ok:true,signInChoice:choice,output:JSON.stringify({nextAction:choice,
-      message:'GitHub previously displayed its SMS form in this exact tab. If the user requested SMS, use nextAction once to return to it.'})};
+      message:'GitHub previously displayed its SMS form in this exact tab. The prior SMS form is available.'})};
   if (action.ref !== choice.ref) return;
   await item.cdp.send('Page.navigateToHistoryEntry',{entryId:to.id});
   try {
     await item.page.waitForURL(sms,{waitUntil:'commit',timeout:5000});
     await item.page.waitForFunction(gitHubSmsField,false,{timeout:5000});
-  } catch { return {ok:false,output:'GitHub did not confirm the SMS field. Check the original tab. Do not repeat the action.'}; }
+  } catch { return {ok:false,output:'GitHub did not confirm the SMS field. The outcome is unconfirmed.'}; }
   if (item.page.url() !== sms || !await continuesSignIn(item,action.url,false))
-    return {ok:false,output:'The original sign-in changed. Do not repeat the action.'};
-  return {ok:true,output:'GitHub’s editable SMS field is ready in the original tab. No new code was requested. Ask the user to open Continue sign-in in this chat and enter their code on GitHub.'};
+    return {ok:false,output:'The original sign-in changed. The outcome is unconfirmed.'};
+  return {ok:true,output:'GitHub’s editable SMS field is ready in the original tab. No new code was requested. Continue sign-in opens that field in chat.'};
 }
 
 // An observed method can advance a same-origin verification flow. Each read exposes
@@ -295,12 +295,12 @@ async function verificationMethod(item, action) {
     return;
   }
   const result=reply.result.value;
-  if (read && result?.field) return {ok:false,signInRequired:true,output:'The verification-code field is visible in the original tab. Ask the user to enter the code there using Continue sign-in.'};
-  if (!read) return result?.clicked ? {ok:true,output:'Activated the observed '+({menu:'verification options',sms:'SMS method',send:'send-code control'}[result.kind])+'. Read the original tab again to verify the next step. Do not repeat the action.'} : undefined;
+  if (read && result?.field) return {ok:false,signInRequired:true,output:'The verification-code field is visible in the original tab. Continue sign-in opens that field in chat.'};
+  if (!read) return result?.clicked ? {ok:true,output:'Activated the observed '+({menu:'verification options',sms:'SMS method',send:'send-code control'}[result.kind])+'. The next step is unverified.'} : undefined;
   if (!result?.ref) return;
   const choice={tool:'browser_choose_method',tab:action.tab,url:action.url,ref:result.ref};
   return {ok:true,signInChoice:choice,output:JSON.stringify({nextAction:choice,
-    message:({menu:'Open the verification methods.',sms:'Select the offered SMS method.',send:'Confirm sending the requested SMS.'}[result.kind])+' Use nextAction once, then read the same tab again.'})};
+    method:result.kind})};
 }
 
 async function githubReturn(item, observedURL) {
@@ -401,25 +401,25 @@ async function browserAction(context, action) {
     if (action.tool === 'browser_read' || action.tool === 'browser_choose_method') {
       const choice = await verificationMethod(matching[0],action);
       if (choice) return choice;
-      if (action.tool === 'browser_choose_method') return result(false,'The verification control changed. Read the original tab again.');
+      if (action.tool === 'browser_choose_method') return result(false,'The verification control changed. The previous reference has expired.');
     }
     if (action.tool === 'browser_read' || action.tool === 'browser_resume_sms') {
       const sms = await githubSmsChoice(matching[0],action);
       if (sms) return sms;
     }
-    if (action.tool === 'browser_resume_sms') return result(false,'The SMS choice has changed. Read the original tab again.');
+    if (action.tool === 'browser_resume_sms') return result(false,'The SMS choice has changed. The previous reference has expired.');
     const choice = await googleAccountChoice(matching[0],action,action.verifiedGoogleEmail);
     if (choice) return choice;
-    return {ok:false, signInRequired:true, output:'This tab opened a private sign-in page. Ask the user to choose Continue sign-in on this browser read in the chat. After they finish, read the tab list and verify the signed-in website.'};
+    return {ok:false, signInRequired:true, output:'This tab opened a private sign-in page. Continue sign-in opens the original tab. Sign-in is unverified.'};
   }
   if (action.tool === 'focus_sign_in') return result(false,'The sign-in tab is no longer available.');
   if (['browser_choose_method','browser_resume_sms','browser_resend_sms'].includes(action.tool)) return result(false,'The original SMS choice is unavailable.');
-  if (action.tool === 'browser_choose_account') return result(false,'The account chooser changed. Check the original website.');
-  if (!selected) return result(false,'Tab unavailable. Read the tab list again.');
+  if (action.tool === 'browser_choose_account') return result(false,'The account chooser changed. The previous reference has expired.');
+  if (!selected) return result(false,'Tab unavailable.');
   const {page,cdp} = selected;
   const url = webURL(page.url());
   const {frameTree:{frame}} = await cdp.send('Page.getFrameTree');
-  if (new URL(frame.url).origin !== new URL(url).origin || action.url !== url) return result(false,'The page changed. Read the tab list again.');
+  if (new URL(frame.url).origin !== new URL(url).origin || action.url !== url) return result(false,'The page changed.');
   if (action.tool === 'browser_read') {
     const {nodes} = await cdp.send('Accessibility.getFullAXTree',{frameId:frame.id});
     const document = nodes.find(node => !node.ignored && node.role?.value === 'RootWebArea');
@@ -442,7 +442,7 @@ async function browserAction(context, action) {
   const {nodes} = await cdp.send('Accessibility.getPartialAXTree',{backendNodeId,fetchRelatives:false});
   const node = nodes.find(n=>n.backendDOMNodeId===backendNodeId);
   if (!node || node.ignored || !roles.has(node.role?.value) || label(node)!==action.label)
-    return result(false,'The control changed. Read the page again.');
+    return result(false,'The control changed.');
   const {executionContextId} = await cdp.send('Page.createIsolatedWorld',{frameId:frame.id,worldName:'Kolmogor workspace actions'});
   const {object} = await cdp.send('DOM.resolveNode',{backendNodeId,executionContextId});
   // This fixed function runs in an isolated world. The agent supplies data arguments only.
@@ -494,7 +494,7 @@ async function browserAction(context, action) {
     arguments:[{value:action.tool},{value:action.key ?? action.text ?? ''},{value:url}],returnByValue:true});
   if (observed.exceptionDetails) throw Error('Action outcome unconfirmed');
   if (observed.result.value !== 'dispatched') return result(false,observed.result.value);
-  return result(true,'Action dispatched to the observed control. Read the page to verify the result.');
+  return result(true,'Action dispatched to the observed control. The result is unverified.');
 }
 
 // The emulation belongs to this CDP session. Closing the human viewer

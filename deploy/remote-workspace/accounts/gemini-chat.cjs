@@ -9,7 +9,7 @@ const gemini = /^gemini-[a-z0-9][a-z0-9.-]{0,110}$/;
 const maxText = 96 * 1024;
 const policy = `---
 name: kolmogor-chat
-description: Answer workspace chat messages
+description: Workspace CLI
 mainAgent: true
 subagent: false
 tools: []
@@ -18,7 +18,6 @@ plugins: []
 skills: []
 commandExecutionPolicy: off
 ---
-Answer the user directly. Workspace actions are provided by Kolmogor in the current turn. Use them for live information and requested work. Only a receipt confirms an action ran.
 `;
 
 function chatModel(r) {
@@ -30,7 +29,7 @@ function controls(options = []) {
   );
 }
 
-async function reply({ thread, prompt, model }, publish = () => {}, start = spawn, signal) {
+async function reply({ thread, prompt, context, tools, model }, publish = () => {}, start = spawn, signal) {
   if (!gemini.test(model) || (thread && !uuid.test(thread))) return { status: 'model_unavailable' };
   // Keep the user's workspace files and project customizations outside this chat.
   const cwd = fs.mkdtempSync('/tmp/kolmogor-gemini-');
@@ -38,7 +37,7 @@ async function reply({ thread, prompt, model }, publish = () => {}, start = spaw
   try {
     const agents = path.join(cwd, '.agents', 'agents');
     fs.mkdirSync(agents, { recursive: true });
-    fs.writeFileSync(path.join(agents, 'kolmogor-chat.md'), policy);
+    fs.writeFileSync(path.join(agents, 'kolmogor-chat.md'), tools ? policy.replace('mcpServers: []','mcpServers: [kolmogor]') : policy);
     proc = start('agy', ['acp', '--agent', 'kolmogor-chat'], {
       cwd,
       detached: true,
@@ -67,7 +66,11 @@ async function reply({ thread, prompt, model }, publish = () => {}, start = spaw
       prompting = false,
       result,
       bytes = 0;
+    let acknowledgedTool;
+    const proposedCalls = new Map();
     const chunks = [];
+    const names = new Set(tools?.names.map(name=>'mcp_kolmogor_'+name));
+    const mcpServers = tools ? [{name:'kolmogor',...tools.spec,env:[]}] : [];
     rpc(1, 'initialize', {
       protocolVersion: 1,
       clientCapabilities: {},
@@ -78,6 +81,14 @@ async function reply({ thread, prompt, model }, publish = () => {}, start = spaw
         const m = JSON.parse(line),
           p = m.params;
         if (m.method && m.id != null) {
+          // Only the turn-local MCP proposal writer can receive this one-time
+          // grant. Workspace approval still happens after model verification.
+          const once = m.params?.options?.find(option=>option.kind==='allow_once');
+          if (m.method === 'session/request_permission' && prompting && m.params?.sessionId===session &&
+              names.has(m.params?.toolCall?.name) && once) {
+            send({id:m.id,result:{outcome:{outcome:'selected',optionId:once.optionId}}});
+            continue;
+          }
           if (m.method === 'session/request_permission')
             send({ id: m.id, result: { outcome: { outcome: 'cancelled' } } });
           else send({ id: m.id, error: { code: -32601, message: 'Unavailable in a workspace chat' } });
@@ -88,7 +99,7 @@ async function reply({ thread, prompt, model }, publish = () => {}, start = spaw
           if (m.result?.protocolVersion !== 1) throw Error('ACP version mismatch');
           rpc(2, thread ? 'session/resume' : 'session/new', {
             cwd,
-            mcpServers: [],
+            mcpServers,
             ...(thread && { sessionId: thread }),
           });
         } else if (m.id === 2) {
@@ -99,17 +110,29 @@ async function reply({ thread, prompt, model }, publish = () => {}, start = spaw
             proc.stdin.end();
           } else rpc(3, 'session/set_model', { sessionId: session, modelId: model });
         } else if (m.id === 3) {
-          rpc(4, 'session/resume', { sessionId: session, cwd, mcpServers: [] });
+          rpc(4, 'session/resume', { sessionId: session, cwd, mcpServers });
         } else if (m.id === 4) {
           if ((m.result?.sessionId && m.result.sessionId !== session) || chatModel(m.result) !== model)
             throw Error('Model selection not confirmed');
           expectedControls = controls(m.result.configOptions);
           prompting = true;
-          rpc(5, 'session/prompt', { sessionId: session, prompt: [{ type: 'text', text: prompt }] });
+          rpc(5, 'session/prompt', { sessionId: session, prompt: [...(context ? [{type:'text',text:context}] : []),{ type: 'text', text: prompt }] });
         } else if (m.method === 'session/update' && prompting && p?.sessionId === session) {
           const u = p.update;
-          if (u.sessionUpdate === 'tool_call' || u.sessionUpdate === 'tool_call_update')
+          if ((u.sessionUpdate === 'tool_call' || u.sessionUpdate === 'tool_call_update') && !names.has(u.name))
             throw Error('Unexpected tool');
+          if (u.sessionUpdate==='tool_call' && typeof u.toolCallId==='string' && names.has(u.name)) {
+            const {toolSummary,...args}=u.rawInput ?? {};
+            proposedCalls.set(u.toolCallId,{name:u.name,args});
+          }
+          if (!acknowledgedTool && u.sessionUpdate === 'tool_call_update' && u.status === 'completed' &&
+              tools && names.has(u.name)) {
+            const call=proposedCalls.get(u.toolCallId);
+            if (call?.name===u.name && tools.confirm(u.name.slice('mcp_kolmogor_'.length),undefined,call.args)) {
+              acknowledgedTool=true;
+              send({method:'session/cancel',params:{sessionId:session}});
+            }
+          }
           if (
             u.sessionUpdate === 'config_option_update' &&
             Object.entries(controls(u.configOptions)).some(([k, v]) => expectedControls[k] !== v)
@@ -129,8 +152,9 @@ async function reply({ thread, prompt, model }, publish = () => {}, start = spaw
         } else if (m.id === 5 && prompting) {
           prompting = false;
           const answer = chunks.join('');
-          result =
-            m.result?.stopReason === 'end_turn' && answer.trim()
+          result = acknowledgedTool && ['cancelled','end_turn'].includes(m.result?.stopReason)
+            ? {status:'action', thread:session, model}
+            : m.result?.stopReason === 'end_turn' && answer.trim()
               ? { status: 'completed', thread: session, model, reply: answer }
               : { status: 'failed' };
           proc.stdin.end();

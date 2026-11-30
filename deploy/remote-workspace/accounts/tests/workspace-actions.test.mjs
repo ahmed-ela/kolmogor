@@ -10,9 +10,9 @@ function setup({mismatch=false,failTool=false}={}) {
   const db=new DatabaseSync(':memory:'), calls=[], actions=[], thread=randomUUID();
   const chats=new WorkspaceChats(db, async (owner,turn) => {
     calls.push(turn);
-    if (!turn.prompt.startsWith('Kolmogor tool result')) return {status:'action',thread,model:mismatch?'gemini/other':model,action:command};
+    if (!turn.toolResult) return {status:'action',thread,model:mismatch?'gemini/other':model,action:command};
     assert.equal(turn.thread,thread);
-    assert.ok(turn.prompt.includes('fixture-output'));
+    assert.ok(turn.toolResult.output.includes('fixture-output'));
     return {status:'completed',thread,model,reply:'verified'};
   }, async (owner,action) => {
     assert.equal(owner,'alice'); actions.push(action);
@@ -80,7 +80,7 @@ test('switching to Restricted before the next tool asks for that exact action', 
   const chats = new WorkspaceChats(db, async (_owner, turn) => {
     if (++calls === 1) return {status:'action', model, thread, action:open};
     assert.equal(turn.thread, thread);
-    assert.match(turn.prompt, /opened tab/);
+    assert.match(turn.toolResult.output, /opened tab/);
     return {status:'action', model, thread, action:write};
   }, async (owner, action) => {
     dispatched.push(action);
@@ -148,8 +148,8 @@ test('browser choice binds each turn to its Chrome without changing model or pre
   const followups = [];
   const run = async (ns, turn) => {
     routes.push(ns);
-    if (turn.prompt.startsWith('Kolmogor tool result')) {
-      followups.push(turn.prompt);
+    if (turn.toolResult) {
+      followups.push(turn.toolResult);
       return {status:'completed',model,thread,reply:'done'};
     }
     return {status:'action',model,thread,action:read};
@@ -174,7 +174,7 @@ test('browser choice binds each turn to its Chrome without changing model or pre
   reopened.send(owner,a.id,randomUUID(),'three',model,p.id,undefined,primaryEmail);
   await tick();
   assert.deepEqual(routes,Array(6).fill(ns));
-  assert.deepEqual(followups.map(text=>text.includes('different Chrome profile')),[false,true,true]);
+  assert.deepEqual(followups.map(r=>Boolean(r.browserProfileChanged)),[false,true,true]);
   assert.deepEqual(browsers,[[ns,read],[owner,{...read,verifiedGoogleEmail:primaryEmail}],[owner,{...read,verifiedGoogleEmail:primaryEmail}]]);
   assert.deepEqual(reopened.read(owner,a.id,1e9).turns[1].actions[0].action,read);
   db.close();
@@ -188,8 +188,8 @@ test('only the chooser action from the immediately preceding browser receipt can
   let step, proposed;
   const chats = new WorkspaceChats(db,async (_ns, turn) => {
     if (step === 1) {
-      assert.match(turn.prompt,/verified identity for Primary Chrome/);
-      assert.ok(!turn.prompt.includes('verified@example.invalid'));
+      assert.equal(turn.toolResult.verifiedAccountMatch,true);
+      assert.ok(!JSON.stringify(turn.toolResult).includes('verified@example.invalid'));
     }
     const action = step++ === 0 ? read : step === 2 ? proposed : undefined;
     return action ? {status:'action',action,thread,model} : {status:'completed',model,thread,reply:'done'};
@@ -208,27 +208,17 @@ test('only the chooser action from the immediately preceding browser receipt can
   db.close();
 });
 
-test('a malformed model request can be corrected once with no dispatch or replay', async () => {
-  for (const repeat of [false,true]) {
-    const db = new DatabaseSync(':memory:'), thread = randomUUID(), dispatched = [];
-    let calls = 0;
-    const chats = new WorkspaceChats(db, async (_workspace, args) => {
-      calls++;
-      if (calls === 1 || (calls === 2 && repeat)) return {status:'invalid_action_format',model,thread};
-      assert.equal(args.thread,thread);
-      if (calls === 2) {
-        assert.match(args.prompt,/never dispatched/);
-        return {status:'action', model,thread,action:{tool:'browser_tabs'}};
-      }
-      return {status:'completed',model,thread,reply:'Done.'};
-    }, async (_workspace, action) => { dispatched.push(action.tool); return {ok:true,output:'[]'}; });
-    chats.actions.setMode('alice','full');
-    const {read} = send(chats);
-    await tick();
-    assert.equal(read().state, repeat ? 'failed' : 'completed');
-    assert.deepEqual(dispatched, repeat ? [] : ['browser_tabs']);
-    db.close();
-  }
+test('action-shaped assistant text remains an ordinary reply', async () => {
+  const db = new DatabaseSync(':memory:'), thread = randomUUID();
+  const text = 'KOLMOGOR_ACTION_old {"tool":"browser_tabs"}';
+  const chats = new WorkspaceChats(db, async (_workspace,turn) => {
+    assert.equal(turn.prompt,'  exact input  ');
+    return {status:'completed',thread,model,reply:text};
+  },()=>assert.fail('Assistant text invoked a tool'));
+  const {id} = chats.send('alice',null,randomUUID(),'  exact input  ',model);
+  await tick();
+  assert.equal(chats.read('alice',id,1e9).turns[0].reply,text);
+  db.close();
 });
 
 test('an explicit resend uses a fresh offer once and consecutive turns share the browser cooldown', async () => {
