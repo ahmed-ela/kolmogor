@@ -131,7 +131,12 @@ pre, code, .mono { font-family: ui-monospace, "SFMono-Regular", Menlo, monospace
 .sidebar-section-heading > span { grid-column: 2; }
 .sidebar-section-heading[data-section="tabs"]::before { content: ""; width: 14px; height: 1px; justify-self: center; background: var(--border); }
 .task-row { width: 100%; height: calc(var(--sidebar-row-height) - 1px); margin-bottom: 1px; padding: 0 6px 0 0; border: 0; border-radius: 6px; background: transparent; color: var(--text); }
-.task-row-chat:not(.agent-rail-button) { display: flex; align-items: center; gap: 6px; padding-inline-start: 10px; }
+.task-row-chat:not(.agent-rail-button) { display: flex; align-items: center; gap: 7px; padding-inline-start: 7px; }
+.agent-avatar { flex: 0 0 auto; border-radius: 50%; overflow: hidden; }
+.agent-avatar-img { display: block; object-fit: cover; }
+.agent-avatar-default { display: inline-grid; place-items: center; background: var(--surface-selected); color: var(--text-secondary); }
+.agent-avatar-settings { display: flex; align-items: center; gap: 12px; }
+.agent-avatar-actions { display: flex; align-items: center; gap: 6px; }
 .task-row:hover { background: var(--surface-hover); }
 .task-row:active, .window-drag-strip button:active, .sidebar-controls-row button:active { translate: none; }
 .task-row.selected { background: var(--surface-selected); }
@@ -154,7 +159,9 @@ pre, code, .mono { font-family: ui-monospace, "SFMono-Regular", Menlo, monospace
   --sidebar-end-inset: calc(var(--rail-width, 44px) - var(--rail-center, 22px) - var(--sidebar-icon-track) / 2);
 }
 .app-shell[data-allows-side-pane][data-native-sidebar-controls][data-sidebar-collapsed] .task-toolbar { --toolbar-min-start: 132px; }
-.agent-rail-button { color: var(--text-secondary); grid-template-columns: var(--sidebar-icon-track); justify-items: center; padding: 0; }
+.agent-rail-button { position: relative; color: var(--text-secondary); grid-template-columns: var(--sidebar-icon-track); justify-items: center; padding: 0; }
+.agent-rail-button > .task-row-unread { position: absolute; top: 3px; right: 5px; box-shadow: 0 0 0 1.5px var(--sidebar); }
+.agent-rail-button > .task-row-spinner { position: absolute; right: 3px; bottom: 2px; width: 11px; height: 11px; background: var(--blue); }
 
 /* Keep the work itself visually primary. */
 .workspace {
@@ -178,7 +185,7 @@ pre, code, .mono { font-family: ui-monospace, "SFMono-Regular", Menlo, monospace
 /* The native compose button sits beside the sidebar toggle on the left; only the globe takes the trailing corner when the browser is closed. */
 .app-shell[data-allows-side-pane][data-native-sidebar-controls] .task-toolbar { padding-right: 24px; }
 .app-shell[data-allows-side-pane][data-native-sidebar-controls]:not([data-browser-pane]) .task-toolbar { padding-right: 46px; }
-.toolbar-title-block { display: flex; min-width: 0; align-items: baseline; gap: 8px; }
+.toolbar-title-block { display: flex; min-width: 0; align-items: center; gap: 8px; }
 .toolbar-title-block strong { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--ui-text-size); font-weight: 500; }
 .review-toolbar-button { gap: 6px; }
 .review-toolbar-button.active { background: var(--surface-selected); }

@@ -40,6 +40,7 @@ actor ProviderCLIChats {
     private var permissions: [String: Permission] = [:]
     private var discoveries: [UUID: AgentCLIConnection] = [:]
     private var browserController: EmbeddedBrowserToolController?
+    private var agentManagementController: AgentManagementToolController?
     private struct BrowserPermission {
         let task: String
         let turn: String
@@ -50,6 +51,10 @@ actor ProviderCLIChats {
 
     func configureEmbeddedBrowserTools(_ controller: EmbeddedBrowserToolController) {
         browserController = controller
+    }
+
+    func configureAgentManagementTools(_ controller: AgentManagementToolController) {
+        agentManagementController = controller
     }
 
     init(root: URL, searchDirectories: [String] = ProviderCLI.directories(), publish: @escaping @Sendable (AgentRuntimeEvent) -> Void) {
@@ -301,14 +306,25 @@ actor ProviderCLIChats {
             try check(id, turnID)
             active[id]?.canLoadSession = (initResult["agentCapabilities"] as? [String: Any])?["loadSession"] as? Bool == true
             var params: [String: Any] = ["cwd": directory.path, "mcpServers": [Any]()]
-            if provider == .opencode, let controller = browserController {
+            if provider == .opencode, (browserController != nil || agentManagementController != nil) {
                 let capabilities = initResult["agentCapabilities"] as? [String: Any]
                 guard (capabilities?["mcpCapabilities"] as? [String: Any])?["http"] as? Bool == true else {
-                    throw AgentCLIError.unavailable("Update OpenCode to a version with HTTP MCP support to use Kolmogor’s browser.")
+                    throw AgentCLIError.unavailable("Update OpenCode to a version with HTTP MCP support to use Kolmogor’s built-in tools.")
                 }
+                let controller = browserController
+                let agentTools = agentManagementController
                 let scope = ComputerTaskScope(userPrompt: AgentRestartStore.originalRequest ?? prompt)
-                let bridge = OpenCodeBrowserBridge { [weak self] tool, input in
+                let bridge = OpenCodeBrowserBridge(
+                    includeBrowserTools: controller != nil,
+                    includeAgentManagementTools: agentTools != nil
+                ) { [weak self] tool, input in
                     guard let self else { throw AgentCLIError.cancelled }
+                    if AgentManagementTools.names.contains(tool), let agentTools {
+                        try await self.check(id, turnID)
+                        let response = try await agentTools.execute(tool: tool, argumentsData: input, callingTaskID: id)
+                        return [response]
+                    }
+                    guard let controller else { throw AgentCLIError.unavailable("Browser tools are unavailable.") }
                     return try await self.browserCall(tool, input: input, task: id, turn: turnID, controller: controller, scope: scope)
                 }
                 active[id]?.browser = bridge

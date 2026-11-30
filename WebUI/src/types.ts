@@ -190,6 +190,7 @@ export interface DesktopReader {
 export interface AppSnapshot {
   selectedAgentProfile?: AgentProfile;
   agentNames?: Record<string, string>;
+  agentAvatars?: Record<string, string>;
   priorAgentConversationIDs?: string[];
   canStartFresh?: boolean;
   launcherChat?: { id: string; taskID: string; unsentDraft?: string };
@@ -255,6 +256,7 @@ export interface AppSnapshot {
 export type NativeAction =
   | {action: 'startFresh'; taskID: string}
   | {action: 'saveAgentSettings'; taskID: string; name: string; instructions: string}
+  | {action: 'pickAgentAvatar' | 'deleteAgentAvatar' | 'deleteAgent'; taskID: string}
   | {action: 'openAgentHistory'; taskID: string; conversationID: string}
   | { action: 'ready' }
   | { action: 'browseCodexImports' | 'closeCodexImports' }

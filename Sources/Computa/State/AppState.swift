@@ -122,6 +122,9 @@ final class AppState {
 
     var tasks: [AgentTask]
     private(set) var savedChats: [SavedChatSummary] = []
+    func removeSavedChats(matching lowerIDs: Set<String>) {
+        savedChats.removeAll { lowerIDs.contains($0.id.lowercased()) }
+    }
     var savedChatSelection: SavedChatSelection? {
         get { workspaceTabs.savedChatSelection }
         set { workspaceTabs.savedChatSelection = newValue }
@@ -222,8 +225,15 @@ final class AppState {
     private var reviewMutationTaskIDs: Set<String> = []
     @ObservationIgnored private var reviewNeedsRefresh: Set<String> = []
     let browserSession: EmbeddedBrowserSession
+    let agentAvatarStore: AgentAvatarStore
     @ObservationIgnored private lazy var embeddedBrowserTools = EmbeddedBrowserToolController(
         transport: EmbeddedBrowserTabTransport(session: browserSession))
+    @ObservationIgnored private lazy var agentManagementTools = AgentManagementToolController { [weak self] tool, argumentsData, callingTaskID in
+        guard let self else {
+            throw AgentManagementTools.ValidationError.invalidArguments("Kolmogor workspace is unavailable.")
+        }
+        return try await self.executeAgentManagementTool(tool, argumentsData: argumentsData, callingTaskID: callingTaskID)
+    }
     var presentedSheet: SheetDestination? {
         get { workspaceTabs.presentedSheet }
         set { workspaceTabs.presentedSheet = approvalGateBlocksInteraction ? nil : newValue }
@@ -298,6 +308,7 @@ final class AppState {
         queuedPromptStore: QueuedPromptStore? = nil,
         queueSyncTransport: (any WorkspaceQueueSyncTransport)? = nil,
         browserSession: EmbeddedBrowserSession? = nil,
+        agentAvatarStore: AgentAvatarStore = .shared,
         desktopSidebar: CodexSidebarSync? = nil,
         codexImportAndSyncEnabled: Bool? = nil,
         workspaceLayout: WorkspaceLayout = .chatListWithSidePane,
@@ -311,6 +322,7 @@ final class AppState {
         self.runtime = runtime
         self.permissionClient = permissionClient
         self.preferences = preferences
+        self.agentAvatarStore = agentAvatarStore
         usesVerticalBrowserTabs = preferences.bool(forKey: Self.verticalBrowserTabsKey)
         keepsVerticalBrowserTabsExpanded = preferences.bool(forKey: Self.verticalBrowserTabsExpandedKey)
         browserAddressPlacement = preferences.string(forKey: Self.addressPlacementKey)
@@ -527,7 +539,8 @@ final class AppState {
             ?? returningPin.flatMap { $0.kind == .browser ? UUID(uuidString: $0.id) : nil }
         let temporaryKeys = Set(temporaryDrafts.map { $0.lowercased() })
         let profiles = workspaceTabs.agents.filter { !temporaryKeys.contains($0.key) }
-        workspaceTabs.save(SavedWorkspace(importedChatID: selectionWindow.importedChatID, showsImportedChats: selectionWindow.showsDesktopChats ? true : nil, thinkingSelections: threadThinkingSelections.isEmpty ? nil : threadThinkingSelections, agents: profiles.isEmpty ? nil : profiles, order: order,
+        let deletedIDs = workspaceTabs.deletedAgentIDs.sorted()
+        workspaceTabs.save(SavedWorkspace(importedChatID: selectionWindow.importedChatID, showsImportedChats: selectionWindow.showsDesktopChats ? true : nil, thinkingSelections: threadThinkingSelections.isEmpty ? nil : threadThinkingSelections, agents: profiles.isEmpty ? nil : profiles, deletedAgentIDs: deletedIDs.isEmpty ? nil : deletedIDs, order: order,
             pinnedCount: pins.isEmpty ? nil : pins.count, selectedAgent: selected, drafts: drafts,
             browserProfile: pages.isEmpty ? nil : browserSession.workspaceProfileID,
             pages: pages, selectedPage: selectedPage, browserIsPrimary: selectedPage != nil && (selectionWindow.browserIsPrimary || returningPin?.kind == .browser),
@@ -2352,6 +2365,7 @@ final class AppState {
             try await runtime.configureAPIProviders(apiProviders)
             await runtime.configureEmbeddedWebModelTransport(websiteTransport())
             await runtime.configureEmbeddedBrowserTools(embeddedBrowserTools)
+            await runtime.configureAgentManagementTools(agentManagementTools)
             guard !Task.isCancelled, !isShuttingDown else { return }
             let openThreads = workspaceWindows.all.flatMap(\.order).compactMap { tab -> String? in
                 guard tab.kind == .agent, workspaceWindows.primary.saved?.drafts[tab.id] == nil else { return nil }
@@ -2372,8 +2386,13 @@ final class AppState {
                 Set(openThreads).union(unreadThreads).union(queuedThreads).union(restartReceipts.map(\.threadID)))
             guard !Task.isCancelled, !isShuttingDown else { return }
             if taskSnapshotRevision == snapshotRevisionBeforeLoading {
-                savedChats = history.savedChats
-                restoreStartupTasks(history.tasks, replacing: tasksBeforeLoading,
+                let deleted = workspaceWindows.primary.deletedAgentIDs
+                savedChats = history.savedChats.filter { !deleted.contains($0.id.lowercased()) }
+                let filteredTasks = history.tasks.filter { task in
+                    !deleted.contains(task.id.lowercased())
+                        && task.runtimeThreadID.map { !deleted.contains($0.lowercased()) } != false
+                }
+                restoreStartupTasks(filteredTasks, replacing: tasksBeforeLoading,
                                     selectionRevisionBeforeLoading: selectionRevisionBeforeLoading)
             }
             guard !Task.isCancelled, !isShuttingDown else { return }

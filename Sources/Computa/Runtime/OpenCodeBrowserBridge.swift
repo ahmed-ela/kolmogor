@@ -5,6 +5,9 @@ import Network
 /// Only the ACP session setup receives the credential. Discovery needs no endpoint.
 actor OpenCodeBrowserBridge {
     typealias Call = @Sendable (_ tool: String, _ arguments: Data) async throws -> [String]
+    private let definitions: [[String: Any]]
+    private let allowedNames: Set<String>
+    private let instructions: String
     private let call: Call
     private let queue = DispatchQueue(label: "Computa.OpenCodeBrowser")
     private let credential = UUID().uuidString + UUID().uuidString
@@ -16,7 +19,25 @@ actor OpenCodeBrowserBridge {
     private var inFlight: (id: Data, operation: Task<[String], Error>)?
     private var dispatched = Set<Data>()
 
-    init(call: @escaping Call) { self.call = call }
+    init(includeBrowserTools: Bool = true, includeAgentManagementTools: Bool = false, call: @escaping Call) {
+        var defs: [[String: Any]] = []
+        var names = Set<String>()
+        var notes: [String] = []
+        if includeBrowserTools {
+            defs += EmbeddedBrowserTools.definitions()
+            names.formUnion(EmbeddedBrowserTools.names)
+            notes.append("browser_* tools control Kolmogor's built-in browser.")
+        }
+        if includeAgentManagementTools {
+            defs += AgentManagementTools.definitions()
+            names.formUnion(AgentManagementTools.names)
+            notes.append("agent_* tools list, create, rename, delete Kolmogor agents and manage agent profile pictures (avatars).")
+        }
+        self.definitions = defs
+        self.allowedNames = names
+        self.instructions = notes.joined(separator: " ")
+        self.call = call
+    }
 
     struct Endpoint: Sendable {
         let port: UInt16
@@ -106,17 +127,17 @@ actor OpenCodeBrowserBridge {
             let requested = params["protocolVersion"] as? String ?? ""
             initialized = true
             return try reply(["protocolVersion": versions.contains(requested) ? requested : versions[0],
-                "capabilities": ["tools": [String: Any]()], "serverInfo": ["name": "Kolmogor browser", "version": "1.0.0"],
-                "instructions": "These tools control Kolmogor's built-in browser. Open or bind a tab, read its current controls, and act using its returned references."])
+                "capabilities": ["tools": [String: Any]()], "serverInfo": ["name": "Kolmogor", "version": "1.0.0"],
+                "instructions": instructions])
         case "ping":
             return try reply([String: Any]())
         case "tools/list" where initialized:
-            let catalog = EmbeddedBrowserTools.definitions().map { $0.filter { $0.key != "type" } }
+            let catalog = definitions.map { $0.filter { $0.key != "type" } }
             return try reply(["tools": catalog])
         case "tools/call" where initialized:
-            guard let tool = params["name"] as? String, EmbeddedBrowserTools.names.contains(tool),
+            guard let tool = params["name"] as? String, allowedNames.contains(tool),
                   let args = (params["arguments"] ?? [String: Any]()) as? [String: Any] else {
-                return try reply(["code": -32602, "message": "Invalid browser tool or arguments."], error: true)
+                return try reply(["code": -32602, "message": "Invalid Kolmogor tool or arguments."], error: true)
             }
             guard inFlight == nil, dispatched.count < 4096, dispatched.insert(key).inserted else {
                 return try reply(["code": -32600, "message": "Duplicate, concurrent or over-limit browser operation."], error: true)

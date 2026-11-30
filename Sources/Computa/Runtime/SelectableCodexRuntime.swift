@@ -201,6 +201,11 @@ actor SelectableCodexRuntime: AgentRuntimeClient {
         await bundled.configureEmbeddedBrowserTools(controller)
         await cli.configureEmbeddedBrowserTools(controller)
     }
+    func configureAgentManagementTools(_ controller: AgentManagementToolController) async {
+        await providerChats.configureAgentManagementTools(controller)
+        await bundled.configureAgentManagementTools(controller)
+        await cli.configureAgentManagementTools(controller)
+    }
     func shutdown() async -> RuntimeShutdownReport {
         // Retire MCP callers before either app-server shuts down the shared browser.
         let providerReport = await providerChats.shutdownReport()

@@ -375,7 +375,7 @@ private struct CodexWebView: NSViewRepresentable {
         configuration.preferences.isElementFullscreenEnabled = false
         configuration.defaultWebpagePreferences.allowsContentJavaScript = true
         configuration.setURLSchemeHandler(
-            WebUIResourceSchemeHandler(),
+            WebUIResourceSchemeHandler(avatarStore: state.agentAvatarStore),
             forURLScheme: WebUIResourceLocator.scheme
         )
 
@@ -773,7 +773,37 @@ enum WebUIResourceLocator {
 
 @MainActor
 private final class WebUIResourceSchemeHandler: NSObject, WKURLSchemeHandler {
+    private let avatarStore: AgentAvatarStore
+
+    init(avatarStore: AgentAvatarStore = .shared) {
+        self.avatarStore = avatarStore
+    }
+
     func webView(_ webView: WKWebView, start urlSchemeTask: WKURLSchemeTask) {
+        if let url = urlSchemeTask.request.url,
+           url.scheme == WebUIResourceLocator.scheme,
+           url.host == WebUIResourceLocator.host {
+            let relativePath = String(url.path.drop(while: { $0 == "/" }))
+            if relativePath.hasPrefix(AgentAvatarStore.webPathPrefix) {
+                let filename = String(relativePath.dropFirst(AgentAvatarStore.webPathPrefix.count))
+                if let data = avatarStore.data(forFilename: filename) {
+                    let response = URLResponse(
+                        url: url,
+                        mimeType: "image/png",
+                        expectedContentLength: data.count,
+                        textEncodingName: nil
+                    )
+                    urlSchemeTask.didReceive(response)
+                    urlSchemeTask.didReceive(data)
+                    urlSchemeTask.didFinish()
+                    return
+                }
+                urlSchemeTask.didFailWithError(
+                    CocoaError(.fileNoSuchFile, userInfo: [NSURLErrorKey: url])
+                )
+                return
+            }
+        }
         guard let url = urlSchemeTask.request.url,
               let fileURL = WebUIResourceLocator.fileURL(for: url),
               let data = try? Data(contentsOf: fileURL)
