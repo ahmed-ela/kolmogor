@@ -2,13 +2,11 @@ import { describe, expect, test } from 'bun:test';
 import { activityDisclosureOpen } from '../src/activityTimeline';
 
 describe('activity disclosure state', () => {
-  test('automatically opens while working before a final answer starts', () => {
-    expect(activityDisclosureOpen(true, false)).toBe(true);
+  test('defaults to collapsed while working before a final answer starts', () => {
+    expect(activityDisclosureOpen(true, false)).toBe(false);
   });
 
-  test('commentary and subsequent reasoning or tools do not collapse activity', () => {
-    // The projector keeps hasFinalAnswer false for commentary, including
-    // completed commentary. Empty final-answer placeholders are also false.
+  test('stays collapsed across reasoning, commentary, tools, and empty placeholders unless opened manually', () => {
     const snapshots = [
       { phase: 'reasoning', hasFinalAnswer: false },
       { phase: 'commentary-started', hasFinalAnswer: false },
@@ -18,13 +16,12 @@ describe('activity disclosure state', () => {
       { phase: 'empty-final-placeholder', hasFinalAnswer: false },
     ];
     for (const snapshot of snapshots) {
-      expect(activityDisclosureOpen(true, snapshot.hasFinalAnswer)).toBe(true);
+      expect(activityDisclosureOpen(true, snapshot.hasFinalAnswer)).toBe(false);
     }
   });
 
-  test('automatically collapses at the first authoritative nonempty final answer', () => {
-    expect(activityDisclosureOpen(true, false)).toBe(true);
-    // Final text can stream while the native turn remains running.
+  test('remains collapsed when a final answer starts and after completion', () => {
+    expect(activityDisclosureOpen(true, false)).toBe(false);
     expect(activityDisclosureOpen(true, true)).toBe(false);
     expect(activityDisclosureOpen(false, true)).toBe(false);
   });
@@ -65,9 +62,9 @@ describe('activity disclosure state', () => {
     expect(activityDisclosureOpen(false, true, manualOpen)).toBe(true);
   });
 
-  test('undefined means automatic, not an explicit closed preference', () => {
-    expect(activityDisclosureOpen(true, false, undefined)).toBe(true);
-    expect(activityDisclosureOpen(true, false, false)).toBe(false);
+  test('undefined defaults to collapsed while manual true opens it', () => {
+    expect(activityDisclosureOpen(true, false, undefined)).toBe(false);
+    expect(activityDisclosureOpen(true, false, true)).toBe(true);
   });
 
   test('independently keyed groups do not share manual preferences', () => {
@@ -77,6 +74,6 @@ describe('activity disclosure state', () => {
     };
     expect(activityDisclosureOpen(true, false, preferences['task-one:turn-one'])).toBe(false);
     expect(activityDisclosureOpen(false, true, preferences['task-one:turn-two'])).toBe(true);
-    expect(activityDisclosureOpen(true, false, preferences['task-two:turn-one'])).toBe(true);
+    expect(activityDisclosureOpen(true, false, preferences['task-two:turn-one'])).toBe(false);
   });
 });
