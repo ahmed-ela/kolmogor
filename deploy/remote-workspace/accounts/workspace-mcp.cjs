@@ -16,9 +16,9 @@ function definitions({imessage, contacts}) {
   add('browser_tabs', {}, 'Tabs in workspace Chrome.');
   add('browser_open', {url:str}, 'Open a website in workspace Chrome.');
   add('browser_read', {tab:str,url:str}, 'Current page, control references and available sign-in actions.');
-  add('browser_click', target, 'Click an observed control.');
+  add('browser_click', target, 'Use the Chrome mouse to click an observed control.');
   add('browser_fill', {...target,text:str}, 'Fill an observed editable control.');
-  add('browser_press', {...target,key:{enum:['Enter','Escape','Space'],type:'string'}}, 'Press a key on an observed control.');
+  add('browser_press', {...target,key:{enum:['Enter','Escape','Space','ArrowUp','ArrowDown','ArrowLeft','ArrowRight'],type:'string'}}, 'Use the Chrome keyboard on an observed control.');
   for (const name of ['browser_choose_account','browser_choose_method','browser_resume_sms','browser_resend_sms'])
     add(name, ref, 'Sign-in action offered by the current browser read.');
   if (imessage) {

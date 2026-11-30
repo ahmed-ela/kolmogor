@@ -887,10 +887,27 @@ try {
   const field=snapshot.controls.find(c=>c.role==='textbox'), apply=snapshot.controls.find(c=>c.label==='Apply');
   assert.ok(field && apply);
   assert.ok((await browserAction(remoteChrome,{tool:'browser_fill',...opened,...field,text:'gentian'})).ok);
-  assert.ok((await browserAction(remoteChrome,{tool:'browser_click',...opened,...apply})).ok);
-  assert.ok((await readPage()).text.includes('gentian'));
   const fixturePage=remoteChrome.pages()[0];
   await fixturePage.evaluate(() => {
+    window.delivered=[];
+    for (const type of ['mousedown','click','keydown','keyup']) {
+      window.addEventListener(type,e=>window.delivered.push([type,e.isTrusted,e.target.tagName]));
+    }
+  });
+  const foreground=await remoteChrome.newPage();
+  await foreground.goto(opened.url);
+  await foreground.bringToFront();
+  assert.ok((await browserAction(remoteChrome,{tool:'browser_click',...opened,...apply})).ok);
+  assert.deepEqual(await fixturePage.evaluate(()=>window.delivered),[['mousedown',true,'BUTTON'],['click',true,'BUTTON']]);
+  assert.ok((await readPage()).text.includes('gentian'));
+  await fixturePage.evaluate(() => {
+    document.body.insertAdjacentHTML('beforeend','<div id="cover" style="position:fixed;inset:0;background:white"></div>');
+  });
+  assert.equal((await browserAction(remoteChrome,{tool:'browser_click',...opened,...apply})).ok,false);
+  assert.equal(await fixturePage.evaluate(()=>window.delivered.length),2);
+  await fixturePage.locator('#cover').evaluate(el=>el.remove());
+  await fixturePage.evaluate(() => {
+    document.querySelector('input').focus();
     const button = document.querySelector('button');
     button.addEventListener('focus', () => document.querySelector('input').focus(), {once:true});
     window.addEventListener('keydown', () => { document.querySelector('p').textContent='unexpected key'; });
@@ -900,9 +917,30 @@ try {
   await fixturePage.evaluate(() => { document.querySelector('input').value='bound key'; });
   assert.ok((await browserAction(remoteChrome,{tool:'browser_press',...opened,...apply,key:'Enter'})).ok);
   assert.ok((await readPage()).text.includes('bound key'));
+  assert.deepEqual(await fixturePage.evaluate(()=>window.delivered.filter(e=>e[0].startsWith('key'))),
+    [['keydown',true,'BUTTON'],['keyup',true,'BUTTON']]);
+  assert.equal(await foreground.locator('p').textContent(),'Ready');
+  await foreground.close();
+  await fixturePage.locator('input').evaluate(el=>el.autocomplete='one-time-code');
+  assert.equal((await browserAction(remoteChrome,{tool:'browser_press',...opened,...field,key:'Space'})).ok,false);
+  assert.equal((await browserAction(remoteChrome,{tool:'browser_fill',...opened,...field,text:'fixture'})).ok,false);
+  assert.equal((await browserAction(remoteChrome,{tool:'browser_press',...opened,...apply,key:'Control+L'})).ok,false);
+  const replacementURL='https://login.microsoftonline.com/input-race';
+  await remoteChrome.route(replacementURL,r=>r.fulfill({contentType:'text/html',body:
+    '<button style="position:fixed;inset:0;width:100%;height:100%" onclick="window.activated=true">Different control</button>'}));
+  const deliverClick=fixturePage.mouse.click.bind(fixturePage.mouse);
+  try {
+    fixturePage.mouse.click=async (x,y) => { await fixturePage.goto(replacementURL); await deliverClick(x,y); };
+    await assert.rejects(browserAction(remoteChrome,{tool:'browser_click',...opened,...apply}),/unconfirmed/);
+    assert.equal(await fixturePage.evaluate(()=>Boolean(window.activated)),false);
+  } finally {
+    fixturePage.mouse.click=deliverClick;
+    await fixturePage.goto(opened.url);
+  }
   await fixturePage.reload();
   assert.equal((await browserAction(remoteChrome,{tool:'browser_click',...opened,...apply})).ok,false);
   await assert.rejects(browserAction(remoteChrome,{tool:'browser_open',url:'https://accounts.kolmogor.com'}));
+  console.log('Verified trusted mouse and keyboard input, stale and covered controls, redirected focus, and replacement sign-in documents.');
   const privateURL = 'https://accounts.google.com/v3/signin/identifier?code=fixture-private';
   const returnedURL = 'https://fixture.example.org/signed-in';
   await remoteChrome.route(returnedURL, r => r.fulfill({contentType:'text/html',body:'<h1>Signed in as Fixture User</h1>'}));
@@ -915,6 +953,17 @@ try {
   assert.equal((await focus()).ok,false);
   await fixturePage.goto(privateURL);
   assert.deepEqual(JSON.parse((await browserAction(remoteChrome,{tool:'browser_tabs'})).output),[]);
+  const msURL = 'https://login.microsoftonline.com/test/fixture?code=private-query';
+  await remoteChrome.route(msURL, r=>r.fulfill({contentType:'text/html',
+    body:'<input type=password value="fixture-private-field"><input value="another-private-field">'}));
+  await fixturePage.goto(msURL);
+  const microsoft = await readSignIn();
+  assert.equal(microsoft.signInRequired,true);
+  assert.match(microsoft.output,/Microsoft is asking for a password/);
+  assert.doesNotMatch(microsoft.output,/private-query|private-field|microsoftonline/);
+  await fixturePage.locator('[type=password]').evaluate(el=>el.hidden=true);
+  assert.doesNotMatch((await readSignIn()).output,/asking for a password/);
+  assert.equal((await browserAction(remoteChrome,{tool:'browser_press',...opened,...field,key:'Enter'})).ok,false);
   const chooserURL = 'https://accounts.google.com/v3/signin/accountchooser?redirect_uri=' +
     encodeURIComponent(new URL('/finish',opened.url).href) + '&scope=openid+email+profile';
   const googleEmail = 'fixture@example.invalid';
