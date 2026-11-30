@@ -43,6 +43,7 @@ struct SavedWorkspace: Codable, Equatable {
         let id: UUID
         let url: URL?
         let mobile: Bool
+        var title: String? = nil
         var signIn: ProviderSignIn? = nil
     }
 

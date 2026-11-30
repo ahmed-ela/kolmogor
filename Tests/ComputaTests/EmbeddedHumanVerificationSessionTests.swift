@@ -638,6 +638,7 @@ struct PersistentBrowserTestStorage {
     let root: URL
     var diagnostics: URL { root.appendingPathComponent("captcha", isDirectory: true) }
     var cookieRetirement: URL { root.appendingPathComponent("cookie-retirement", isDirectory: true) }
+    var faviconCache: URL { root.appendingPathComponent("favicons", isDirectory: true) }
 
     init(testCase: XCTestCase) throws {
         let physical = try XCTUnwrap(realpath(FileManager.default.temporaryDirectory.path, nil))
@@ -652,7 +653,8 @@ struct PersistentBrowserTestStorage {
 
     func session(profileID: UUID? = nil, defaults: UserDefaults) -> EmbeddedBrowserSession {
         EmbeddedBrowserSession(profileID: profileID, defaults: defaults,
-            cookieRetirementDirectory: cookieRetirement, geminiDiagnosticDirectory: diagnostics)
+            cookieRetirementDirectory: cookieRetirement, geminiDiagnosticDirectory: diagnostics,
+            faviconCacheDirectory: faviconCache)
     }
 }
 

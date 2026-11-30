@@ -1461,6 +1461,151 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
     }
 
     @MainActor
+    func testBrowserFaviconCacheValidationDeduplicationAndEviction() throws {
+        let storage = try PersistentBrowserTestStorage(testCase: self)
+        let dir = storage.root.appendingPathComponent("unit-cache", isDirectory: true)
+        let cache = BrowserFaviconCache(directory: dir, maxEntries: 2)
+        let validPNG = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x01, 0x02, 0x03])
+        let secondPNG = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x04, 0x05, 0x06])
+        let thirdPNG = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x07, 0x08, 0x09])
+
+        // Origin key normalizes scheme/host/default port, deduplicates paths, isolates custom ports, and rejects unsafe URLs.
+        XCTAssertEqual(
+            BrowserFaviconCache.originKey(for: URL(string: "HTTPS://Example.COM:443/a/b?x=1#frag")!),
+            BrowserFaviconCache.originKey(for: URL(string: "https://example.com/other")!)
+        )
+        XCTAssertNotEqual(
+            BrowserFaviconCache.originKey(for: URL(string: "http://127.0.0.1:8080/a")!),
+            BrowserFaviconCache.originKey(for: URL(string: "http://127.0.0.1:8081/a")!)
+        )
+        XCTAssertNil(BrowserFaviconCache.originKey(for: URL(string: "file:///tmp/icon.png")!))
+        XCTAssertNil(BrowserFaviconCache.originKey(for: URL(string: "about:blank")!))
+        XCTAssertNil(BrowserFaviconCache.originKey(for: URL(string: "https://user:pass@example.com/")!))
+        XCTAssertNil(BrowserFaviconCache.originKey(for: URL(string: "https://example.com/?code=grant&state=ok")!))
+
+        // Rejects non-PNG and oversized payloads.
+        let originA = URL(string: "https://alpha.example/page")!
+        cache.store(Data("not-a-png".utf8), for: originA)
+        cache.store(validPNG + Data(repeating: 0, count: BrowserFaviconCache.maxIconBytes), for: originA)
+        XCTAssertNil(cache.load(for: originA))
+
+        // Stores valid PNG, reloads across instances, and prunes oldest entries past maxEntries.
+        let originB = URL(string: "https://beta.example/page")!
+        let originC = URL(string: "https://gamma.example/page")!
+        cache.store(validPNG, for: originA)
+        let keyA = try XCTUnwrap(BrowserFaviconCache.originKey(for: originA))
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_000)],
+                                              ofItemAtPath: dir.appendingPathComponent(keyA + ".png").path)
+        cache.store(secondPNG, for: originB)
+        let keyB = try XCTUnwrap(BrowserFaviconCache.originKey(for: originB))
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 2_000)],
+                                              ofItemAtPath: dir.appendingPathComponent(keyB + ".png").path)
+        cache.store(thirdPNG, for: originC)
+
+        let reopened = BrowserFaviconCache(directory: dir, maxEntries: 2)
+        XCTAssertNil(reopened.load(for: originA), "Oldest entry should be evicted once maxEntries is exceeded")
+        XCTAssertEqual(reopened.load(for: URL(string: "https://beta.example/another-path")!), secondPNG)
+        XCTAssertEqual(reopened.load(for: originC), thirdPNG)
+
+        reopened.remove(for: originB)
+        XCTAssertNil(BrowserFaviconCache(directory: dir, maxEntries: 2).load(for: originB))
+    }
+
+    @MainActor
+    func testRestoredDormantTabsHydrateCachedFaviconsAndTitlesWithoutWaking() async throws {
+        let storage = try PersistentBrowserTestStorage(testCase: self)
+        let prefs = isolatedTestPreferences()
+        let profile = UUID()
+        let firstSite = try InitialRequestHTTPFixture(finalStatus: 200, finalHTML: "<title>Cedar rail</title>", iconPath: "/favicon.ico")
+        let secondSite = try InitialRequestHTTPFixture(finalStatus: 200, finalHTML: "<title>Harbor notes</title>", iconPath: "/favicon.ico")
+        let noIconSite = try InitialRequestHTTPFixture(finalStatus: 200, finalHTML: "<title>Plain text</title>", iconPath: "/unused.svg")
+        defer { firstSite.stop(); secondSite.stop(); noIconSite.stop() }
+        let firstURL = try await firstSite.start().appendingPathComponent("human/final")
+        let secondURL = try await secondSite.start().appendingPathComponent("human/final")
+        let noIconURL = try await noIconSite.start().appendingPathComponent("human/final")
+
+        let session = storage.session(profileID: profile, defaults: prefs)
+        session.enableWorkspaceFavicons()
+        let state = AppState(tasks: [], preferences: prefs, browserSession: session)
+        let firstID = try session.createTab(url: firstURL)
+        let firstTab = try XCTUnwrap(session.humanTab(id: firstID))
+        let secondID = try session.createTab(url: secondURL)
+        let secondTab = try XCTUnwrap(session.humanTab(id: secondID))
+        state.selectWorkspaceTab(.browser(secondTab.workspaceID))
+
+        let loadDeadline = ContinuousClock.now + .seconds(8)
+        while (firstTab.favicon == nil || secondTab.favicon == nil || firstTab.title != "Cedar rail" || secondTab.title != "Harbor notes"),
+              .now < loadDeadline {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        let cachedFirstIcon = try XCTUnwrap(firstTab.favicon)
+        let cachedSecondIcon = try XCTUnwrap(secondTab.favicon)
+        XCTAssertEqual(firstTab.title, "Cedar rail")
+        XCTAssertEqual(secondTab.title, "Harbor notes")
+        state.saveWorkspace()
+        session.shutdown()
+
+        // SavedWorkspace in UserDefaults persists short titles, never raw PNG favicon bytes.
+        let savedData = try XCTUnwrap(prefs.data(forKey: "Computa.Workspace.OpenTabs.v2"))
+        let savedWorkspace = try JSONDecoder().decode(SavedWorkspace.self, from: savedData)
+        XCTAssertEqual(savedWorkspace.pages.first { $0.id == firstTab.workspaceID }?.title, "Cedar rail")
+        XCTAssertEqual(savedWorkspace.pages.first { $0.id == secondTab.workspaceID }?.title, "Harbor notes")
+        XCTAssertFalse(String(decoding: savedData, as: UTF8.self).contains(cachedFirstIcon.base64EncodedString()))
+
+        let requestsBeforeRelaunch = firstSite.requests.count
+
+        // Relaunch with the same profile: Tab 2 is selected/woken, while Tab 1 remains dormant
+        // yet immediately displays its cached favicon and saved title with zero network requests.
+        let relaunched = storage.session(profileID: profile, defaults: prefs)
+        defer { relaunched.shutdown() }
+        let relaunchedState = AppState(tasks: [], preferences: prefs, browserSession: relaunched)
+        let dormant = try XCTUnwrap(relaunched.workspaceBrowserTabs.first { $0.workspaceID == firstTab.workspaceID })
+        let active = try XCTUnwrap(relaunched.workspaceBrowserTabs.first { $0.workspaceID == secondTab.workspaceID })
+        XCTAssertEqual(relaunched.selectedTabID, active.id)
+        XCTAssertNil(relaunched.webView(for: dormant.id), "Unselected restored tab should remain dormant until clicked")
+        XCTAssertEqual(firstSite.requests.count, requestsBeforeRelaunch, "Dormant tab must not trigger startup network requests")
+        XCTAssertEqual(dormant.title, "Cedar rail")
+        XCTAssertEqual(dormant.favicon, cachedFirstIcon, "Dormant restored tab should immediately hydrate its cached favicon")
+        XCTAssertFalse(dormant.isFaviconLoading)
+        XCTAssertEqual(relaunched.restorablePages.first { $0.id == dormant.workspaceID }?.title, "Cedar rail")
+        _ = relaunchedState
+
+        // Profile isolation: another profile sharing the same cache root cannot read profile 1's cached favicons.
+        let otherProfileCache = BrowserFaviconCache(directory: storage.faviconCache.appendingPathComponent(UUID().uuidString.lowercased(), isDirectory: true))
+        XCTAssertNil(otherProfileCache.load(for: firstURL))
+        XCTAssertEqual(BrowserFaviconCache(directory: storage.faviconCache.appendingPathComponent(profile.uuidString.lowercased(), isDirectory: true)).load(for: secondURL), cachedSecondIcon)
+
+        // Stale eviction: visiting an origin that no longer serves a favicon clears its cached PNG.
+        let profileCache = BrowserFaviconCache(directory: storage.faviconCache.appendingPathComponent(profile.uuidString.lowercased(), isDirectory: true))
+        profileCache.store(cachedFirstIcon, for: noIconURL)
+        XCTAssertNotNil(profileCache.load(for: noIconURL))
+        relaunched.enableWorkspaceFavicons()
+        let noIconID = try relaunched.createTab(url: noIconURL)
+        let noIconTab = try XCTUnwrap(relaunched.humanTab(id: noIconID))
+        let noIconView = try XCTUnwrap(relaunched.webView(for: noIconID))
+        let loadedNoIcon = await waitForScriptBool(on: noIconView, script: "document.title === 'Plain text' && document.readyState === 'complete'")
+        XCTAssertTrue(loadedNoIcon)
+        let evictDeadline = ContinuousClock.now + .seconds(5)
+        while .now < evictDeadline, noIconTab.isFaviconLoading || !noIconSite.requests.contains(where: { $0.path == "/favicon.ico" }) {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertNil(noIconTab.favicon)
+        XCTAssertNil(BrowserFaviconCache(directory: profileCache.directory).load(for: noIconURL), "Missing favicon on live visit should evict stale cached icon")
+
+        // Non-persistent sessions never write favicons to disk.
+        let privateDir = storage.root.appendingPathComponent("private-favicons", isDirectory: true)
+        let privateSession = EmbeddedBrowserSession(persistent: false, faviconCacheDirectory: privateDir)
+        defer { privateSession.shutdown() }
+        privateSession.enableWorkspaceFavicons()
+        let privateID = try privateSession.createTab(url: firstURL)
+        let privateTab = try XCTUnwrap(privateSession.humanTab(id: privateID))
+        let privateDeadline = ContinuousClock.now + .seconds(6)
+        while privateTab.favicon == nil, .now < privateDeadline { try await Task.sleep(for: .milliseconds(25)) }
+        XCTAssertNotNil(privateTab.favicon)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: privateDir.path), "Non-persistent sessions must not write favicons to disk")
+    }
+
+    @MainActor
     func testTitlebarSharesBrowserTabsAndSidebarAcrossPaneChanges() async throws {
         let session = EmbeddedBrowserSession(persistent: false)
         defer { session.shutdown() }
