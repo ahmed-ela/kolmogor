@@ -69,7 +69,7 @@ pre, code, .mono { font-family: ui-monospace, "SFMono-Regular", Menlo, monospace
   content: ""; flex: 0 0 34px; box-sizing: border-box; border-top: 1px solid var(--border);
 }
 .window-drag-strip {
-  display: flex; flex: none; align-items: center; box-sizing: content-box; height: 32px;
+  display: flex; flex: none; align-items: center; gap: 2px; box-sizing: content-box; height: 32px;
   padding-inline: var(--sidebar-inset) var(--sidebar-end-inset); background: var(--bg); border-bottom: 1px solid var(--border);
 }
 .window-drag-strip button { min-width: 0; flex: 0 1 31px; height: 26px; padding: 0; }
@@ -153,7 +153,7 @@ pre, code, .mono { font-family: ui-monospace, "SFMono-Regular", Menlo, monospace
   --sidebar-width: var(--rail-width, 44px);
   --sidebar-end-inset: calc(var(--rail-width, 44px) - var(--rail-center, 22px) - var(--sidebar-icon-track) / 2);
 }
-.app-shell[data-allows-side-pane][data-native-sidebar-controls][data-sidebar-collapsed] .task-toolbar { --toolbar-min-start: 96px; }
+.app-shell[data-allows-side-pane][data-native-sidebar-controls][data-sidebar-collapsed] .task-toolbar { --toolbar-min-start: 132px; }
 .agent-rail-button { color: var(--text-secondary); grid-template-columns: var(--sidebar-icon-track); justify-items: center; padding: 0; }
 
 /* Keep the work itself visually primary. */
@@ -175,9 +175,9 @@ pre, code, .mono { font-family: ui-monospace, "SFMono-Regular", Menlo, monospace
 .app-shell[data-native-host]:not([data-allows-side-pane]) .task-toolbar {
   --toolbar-min-start: calc(var(--window-controls-width) + 8px - (100vw - 100%));
 }
-/* The native compose button belongs to the chat pane. The globe takes the outer corner when the browser is closed. */
-.app-shell[data-allows-side-pane][data-native-sidebar-controls] .task-toolbar { padding-right: 44px; }
-.app-shell[data-allows-side-pane][data-native-sidebar-controls]:not([data-browser-pane]) .task-toolbar { padding-right: 82px; }
+/* The native compose button sits beside the sidebar toggle on the left; only the globe takes the trailing corner when the browser is closed. */
+.app-shell[data-allows-side-pane][data-native-sidebar-controls] .task-toolbar { padding-right: 24px; }
+.app-shell[data-allows-side-pane][data-native-sidebar-controls]:not([data-browser-pane]) .task-toolbar { padding-right: 46px; }
 .toolbar-title-block { display: flex; min-width: 0; align-items: baseline; gap: 8px; }
 .toolbar-title-block strong { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--ui-text-size); font-weight: 500; }
 .review-toolbar-button { gap: 6px; }

@@ -92,7 +92,7 @@ const toolNames: Record<string, string> = {
   computer_v2_keypress: 'Press keys', computer_v2_type: 'Type text',
 };
 
-function TaskToolbar({ task, snapshot, allowFresh, rowHeight, onNewChat }: { snapshot: AppSnapshot; allowFresh: boolean; task?: TaskSnapshot; rowHeight?: number; onNewChat?: () => void }) {
+function TaskToolbar({ task, snapshot, allowFresh, rowHeight }: { snapshot: AppSnapshot; allowFresh: boolean; task?: TaskSnapshot; rowHeight?: number }) {
   return (
     <header className="task-toolbar" style={rowHeight ? { height: `${rowHeight}px` } : undefined}>
       <div className="toolbar-title-block">
@@ -117,9 +117,6 @@ function TaskToolbar({ task, snapshot, allowFresh, rowHeight, onNewChat }: { sna
         */}
         {task && <AgentMenu key={task.id} taskID={task.id} name={task.title} profile={snapshot.selectedAgentProfile}
           canStartFresh={Boolean(snapshot.canStartFresh && allowFresh)} post={post} />}
-        {onNewChat && <Button variant="ghost" size="icon-xs" className="toolbar-icon-button" aria-label="New agent" title="New agent (⇧⌘N)" onClick={onNewChat}>
-          <Icon name="compose" size={18} />
-        </Button>}
       </div>
     </header>
   );
@@ -1092,7 +1089,7 @@ export function App() {
       data-allows-side-pane={snapshot.allowsBrowserSidePane || undefined}
       data-browser-pane={nativeHost && snapshot.isBrowserPresented && !snapshot.isSettingsPresented ? 'open' : undefined}>
       <div className="app-panels" inert={snapshot.isSettingsPresented || snapshot.pendingApprovalCount > 0}>
-      <WorkspaceSidebar post={post} snapshot={snapshot} search={search} setSearch={setSearch} nativeHost={nativeHost} />
+      <WorkspaceSidebar post={post} snapshot={snapshot} search={search} setSearch={setSearch} nativeHost={nativeHost} onNewChat={snapshot.allowsBrowserSidePane && !snapshot.nativeSidebarControls ? createChat : undefined} />
       {!nativeHost && snapshot.primaryBrowserID && <main className="preview-browser-content">
         <Icon name="browser" /><strong>{snapshot.workspaceBrowsers?.find(tab => tab.id === snapshot.primaryBrowserID)?.title}</strong>
         <span>Pages open in the desktop browser.</span></main>}
@@ -1104,7 +1101,7 @@ export function App() {
           <Icon name="browser" size={18} />
         </Button>}
         {snapshot.showsDesktopChats ? <DesktopConversation snapshot={snapshot} onConnect={route=>post({action:'connectModelProvider',route})} reader={snapshot.desktopReader} browsing={!!snapshot.codexImportRequest} /> : <>
-        <TaskToolbar task={task} snapshot={snapshot} allowFresh={Boolean(task && !draftState.drafts[task.id] && !draftState.pendingSubmissions[task.id])} rowHeight={snapshot.titlebarHeight} onNewChat={snapshot.allowsBrowserSidePane && !snapshot.nativeSidebarControls ? createChat : undefined} />
+        <TaskToolbar task={task} snapshot={snapshot} allowFresh={Boolean(task && !draftState.drafts[task.id] && !draftState.pendingSubmissions[task.id])} rowHeight={snapshot.titlebarHeight} />
         {snapshot.savedChatSelection ? (
           <div className="no-task-view" role={snapshot.savedChatSelection.error ? 'alert' : 'status'}>
             {snapshot.savedChatSelection.error ? <>

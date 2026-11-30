@@ -527,10 +527,16 @@ private final class WindowConfiguredWebView: WKWebView {
     func configureTitlebarControls(state: AppState, tabs: WorkspaceTabs) {
         self.state = state
         if !state.mixesBrowserTabsInSidebar {
-            titlebarControls = [accessory(.left, SidebarTitlebarToggle(state: state, tabs: tabs))]
+            titlebarControls = [accessory(.left, LeadingTitlebarControls(
+                state: state,
+                tabs: tabs,
+                showsNewChat: state.workspaceLayout.allowsBrowserSidePane,
+                onNewChat: { [weak self] in self?.createChat() }
+            ))]
         }
         guard state.workspaceLayout.allowsBrowserSidePane else { return }
         titlebarControls.append(accessory(.right, BrowserTitlebarToggle(state: state, tabs: tabs)))
+        guard state.mixesBrowserTabsInSidebar else { return }
         compose.image = NSImage(systemSymbolName: "square.and.pencil", accessibilityDescription: nil)?
             .withSymbolConfiguration(.init(pointSize: NSFont.systemFontSize * BrowserChromeMetrics.topBarScale, weight: .regular))
         compose.imagePosition = .imageOnly
