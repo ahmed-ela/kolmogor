@@ -22,7 +22,7 @@ describe('activity timeline', () => {
     expect(activityTimeline(task([], { status: 'Draft', isBusy: false }))).toEqual([]);
   });
 
-  test('a running user turn gets one open preparation group before tools or reasoning arrive', () => {
+  test('a running user turn gets one collapsed-by-default preparation group before tools or reasoning arrive', () => {
     const rows = activityTimeline(task([entry('prompt', 'user')], { activeTurnStartedAt: 90 }));
     expect(rows.map((row) => row.kind)).toEqual(['entry', 'activity']);
     const [group] = activity(rows);
@@ -30,16 +30,16 @@ describe('activity timeline', () => {
     expect(group.entries).toEqual([]);
     expect(group.startedAt).toBe(90);
     expect(group.isRunning).toBe(true);
-    expect(activityDisclosureOpen(group.isRunning, group.hasFinalAnswer)).toBe(true);
+    expect(activityDisclosureOpen(group.isRunning, group.hasFinalAnswer)).toBe(false);
   });
 
-  test('approval Waiting remains automatically open while its active-turn clock exists', () => {
+  test('approval Waiting stays running with default collapsed disclosure while its active-turn clock exists', () => {
     const rows = activityTimeline(task([entry('prompt', 'user'), tool('approve', 'Needs approval')], {
       status: 'Waiting', activeTurnStartedAt: 90,
     }));
     const [group] = activity(rows);
     expect(group.isRunning).toBe(true);
-    expect(activityDisclosureOpen(group.isRunning, group.hasFinalAnswer)).toBe(true);
+    expect(activityDisclosureOpen(group.isRunning, group.hasFinalAnswer)).toBe(false);
     expect(outside(rows).map(({ entry }) => entry.id)).toEqual(['prompt']);
     expect(group.entries.map(({ id }) => id)).toEqual(['approve']);
   });

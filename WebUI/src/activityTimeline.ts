@@ -17,8 +17,8 @@ export function hasReasoningText(entry: EntrySnapshot): boolean {
   return entry.kind === 'reasoning' && text.length > 0 && text !== 'Reasoning completed.';
 }
 
-export function activityDisclosureOpen(isRunning: boolean, hasFinalAnswer: boolean, manualOpen?: boolean): boolean {
-  return manualOpen ?? (isRunning && !hasFinalAnswer);
+export function activityDisclosureOpen(_isRunning: boolean, _hasFinalAnswer: boolean, manualOpen?: boolean): boolean {
+  return manualOpen ?? false;
 }
 
 export interface ActivityGroup {
