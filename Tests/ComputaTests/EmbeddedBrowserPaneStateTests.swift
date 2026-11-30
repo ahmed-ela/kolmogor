@@ -4384,6 +4384,114 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
     }
 
     @MainActor
+    func testBrowserTabSearchShortcutAndVerticalRailSearchFilterArrowAndEnter() async throws {
+        let prefs = isolatedTestPreferences()
+        let session = EmbeddedBrowserSession(persistent: false, defaults: prefs)
+        defer { session.shutdown() }
+        let state = AppState(tasks: [], preferences: prefs, browserSession: session)
+        state.usesVerticalBrowserTabs = true
+
+        let pythonURL = try XCTUnwrap(URL(string: "https://docs.python.org/3/"))
+        let githubRepoURL = try XCTUnwrap(URL(string: "https://github.com/ahmed-ela/kolmogor"))
+        let monkeyURL = try XCTUnwrap(URL(string: "https://monkeytype.com/"))
+        let githubIssuesURL = try XCTUnwrap(URL(string: "https://github.com/ahmed-ela/kolmogor/issues"))
+
+        let pythonTab = try session.createTab(url: pythonURL)
+        let githubRepoTab = try session.createTab(url: githubRepoURL)
+        let monkeyTab = try session.createTab(url: monkeyURL)
+        let githubIssuesTab = try session.createTab(url: githubIssuesURL)
+        session.selectTab(monkeyTab)
+        state.isBrowserPresented = true
+
+        let host = NSHostingView(rootView: WebWorkspaceView(state: state))
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1_200, height: 740),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            backing: .buffered, defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+        await settleLayout(host)
+
+        // Verify matcher ranking: empty query preserves tab order, prefix/host match beats substring, multi-token works.
+        let ordered = state.windowBrowserTabs
+        XCTAssertEqual(BrowserTabSearchMatcher.filter(ordered, query: "").map(\.id), ordered.map(\.id))
+        XCTAssertEqual(BrowserTabSearchMatcher.filter(ordered, query: "github").map(\.id), [githubRepoTab, githubIssuesTab])
+        XCTAssertEqual(BrowserTabSearchMatcher.filter(ordered, query: "github issues").map(\.id), [githubIssuesTab])
+        XCTAssertEqual(BrowserTabSearchMatcher.filter(ordered, query: "monkey").map(\.id), [monkeyTab])
+        XCTAssertTrue(BrowserTabSearchMatcher.filter(ordered, query: "no-such-tab-xyz").isEmpty)
+
+        // Search icon sits as the very first item at the top of the vertical tab rail (above the first tab).
+        let split = try XCTUnwrap(nativeViews(in: host).compactMap { $0 as? NSSplitView }.first)
+        let pane = try XCTUnwrap(split.arrangedSubviews.last)
+        let firstWorkspaceID = try XCTUnwrap(session.humanTab(id: pythonTab)?.workspaceID)
+        let firstTabAnchor = try XCTUnwrap(nativeViews(in: pane).compactMap { $0 as? BrowserTabAnchorView }
+            .first { $0.tab == .browser(firstWorkspaceID) })
+        let firstTabRect = firstTabAnchor.convert(firstTabAnchor.bounds, to: nil)
+        let searchIconPoint = NSPoint(
+            x: firstTabRect.midX,
+            y: firstTabRect.maxY + BrowserChromeMetrics.tabSpacing + BrowserChromeMetrics.verticalTabHeight / 2
+        )
+        try await clickInWindow(at: searchIconPoint, window: window, throughApplication: true)
+        let searchEditor = try await commandEditor("browser-tab-search", in: host, window: window)
+
+        // Typing "github" and pressing Enter jumps directly to the first matching result.
+        searchEditor.insertText("github", replacementRange: searchEditor.selectedRange())
+        await settleLayout(host)
+        searchEditor.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+        await settleLayout(host)
+        XCTAssertEqual(session.selectedTabID, githubRepoTab)
+
+        // Pressing Cmd+Shift+L autofocuses tab search; Down arrow moves to the second result and Enter selects it.
+        let cmdShiftL = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [.command, .shift],
+            timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: window.windowNumber,
+            context: nil,
+            characters: "L",
+            charactersIgnoringModifiers: "L",
+            isARepeat: false,
+            keyCode: 37
+        ))
+        XCTAssertTrue(state.windowHosting.handleReservedBrowserShortcut(cmdShiftL))
+        let editor2 = try await commandEditor("browser-tab-search", in: host, window: window)
+        editor2.insertText("github", replacementRange: editor2.selectedRange())
+        await settleLayout(host)
+        editor2.doCommand(by: #selector(NSResponder.moveDown(_:)))
+        await settleLayout(host)
+        editor2.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+        await settleLayout(host)
+        XCTAssertEqual(session.selectedTabID, githubIssuesTab)
+
+        // Escape cancels tab search without switching away from the current tab.
+        XCTAssertTrue(state.windowHosting.handleReservedBrowserShortcut(cmdShiftL))
+        let editor3 = try await commandEditor("browser-tab-search", in: host, window: window)
+        editor3.insertText("monkey", replacementRange: editor3.selectedRange())
+        await settleLayout(host)
+        editor3.doCommand(by: #selector(NSResponder.cancelOperation(_:)))
+        await settleLayout(host)
+        XCTAssertEqual(session.selectedTabID, githubIssuesTab)
+
+        // In horizontal tab mode with browser pane collapsed, Cmd+Shift+L reveals the browser pane,
+        // focuses tab search, and Enter jumps to the first result.
+        state.usesVerticalBrowserTabs = false
+        state.isBrowserPresented = false
+        await settleLayout(host)
+        XCTAssertTrue(state.windowHosting.handleReservedBrowserShortcut(cmdShiftL))
+        XCTAssertTrue(state.isBrowserPresented)
+        let horizontalEditor = try await commandEditor("browser-tab-search", in: host, window: window)
+        horizontalEditor.insertText("python", replacementRange: horizontalEditor.selectedRange())
+        await settleLayout(host)
+        horizontalEditor.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+        await settleLayout(host)
+        XCTAssertEqual(session.selectedTabID, pythonTab)
+    }
+
+    @MainActor
     private func nativeViews(in root: NSView) -> [NSView] {
         var pending = [root]
         var result: [NSView] = []

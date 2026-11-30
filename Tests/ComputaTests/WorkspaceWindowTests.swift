@@ -693,6 +693,9 @@ final class WorkspaceWindowTests: XCTestCase {
         XCTAssertNil(WorkspaceWindowHosting.ReservedBrowserShortcut.match(try keyEvent("4", mods: [.command, .shift])))
         XCTAssertNil(WorkspaceWindowHosting.ReservedBrowserShortcut.match(try keyEvent("1", mods: [.command, .option])))
         XCTAssertNil(WorkspaceWindowHosting.ReservedBrowserShortcut.match(try keyEvent("c", mods: .command)))
+        XCTAssertEqual(WorkspaceWindowHosting.ReservedBrowserShortcut.match(try keyEvent("l", mods: [.command, .shift])), .searchTabs)
+        XCTAssertEqual(WorkspaceWindowHosting.ReservedBrowserShortcut.match(try keyEvent("L", mods: [.command, .shift])), .searchTabs)
+        XCTAssertNil(WorkspaceWindowHosting.ReservedBrowserShortcut.match(try keyEvent("l", mods: [.command, .option])))
     }
 
     func testLocalEventMonitorRoutesBrowserShortcutsEvenWhenChatWebViewIsFirstResponder() throws {

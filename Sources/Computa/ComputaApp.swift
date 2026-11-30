@@ -204,6 +204,13 @@ struct WorkspaceCommands: Commands {
                         ? state.displayedBrowserTab == nil
                         : (tabWorkspace?.primaryBrowserID == nil && focusBrowserAddress == nil)
                 ))
+            if tabNavigationInBrowserPane {
+                Button("Search Browser Tabs") {
+                    tabWorkspace?.windowHosting.openBrowserTabSearch(in: NSApp.keyWindow)
+                }
+                .keyboardShortcut("l", modifiers: [.command, .shift])
+                .disabled(workspaceUnavailable || tabWorkspace == nil || browserPageCommandsAllowed != true || navigationTabs.isEmpty)
+            }
             Group {
                 Button(tabNavigationInBrowserPane ? "Select Previous Browser Tab" : "Select Previous Workspace Tab") {
                     tabWorkspace?.selectAdjacentWorkspaceTab(.previous, inBrowserPane: tabNavigationInBrowserPane)
