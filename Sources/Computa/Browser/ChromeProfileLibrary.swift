@@ -379,9 +379,10 @@ struct ChromeProfileLibrary: Sendable {
         return raw
     }
 
-    /// Compute Safari/Chrome-style inline host/path autofill for an address bar prefix.
-    /// Returns the full completed string (starting with the user's exact typed prefix), or `nil`.
-    static func inlineCompletion(for query: String, from suggestions: [Suggestion]) -> String? {
+    /// Compute Safari/Chrome-style inline host/path autofill for an address bar prefix,
+    /// returning both the completed display text (preserving the user's exact typed prefix)
+    /// and the matched history/bookmark suggestion.
+    static func inlineCompletionMatch(for query: String, from suggestions: [Suggestion]) -> (completed: String, suggestion: Suggestion)? {
         guard !query.isEmpty, !query.contains(where: \.isWhitespace) else { return nil }
         let lowerQuery = query.lowercased()
         let wantsScheme = lowerQuery.hasPrefix("https://") || lowerQuery.hasPrefix("http://")
@@ -415,11 +416,39 @@ struct ChromeProfileLibrary: Sendable {
                 let lowerCandidate = candidate.lowercased()
                 if lowerCandidate.hasPrefix(lowerQuery), candidate.count > query.count {
                     let suffixStart = candidate.index(candidate.startIndex, offsetBy: query.count)
-                    return query + String(candidate[suffixStart...])
+                    return (query + String(candidate[suffixStart...]), suggestion)
                 }
             }
         }
         return nil
+    }
+
+    /// Compute Safari/Chrome-style inline host/path autofill for an address bar prefix.
+    /// Returns the full completed string (starting with the user's exact typed prefix), or `nil`.
+    static func inlineCompletion(for query: String, from suggestions: [Suggestion]) -> String? {
+        inlineCompletionMatch(for: query, from: suggestions)?.completed
+    }
+
+    /// Synchronously filter already-loaded suggestions for an in-progress prefix so inline
+    /// autocomplete and the dropdown stay flicker-free while the SQLite search runs.
+    static func filterCached(_ suggestions: [Suggestion], for query: String, limit: Int = 6) -> [Suggestion] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, limit > 0 else { return [] }
+        let lowerQuery = trimmed.lowercased()
+        var seen = Set<URL>()
+        let filtered = suggestions.compactMap { suggestion -> (Suggestion, Int)? in
+            guard seen.insert(suggestion.url).inserted else { return nil }
+            let haystack = (suggestion.url.absoluteString + " " + suggestion.title).lowercased()
+            guard haystack.contains(lowerQuery) else { return nil }
+            return (suggestion, matchTier(queryLower: lowerQuery, url: suggestion.url, title: suggestion.title))
+        }
+        return filtered
+            .sorted { lhs, rhs in
+                if lhs.1 != rhs.1 { return lhs.1 > rhs.1 }
+                return false
+            }
+            .prefix(limit)
+            .map(\.0)
     }
 
     func matches(_ query: String, limit: Int = 5, now: Date = Date()) throws -> [Suggestion] {
@@ -541,13 +570,36 @@ struct ChromeProfileLibrary: Sendable {
         return "\(scheme)://\(host)\(portSuffix)"
     }
 
-    struct Results {
+    /// Return recent browsing history and bookmarks (for the empty/freshly-focused URL bar dropdown).
+    func recentPlaces(limit: Int = 6) throws -> [Suggestion] {
+        guard limit > 0, FileManager.default.fileExists(atPath: database.path) else { return [] }
+        let db = try Connection(database, readOnly: true)
+        let columns = try Self.tableColumns("places", in: db)
+        let lastVisitCol = columns.contains("last_visit_at") ? "last_visit_at" : "0.0"
+        let visitCol = columns.contains("visit_count") ? "visit_count" : "0"
+        let rows = try db.statement("""
+            SELECT url,COALESCE(NULLIF(bookmark,''),NULLIF(title,''),url),bookmark IS NOT NULL
+            FROM places
+            ORDER BY \(lastVisitCol) DESC, visited DESC, bookmark IS NOT NULL DESC, \(visitCol) DESC, url ASC
+            LIMIT ?
+            """)
+        guard sqlite3_bind_int(rows.handle, 1, Int32(limit * 2)) == SQLITE_OK else { throw Failure.database }
+        var result: [Suggestion] = []
+        while try rows.next(), result.count < limit {
+            guard let url = Self.safeURL(rows.text(0)),
+                  !EmbeddedBrowserURLPolicy.isSignInAddress(url) else { continue }
+            result.append(.init(url: url, title: rows.text(1), bookmark: sqlite3_column_int(rows.handle, 2) != 0))
+        }
+        return result
+    }
+
+    struct Results: Equatable {
         var query = ""
         var entries: [Suggestion] = []
         static func search(_ text: String, in library: ChromeProfileLibrary?, limit: Int = 5) async -> Results {
             let query = text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !query.isEmpty, let library else { return Results() }
-            do { try await Task.sleep(for: .milliseconds(75)) } catch { return Results() }
+            do { try await Task.sleep(for: .milliseconds(15)) } catch { return Results() }
             let entries = await Task.detached(priority: .userInitiated) { (try? library.matches(query, limit: limit)) ?? [] }.value
             return Results(query: text, entries: entries)
         }

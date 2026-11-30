@@ -21,6 +21,7 @@ struct WebWorkspaceView: View {
     @State private var launcherPresented = false
     @State private var editingBrowserID: UUID?
     @State private var addressFocusRequest = 0
+    @State private var inlineAddressFocusRequest = 0
 
     private var commandPanelPresented: Bool { launcherPresented || editingBrowserID != nil }
 
@@ -33,8 +34,13 @@ struct WebWorkspaceView: View {
     private func openBrowserAddress() {
         guard launcherAllowed, let id = state.addressableBrowserPage(in: windowTabs) else { return }
         launcherPresented = false
-        editingBrowserID = id
-        addressFocusRequest &+= 1
+        if !state.mixesBrowserTabsInSidebar && !windowTabs.showsPrimaryBrowser {
+            editingBrowserID = nil
+            inlineAddressFocusRequest &+= 1
+        } else {
+            editingBrowserID = id
+            addressFocusRequest &+= 1
+        }
     }
 
     private func closeBrowserAddress() {
@@ -141,6 +147,7 @@ struct WebWorkspaceView: View {
             workspacePageID: browserPrimary ? selectedPageID : nil,
             workspace: (state, windowTabs),
             openTitlebarAddress: edit,
+            externalAddressFocusRequest: inlineAddressFocusRequest,
             reservesWindowTitlebar: windowAddress,
             showsNewTabButton: state.workspaceLayout.allowsBrowserSidePane,
             titlebarLeadingInset: titlebarAddress ? max(0, trafficLightClearance - sidebarWidth) : 0,
