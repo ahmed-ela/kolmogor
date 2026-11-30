@@ -117,8 +117,8 @@ function TaskToolbar({ task, snapshot, allowFresh, rowHeight, onNewChat }: { sna
         */}
         {task && <AgentMenu key={task.id} taskID={task.id} name={task.title} profile={snapshot.selectedAgentProfile}
           canStartFresh={Boolean(snapshot.canStartFresh && allowFresh)} post={post} />}
-        {onNewChat && <Button variant="ghost" size="icon-xs" aria-label="New agent" title="New agent (⇧⌘N)" onClick={onNewChat}>
-          <Icon name="compose" size={16} />
+        {onNewChat && <Button variant="ghost" size="icon-xs" className="toolbar-icon-button" aria-label="New agent" title="New agent (⇧⌘N)" onClick={onNewChat}>
+          <Icon name="compose" size={18} />
         </Button>}
       </div>
     </header>

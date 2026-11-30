@@ -172,7 +172,7 @@ struct WebWorkspaceView: View {
 
     private func workspace(topInset: CGFloat) -> some View {
         // Align the sidebar and any visible pane controls with the native title bar.
-        let rowHeight = BrowserChromeMetrics.headerHeight(nativeInset: topInset)
+        let rowHeight = BrowserChromeMetrics.headerHeight(nativeInset: topInset, scaled: state.workspaceLayout.allowsBrowserSidePane)
         let browserPrimary = state.primaryBrowserID != nil && state.shouldPresentBrowserPane
         let titlebarAddress = browserPrimary && state.browserAddressPlacement == .titleBar
         let windowAddress = titlebarAddress && !state.workspaceLayout.allowsBrowserSidePane
@@ -531,7 +531,8 @@ private final class WindowConfiguredWebView: WKWebView {
         }
         guard state.workspaceLayout.allowsBrowserSidePane else { return }
         titlebarControls.append(accessory(.right, BrowserTitlebarToggle(state: state, tabs: tabs)))
-        compose.image = NSImage(systemSymbolName: "square.and.pencil", accessibilityDescription: nil)
+        compose.image = NSImage(systemSymbolName: "square.and.pencil", accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: NSFont.systemFontSize * BrowserChromeMetrics.topBarScale, weight: .regular))
         compose.imagePosition = .imageOnly
         compose.bezelStyle = .accessoryBarAction
         compose.showsBorderOnlyWhileMouseInside = true
@@ -573,11 +574,13 @@ private final class WindowConfiguredWebView: WKWebView {
         compose.isEnabled = !state.approvalGateBlocksInteraction
         guard !compose.isHidden else { return }
         let height = window.frame.height - window.contentLayoutRect.maxY
-        let top = BrowserChromeMetrics.headerHeight(nativeInset: height) / 2 - 11
+        let buttonWidth: CGFloat = 31
+        let buttonHeight: CGFloat = 24
+        let top = BrowserChromeMetrics.headerHeight(nativeInset: height, scaled: state.workspaceLayout.allowsBrowserSidePane) / 2 - buttonHeight / 2
         let trailing = windowTabs.browserSidePaneOpen ? 6 : BrowserTitlebarToggle.width + 4
-        compose.frame = NSRect(x: bounds.maxX - trailing - 28,
-                               y: isFlipped ? bounds.minY + top : bounds.maxY - top - 22,
-                               width: 28, height: 22)
+        compose.frame = NSRect(x: bounds.maxX - trailing - buttonWidth,
+                               y: isFlipped ? bounds.minY + top : bounds.maxY - top - buttonHeight,
+                               width: buttonWidth, height: buttonHeight)
     }
 
     @objc private func createChat() {
@@ -672,7 +675,7 @@ private final class WindowConfiguredWebView: WKWebView {
 }
 
 private struct BrowserTitlebarToggle: View {
-    static let width: CGFloat = 34
+    static let width: CGFloat = 38
     #if SWIFT_PACKAGE
     // Command-line SwiftPM copies the SVG without compiling the asset catalog.
     private static let globe: Image = {
@@ -694,9 +697,9 @@ private struct BrowserTitlebarToggle: View {
             Self.globe
                 .renderingMode(.template)
                 .resizable()
-                .frame(width: 16, height: 16)
+                .frame(width: 18, height: 18)
                 .foregroundStyle(showing ? Color.accentColor : .secondary)
-                .frame(width: 28, height: 22)
+                .frame(width: 31, height: 24)
                 .contentShape(Rectangle())
         }
         .toggleStyle(.button)

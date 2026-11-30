@@ -71,7 +71,7 @@ pre, code, .mono { font-family: ui-monospace, "SFMono-Regular", Menlo, monospace
   display: flex; flex: none; align-items: center; box-sizing: content-box; height: 32px;
   padding-inline: var(--sidebar-inset) var(--sidebar-end-inset); background: var(--bg); border-bottom: 1px solid var(--border);
 }
-.window-drag-strip button { min-width: 0; flex: 0 1 28px; height: 24px; padding: 0; }
+.window-drag-strip button { min-width: 0; flex: 0 1 31px; height: 26px; padding: 0; }
 .app-shell[data-sidebar-collapsed] .window-drag-strip { padding-inline: 0; }
 .sidebar-utilities { display: flex; }
 /* Keep a fixed leading column in both sidebar widths. Only the label column flexes. */
@@ -152,7 +152,7 @@ pre, code, .mono { font-family: ui-monospace, "SFMono-Regular", Menlo, monospace
   --sidebar-width: var(--rail-width, 44px);
   --sidebar-end-inset: calc(var(--rail-width, 44px) - var(--rail-center, 22px) - var(--sidebar-icon-track) / 2);
 }
-.app-shell[data-allows-side-pane][data-native-sidebar-controls][data-sidebar-collapsed] .task-toolbar { --toolbar-min-start: 92px; }
+.app-shell[data-allows-side-pane][data-native-sidebar-controls][data-sidebar-collapsed] .task-toolbar { --toolbar-min-start: 96px; }
 .agent-rail-button { color: var(--text-secondary); grid-template-columns: var(--sidebar-icon-track); justify-items: center; padding: 0; }
 
 /* Keep the work itself visually primary. */
@@ -175,13 +175,14 @@ pre, code, .mono { font-family: ui-monospace, "SFMono-Regular", Menlo, monospace
   --toolbar-min-start: calc(var(--window-controls-width) + 8px - (100vw - 100%));
 }
 /* The native compose button belongs to the chat pane. The globe takes the outer corner when the browser is closed. */
-.app-shell[data-allows-side-pane][data-native-sidebar-controls] .task-toolbar { padding-right: 40px; }
-.app-shell[data-allows-side-pane][data-native-sidebar-controls]:not([data-browser-pane]) .task-toolbar { padding-right: 74px; }
+.app-shell[data-allows-side-pane][data-native-sidebar-controls] .task-toolbar { padding-right: 44px; }
+.app-shell[data-allows-side-pane][data-native-sidebar-controls]:not([data-browser-pane]) .task-toolbar { padding-right: 82px; }
 .toolbar-title-block { display: flex; min-width: 0; align-items: baseline; gap: 8px; }
-.toolbar-title-block strong { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 500; }
+.toolbar-title-block strong { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14.5px; font-weight: 500; }
 .review-toolbar-button { gap: 6px; }
 .review-toolbar-button.active { background: var(--surface-selected); }
-.toolbar-actions { display: flex; align-items: center; gap: 12px; }
+.toolbar-actions { display: flex; align-items: center; gap: 13px; }
+.task-toolbar .toolbar-icon-button { width: 26px; height: 26px; }
 .conversation-column { display: flex; min-height: 0; flex: 1; flex-direction: column; }
 .conversation-scroll { min-height: 0; flex: 1; overflow-y: auto; overscroll-behavior: contain; }
 .conversation-content { width: 100%; max-width: var(--conversation-max-width); min-height: 100%; margin: 0 auto; padding: 32px var(--conversation-inline-padding) 22px; }
