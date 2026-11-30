@@ -1,11 +1,12 @@
 // One private Claude Code process supplies both the authenticated catalog and turn identity.
 const { spawn } = require('node:child_process');
 const { randomUUID } = require('node:crypto');
-const { existsSync, readFileSync } = require('node:fs');
+const { readFileSync } = require('node:fs');
+const { isDeepStrictEqual } = require('node:util');
 const { createInterface } = require('node:readline');
 const slug = /^claude-[a-z0-9][a-z0-9.-]{0,110}$/;
-function launch(args,tools) {
-  return spawn('claude',args,{cwd:'/tmp',env:{...process.env,ENABLE_CLAUDEAI_MCP_SERVERS:'false',KOLMOGOR_TOOL_TURN:tools?.dir || ''},detached:true,stdio:['pipe','pipe','ignore']});
+function launch(args) {
+  return spawn('claude',args,{cwd:'/tmp',env:{...process.env,ENABLE_CLAUDEAI_MCP_SERVERS:'false',KOLMOGOR_TOOL_TURN:''},detached:true,stdio:['pipe','pipe','ignore']});
 }
 async function reply({operation,thread,prompt,context,tools,model,expectedEmail}, start=launch, publish=()=>{}, signal) {
   const catalogOnly = operation === 'models' || operation === 'account' || operation === 'usage';
@@ -13,34 +14,60 @@ async function reply({operation,thread,prompt,context,tools,model,expectedEmail}
   const args = ['-p','--input-format','stream-json','--output-format','stream-json','--verbose',
     '--tools','','--setting-sources','',
     '--disable-slash-commands','--permission-mode','dontAsk'];
-  const nativeNames=new Set(tools?.names.map(name=>'mcp__kolmogor__'+name));
-  if (tools && !catalogOnly) {
-    if (existsSync('/etc/claude-code/managed-mcp.json')) {
-      const managed=JSON.parse(readFileSync('/etc/claude-code/managed-mcp.json','utf8')).mcpServers;
-      if (!managed?.kolmogor || Object.keys(managed).some(name=>name!=='browser' && name!=='kolmogor'))
-        return {status:'tools_unavailable'};
-    } else {
-      args.push('--strict-mcp-config','--mcp-config',JSON.stringify({mcpServers:{kolmogor:{type:'stdio',...tools.spec}}}));
-    }
-    args.push('--allowedTools',[...nativeNames].join(','),'--disallowedTools','mcp__browser');
+  const native = tools && !catalogOnly;
+  const names = new Set(native ? tools.catalog.map(t=>'mcp__workspace__'+t.name) : []);
+  if (native) {
+    args.push('--allowedTools',[...names].join(','),'--disallowedTools','mcp__browser,mcp__kolmogor');
   } else args.push('--disallowedTools','mcp__*','mcp__browser');
   if (!catalogOnly) args.push('--model',model,thread ? '--resume' : '--session-id',session);
   if (operation === 'usage') args.push('--no-session-persistence','--settings','{"disableAllHooks":true}');
-  const proc = start(args,tools);
+  const proc = start(args);
   proc.stdin.on('error',()=>{});
   const stop = () => { if (proc.pid && proc.exitCode === null && proc.signalCode === null) {
     try { process.kill(-proc.pid,'SIGKILL'); } catch (err) { if (err.code !== 'ESRCH') throw err; }
   }};
   const closed = new Promise(resolve=>{proc.once('close',resolve);proc.once('error',()=>resolve(-1));});
   signal?.addEventListener('abort',stop,{once:true});
-  const timer = setTimeout(stop,operation === 'usage' ? 15000 : 115000);
+  let timer = setTimeout(stop,operation === 'usage' ? 15000 : 115000);
+  function deadline(ms) { clearTimeout(timer); timer = setTimeout(stop,ms); }
   const send = data => proc.stdin.write(JSON.stringify(data)+'\n');
   const calls = new Map();
   let account, sent=false, assistantText, result;
   try {
-    send({type:'control_request',request_id:request,request:{subtype:'initialize'}});
+    send({type:'control_request',request_id:request,request:{subtype:'initialize',...(native && {sdkMcpServers:['workspace'],sdkMcpServerConfigs:{workspace:{timeout:420000}}})}});
     for await (const line of createInterface({input:proc.stdout,crlfDelay:Infinity})) {
       const event=JSON.parse(line);
+      if (event.type==='control_request' && event.request?.subtype==='mcp_message') {
+        const {server_name,message:rpc} = event.request;
+        if (!native || server_name!=='workspace') throw Error('Unexpected MCP server');
+        let response = {};
+        switch (rpc.method) {
+          case 'initialize':
+            response = {protocolVersion:rpc.params.protocolVersion,capabilities:{tools:{}},serverInfo:{name:'workspace',version:'1'}};
+            break;
+          case 'notifications/initialized': case 'ping': break;
+          case 'tools/list': response = {tools:tools.catalog}; break;
+          case 'tools/call': {
+            const {name,arguments:args={}} = rpc.params;
+            // Match the MCP invocation to an unused block from this authenticated
+            // Claude session before asking the account service to dispatch it.
+            const call = [...calls.values()].find(c=>!c.receipt && c.name===name && isDeepStrictEqual(c.args,args));
+            if (!sent || !call || !names.has('mcp__workspace__'+name) || Object.hasOwn(args,'tool')) throw Error('Unverified MCP invocation');
+            deadline(420000);
+            call.receipt = await tools.request({action:{...args,tool:name},account,model,thread:session});
+            deadline(115000);
+            response = {content:[{type:'text',text:JSON.stringify(call.receipt)}],isError:!call.receipt.ok};
+            break;
+          }
+          default:
+            send({type:'control_response',response:{subtype:'success',request_id:event.request_id,response:{
+              mcp_response:{jsonrpc:'2.0',id:rpc.id,error:{code:-32601,message:'Method not found'}}}}});
+            continue;
+        }
+        send({type:'control_response',response:{subtype:'success',request_id:event.request_id,response:{
+          mcp_response:{jsonrpc:'2.0',id:rpc.id ?? 0,result:response}}}});
+        continue;
+      }
       if (event.type==='control_response' && event.response?.request_id===request && !sent && !result) {
         const data=event.response.response;
         account=data?.account?.email?.trim().toLowerCase();
@@ -62,27 +89,35 @@ async function reply({operation,thread,prompt,context,tools,model,expectedEmail}
             send({type:'user',session_id:session,message:{role:'user',content:context ? [{type:'text',text:context},{type:'text',text:prompt}] : prompt},parent_tool_use_id:null});
           }
         }
-        proc.stdin.end();
+        if (!native || !sent) proc.stdin.end();
       } else if (operation==='usage' && account && event.type==='control_response' && event.response?.request_id===request+'-usage') {
         result=event.response.subtype==='success' ? {account,usage:event.response.response} : {account};
       } else if (sent && event.session_id===session && event.type==='assistant') {
         if (event.message?.model!==model) throw Error('Unexpected Claude model');
         const blocks=event.message.content;
-        if (!Array.isArray(blocks) || blocks.some(b=>b.type==='tool_use' && !nativeNames.has(b.name))) throw Error('Unexpected native action');
-        for (const block of blocks) if (block.type==='tool_use') calls.set(block.id,block.name.slice('mcp__kolmogor__'.length));
+        if (!Array.isArray(blocks) || blocks.some(b=>b.type==='tool_use' && !names.has(b.name))) throw Error('Unexpected native action');
+        for (const block of blocks) if (block.type==='tool_use') {
+          if (!block.id || calls.has(block.id) || calls.size >= 33) throw Error('Unexpected tool call ID');
+          calls.set(block.id,{name:block.name.slice('mcp__workspace__'.length),args:block.input});
+        }
         assistantText=blocks.filter(b=>b.type==='text').map(b=>b.text).join('');
       } else if (tools && sent && event.session_id===session && event.type==='user' && Array.isArray(event.message?.content)) {
         for (const block of event.message.content) {
-          if (block.type!=='tool_result' || block.is_error || !calls.has(block.tool_use_id)) continue;
+          if (block.type!=='tool_result') continue;
+          const call=calls.get(block.tool_use_id);
           const content=typeof block.content==='string' ? [{type:'text',text:block.content}] : block.content;
-          if (Array.isArray(content)) tools.confirm(calls.get(block.tool_use_id),content);
+          if (!call?.receipt || call.confirmed || Boolean(block.is_error)===call.receipt.ok ||
+              content?.length!==1 || content[0].type!=='text' ||
+              !isDeepStrictEqual(JSON.parse(content[0].text),call.receipt)) throw Error('Unverified native tool result');
+          call.confirmed=true;
         }
       } else if (sent && event.session_id===session && event.type==='result') {
-        if (event.subtype==='success' && !event.is_error && assistantText && event.result===assistantText &&
+        if (event.subtype==='success' && !event.is_error && assistantText && event.result===assistantText && [...calls.values()].every(c=>c.confirmed) &&
             Buffer.byteLength(assistantText)<=96*1024) {
           publish({delta:assistantText});
           result={status:'completed',reply:assistantText,thread:session,model,account};
         } else result={status:'failed'};
+        if (native) proc.stdin.end();
       }
     }
     return await closed===0 && result ? result : {status:'interrupted'};

@@ -12,6 +12,25 @@ module.loader.exec_module(broker)
 
 
 class BrokerTests(unittest.TestCase):
+    def test_native_channel_forwards_a_split_receipt_and_pauses_on_disconnect(self):
+        import os
+        import socket
+        import uuid
+        from types import SimpleNamespace
+
+        read_fd, write_fd = os.pipe()
+        with os.fdopen(read_fd, "rb") as reader, os.fdopen(write_fd, "wb") as writer:
+            peer, client = socket.socketpair()
+            with peer, client, broker.watch_chat_peer(peer, SimpleNamespace(stdin=writer), native=True):
+                receipt = {"id": str(uuid.uuid4()), "toolResult": {"tool": "connections", "ok": True, "output": "connected"}}
+                line = broker.json.dumps(receipt).encode() + b"\n"
+                client.sendall(line[:10])
+                client.sendall(line[10:])
+                client.shutdown(socket.SHUT_WR)
+                self.assertTrue(broker.select.select([reader], [], [], 2)[0])
+                self.assertEqual(broker.json.loads(reader.readline()), receipt)
+                self.assertEqual(reader.readline(), b"pause\n")
+
     def test_chat_sign_in_focus_checks_the_recorded_tab_before_returning_a_viewer(self):
         ns = "kolmogor-ws-u-" + "d" * 40
         target = {"tab": "fixture", "url": "https://example.org/login"}
