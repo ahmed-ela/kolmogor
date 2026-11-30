@@ -894,7 +894,7 @@ struct EmbeddedBrowserPane: View {
         do {
             _ = try session.createTab(url: EmbeddedBrowserURLPolicy.newTabURL, requestsMobileSite: requestsMobileSite)
             addressError = nil
-            address = ""
+            address = EmbeddedBrowserURLPolicy.newTabURL.absoluteString
             // Only an explicit human new-tab action changes editor focus.
             addressFocusProtectsPage = true
             addressFocusRequest &+= 1
@@ -1227,8 +1227,20 @@ private struct EmbeddedBrowserAddressField: NSViewRepresentable {
 
         override func textDidEndEditing(_ notification: Notification) {
             selectAllAfterFirstMouseDown = false
-            releaseProtection()
             super.textDidEndEditing(notification)
+            // Defer releasing page-focus protection until NSWindow.makeFirstResponder finishes:
+            // when a loading page (e.g. Google's autofocus search box) tries to take focus,
+            // resignFirstResponder fires textDidEndEditing BEFORE webView.becomeFirstResponder
+            // runs its protection check and synchronously restores focus to this field.
+            let currentField = self
+            DispatchQueue.main.async { [weak currentField] in
+                guard let currentField else { return }
+                let active = currentField.currentEditor() != nil
+                    && currentField.window?.firstResponder === currentField.currentEditor()
+                if !active {
+                    currentField.releaseProtection()
+                }
+            }
             onFocusChange?(false)
         }
 
@@ -1257,9 +1269,14 @@ private struct EmbeddedBrowserAddressField: NSViewRepresentable {
                 selectText(nil)
             }
             if protectPage {
-                protectionActive = true
-                protectFocus?(self, true)
+                activateProtectionIfFocused()
             }
+        }
+
+        func activateProtectionIfFocused() {
+            guard let window, let editor = currentEditor(), window.firstResponder === editor else { return }
+            protectionActive = true
+            protectFocus?(self, true)
         }
 
         func releaseProtection() {
