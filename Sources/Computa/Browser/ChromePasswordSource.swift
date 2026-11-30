@@ -41,7 +41,7 @@ struct ChromePasswordSource: Sendable {
     }
 
     enum Failure: LocalizedError, Equatable {
-        case denied, missingKey, unreadable, wrongKey, tooMany
+        case denied, missingKey, unreadable, wrongKey, tooMany, permissionDenied
 
         var errorDescription: String? {
             switch self {
@@ -50,6 +50,7 @@ struct ChromePasswordSource: Sendable {
             case .unreadable: "Couldn’t read Chrome’s saved passwords for this profile. Try again in a moment."
             case .wrongKey: "Chrome’s saved passwords for this profile couldn’t be unlocked with this Mac’s Keychain."
             case .tooMany: "This Chrome profile contains more than 10,000 saved passwords. Export a smaller CSV from Chrome Password Manager instead."
+            case .permissionDenied: ChromeProfileLibrary.Failure.permissionDenied.localizedDescription
             }
         }
     }
@@ -108,6 +109,7 @@ struct ChromePasswordSource: Sendable {
             do {
                 file = try ChromeDatabaseSnapshot.existing(name, in: folder, maxBytes: ChromeDatabaseSnapshot.maxLoginDatabaseBytes)
             } catch {
+                if ChromeDatabaseSnapshot.isPermissionError(error) { throw Failure.permissionDenied }
                 throw Failure.unreadable
             }
             guard let file else { continue }
@@ -115,6 +117,7 @@ struct ChromePasswordSource: Sendable {
             do {
                 snapshot = try ChromeDatabaseSnapshot.make(of: file, maxBytes: ChromeDatabaseSnapshot.maxLoginDatabaseBytes)
             } catch {
+                if ChromeDatabaseSnapshot.isPermissionError(error) { throw Failure.permissionDenied }
                 throw Failure.unreadable
             }
             defer { snapshot.remove() }

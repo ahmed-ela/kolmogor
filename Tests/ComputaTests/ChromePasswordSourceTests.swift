@@ -273,6 +273,61 @@ final class ChromePasswordSourceTests: XCTestCase {
         XCTAssertTrue(secretBuffer.isEmpty)
     }
 
+    @MainActor
+    func testPermissionDeniedSurfacesPrivacySettingsAndFolderRecovery() async throws {
+        let root = try temporaryFolder()
+        let blocked = root.appendingPathComponent("BlockedChrome")
+        try FileManager.default.createDirectory(at: blocked, withIntermediateDirectories: true)
+        XCTAssertEqual(chmod(blocked.path, 0o000), 0)
+        addTeardownBlock { _ = chmod(blocked.path, 0o700) }
+
+        XCTAssertThrowsError(try ChromeProfileLibrary.profiles(in: blocked)) {
+            XCTAssertEqual($0 as? ChromeProfileLibrary.Failure, .permissionDenied)
+        }
+
+        // Individual unreadable Login Data file preserves permissionDenied instead of generic unreadable.
+        let profileWithBlockedDB = root.appendingPathComponent("ProfileBlockedDB")
+        try FileManager.default.createDirectory(at: profileWithBlockedDB, withIntermediateDirectories: true)
+        let blockedDB = profileWithBlockedDB.appendingPathComponent("Login Data")
+        try writeLoginDatabase(blockedDB, rows: [])
+        XCTAssertEqual(chmod(blockedDB.path, 0o000), 0)
+        addTeardownBlock { _ = chmod(blockedDB.path, 0o600) }
+        XCTAssertThrowsError(try source().stage(profile: profileWithBlockedDB)) {
+            XCTAssertEqual($0 as? ChromePasswordSource.Failure, .permissionDenied)
+        }
+
+        // Settings import offers Privacy Settings when Chrome's folder is blocked.
+        let session = EmbeddedBrowserSession(persistent: false)
+        defer { session.shutdown() }
+        let state = AppState(tasks: [], preferences: isolatedTestPreferences(), browserSession: session)
+        state.presentedSheet = .settings
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 400), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let library = ChromeProfileLibrary(database: root.appendingPathComponent("destination/places.sqlite"))
+        let store = BrowserSavedLogins(servicePrefix: "test.kolmogor.perm." + UUID().uuidString + ".")
+        var openedURL: URL?
+        await ChromeProfileImport.run(in: window, state: state, root: blocked, library: library, vault: store,
+                                     passwords: source(),
+                                     requestAccess: { _, _ in .openFilesAndFolders },
+                                     openSettings: { openedURL = $0; return true })
+        XCTAssertEqual(openedURL, ChromeProfileImport.filesAndFoldersSettingsURL)
+        XCTAssertEqual(state.chromeProfileImportStatus, ChromeProfileLibrary.Failure.permissionDenied.localizedDescription)
+
+        // Choosing a readable Chrome folder recovers and completes the import.
+        let readable = root.appendingPathComponent("ReadableChrome")
+        let defaultProfile = readable.appendingPathComponent("Default")
+        try FileManager.default.createDirectory(at: defaultProfile, withIntermediateDirectories: true)
+        try #"{"roots":{"bookmark_bar":{"type":"folder","children":[{"type":"url","url":"https://recovered.example.invalid/","name":"Recovered"}]}}}"#
+            .write(to: defaultProfile.appendingPathComponent("Bookmarks"), atomically: true, encoding: .utf8)
+        await ChromeProfileImport.run(in: window, state: state, root: blocked, library: library, vault: store,
+                                     passwords: source(),
+                                     chooseProfile: { _, profiles in .init(profile: profiles[0], categories: .init(history: false, bookmarks: true, passwords: false)) },
+                                     requestAccess: { _, _ in .chosenFolder(readable) })
+        XCTAssertEqual(state.chromeProfileImportStatus, "Imported or updated 1 bookmark.")
+        XCTAssertEqual(try library.matches("Recovered").first?.bookmark, true)
+    }
+
     func testProfilesPreferChromesLastUsedProfileAndMergeAccountBookmarks() throws {
         let root = try temporaryFolder()
         for name in ["Default", "Profile 1"] {
