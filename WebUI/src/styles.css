@@ -9,6 +9,7 @@
   --border-strong: #d4d4d8; --focus: #71717a;
   --blue: #2563a6; --green: #23744f; --orange: #a35b13; --red: #b83a42; --purple: #7758a0;
   --shadow: 0 20px 70px #0002, 0 3px 12px #0001;
+  --ui-text-size: 14.5px;
 }
 :root[data-appearance="dark"] {
   color-scheme: dark;
@@ -115,7 +116,7 @@ pre, code, .mono { font-family: ui-monospace, "SFMono-Regular", Menlo, monospace
   padding-right: 6px; box-shadow: inset 0 -1px var(--border); color: var(--text-secondary);
 }
 .task-search:focus-within { box-shadow: inset 0 -1px var(--focus); }
-.task-search input { width: 100%; min-width: 0; border: 0; outline: 0; background: transparent; color: var(--text); font-size: 13px; }
+.task-search input { width: 100%; min-width: 0; border: 0; outline: 0; background: transparent; color: var(--text); font-size: var(--ui-text-size); }
 .task-search input::placeholder { color: var(--text-secondary); }
 .task-search .clear-search { flex: none; width: 20px; height: 20px; border-radius: 50%; }
 .workspace-tab-row:has(.workspace-close):is(:hover, :focus-within) .task-row { padding-inline-end: 24px; }
@@ -135,7 +136,7 @@ pre, code, .mono { font-family: ui-monospace, "SFMono-Regular", Menlo, monospace
 .task-row:active, .window-drag-strip button:active, .sidebar-controls-row button:active { translate: none; }
 .task-row.selected { background: var(--surface-selected); }
 .task-row-title {
-  display: block; width: 100%; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: clip; white-space: nowrap; font-size: 12px;
+  display: block; width: 100%; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: clip; white-space: nowrap; font-size: var(--ui-text-size); line-height: 1.35;
   -webkit-mask-image: linear-gradient(to right, #000 max(0px, calc(100% - 20px)), transparent);
   mask-image: linear-gradient(to right, #000 max(0px, calc(100% - 20px)), transparent);
 }
@@ -178,7 +179,7 @@ pre, code, .mono { font-family: ui-monospace, "SFMono-Regular", Menlo, monospace
 .app-shell[data-allows-side-pane][data-native-sidebar-controls] .task-toolbar { padding-right: 44px; }
 .app-shell[data-allows-side-pane][data-native-sidebar-controls]:not([data-browser-pane]) .task-toolbar { padding-right: 82px; }
 .toolbar-title-block { display: flex; min-width: 0; align-items: baseline; gap: 8px; }
-.toolbar-title-block strong { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14.5px; font-weight: 500; }
+.toolbar-title-block strong { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--ui-text-size); font-weight: 500; }
 .review-toolbar-button { gap: 6px; }
 .review-toolbar-button.active { background: var(--surface-selected); }
 .toolbar-actions { display: flex; align-items: center; gap: 13px; }
@@ -188,7 +189,7 @@ pre, code, .mono { font-family: ui-monospace, "SFMono-Regular", Menlo, monospace
 .conversation-content { width: 100%; max-width: var(--conversation-max-width); min-height: 100%; margin: 0 auto; padding: 32px var(--conversation-inline-padding) 22px; }
 .message-row { min-width: 0; margin: 0 0 24px; }
 .user-message { position: relative; display: flex; width: fit-content; max-width: 85%; margin: 0 0 28px auto; }
-.user-bubble { margin: 0; min-height: 38px; max-width: 100%; padding: 11px 15px; border: 0; border-radius: 10px; background: var(--surface-subtle); color: var(--text); font-size: 14px; font-weight: 400; line-height: 1.65; text-align: left; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
+.user-bubble { margin: 0; min-height: 38px; max-width: 100%; padding: 11px 15px; border: 0; border-radius: 10px; background: var(--surface-subtle); color: var(--text); font-size: var(--ui-text-size); font-weight: 400; line-height: 1.65; text-align: left; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
 .message-actions { position: absolute; top: 100%; display: flex; align-items: center; gap: 6px; height: 26px; opacity: 0; pointer-events: none; }
 .user-message .message-actions { right: 0; }
 .assistant-message .message-actions { left: 0; }
@@ -198,7 +199,7 @@ pre, code, .mono { font-family: ui-monospace, "SFMono-Regular", Menlo, monospace
 .assistant-message { position: relative; margin-bottom: 28px; border-radius: 6px; }
 .assistant-metadata { display: flex; align-items: baseline; gap: 12px; margin-bottom: 10px; color: var(--text-tertiary); font-size: 11px; font-variant-numeric: tabular-nums; }
 .message-time { margin-left: auto; color: var(--text-tertiary); font-size: 10px; font-weight: 400; white-space: nowrap; }
-.assistant-copy { min-width: 0; font-size: 14px; line-height: 1.65; white-space: normal; overflow-wrap: anywhere; }
+.assistant-copy { min-width: 0; font-size: var(--ui-text-size); line-height: 1.65; white-space: normal; overflow-wrap: anywhere; }
 .assistant-copy :where(p, ul, ol, blockquote, pre, .response-table, hr) { margin: 0 0 12px; }
 .assistant-copy > :first-child { margin-top: 0; }
 .assistant-copy > :last-child { margin-bottom: 0; }
@@ -327,7 +328,7 @@ pre { max-height: 240px; margin: 0; padding: 12px; overflow: auto; border: 1px s
 .queue-edit-actions { display: flex; justify-content: flex-end; gap: 5px; margin-top: 6px; }
 .composer-shell { overflow: hidden; border: 1px solid var(--border-strong); border-radius: 10px; background: var(--surface-raised); }
 .composer-shell:focus-within { border-color: var(--focus); }
-.composer-shell textarea { display: block; width: 100%; min-height: 76px; max-height: 200px; padding: 15px 15px 6px; resize: none; border: 0; border-radius: 0; outline: none; box-shadow: none; background: transparent; color: var(--text); font-size: 14px; line-height: 1.65; }
+.composer-shell textarea { display: block; width: 100%; min-height: 76px; max-height: 200px; padding: 15px 15px 6px; resize: none; border: 0; border-radius: 0; outline: none; box-shadow: none; background: transparent; color: var(--text); font-size: var(--ui-text-size); line-height: 1.65; }
 .composer-shell textarea::placeholder { color: var(--text-tertiary); }
 .composer-controls { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 6px 10px 10px; }
 .composer-left, .composer-right { display: flex; min-width: 0; align-items: center; gap: 8px; }
@@ -594,8 +595,8 @@ pre { max-height: 240px; margin: 0; padding: 12px; overflow: auto; border: 1px s
 .desktop-section-toggle .icon { justify-self: center; }
 .desktop-section-toggle[aria-expanded="true"] .icon { transform: rotate(90deg); }
 .desktop-section-toggle span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.desktop-reader-title { height: 32px; flex: none; padding-inline: max(22px, calc((100% - 720px) / 2)); border-bottom: 1px solid var(--border); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; line-height: 32px; }
-.desktop-reader { flex: 1; min-height: 0; overflow: auto; padding: 20px max(22px, calc((100% - 720px) / 2)); user-select: text; }
+.desktop-reader-title { height: 32px; flex: none; padding-inline: max(22px, calc((100% - 720px) / 2)); border-bottom: 1px solid var(--border); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--ui-text-size); line-height: 32px; }
+.desktop-reader { flex: 1; min-height: 0; overflow: auto; padding: 20px max(22px, calc((100% - 720px) / 2)); font-size: var(--ui-text-size); user-select: text; }
 .desktop-reader article { margin-block: 18px; overflow-wrap: anywhere; }
 .desktop-reader details { margin-block: 8px; color: var(--text-secondary); }
 .desktop-reader summary { cursor: pointer; overflow-wrap: anywhere; }

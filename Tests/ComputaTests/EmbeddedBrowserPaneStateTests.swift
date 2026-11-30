@@ -1758,14 +1758,21 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
                 (() => {
                     const title = document.querySelector('.toolbar-title-block strong');
                     const row = title?.closest('header')?.getBoundingClientRect();
-                    if (!row || title.textContent !== 'Review the layout') return false;
+                    const sidebarTab = document.querySelector('.task-row-title');
+                    const sidebarRow = sidebarTab?.closest('.task-row')?.getBoundingClientRect();
+                    const composer = document.querySelector('.composer-shell textarea');
+                    if (!row || !sidebarTab || !sidebarRow || !composer || title.textContent !== 'Review the layout') return false;
                     const text = title.getBoundingClientRect();
                     return text.left >= \(leadingEnd)
                         && Math.abs(row.bottom - 1 - \(expectedHeaderHeight)) <= 1
-                        && Math.abs((text.top + text.bottom) / 2 - \(expectedHeaderHeight / 2)) <= 2;
+                        && Math.abs((text.top + text.bottom) / 2 - \(expectedHeaderHeight / 2)) <= 2
+                        && getComputedStyle(title).fontSize === '14.5px'
+                        && getComputedStyle(sidebarTab).fontSize === '14.5px'
+                        && getComputedStyle(composer).fontSize === '14.5px'
+                        && Math.abs(sidebarRow.height - 27) <= 1;
                 })()
                 """)
-            XCTAssertTrue(titleAligned, "The chat title and its divider should line up with the scaled top menubar")
+            XCTAssertTrue(titleAligned, "The chat title, sidebar tab text, and composer should share 14.5px sizing without growing sidebar rows")
 
             let blankTitlebar = NSPoint(x: 300, y: trafficLight.midY)
             let dragTarget = try XCTUnwrap(frameView.hitTest(frameView.convert(blankTitlebar, from: nil)))
@@ -4065,6 +4072,8 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
         await settleLayout(hosting)
         let address = try XCTUnwrap(nativeViews(in: pane).compactMap { $0 as? NSTextField }
             .first { $0.identifier?.rawValue == "browser-address" })
+        XCTAssertEqual(BrowserChromeMetrics.textSize, 14.5)
+        XCTAssertEqual(try XCTUnwrap(address.font?.pointSize), BrowserChromeMetrics.textSize, accuracy: 0.1)
         let addressRect = address.convert(address.bounds, to: nil)
         XCTAssertEqual(addressRect.midY, trafficLight.midY, accuracy: 3)
         try await clickInWindow(at: NSPoint(x: addressRect.midX, y: addressRect.midY), window: window, throughApplication: true)

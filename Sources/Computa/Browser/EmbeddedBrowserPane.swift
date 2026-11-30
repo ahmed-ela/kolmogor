@@ -6,6 +6,7 @@ import WebKit
 /// The right-side vertical browser tab rail retains its original 34pt tab sizing.
 enum BrowserChromeMetrics {
     static let topBarScale: CGFloat = 1.1
+    static let textSize: CGFloat = 14.5
     static let addressHeight: CGFloat = 38
     static let rowInset: CGFloat = 3
     static let rowHeight = addressHeight + 2 * rowInset
@@ -327,7 +328,7 @@ struct EmbeddedBrowserPane: View {
                     .frame(width: 14 * scale, height: 14 * scale)
                 if !compact {
                     Text("New tab")
-                        .font(.system(size: 12 * scale))
+                        .font(.system(size: BrowserChromeMetrics.textSize))
                         .lineLimit(1)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -868,7 +869,7 @@ private struct EmbeddedBrowserTabButton: View {
                     if !compact {
                         if pinned { Image(systemName: "pin.fill").font(.system(size: 10 * scale)).accessibilityLabel("Pinned") }
                         Text(displayTitle)
-                            .font(.system(size: 12 * scale, weight: selected ? .medium : .regular))
+                            .font(.system(size: BrowserChromeMetrics.textSize, weight: selected ? .medium : .regular))
                             .lineLimit(1)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
@@ -1160,7 +1161,7 @@ private struct EmbeddedBrowserAddressField: NSViewRepresentable {
         field.cell?.isScrollable = true
         field.cell?.wraps = false
         field.lineBreakMode = .byClipping
-        field.font = .systemFont(ofSize: NSFont.systemFontSize * BrowserChromeMetrics.topBarScale)
+        field.font = .systemFont(ofSize: BrowserChromeMetrics.textSize)
         field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         field.setContentHuggingPriority(.defaultLow, for: .horizontal)
         field.setContentHuggingPriority(.required, for: .vertical)
