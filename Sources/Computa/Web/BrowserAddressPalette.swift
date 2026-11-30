@@ -45,7 +45,7 @@ struct BrowserAddressPill<Content: View>: View {
             Image(systemName: editing ? "magnifyingglass" : "globe").foregroundStyle(.secondary).accessibilityHidden(true)
             content()
         }
-        .font(.system(size: NSFont.systemFontSize * scale))
+        .font(.system(size: height > BrowserChromeMetrics.verticalTabHeight ? BrowserChromeMetrics.textSize : NSFont.systemFontSize))
         .padding(.horizontal, (12 * scale).rounded())
         .frame(height: height)
         .background(Color.primary.opacity(0.055), in: Capsule())
