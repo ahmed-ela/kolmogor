@@ -4304,6 +4304,86 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
     }
 
     @MainActor
+    func testInlineBrowserAddressBarKeepsFocusWhenAutofocusGoogleLikePageLoads() async throws {
+        let autofocusSite = try InitialRequestHTTPFixture(
+            finalStatus: 200,
+            finalHTML: """
+            <!doctype html>
+            <html><body>
+              <textarea id="q" autofocus></textarea>
+              <script>
+                document.getElementById('q').focus();
+                setTimeout(() => document.getElementById('q').focus(), 40);
+              </script>
+            </body></html>
+            """
+        )
+        let siteURL = try await autofocusSite.start().appendingPathComponent("human/final")
+        defer { autofocusSite.stop() }
+
+        let prefs = isolatedTestPreferences()
+        let session = EmbeddedBrowserSession(persistent: false, defaults: prefs)
+        defer { session.shutdown() }
+        let state = AppState(tasks: [], preferences: prefs, browserSession: session)
+        let host = NSHostingView(rootView: WebWorkspaceView(state: state))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1120, height: 740),
+                              styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+                              backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+        await settleLayout(host)
+
+        // Open a new browser tab via Cmd+T -> focuses inline URL bar while page loads.
+        state.windowHosting.open(.browser, from: window) { _ in XCTFail("Browser tab belongs in the current window") }
+        let editor = try await commandEditor("browser-address", in: host, window: window)
+        let field = try XCTUnwrap(editor.delegate as? NSTextField)
+        let tabID = try XCTUnwrap(session.selectedTabID)
+        let page = try XCTUnwrap(session.webView(for: tabID))
+
+        // Navigate the background page to an autofocus page (mimicking google.com finishing its load).
+        page.load(URLRequest(url: siteURL))
+        let loaded = await waitForScriptBool(on: page, script: "document.readyState === 'complete' && document.getElementById('q') !== null")
+        XCTAssertTrue(loaded)
+        try await Task.sleep(for: .milliseconds(100))
+
+        // First focus-steal attempt (like google.com's autofocus / JS .focus() calling makeFirstResponder(page)).
+        XCTAssertFalse(page.acceptsFirstResponder)
+        _ = window.makeFirstResponder(page)
+        XCTAssertTrue(window.firstResponder === field.currentEditor(),
+                      "Autofocus page must not steal focus from the inline URL bar on first attempt")
+        let restoredEditor = try XCTUnwrap(field.currentEditor() as? NSTextView)
+
+        // User types into the URL bar, then page tries to steal focus a second time (delayed JS .focus()).
+        restoredEditor.insertText("openai.com", replacementRange: restoredEditor.selectedRange())
+        let selection = NSRange(location: 3, length: 4)
+        restoredEditor.setSelectedRange(selection)
+        _ = window.makeFirstResponder(page)
+        XCTAssertTrue(window.firstResponder === field.currentEditor(),
+                      "Delayed JS focus() must not steal focus from the inline URL bar on second attempt")
+        let secondEditor = try XCTUnwrap(field.currentEditor() as? NSTextView)
+        XCTAssertEqual(secondEditor.string, "openai.com")
+        XCTAssertEqual(secondEditor.selectedRange(), selection)
+        XCTAssertFalse(page.acceptsFirstResponder)
+
+        // Pressing Escape blurs the URL bar cleanly and restores normal webpage focusability.
+        secondEditor.doCommand(by: #selector(NSResponder.cancelOperation(_:)))
+        await settleLayout(host)
+        XCTAssertTrue(page.acceptsFirstResponder)
+        XCTAssertTrue(window.firstResponder === page || (window.firstResponder as? NSView)?.isDescendant(of: page) == true)
+
+        // Re-focusing via Cmd+L must ALSO stay protected against a subsequent autofocus steal.
+        state.windowHosting.focusBrowserAddress(in: window)
+        let cmdLEditor = try await commandEditor("browser-address", in: host, window: window)
+        XCTAssertTrue(cmdLEditor === field.currentEditor())
+        XCTAssertFalse(page.acceptsFirstResponder)
+        _ = window.makeFirstResponder(page)
+        XCTAssertTrue(window.firstResponder === field.currentEditor(),
+                      "Cmd+L focused URL bar must also stay protected from webpage focus steals")
+    }
+
+    @MainActor
     private func nativeViews(in root: NSView) -> [NSView] {
         var pending = [root]
         var result: [NSView] = []

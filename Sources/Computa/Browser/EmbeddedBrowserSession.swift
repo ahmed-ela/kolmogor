@@ -2709,8 +2709,17 @@ final class EmbeddedBrowserSession {
     }
 
     func protectCommandField(_ field: NSTextField, on tabID: UUID, active: Bool) {
+        if !active {
+            for entry in entries.values {
+                (entry.view as? EmbeddedModelWebView)?.protectCommandField(field, active: false)
+            }
+            return
+        }
+        for (id, other) in entries where id != tabID {
+            (other.view as? EmbeddedModelWebView)?.protectCommandField(field, active: false)
+        }
         guard let entry = entries[tabID], !entry.isModelOwned, !entry.isToolOwned else { return }
-        (entry.view as? EmbeddedModelWebView)?.protectCommandField(field, active: active)
+        (entry.view as? EmbeddedModelWebView)?.protectCommandField(field, active: true)
     }
 
     func focusPageAfterEditing(_ tabID: UUID) {
@@ -4604,6 +4613,7 @@ private final class EmbeddedModelWebView: WKWebView {
     // Use the same responder and selection preservation as a background render lease.
     func protectCommandField(_ field: NSTextField, active: Bool) {
         if active {
+            guard !restoringFocus else { return }
             guard let target = field.window, let editor = field.currentEditor(), editor === target.firstResponder else { return }
             commandField = field
             captureNativeFocus(in: target)
@@ -4760,6 +4770,16 @@ private final class EmbeddedModelWebView: WKWebView {
             let length = editor.textStorage?.length ?? 0
             let location = min(selection.location, length)
             editor.setSelectedRange(NSRange(location: location, length: min(selection.length, length - location)))
+            if focusFieldEditor !== editor {
+                NotificationCenter.default.removeObserver(self, name: NSText.didChangeNotification, object: nil)
+                NotificationCenter.default.removeObserver(self, name: NSTextView.didChangeSelectionNotification, object: nil)
+                focusFieldEditor = editor
+                for name in [NSText.didChangeNotification, NSTextView.didChangeSelectionNotification] {
+                    NotificationCenter.default.addObserver(self, selector: #selector(fieldEditingChanged(_:)),
+                                                           name: name, object: editor)
+                }
+            }
+            rememberFieldEditing()
             return
         }
         guard let responder = focusResponder, !ownsResponder(responder) else { return }
