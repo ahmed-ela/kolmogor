@@ -64,9 +64,24 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKScriptMessageHandlerW
 
     var presentTabMenu: (NSMenu) -> Void = { $0.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil) }
 
-    private func pinMenu(for tab: WorkspaceTabID) -> NSMenu {
+    private func tabMenu(for tab: WorkspaceTabID) -> NSMenu {
         let menu = NSMenu()
         guard let state, let view = webView, view.window != nil else { return menu }
+        if tab.kind == .agent && !state.mixesBrowserTabsInSidebar {
+            let changeAvatar = menu.addItem(withTitle: "Change Avatar…", action: #selector(chooseChangeAvatarAction(_:)), keyEquivalent: "")
+            changeAvatar.target = self
+            changeAvatar.representedObject = tab.id
+            if state.agentAvatarWebURL(for: tab.id) != nil {
+                let removeAvatar = menu.addItem(withTitle: "Remove Avatar", action: #selector(chooseRemoveAvatarAction(_:)), keyEquivalent: "")
+                removeAvatar.target = self
+                removeAvatar.representedObject = tab.id
+            }
+            menu.addItem(.separator())
+            let deleteItem = menu.addItem(withTitle: "Delete Agent", action: #selector(chooseDeleteAgentAction(_:)), keyEquivalent: "")
+            deleteItem.target = self
+            deleteItem.representedObject = tab.id
+            return menu
+        }
         let pinned = windowTabs.pinnedTabs.contains(tab)
         let page = state.browserSession.workspaceBrowserTabs.first { .browser($0.workspaceID) == tab }
         let title = pinned ? "Unpin Tab" : (page?.pinIsTemporary == true ? "Pin Tab for This Session" : "Pin Tab")
@@ -79,6 +94,27 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKScriptMessageHandlerW
     @objc private func choosePinAction(_ item: NSMenuItem) {
         guard let (tab, pinned) = item.representedObject as? (WorkspaceTabID, Bool) else { return }
         setPinned(tab, pinned: pinned)
+    }
+
+    @objc private func chooseChangeAvatarAction(_ item: NSMenuItem) {
+        guard let state, !windowTabs.isClosed, let id = item.representedObject as? String else { return }
+        state.workspaceWindows.withWindow(windowTabs) {
+            state.pickAgentAvatar(for: id, in: webView?.window)
+        }
+    }
+
+    @objc private func chooseRemoveAvatarAction(_ item: NSMenuItem) {
+        guard let state, !windowTabs.isClosed, let id = item.representedObject as? String else { return }
+        state.workspaceWindows.withWindow(windowTabs) {
+            _ = try? state.deleteAgentAvatar(id: id)
+        }
+    }
+
+    @objc private func chooseDeleteAgentAction(_ item: NSMenuItem) {
+        guard let state, !windowTabs.isClosed, let id = item.representedObject as? String else { return }
+        state.workspaceWindows.withWindow(windowTabs) {
+            _ = try? state.deleteAgent(id: id)
+        }
     }
 
     private func setPinned(_ tab: WorkspaceTabID, pinned: Bool) {
@@ -176,13 +212,23 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKScriptMessageHandlerW
         guard message.name == Self.handlerName,
               message.frameInfo.isMainFrame,
               message.webView === webView,
-              WebUIResourceLocator.contains(webView?.url),
-              let body = message.body as? [String: Any],
-              let action = body["action"] as? String
+              WebUIResourceLocator.contains(webView?.url)
         else {
             return
         }
+        guard let body = message.body as? [String: Any] else { return }
+        receive(body: body)
+    }
 
+    #if DEBUG
+    func receiveForTesting(_ body: [String: Any]) {
+        guard let state, !windowTabs.isClosed else { return }
+        state.workspaceWindows.withWindow(windowTabs) { receive(body: body) }
+    }
+    #endif
+
+    private func receive(body: [String: Any]) {
+        guard let action = body["action"] as? String else { return }
         guard let state else { return }
 
         if let taskID = body["taskID"] as? String,
@@ -247,7 +293,10 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKScriptMessageHandlerW
 
         case "selectWorkspaceTab", "closeWorkspaceTab", "moveWorkspaceTab", "setWorkspaceTabPinned", "showWorkspaceTabMenu":
             guard !state.approvalGateBlocksInteraction, state.presentedSheet == nil,
-                  let tab = Self.workspaceTab(body["tab"]), state.openWorkspaceTabs.contains(tab) else { return }
+                  let tab = Self.workspaceTab(body["tab"]) else { return }
+            let isSavedAgentMenu = action == "showWorkspaceTabMenu" && !state.mixesBrowserTabsInSidebar && tab.kind == .agent
+                && (state.resolveAgentTask(id: tab.id) != nil || state.savedChats.contains { $0.id.lowercased() == tab.id.lowercased() })
+            guard state.openWorkspaceTabs.contains(tab) || isSavedAgentMenu else { return }
             switch action {
             case "selectWorkspaceTab": state.selectWorkspaceTab(tab)
             case "closeWorkspaceTab": state.closeWorkspaceTab(tab)
@@ -255,7 +304,7 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKScriptMessageHandlerW
                 if let pinned = body["pinned"] as? Bool { setPinned(tab, pinned: pinned) }
             case "showWorkspaceTabMenu":
                 guard let view = webView, view.window != nil else { return }
-                presentTabMenu(pinMenu(for: tab))
+                presentTabMenu(tabMenu(for: tab))
             default:
                 guard let target = Self.workspaceTab(body["target"]), state.openWorkspaceTabs.contains(target) else { return }
                 state.workspaceTabs.move(tab, to: target)
@@ -310,6 +359,19 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKScriptMessageHandlerW
             guard let id = body["taskID"] as? String, let name = body["name"] as? String,
                   let instructions = body["instructions"] as? String else { return }
             state.saveAgentSettings(taskID: id, name: name, instructions: instructions)
+
+        case "pickAgentAvatar":
+            guard !state.approvalGateBlocksInteraction, let id = body["taskID"] as? String else { return }
+            state.pickAgentAvatar(for: id, in: webView?.window)
+
+        case "deleteAgentAvatar":
+            guard !state.approvalGateBlocksInteraction, let id = body["taskID"] as? String else { return }
+            _ = try? state.deleteAgentAvatar(id: id)
+
+        case "deleteAgent":
+            guard !state.approvalGateBlocksInteraction, state.presentedSheet == nil,
+                  let id = body["taskID"] as? String else { return }
+            _ = try? state.deleteAgent(id: id)
 
         case "openAgentHistory":
             guard let id = body["taskID"] as? String, let conversation = body["conversationID"] as? String else { return }

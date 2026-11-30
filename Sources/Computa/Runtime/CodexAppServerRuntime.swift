@@ -1183,6 +1183,10 @@ final class CodexAppServerRuntime: AgentRuntimeClient, @unchecked Sendable {
         await core.configureEmbeddedBrowserTools(controller)
     }
 
+    func configureAgentManagementTools(_ controller: AgentManagementToolController) async {
+        await core.configureAgentManagementTools(controller)
+    }
+
     #if DEBUG
     /// Inert race-test observation only; it grants no runtime or browser action.
     func waitForWebsiteSessionShutdownForFixture() async {
@@ -1387,6 +1391,7 @@ private extension CodexAppServerRuntime {
         private let configuration: Configuration
         private let events: AsyncStream<AgentRuntimeEvent>.Continuation
         private var embeddedBrowserTools: EmbeddedBrowserToolController?
+        private var agentManagementTools: AgentManagementToolController?
         private var embeddedBrowserAvailabilityInstallation: Task<Void, Never>?
         private struct EmbeddedBrowserTurnLease: Equatable {
             let key: String
@@ -1775,6 +1780,11 @@ private extension CodexAppServerRuntime {
         private func failInitializationIfPending(_ owner: OwnedChildProcess, error: Error) {
             guard process === owner, !isReady else { return }
             serverFailed(error)
+        }
+
+        func configureAgentManagementTools(_ controller: AgentManagementToolController) async {
+            guard !isShuttingDown, !isPreparingCommandShutdown else { return }
+            agentManagementTools = controller
         }
 
         func configureEmbeddedBrowserTools(_ controller: EmbeddedBrowserToolController) async {
@@ -4832,6 +4842,7 @@ private extension CodexAppServerRuntime {
                 }
                 + [ComputerOutcomeToolContract.spec]
                 + (embeddedBrowserTools == nil ? [] : EmbeddedBrowserTools.definitions())
+                + (agentManagementTools == nil ? [] : AgentManagementTools.definitions())
                 + (GroqToolCatalog.supports(modelID: modelID) ? [GroqToolCatalog.specification] : [])
                 + (GroqHistoryTool.supports(modelID: modelID) ? [GroqHistoryTool.specification] : [])
         }
@@ -5949,6 +5960,15 @@ private extension CodexAppServerRuntime {
         ) async throws -> [[String: Any]] {
 
             if let legacyProcessIdentity { try await requireNativeToolProcessIdentity(legacyProcessIdentity) }
+            if AgentManagementTools.names.contains(tool) {
+                guard let controller = agentManagementTools, !isShuttingDown, !isPreparingCommandShutdown else {
+                    throw RuntimeError.serverError("Agent management tools are unavailable.")
+                }
+                try AgentManagementTools.validate(tool: tool, arguments: arguments)
+                let argumentsData = try JSONSerialization.data(withJSONObject: arguments, options: [.sortedKeys])
+                let response = try await controller.execute(tool: tool, argumentsData: argumentsData, callingTaskID: taskID)
+                return [textContent(response)]
+            }
             if tool.hasPrefix("browser_") {
                 return try await executeEmbeddedBrowserTool(tool, arguments: arguments, taskID: taskID, prepared: browserMutation).contentItems
             }

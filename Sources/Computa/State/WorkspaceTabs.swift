@@ -75,11 +75,13 @@ struct SavedWorkspace: Codable, Equatable {
         var id = UUID()
         var name: String
         var instructions: String = ""
+        var avatarFile: String? = nil
         var history: [Conversation] = []
     }
 
     // Keyed by the current conversation, initially the draft ID and then the bound thread ID.
     var agents: [String: Agent]? = nil
+    var deletedAgentIDs: [String]? = nil
     var order: [WorkspaceTabID]
     var pinnedCount: Int? = nil
     var selectedAgent: String?
@@ -153,12 +155,20 @@ final class WorkspaceTabs {
     @MainActor @Observable
     final class AgentProfiles {
         var entries: [String: SavedWorkspace.Agent]
-        init(_ entries: [String: SavedWorkspace.Agent]) { self.entries = entries }
+        var deletedIDs: Set<String>
+        init(_ entries: [String: SavedWorkspace.Agent], deletedIDs: Set<String> = []) {
+            self.entries = entries
+            self.deletedIDs = deletedIDs
+        }
     }
     private let profiles: AgentProfiles
     private(set) var agents: [String: SavedWorkspace.Agent] {
         get { profiles.entries }
         set { profiles.entries = newValue }
+    }
+    var deletedAgentIDs: Set<String> {
+        get { profiles.deletedIDs }
+        set { profiles.deletedIDs = newValue }
     }
     enum ClosedTab {
         case agent(String)
@@ -187,7 +197,7 @@ final class WorkspaceTabs {
         saved = snapshot
         importedChatID = snapshot?.importedChatID
         showsDesktopChats = snapshot?.showsImportedChats ?? false
-        profiles = AgentProfiles(snapshot?.agents ?? [:])
+        profiles = AgentProfiles(snapshot?.agents ?? [:], deletedIDs: Set((snapshot?.deletedAgentIDs ?? []).map { $0.lowercased() }))
         let legacy = defaults.stringArray(forKey: Self.legacyKey)
         hasSavedAgents = snapshot != nil || legacy != nil
         var seen = Set<WorkspaceTabID>()
@@ -277,12 +287,47 @@ final class WorkspaceTabs {
         return agents[(task.runtimeThreadID ?? task.id).lowercased()] ?? agents[task.id.lowercased()]
     }
 
+    func agent(forKey key: String) -> SavedWorkspace.Agent? {
+        if newAgentDraft?.task.id.lowercased() == key.lowercased() { return newAgentDraft?.profile }
+        return agents[key.lowercased()]
+    }
+
     func setAgent(_ agent: SavedWorkspace.Agent, for task: AgentTask) {
         if newAgentDraft?.task.id == task.id {
             newAgentDraft?.profile = agent
             return
         }
         agents[(task.runtimeThreadID ?? task.id).lowercased()] = agent
+        onChange?()
+    }
+
+    func setAgent(_ agent: SavedWorkspace.Agent, forKey key: String) {
+        if newAgentDraft?.task.id.lowercased() == key.lowercased() {
+            newAgentDraft?.profile = agent
+            return
+        }
+        agents[key.lowercased()] = agent
+        onChange?()
+    }
+
+    func removeAgentProfiles(forKeys keys: [String]) {
+        var removed = false
+        for key in keys {
+            if agents.removeValue(forKey: key.lowercased()) != nil { removed = true }
+        }
+        if removed { onChange?() }
+    }
+
+    func markAgentsDeleted(_ ids: [String]) {
+        let normalized = ids.map { $0.lowercased() }.filter { !$0.isEmpty }
+        guard !normalized.isEmpty else { return }
+        deletedAgentIDs.formUnion(normalized)
+        for id in normalized {
+            recentlyClosed.removeAll { record in
+                if case .agent(let closedID) = record.content { return closedID.lowercased() == id }
+                return false
+            }
+        }
         onChange?()
     }
 
@@ -390,6 +435,7 @@ extension AppState {
     func setWorkspaceTabPinned(_ tab: WorkspaceTabID, pinned: Bool) {
         guard !workspaceTabs.isClosed, !approvalGateBlocksInteraction, presentedSheet == nil,
               workspaceTabs.order.contains(tab), workspaceTabs.pinnedTabs.contains(tab) != pinned else { return }
+        if tab.kind == .agent && !mixesBrowserTabsInSidebar { return }
         if tab.kind == .browser {
             guard let page = browserSession.workspaceBrowserTabs.first(where: { .browser($0.workspaceID) == tab }) else { return }
             browserSession.setPopupPinned(page, pinned: pinned)
