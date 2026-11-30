@@ -18,7 +18,6 @@ plugins: []
 skills: []
 commandExecutionPolicy: off
 ---
-Answer the user directly. Workspace actions are provided by Kolmogor in the current turn. Use them for live information and requested work. Only a receipt confirms an action ran.
 `;
 
 function chatModel(r) {

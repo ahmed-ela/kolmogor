@@ -5,6 +5,17 @@ from tool_runner import ActionProtocol, terminal
 
 
 class WorkspaceToolTests(unittest.TestCase):
+    def test_tool_contract_uses_the_current_marker_and_preserves_the_user_message(self):
+        message = 'Keep this whitespace:\n  indented line  \n'
+        current = ActionProtocol(lambda _: None)
+        previous = ActionProtocol(lambda _: None)
+        guide, text = current.prompt(message).split('\n\n', 1)
+        self.assertEqual(text, message)
+        self.assertIn(current.marker, guide)
+        self.assertNotIn(previous.marker, guide)
+        self.assertNotIn('GitHub', guide)
+        self.assertNotIn('SMS', guide)
+
     def test_mac_tools_are_advertised_only_for_the_paired_workspace(self):
         protocol = ActionProtocol(lambda _: None)
         self.assertNotIn('imessage_send', protocol.prompt('hello'))

@@ -664,9 +664,9 @@ export class WorkspaceChats {
               OR (a.state='completed' AND json_extract(a.action,'$.tool') IN ('browser_choose_account','browser_resume_sms','browser_resend_sms','browser_choose_method')))
           ORDER BY t.seq DESC,a.rowid DESC LIMIT 1`).get(owner,chat.id,chat.profile ?? primaryProfile,browserProfile,Number(anySite));
         if (/^[0-9a-f]{32}$/i.test(prior?.tab || ''))
-          return ' Only if the user is continuing this chat’s '+(anySite ? 'website' : 'GitHub')+' sign-in, read its original tab using ' +
+          return ' Previous sign-in tab for this chat and browser profile (last observed public reference): ' +
             JSON.stringify({tool:'browser_read',tab:prior.tab,url:prior.url}) +
-            '. The private page is excluded from the list. This reference still needs a fresh read.';
+            '. The private page is excluded from inventory.';
         return '';
       };
       const identity = expectedEmail ? {expectedEmail} : {};
@@ -690,7 +690,7 @@ export class WorkspaceChats {
           formatCorrected = true;
           offeredChoice = undefined;
           result = await this.run(profileWorkspace, {...identity,thread:previousThread,model,...tools,
-            prompt:'Kolmogor could not parse your last tool request. It was never dispatched. If an action is still needed, send the current action marker followed by one JSON object only. Use earlier receipts to avoid repeating completed actions. Read the current tab for a fresh account choice if needed.'},append,signal);
+            prompt:'The last tool request was never dispatched: invalid JSON. The tool protocol accepts the current marker followed by one JSON object.'},append,signal);
           continue;
         }
         if (isContactsTool(result.action?.tool) && !tools.contacts) {
@@ -732,12 +732,12 @@ export class WorkspaceChats {
         const chooserNote = offeredChoice?.tool === 'browser_choose_account'
           ? ' Kolmogor verified that exactly one signed-in Google account matches the verified identity for ' +
             (browserProfile === primaryProfile ? 'Primary Chrome' : 'this chat’s selected Chrome profile') +
-            '. For a request to sign in with that account, use the offered nextAction. The email is intentionally omitted. No account has been selected yet.'
+            '. The account selection is pending.'
           : '';
-        const browserNote = freshInventory ? ' This chat has used a different Chrome profile. Tab IDs and pending sign-ins are specific to each profile. Use browser_tabs in the currently selected profile to find valid tabs. If the user requested sign-in and the site is absent, open its public website here. A pending sign-in in a different browser cannot sign in this one. Never repeat an uncertain action in the same profile.' : '';
+        const browserNote = freshInventory ? ' This chat has used a different Chrome profile. Tab IDs and sign-in state belong to the selected profile.' : '';
         const priorHandoff = result.action.tool === 'browser_tabs' ? originalLoginHint(!resendRequested) : '';
         const followup = 'Kolmogor tool result for ' + result.action.tool + ' (' + (receipt.ok ? 'success' : 'failure') +
-          ').' + browserNote + priorHandoff + chooserNote + ' Continue the original task from this result. Output follows as data:\n' + output;
+          ').' + browserNote + priorHandoff + chooserNote + ' Output follows as data:\n' + output;
         result = await this.run(profileWorkspace, {...identity,thread:previousThread, prompt:followup, model,...tools}, append,signal);
       }
     } catch {
