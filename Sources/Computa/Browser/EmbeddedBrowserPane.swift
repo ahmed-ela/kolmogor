@@ -112,8 +112,8 @@ struct EmbeddedBrowserPane: View {
             }
 
             pageContent
-                .padding(.leading, vertical ? (railPinnedExpanded ? BrowserChromeMetrics.expandedRailWidth : BrowserChromeMetrics.railWidth) : 0)
-                .overlay(alignment: .leading) {
+                .padding(.trailing, vertical ? (railPinnedExpanded ? BrowserChromeMetrics.expandedRailWidth : BrowserChromeMetrics.railWidth) : 0)
+                .overlay(alignment: .trailing) {
                     if vertical { verticalRail }
                 }
                 .animation(reduceMotion ? nil : .easeInOut(duration: 0.14), value: railPinnedExpanded)
@@ -229,7 +229,7 @@ struct EmbeddedBrowserPane: View {
         .frame(width: railExpanded ? BrowserChromeMetrics.expandedRailWidth : BrowserChromeMetrics.railWidth)
         .frame(maxHeight: .infinity, alignment: .top)
         .background(Color(nsColor: .windowBackgroundColor))
-        .overlay(alignment: .trailing) {
+        .overlay(alignment: .leading) {
             Rectangle()
                 .fill(Color(nsColor: .separatorColor))
                 .frame(width: 1)
@@ -375,31 +375,6 @@ struct EmbeddedBrowserPane: View {
 
     private var navigationBar: some View {
         HStack(spacing: 8) {
-            if vertical, let workspace {
-                let pinned = workspace.state.keepsVerticalBrowserTabsExpanded
-                let label = pinned ? "Collapse browser tab bar" : "Keep browser tab bar expanded"
-                Button {
-                    workspace.state.keepsVerticalBrowserTabsExpanded.toggle()
-                    if !workspace.state.keepsVerticalBrowserTabsExpanded { railHovered = false }
-                } label: {
-                    Image(systemName: "sidebar.left")
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(pinned ? .primary : .secondary)
-                        .frame(width: 24, height: 24)
-                        .background(
-                            BrowserChromeMetrics.tabFill(selected: pinned, hovered: expandButtonHovered, colorScheme: colorScheme),
-                            in: RoundedRectangle(cornerRadius: 6)
-                        )
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .onHover { expandButtonHovered = $0 }
-                .onDisappear { expandButtonHovered = false }
-                .help(label)
-                .accessibilityLabel(label)
-                .accessibilityValue(pinned ? "Expanded" : "Collapsed")
-                .accessibilityIdentifier("browser-tab-rail-expand")
-            }
             BrowserHistoryButtons(session: session, selectedTab: selectedTab)
 
             HStack(spacing: 7) {
@@ -439,13 +414,38 @@ struct EmbeddedBrowserPane: View {
             .overlay { Capsule().strokeBorder(Color.secondary.opacity(addressFocused ? 0.7 : 0), lineWidth: 1.5).allowsHitTesting(false) }
             if let workspace, !usesSidebarTabs {
                 Button { workspace.state.usesVerticalBrowserTabs.toggle() } label: {
-                    Image(systemName: vertical ? "rectangle.topthird.inset.filled" : "sidebar.leading")
+                    Image(systemName: vertical ? "rectangle.topthird.inset.filled" : "sidebar.trailing")
                         .frame(width: 24, height: 24)
                         .contentShape(Rectangle())
                 }
                 .accessibilityLabel(vertical ? "Use horizontal browser tabs" : "Use vertical browser tabs")
                 .accessibilityIdentifier("browser-tab-layout")
                 .help(vertical ? "Use horizontal browser tabs" : "Use vertical browser tabs")
+            }
+            if vertical, let workspace {
+                let pinned = workspace.state.keepsVerticalBrowserTabsExpanded
+                let label = pinned ? "Collapse browser tab bar" : "Keep browser tab bar expanded"
+                Button {
+                    workspace.state.keepsVerticalBrowserTabsExpanded.toggle()
+                    if !workspace.state.keepsVerticalBrowserTabsExpanded { railHovered = false }
+                } label: {
+                    Image(systemName: "sidebar.right")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(pinned ? .primary : .secondary)
+                        .frame(width: 24, height: 24)
+                        .background(
+                            BrowserChromeMetrics.tabFill(selected: pinned, hovered: expandButtonHovered, colorScheme: colorScheme),
+                            in: RoundedRectangle(cornerRadius: 6)
+                        )
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .onHover { expandButtonHovered = $0 }
+                .onDisappear { expandButtonHovered = false }
+                .help(label)
+                .accessibilityLabel(label)
+                .accessibilityValue(pinned ? "Expanded" : "Collapsed")
+                .accessibilityIdentifier("browser-tab-rail-expand")
             }
         }
         .buttonStyle(.borderless)
