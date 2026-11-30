@@ -11,8 +11,13 @@ function output(value) {
   process.stdout.write(JSON.stringify(value) + '\n');
 }
 
-function launch() {
-  return spawn('codex', ['--disable', 'shell_tool', 'app-server', '--listen', 'stdio://'], {
+function launch(tools) {
+  const args = ['--disable','shell_tool'];
+  if (tools) args.push('-c','mcp_servers.kolmogor.command='+JSON.stringify(tools.spec.command),
+    '-c','mcp_servers.kolmogor.args='+JSON.stringify(tools.spec.args),
+    '-c','mcp_servers.kolmogor.required=true',
+    '-c','mcp_servers.kolmogor.default_tools_approval_mode="approve"');
+  return spawn('codex', [...args, 'app-server', '--listen', 'stdio://'], {
     cwd, env: { ...process.env, CODEX_HOME: '/opt/kolmogor-chat/home' },
     detached: true, stdio: ['pipe', 'pipe', 'ignore'],
   });
@@ -40,8 +45,8 @@ function failureStatus(error) {
   }
 }
 
-async function reply({ thread, prompt, model, operation, expectedEmail }, start = launch, publish = output, signal) {
-  const proc = start();
+async function reply({ thread, prompt, context, tools, model, operation, expectedEmail }, start = launch, publish = output, signal) {
+  const proc = start(tools);
   const stop = () => {
     if (proc.pid && proc.exitCode === null && proc.signalCode === null) {
       try { process.kill(-proc.pid, 'SIGKILL'); } catch (err) { if (err.code !== 'ESRCH') throw err; }
@@ -122,7 +127,7 @@ async function reply({ thread, prompt, model, operation, expectedEmail }, start 
             catalogResult = {status:'model_unavailable'};
             proc.stdin.end();
           } else {
-            const params = {threadId:session, input:[{type:'text',text:prompt}]};
+            const params = {threadId:session, input:[...(context ? [{type:'text',text:context}] : []),{type:'text',text:prompt}]};
             if (model) params.model = model;
             send({id:3, method:'turn/start', params});
           }
@@ -141,6 +146,9 @@ async function reply({ thread, prompt, model, operation, expectedEmail }, start 
         continue;
       }
       if (p.turnId !== turn) continue;
+      if (tools && event.method==='item/completed' && p.item?.type==='mcpToolCall' &&
+          p.item.server==='kolmogor' && p.item.status==='completed' && Array.isArray(p.item.result?.content))
+        tools.confirm(p.item.tool,p.item.result.content);
       if (event.method === 'error' && p.willRetry === false) {
         finalFailure = failureStatus(p.error) ?? finalFailure;
         continue;

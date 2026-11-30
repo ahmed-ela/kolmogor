@@ -74,3 +74,26 @@ test('a reopened chat keeps its model, isolates turns and rejects mismatched ack
   assert.equal(view.turns.at(-1).reply,null);
   db.close();
 });
+
+test('a legacy CLI session is rebuilt once from visible chat history', async () => {
+  const db = new DatabaseSync(':memory:'), calls = [];
+  const run = async (_owner, turn) => {
+    calls.push(turn);
+    return {status:'completed',thread:turn.thread ?? randomUUID(),model:turn.model,reply:'visible answer'};
+  };
+  const store = new WorkspaceChats(db,run);
+  const {id} = store.send('alice',null,randomUUID(),'first','gpt-a');
+  await setImmediate();
+  const legacy = db.prepare('SELECT provider_thread FROM workspace_chats WHERE id=?').get(id).provider_thread;
+  db.prepare('UPDATE workspace_chats SET native_tool_thread=0 WHERE id=?').run(id);
+  store.send('alice',id,randomUUID(),'second','gpt-a');
+  await setImmediate();
+  assert.equal(calls[1].thread,null);
+  assert.deepEqual(JSON.parse(calls[1].context).turns,[{prompt:'first',reply:'visible answer'}]);
+  const reopened = new WorkspaceChats(db,run);
+  reopened.send('alice',id,randomUUID(),'third','gpt-a');
+  await setImmediate();
+  assert.ok(calls[2].thread && calls[2].thread !== legacy);
+  assert.equal(calls[2].context,undefined);
+  db.close();
+});

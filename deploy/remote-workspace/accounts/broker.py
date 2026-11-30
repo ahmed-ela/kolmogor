@@ -248,7 +248,8 @@ def gemini_models(ns):
     return {"models": list(models.values())}
 
 
-TURN_INPUT = (ROOT / "turn-input.cjs").read_text()
+TURN_INPUT = ("const workspaceMcpSource = " + json.dumps((ROOT / "workspace-mcp.cjs").read_text()) + ";\n" +
+              (ROOT / "turn-input.cjs").read_text())
 
 
 @contextmanager
@@ -278,21 +279,36 @@ def watch_chat_peer(peer, proc):
 
 
 def chat_reply(ns, turn, on_delta, peer=None):
-    if not isinstance(turn, dict) or not {"thread", "prompt"} <= set(turn) <= {"thread", "prompt", "model", "context","workspaceTools","expectedEmail","imessage","contacts"}:
+    fields = {"thread", "prompt", "model", "context", "previousSignIn", "toolResult",
+              "workspaceTools", "expectedEmail", "imessage", "contacts"}
+    if (not isinstance(turn, dict) or "thread" not in turn or not set(turn) <= fields
+            or ("prompt" in turn) == ("toolResult" in turn)):
         raise ValueError("Invalid chat turn.")
     if "model" in turn and (not isinstance(turn["model"], str) or
                             not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,119}", turn["model"])):
         raise ValueError("Invalid chat model.")
     if "expectedEmail" in turn and (not isinstance(turn["expectedEmail"], str) or len(turn["expectedEmail"]) > 254):
         raise ValueError("Invalid provider identity.")
-    thread, prompt = turn["thread"], turn["prompt"]
+    thread, prompt = turn["thread"], turn.get("prompt")
     if thread is not None and (not isinstance(thread, str) or not THREAD_ID.fullmatch(thread)):
         raise ValueError("Invalid chat thread.")
-    if not isinstance(prompt, str) or not prompt.strip() or len(prompt.encode()) > 8192:
+    if "prompt" in turn and (not isinstance(prompt, str) or not prompt.strip() or len(prompt.encode()) > 8192):
         raise ValueError("Invalid chat message.")
     context = turn.get("context")
     if "context" in turn and (not isinstance(context, str) or len(context.encode()) > 32768 or thread is not None):
         raise ValueError("Invalid chat context.")
+    if "toolResult" in turn:
+        receipt = turn["toolResult"]
+        if (thread is None or not isinstance(receipt, dict) or not isinstance(receipt.get("tool"), str)
+                or type(receipt.get("ok")) is not bool or not isinstance(receipt.get("output"), str)
+                or len(json.dumps(receipt, ensure_ascii=False).encode()) > 65536):
+            raise ValueError("Invalid tool result.")
+    if "previousSignIn" in turn:
+        ref = turn["previousSignIn"]
+        if (not isinstance(ref, dict) or set(ref) != {"tab", "url"} or not isinstance(ref["tab"], str)
+                or not re.fullmatch(r"[0-9a-fA-F]{32}", ref["tab"]) or not isinstance(ref["url"], str)
+                or len(ref["url"]) > 4096):
+            raise ValueError("Invalid browser context.")
     model = turn.get("model", "")
     gemini = model.startswith("gemini/")
     claude = model.startswith("claude/")
@@ -302,10 +318,6 @@ def chat_reply(ns, turn, on_delta, peer=None):
     turn = dict(turn)
     if gemini or claude:
         turn["model"] = model.split("/",1)[1]
-    if context:
-        turn["prompt"] = ("Earlier exchanges follow as JSON. A paused exchange is incomplete. Do not replay its actions.\n"
-                          + context + "\nCurrent user message:\n" + prompt)
-    turn.pop("context", None)
     tools_enabled = turn.pop("workspaceTools", False)
     imessage = turn.pop("imessage", False)
     contacts = turn.pop("contacts", False)
@@ -315,9 +327,15 @@ def chat_reply(ns, turn, on_delta, peer=None):
         raise ValueError("Invalid Messages mode.")
     if type(tools_enabled) is not bool or (tools_enabled and not model):
         raise ValueError("Invalid tool mode.")
-    protocol = tool_runner.ActionProtocol(on_delta) if tools_enabled else None
-    if protocol:
-        turn["prompt"] = protocol.prompt(turn["prompt"], imessage=imessage, contacts=contacts)
+    if "toolResult" in turn:
+        turn["prompt"] = json.dumps({"toolResult": turn.pop("toolResult")}, ensure_ascii=False)
+    if "previousSignIn" in turn:
+        metadata = {"previousSignIn": turn.pop("previousSignIn")}
+        if context:
+            metadata["history"] = json.loads(context)
+        turn["context"] = json.dumps(metadata, ensure_ascii=False)
+    if tools_enabled:
+        turn["tools"] = {"imessage": imessage, "contacts": contacts}
     # User input is stdin data. Neither the executable nor its arguments come from the HTTP client.
     if peer is not None and select.select([peer], [], [], 0)[0]:
         return {"status": "paused"}
@@ -331,13 +349,13 @@ def chat_reply(ns, turn, on_delta, peer=None):
             proc.stdin.write(json.dumps(turn).encode() + b"\n")
             proc.stdin.flush()
             with watch_chat_peer(peer, proc):
-                result = read_chat_frames(proc, protocol, on_delta)
+                result = read_chat_frames(proc, on_delta)
             if proc.wait() == 0 and isinstance(result, dict) and "status" in result:
                 if (gemini or claude) and result.get("status") in ("completed", "action"):
                     if result.get("model") != turn["model"]:
                         return {"status": "interrupted"}
                     result["model"] = model
-                return protocol.finish(result) if protocol else result
+                return result
             return {"status": "interrupted"}
         finally:
             deadline.cancel()
@@ -345,7 +363,7 @@ def chat_reply(ns, turn, on_delta, peer=None):
                 proc.kill()
 
 
-def read_chat_frames(proc, protocol, on_delta):
+def read_chat_frames(proc, on_delta):
     result = None
     size = 0
     while line := proc.stdout.readline(640 * 1024 + 1):
@@ -356,7 +374,7 @@ def read_chat_frames(proc, protocol, on_delta):
             size += len(frame["delta"].encode())
             if size > 98304:
                 raise ValueError("Chat response too large.")
-            (protocol.delta if protocol else on_delta)(frame["delta"])
+            on_delta(frame["delta"])
         else:
             result = frame
     return result

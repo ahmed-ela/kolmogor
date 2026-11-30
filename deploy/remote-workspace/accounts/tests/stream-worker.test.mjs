@@ -122,3 +122,13 @@ test('only a matching terminal error explains a failed turn, and completion over
     assert.equal((await run(false,other)).status,'failed');
   assert.equal((await run(true,{})).status,'completed');
 });
+
+test('Codex user input stays literal when a resumed thread has browser metadata', async () => {
+  const thread=randomUUID(), calls=[], prompt='  sign in\nplease  ', context='{"previousSignIn":{"tab":"fixture"}}';
+  await worker.reply({thread,prompt,context},()=>fakeServer(thread,true,{calls}),()=>{});
+  assert.deepEqual(calls.find(c=>c.method==='turn/start').params.input,[
+    {type:'text',text:context},{type:'text',text:prompt}]);
+  const params=calls.find(c=>c.method==='thread/resume').params;
+  assert.equal(params.baseInstructions,undefined);
+  assert.equal(params.developerInstructions,undefined);
+});

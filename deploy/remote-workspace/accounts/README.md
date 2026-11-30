@@ -46,6 +46,8 @@ ordinary web pages in workspace Chrome.
 
 For a secondary model account, **Browser for next message** can use that account’s Chrome or the owner’s Primary Chrome. A sent message saves this choice for later turns in that chat. Models and earlier sign-in windows keep their original accounts. On sites using Google for basic identity, a chat can select the verified account on Google’s account chooser. Additional scopes, consent, passwords and verification use the private sign-in window.
 
+Hosted chats send the user’s message verbatim. The provider CLI discovers tools through a turn-specific stdio MCP server. This server records one proposal. The account service dispatches it after the worker verifies the provider call. Tool receipts and transferred history travel as data. Existing chats resume from their visible history once when switching from the former prompt-based protocol. Before updating the account service, import the Claude workspace-v3 image and apply the updated Claude Deployment to existing workspace namespaces.
+
 The account service binds each decision to the owner, chat, turn and complete action.
 Pending approvals survive closing and reopening a client. They expire after five
 minutes or a service restart. An uncertain result stops the turn. Changing to Full

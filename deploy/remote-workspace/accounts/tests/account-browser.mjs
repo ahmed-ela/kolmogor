@@ -158,7 +158,7 @@ const server = accountServer({
       executed++;
       return {ok:true,output:'terminal-receipt-39'};
     },
-    async chat(owner,{thread,prompt,model,context,expectedEmail}, onDelta,signal) {
+    async chat(owner,{thread,prompt,toolResult,model,context,expectedEmail}, onDelta,signal) {
       if (prompt === 'Pause the fixture') {
         onDelta('Saved partial text');
         await new Promise(resolve=>signal.addEventListener('abort',resolve,{once:true}));
@@ -169,9 +169,9 @@ const server = accountServer({
       if (slot(owner)) {
         assert.equal(expectedEmail,connectedSlots.get(owner));
         if (prompt === 'Check Primary Chrome') return {status:'action',model,account:expectedEmail,thread,action:{tool:'browser_tabs'}};
-        if (prompt.includes('primary-browser-inventory')) return {status:'completed',model,account:expectedEmail,thread,reply:'Checked Primary Chrome.'};
+        if (toolResult?.output.includes('primary-browser-inventory')) return {status:'completed',model,account:expectedEmail,thread,reply:'Checked Primary Chrome.'};
         if (prompt === 'Check the redirected tab') return {status:'action',model,account:expectedEmail,thread,action:{tool:'browser_read',...observedTab}};
-        if (prompt.startsWith('Kolmogor tool result')) {
+        if (toolResult) {
           await finishRedirectedTurn.promise;
           return {status:'completed',model,account:expectedEmail,thread,reply:'Finish the sign-in.'};
         }
@@ -186,8 +186,8 @@ const server = accountServer({
       if (prompt === 'An exhausted account fixture') return {status:'usage_limit',thread:session};
       if (prompt === 'Run the approval fixture')
         return {status:'action',model,thread:session,action:{tool:'terminal',command:'printf fixture'}};
-      if (prompt.startsWith('Kolmogor tool result')) {
-        assert.equal(thread,session); assert.ok(prompt.includes('terminal-receipt-39'));
+      if (toolResult) {
+        assert.equal(thread,session); assert.ok(toolResult.output.includes('terminal-receipt-39'));
         return {status:'completed',model,thread,reply:'Received terminal-receipt-39'};
       }
       if (prompt.startsWith('Offline queue ')) {

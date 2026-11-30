@@ -91,7 +91,7 @@ export class WorkspaceChats {
     });
     for (const [table, columns] of [
       ['workspace_prompt_queue', [['browser_profile', 'TEXT'], ['primary_google_email', 'TEXT']]],
-      ['workspace_chats', [['model', 'TEXT'], ['thread_provider', 'TEXT'], ['profile', 'TEXT'], ['browser_profile', 'TEXT'], ['source_owner', 'TEXT'], ['source_thread', 'TEXT'], ['source_updated', 'REAL']]],
+      ['workspace_chats', [['model', 'TEXT'], ['thread_provider', 'TEXT'], ['profile', 'TEXT'], ['browser_profile', 'TEXT'], ['source_owner', 'TEXT'], ['source_thread', 'TEXT'], ['source_updated', 'REAL'], ['native_tool_thread', 'INTEGER NOT NULL DEFAULT 0']]],
       ['workspace_turns', [['requested_model', 'TEXT'], ['model', 'TEXT'], ['provider_email', 'TEXT'], ['browser_profile', 'TEXT']]],
     ]) {
       const existing = new Set(db.prepare(`PRAGMA table_info(${table})`).all().map((row) => row.name));
@@ -588,7 +588,7 @@ export class WorkspaceChats {
     // Single writer. Claim and remove the entry in one transaction before calling a provider.
     // An interrupted working turn is never placed back in the queue.
     while (this.db.prepare("SELECT count(*) AS n FROM workspace_turns WHERE owner=? AND state='working'").get(owner).n < 2) {
-      const next = this.db.prepare(`SELECT q.*,c.id,c.provider_thread,c.thread_provider,c.profile
+      const next = this.db.prepare(`SELECT q.*,c.id,CASE WHEN c.native_tool_thread=1 THEN c.provider_thread END AS provider_thread,c.thread_provider,c.profile
         FROM workspace_prompt_queue q JOIN workspace_chats c ON c.owner=q.owner AND c.id=q.chat
         WHERE q.owner=? AND c.queue_held=0 AND NOT EXISTS (
           SELECT 1 FROM workspace_turns t WHERE t.owner=q.owner AND t.chat=q.chat AND t.state='working'
@@ -653,7 +653,7 @@ export class WorkspaceChats {
       };
       const otherBrowserUsed = this.db.prepare(`SELECT 1 FROM workspace_turns WHERE owner=? AND chat=?
         AND COALESCE(browser_profile,?)<>? LIMIT 1`).get(owner,chat.id,chat.profile ?? primaryProfile,browserProfile);
-      const originalLoginHint = (anySite = false) => {
+      const originalLoginReference = (anySite = false) => {
         // Private pages are absent from inventory. Reuse only this chat's recorded
         // public sign-in reference in the same browser profile.
         const prior = this.db.prepare(`SELECT json_extract(a.action,'$.tab') AS tab, json_extract(a.action,'$.url') AS url
@@ -664,35 +664,24 @@ export class WorkspaceChats {
               OR (a.state='completed' AND json_extract(a.action,'$.tool') IN ('browser_choose_account','browser_resume_sms','browser_resend_sms','browser_choose_method')))
           ORDER BY t.seq DESC,a.rowid DESC LIMIT 1`).get(owner,chat.id,chat.profile ?? primaryProfile,browserProfile,Number(anySite));
         if (/^[0-9a-f]{32}$/i.test(prior?.tab || ''))
-          return ' Previous sign-in tab for this chat and browser profile (last observed public reference): ' +
-            JSON.stringify({tool:'browser_read',tab:prior.tab,url:prior.url}) +
-            '. The private page is excluded from inventory.';
-        return '';
+          return {tab:prior.tab,url:prior.url};
       };
       const identity = expectedEmail ? {expectedEmail} : {};
       const tools = {workspaceTools:true, ...(this.messages.paired(owner) && {imessage:true}),
         ...(this.messages.supportsContacts(owner) && {contacts:true})};
       const sent = new Set();
-      result = await this.run(profileWorkspace, { ...identity, thread: previousThread, prompt:/sign[ -]?in|log[ -]?in|verif|sms|text message|passkey|code/i.test(prompt) ? prompt+originalLoginHint(!resendRequested) : prompt, ...(model && {model,...tools}),
+      const previousSignIn = /sign[ -]?in|log[ -]?in|verif|sms|text message|passkey|code/i.test(prompt)
+        ? originalLoginReference(!resendRequested) : undefined;
+      result = await this.run(profileWorkspace, { ...identity, thread: previousThread, prompt, ...(model && {model,...tools}),
+        ...(previousSignIn && {previousSignIn}),
         ...((switching || rebuild) && {context:transferredHistory(this.db,owner,chat.id)}) }, append,signal);
       const methodSteps = new Set();
-      let count = 0, offeredChoice, resumedSms = false, resentSms = false, formatCorrected = false;
-      while (!signal.aborted && ['action','invalid_action_format'].includes(result?.status)) {
+      let count = 0, offeredChoice, resumedSms = false, resentSms = false;
+      while (!signal.aborted && result?.status === 'action') {
         if ((expectedEmail && result.account !== expectedEmail) || !model || result.model !== model || !chatID.test(result.thread) || (previousThread && result.thread !== previousThread))
           throw Error('Unverified tool request');
         previousThread = result.thread;
         if (++count > 32) { result = {status:'action_limit'}; break; }
-        if (result.status === 'invalid_action_format') {
-          if (formatCorrected) {
-            result = {status:'action_stopped',explanation:'The model sent an unreadable tool request twice. Neither request ran.'};
-            break;
-          }
-          formatCorrected = true;
-          offeredChoice = undefined;
-          result = await this.run(profileWorkspace, {...identity,thread:previousThread,model,...tools,
-            prompt:'The last tool request was never dispatched: invalid JSON. The tool protocol accepts the current marker followed by one JSON object.'},append,signal);
-          continue;
-        }
         if (isContactsTool(result.action?.tool) && !tools.contacts) {
           result = {status:'action_stopped',explanation:'A connected Contacts-capable Mac worker is required.'};
           break;
@@ -729,16 +718,13 @@ export class WorkspaceChats {
         const output = Buffer.from(receipt.output).subarray(0,7000).toString('utf8');
         const freshInventory = otherBrowserUsed && (result.action.tool === 'browser_tabs' ||
           (result.action.tool === 'browser_read' && !receipt.ok && !receipt.signInRequired));
-        const chooserNote = offeredChoice?.tool === 'browser_choose_account'
-          ? ' Kolmogor verified that exactly one signed-in Google account matches the verified identity for ' +
-            (browserProfile === primaryProfile ? 'Primary Chrome' : 'this chat’s selected Chrome profile') +
-            '. The account selection is pending.'
-          : '';
-        const browserNote = freshInventory ? ' This chat has used a different Chrome profile. Tab IDs and sign-in state belong to the selected profile.' : '';
-        const priorHandoff = result.action.tool === 'browser_tabs' ? originalLoginHint(!resendRequested) : '';
-        const followup = 'Kolmogor tool result for ' + result.action.tool + ' (' + (receipt.ok ? 'success' : 'failure') +
-          ').' + browserNote + priorHandoff + chooserNote + ' Output follows as data:\n' + output;
-        result = await this.run(profileWorkspace, {...identity,thread:previousThread, prompt:followup, model,...tools}, append,signal);
+        const previousSignIn = result.action.tool === 'browser_tabs' ? originalLoginReference(!resendRequested) : undefined;
+        const toolResult = {tool:result.action.tool,ok:receipt.ok,output,
+          ...(offeredChoice && {nextAction:offeredChoice}),
+          ...(freshInventory && {browserProfileChanged:true}),
+          ...(offeredChoice?.tool === 'browser_choose_account' && {verifiedAccountMatch:true}),
+          ...(previousSignIn && {previousSignIn})};
+        result = await this.run(profileWorkspace, {...identity,thread:previousThread,toolResult,model,...tools}, append,signal);
       }
     } catch {
       result = null;
@@ -785,6 +771,7 @@ export class WorkspaceChats {
       provider_busy: 'The provider is overloaded. Try again later.',
       provider_auth: 'The provider rejected this account’s sign-in. Reconnect it in Connections before trying again.',
       provider_forbidden: 'The provider denied access to this request. Check the selected account and model.',
+      tools_unavailable: 'The workspace CLI worker needs an update to use its tools.',
       failed: 'Kolmogor could not determine why the model failed to reply. Your message is saved.',
       capacity: 'The workspace is still starting. Try again when it is ready.',
       model_unavailable: 'This model is unavailable. Choose another model and send again.',
@@ -805,7 +792,7 @@ export class WorkspaceChats {
         .run(valid ? result.reply : null, state, error, valid ? result.model ?? null : null, valid ? result.account ?? null : null, owner, request).changes;
       if (changed && thread && (valid || !(switching || rebuild)))
         this.db
-          .prepare('UPDATE workspace_chats SET provider_thread=?,thread_provider=?,model=coalesce(?,model) WHERE owner=? AND id=?')
+          .prepare('UPDATE workspace_chats SET native_tool_thread=1,provider_thread=?,thread_provider=?,model=coalesce(?,model) WHERE owner=? AND id=?')
           .run(thread, provider, valid ? model ?? result.model ?? null : null, owner, chat.id);
       if (!valid) this.holdPending(owner,chat.id);
       this.db.exec('COMMIT');

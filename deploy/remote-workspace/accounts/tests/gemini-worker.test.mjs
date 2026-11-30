@@ -100,3 +100,10 @@ test('a mismatched model, changed effort, permission request or interrupted comp
   assert.deepEqual(blocked.events, []);
   assert.equal((await run({ stop: 'cancelled' }).done).status, 'failed');
 });
+
+test('Gemini gets the unchanged user message in its own ACP content block',async()=>{
+  const calls=[], prompt='  sign in\nplease  ', context='{"previousSignIn":{"tab":"fixture"}}';
+  await wrapper.reply({thread:session,model,prompt,context},()=>{},()=>server(calls));
+  assert.deepEqual(calls.find(c=>c.method==='session/prompt').params.prompt,[
+    {type:'text',text:context},{type:'text',text:prompt}]);
+});

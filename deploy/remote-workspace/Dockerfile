@@ -45,6 +45,7 @@ RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund
 FROM cli-base AS claude
 COPY --from=claude-dependencies /opt/workspace-tools/node_modules/@anthropic-ai/claude-code-linux-x64 /opt/claude
 RUN ln -s /opt/claude/claude /usr/local/bin/claude && claude --version
+COPY accounts/workspace-mcp.cjs /opt/workspace-tools/workspace-mcp.cjs
 COPY k3s/managed-mcp.json /etc/claude-code/managed-mcp.json
 USER node
 ENV HOME=/home/node
