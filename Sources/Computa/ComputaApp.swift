@@ -72,7 +72,6 @@ private struct InertTestHostPermissions: AutomationPermissionClient {
 
 extension FocusedValues {
     @Entry var focusBrowserAddress: (() -> Void)?
-    @Entry var browserPaneFocused: Bool?
     @Entry var browserPageCommandsAllowed: Bool?
     @Entry var browserZoomTabID: UUID?
     @Entry var workspaceSidebarCollapsed: Binding<Bool>?
@@ -87,15 +86,21 @@ struct WorkspaceCommands: Commands {
     @FocusedValue(\.tabWorkspace) private var tabWorkspace
     @FocusedBinding(\.workspaceSidebarCollapsed) private var sidebarCollapsed
 
-    @FocusedValue(\.browserPaneFocused) private var browserPaneFocused
-
     @FocusedValue(\.browserPageCommandsAllowed) private var browserPageCommandsAllowed
 
     @FocusedValue(\.browserZoomTabID) private var browserZoomTabID
 
+    private var reservesBrowserShortcuts: Bool {
+        state.tabNavigationTargetsBrowserPane
+    }
+
+    private var browserPaneVisible: Bool {
+        reservesBrowserShortcuts && state.shouldPresentBrowserPane
+    }
+
     private var zoomTabID: UUID? {
         guard !workspaceUnavailable, browserPageCommandsAllowed == true,
-              tabWorkspace?.mixesBrowserTabsInSidebar == true || usesBrowserShortcuts else { return nil }
+              tabWorkspace?.mixesBrowserTabsInSidebar == true || browserPaneVisible else { return nil }
         return browserZoomTabID
     }
 
@@ -105,12 +110,7 @@ struct WorkspaceCommands: Commands {
 
     private var reloadTabID: UUID? {
         guard !workspaceUnavailable, browserPageCommandsAllowed == true else { return nil }
-        return tabWorkspace?.reloadableBrowserTabID(inBrowserPane: usesBrowserShortcuts)
-    }
-
-    private var usesBrowserShortcuts: Bool {
-        !state.mixesBrowserTabsInSidebar && state.shouldPresentBrowserPane
-            && (browserPaneFocused == true || state.selectedWorkspaceTab == nil)
+        return tabWorkspace?.reloadableBrowserTabID(inBrowserPane: browserPaneVisible)
     }
 
     private var workspaceUnavailable: Bool {
@@ -125,7 +125,7 @@ struct WorkspaceCommands: Commands {
     }
 
     var body: some Commands {
-        let tabNavigationInBrowserPane = state.tabNavigationTargetsBrowserPane
+        let tabNavigationInBrowserPane = reservesBrowserShortcuts
         let navigationTabs = state.commandTabs(inBrowserPane: tabNavigationInBrowserPane)
         CommandGroup(replacing: .newItem) {
             Button("New Window") { open(.window) }
@@ -140,14 +140,22 @@ struct WorkspaceCommands: Commands {
         }
         CommandGroup(replacing: .saveItem) {
             if let tabWorkspace {
-                Button("Close Tab") {
-                    tabWorkspace.windowHosting.closeTabOrWindow(NSApp.keyWindow, inBrowserPane: usesBrowserShortcuts)
+                let canCloseTab: Bool = if tabNavigationInBrowserPane {
+                    (tabWorkspace.shouldPresentBrowserPane && tabWorkspace.commandTab(inBrowserPane: true) != nil)
+                        || tabWorkspace.workspaceTabs.order.isEmpty
+                } else {
+                    tabWorkspace.workspaceTabs.order.isEmpty
+                        || tabWorkspace.workspaceTabs.showsDesktopChats
+                        || tabWorkspace.workspaceTabs.showsNewAgent
+                        || tabWorkspace.commandTab(inBrowserPane: false) != nil
+                }
+                Button(tabNavigationInBrowserPane ? "Close Browser Tab" : "Close Tab") {
+                    tabWorkspace.windowHosting.closeTabOrWindow(NSApp.keyWindow, inBrowserPane: tabNavigationInBrowserPane)
                 }
                 .keyboardShortcut("w", modifiers: .command)
-                .disabled(workspaceUnavailable || (!tabWorkspace.workspaceTabs.order.isEmpty
-                    && !tabWorkspace.workspaceTabs.showsDesktopChats && !tabWorkspace.workspaceTabs.showsNewAgent && tabWorkspace.commandTab(inBrowserPane: usesBrowserShortcuts) == nil))
+                .disabled(workspaceUnavailable || !canCloseTab)
             }
-            Button("Reopen Closed Tab") { state.reopenClosedTab() }
+            Button(tabNavigationInBrowserPane ? "Reopen Closed Browser Tab" : "Reopen Closed Tab") { state.reopenClosedTab() }
                 .keyboardShortcut("t", modifiers: [.command, .shift])
                 .disabled(isTestHost || !state.canReopenClosedTab)
             Button("Close Window") {
@@ -182,11 +190,20 @@ struct WorkspaceCommands: Commands {
             }
             .disabled(zoomTabID == nil)
             Button("Focus Browser Address") {
-                if tabWorkspace?.primaryBrowserID != nil { BrowserAddressPalette.request(in: NSApp.keyWindow) }
-                else { focusBrowserAddress?() }
+                if let tabWorkspace, tabNavigationInBrowserPane {
+                    tabWorkspace.windowHosting.focusBrowserAddress(in: NSApp.keyWindow)
+                } else if tabWorkspace?.primaryBrowserID != nil {
+                    BrowserAddressPalette.request(in: NSApp.keyWindow)
+                } else {
+                    focusBrowserAddress?()
+                }
             }
                 .keyboardShortcut("l", modifiers: .command)
-                .disabled(workspaceUnavailable || (tabWorkspace?.primaryBrowserID == nil && focusBrowserAddress == nil))
+                .disabled(workspaceUnavailable || (
+                    tabNavigationInBrowserPane
+                        ? state.displayedBrowserTab == nil
+                        : (tabWorkspace?.primaryBrowserID == nil && focusBrowserAddress == nil)
+                ))
             Group {
                 Button(tabNavigationInBrowserPane ? "Select Previous Browser Tab" : "Select Previous Workspace Tab") {
                     tabWorkspace?.selectAdjacentWorkspaceTab(.previous, inBrowserPane: tabNavigationInBrowserPane)
