@@ -177,6 +177,52 @@ extension AgentRuntimeEvent {
         case .tasksSnapshot, .codexCLIUsageUpdated, .approvalResolved, .connectionChanged: nil
         }
     }
+
+    func remappingTaskID(_ transform: (String) -> String) -> AgentRuntimeEvent {
+        switch self {
+        case .websiteSessionCleanupUpdated, .tasksSnapshot, .codexCLIUsageUpdated,
+             .approvalResolved, .connectionChanged:
+            return self
+        case .taskUpserted(let task):
+            return .taskUpserted(task.withID(transform(task.id)))
+        case .taskThreadBound(let id, let threadID):
+            return .taskThreadBound(taskID: transform(id), threadID: threadID)
+        case .taskCompletionObserved(let id, let threadID, let turnID):
+            return .taskCompletionObserved(taskID: transform(id), threadID: threadID, turnID: turnID)
+        case .timelineEntryAppended(let id, let entry):
+            return .timelineEntryAppended(taskID: transform(id), entry: entry)
+        case .turnDiffUpdated(let id, let turnID, let diff):
+            return .turnDiffUpdated(taskID: transform(id), turnID: turnID, diff: diff)
+        case .assistantMessageDelta(let id, let itemID, let delta):
+            return .assistantMessageDelta(taskID: transform(id), itemID: itemID, delta: delta)
+        case .assistantMessagePhaseUpdated(let id, let itemID, let phase):
+            return .assistantMessagePhaseUpdated(taskID: transform(id), itemID: itemID, phase: phase)
+        case .assistantMessagesDiscarded(let id):
+            return .assistantMessagesDiscarded(taskID: transform(id))
+        case .reasoningMessageUpdated(let id, let itemID, let text):
+            return .reasoningMessageUpdated(taskID: transform(id), itemID: itemID, text: text)
+        case .reasoningMessagesDiscarded(let id):
+            return .reasoningMessagesDiscarded(taskID: transform(id))
+        case .taskStatusChanged(let id, let status):
+            return .taskStatusChanged(taskID: transform(id), status: status)
+        case .contextUsageUpdated(let id, let usage):
+            return .contextUsageUpdated(taskID: transform(id), usage: usage)
+        case .contextCompactionChanged(let id, let state):
+            return .contextCompactionChanged(taskID: transform(id), state: state)
+        case .approvalRequested(let request):
+            guard let taskID = request.taskID else { return self }
+            let mapped = transform(taskID)
+            guard mapped != taskID else { return self }
+            return .approvalRequested(ActionApprovalRequest(
+                id: request.id,
+                taskID: mapped,
+                kind: request.kind,
+                title: request.title,
+                summary: request.summary,
+                details: request.details
+            ))
+        }
+    }
 }
 
 enum RuntimeConnectionState: Equatable, Sendable {

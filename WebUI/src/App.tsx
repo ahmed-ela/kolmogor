@@ -560,7 +560,6 @@ function Composer({
               className="model-picker"
               label="Task model"
               model={task.model} thinkingEffort={task.thinkingEffort}
-              boundToRuntime={task.hasBoundThread}
               options={snapshot.modelOptions}
               setups={snapshot.providerSetups}
               canConnect={snapshot.canRefreshWebsiteModels === true}

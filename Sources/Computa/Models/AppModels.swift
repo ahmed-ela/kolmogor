@@ -195,6 +195,27 @@ struct AgentTask: Identifiable, Hashable, Codable, Sendable {
         self.entries = entries
         self.turnDiffs = turnDiffs
     }
+
+    func withID(_ newID: String) -> AgentTask {
+        guard newID != id else { return self }
+        var copy = AgentTask(
+            id: newID,
+            runtimeThreadID: runtimeThreadID,
+            title: title,
+            summary: summary,
+            status: status,
+            updatedAt: updatedAt,
+            workspace: workspace,
+            model: model,
+            thinkingEffort: thinkingEffort,
+            branch: branch,
+            entries: entries,
+            turnDiffs: turnDiffs
+        )
+        copy.restartInterruptedTurnID = restartInterruptedTurnID
+        copy.restartModelFromReceipt = restartModelFromReceipt
+        return copy
+    }
 }
 
 /// Unsent, app-session-local follow-ups. They are not transcript messages until

@@ -132,7 +132,7 @@ describe('website model selectors', () => {
     }
   });
 
-  test('a bound CLI chat shows only its own provider and preserves nested model IDs', async () => {
+  test('a bound CLI chat allows switching across all providers and preserves nested model IDs', async () => {
     const setups = [
       { route: 'cli/opencode', name: 'OpenCode', connected: true },
       { route: 'cli/claude', name: 'Claude Code', connected: true },
@@ -145,9 +145,9 @@ describe('website model selectors', () => {
       model: models[0].id, label: 'Task model', setups, options: models, boundToRuntime: true,
       canConnect: true, onSelect: () => {},
     })).html;
-    expect(await attributesBySelector(html, '[role="menuitemradio"]', 'data-value')).toEqual([models[0].id]);
+    expect(await attributesBySelector(html, '[role="menuitemradio"]', 'data-value')).toEqual(models.map(m => m.id));
     expect(html).toContain('OpenCode models');
-    expect(html).not.toContain('Claude Code models');
+    expect(html).toContain('Claude Code models');
   });
 
   test('fresh profile lists setup actions without offering unverified models; discovery replaces only its provider action', async () => {
