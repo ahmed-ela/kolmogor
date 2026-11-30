@@ -26,15 +26,15 @@ enum BrowserChromeMetrics {
         return scaled ? max(rowHeight, (nativeInset * topBarScale).rounded()) : nativeInset
     }
 
-    static func verticalRailInlineHeight(tabCount: Int, showsNewTabButton: Bool) -> CGFloat {
-        let rows = tabCount + (showsNewTabButton ? 1 : 0)
+    static func verticalRailInlineHeight(tabCount: Int, showsNewTabButton: Bool, showsSearchButton: Bool = true) -> CGFloat {
+        let rows = (showsSearchButton ? 1 : 0) + tabCount + (showsNewTabButton ? 1 : 0)
         guard rows > 0 else { return 0 }
         return 2 * railInset + CGFloat(rows) * verticalTabHeight + CGFloat(rows - 1) * tabSpacing
     }
 
-    static func verticalRailPinsNewTab(tabCount: Int, showsNewTabButton: Bool, availableHeight: CGFloat) -> Bool {
+    static func verticalRailPinsNewTab(tabCount: Int, showsNewTabButton: Bool, showsSearchButton: Bool = true, availableHeight: CGFloat) -> Bool {
         guard showsNewTabButton, availableHeight > 0 else { return false }
-        return verticalRailInlineHeight(tabCount: tabCount, showsNewTabButton: true) > availableHeight
+        return verticalRailInlineHeight(tabCount: tabCount, showsNewTabButton: true, showsSearchButton: showsSearchButton) > availableHeight
     }
 
     // Matches WebUI/src/styles.css (--surface-selected / --surface-hover) used by AI chat tabs.
@@ -68,6 +68,53 @@ private struct InlineBrowserAddressBounds: PreferenceKey {
     }
 }
 
+@MainActor
+enum BrowserTabSearchMatcher {
+    static func filter(_ tabs: [EmbeddedBrowserTab], query: String) -> [EmbeddedBrowserTab] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return tabs }
+        let needle = trimmed.lowercased()
+        let tokens = needle.split(whereSeparator: \.isWhitespace).map(String.init)
+        var ranked: [(tier: Int, index: Int, tab: EmbeddedBrowserTab)] = []
+        for (index, tab) in tabs.enumerated() {
+            let rawTitle = tab.title.isEmpty ? "New tab" : tab.title
+            let title = rawTitle.lowercased()
+            let host = (tab.url?.host ?? "").lowercased()
+            let bareHost = host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
+            let urlString = (tab.url?.absoluteString ?? "").lowercased()
+            let combined = "\(title) \(urlString)"
+            guard tokens.allSatisfy({ combined.contains($0) }) else { continue }
+            let tier: Int
+            if title.hasPrefix(needle) || host.hasPrefix(needle) || bareHost.hasPrefix(needle) {
+                tier = 0
+            } else if hasWordPrefix(needle, in: title) || host.contains(needle) {
+                tier = 1
+            } else if title.contains(needle) {
+                tier = 2
+            } else {
+                tier = 3
+            }
+            ranked.append((tier, index, tab))
+        }
+        ranked.sort { lhs, rhs in
+            lhs.tier != rhs.tier ? lhs.tier < rhs.tier : lhs.index < rhs.index
+        }
+        return ranked.map(\.tab)
+    }
+
+    private static func hasWordPrefix(_ needle: String, in text: String) -> Bool {
+        var previousWasSeparator = true
+        var index = text.startIndex
+        while index < text.endIndex {
+            if previousWasSeparator && text[index...].hasPrefix(needle) { return true }
+            let ch = text[index]
+            previousWasSeparator = !ch.isLetter && !ch.isNumber
+            index = text.index(after: index)
+        }
+        return false
+    }
+}
+
 /// A presentation-only component. The injected session owns tab lifetimes, so
 /// collapsing this pane or showing Settings never closes pages or loses logins.
 @MainActor
@@ -79,6 +126,7 @@ struct EmbeddedBrowserPane: View {
     var workspace: (state: AppState, tabs: WorkspaceTabs)?
     var openTitlebarAddress: (() -> Void)?
     var externalAddressFocusRequest = 0
+    var externalTabSearchRequest = 0
     var reservesWindowTitlebar = false
     var showsNewTabButton = true
     var titlebarLeadingInset: CGFloat = 0
@@ -110,13 +158,30 @@ struct EmbeddedBrowserPane: View {
     @State private var addressBlurRequest = 0
     @State private var railHovered = false
     @State private var newTabHovered = false
+    @State private var searchButtonHovered = false
     @State private var expandButtonHovered = false
+    @State private var tabSearchActive = false
+    @State private var tabSearchQuery = ""
+    @State private var selectedTabSearchIndex = 0
+    @State private var tabSearchFocusRequest = 0
+    @State private var lastExternalTabSearchRequest = 0
+    @State private var hoveredTabSearchID: UUID?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
 
     private var vertical: Bool { !usesSidebarTabs && workspace?.state.usesVerticalBrowserTabs == true }
     private var railPinnedExpanded: Bool { vertical && workspace?.state.keepsVerticalBrowserTabsExpanded == true }
-    private var railExpanded: Bool { railPinnedExpanded || railHovered }
+    private var railExpanded: Bool { railPinnedExpanded || railHovered || tabSearchActive }
+
+    private var tabSearchResults: [EmbeddedBrowserTab] {
+        BrowserTabSearchMatcher.filter(visibleTabs, query: tabSearchQuery)
+    }
+
+    private var clampedTabSearchIndex: Int? {
+        let results = tabSearchResults
+        guard !results.isEmpty else { return nil }
+        return min(max(0, selectedTabSearchIndex), results.count - 1)
+    }
 
     private var visibleAddressSuggestions: [ChromeProfileLibrary.Suggestion] {
         guard addressFocused, !isInteractionBlocked, !usesSidebarTabs else { return [] }
@@ -183,6 +248,13 @@ struct EmbeddedBrowserPane: View {
             }
 
             pageContent
+                .overlay {
+                    if vertical && tabSearchActive && !isInteractionBlocked {
+                        Color.clear
+                            .contentShape(Rectangle())
+                            .onTapGesture { closeTabSearch(focusPage: true) }
+                    }
+                }
                 .padding(.trailing, vertical ? (railPinnedExpanded ? BrowserChromeMetrics.expandedRailWidth : BrowserChromeMetrics.railWidth) : 0)
                 .overlay(alignment: .trailing) {
                     if vertical { verticalRail }
@@ -193,6 +265,11 @@ struct EmbeddedBrowserPane: View {
         .overlayPreferenceValue(InlineBrowserAddressBounds.self) { anchor in
             anchoredAddressDropdown(at: anchor)
         }
+        .overlay {
+            if !vertical && !usesSidebarTabs && tabSearchActive && !isInteractionBlocked {
+                horizontalTabSearchOverlay
+            }
+        }
         .accessibilityIdentifier("embedded-browser-pane")
         .focusedSceneValue(\.browserZoomTabID, selectedTab?.id)
         .focusedSceneValue(\.focusBrowserAddress, focusAddressFromCommand)
@@ -200,24 +277,39 @@ struct EmbeddedBrowserPane: View {
         .onChange(of: externalAddressFocusRequest, initial: true) { _, request in
             guard request > lastExternalAddressFocusRequest else { return }
             lastExternalAddressFocusRequest = request
+            closeTabSearch(focusPage: false)
             synchronizeAddress()
             focusAddressAndSelectAll(protectPage: true)
+        }
+        .onChange(of: externalTabSearchRequest, initial: true) { _, request in
+            guard request > lastExternalTabSearchRequest else { return }
+            lastExternalTabSearchRequest = request
+            openTabSearch()
         }
         .onChange(of: selectedTab?.id) { _, _ in
             addressError = nil
             clearAddressSuggestions()
+            if tabSearchActive { closeTabSearch(focusPage: false) }
             address = selectedTab?.url?.absoluteString ?? ""
         }
         .onChange(of: selectedTab?.url) { _, _ in synchronizeAddress() }
+        .onChange(of: tabSearchQuery) { _, _ in
+            selectedTabSearchIndex = 0
+        }
         .onChange(of: addressFocused) { _, focused in
-            if !focused {
+            if focused {
+                if tabSearchActive { closeTabSearch(focusPage: false) }
+            } else {
                 addressFocusProtectsPage = false
                 clearAddressSuggestions()
                 synchronizeAddress()
             }
         }
         .onChange(of: isInteractionBlocked) { _, blocked in
-            if blocked { blurAddress() }
+            if blocked {
+                blurAddress()
+                closeTabSearch(focusPage: false)
+            }
         }
         .task(id: recentHistoryLoadKey) {
             guard addressFocused, let library = session.historyLibrary else { return }
@@ -324,19 +416,28 @@ struct EmbeddedBrowserPane: View {
 
     private var verticalRail: some View {
         GeometryReader { geometry in
-            let stickyNewTab = BrowserChromeMetrics.verticalRailPinsNewTab(
+            let stickyNewTab = !tabSearchActive && BrowserChromeMetrics.verticalRailPinsNewTab(
                 tabCount: visibleTabs.count,
                 showsNewTabButton: showsNewTabButton,
                 availableHeight: geometry.size.height
             )
             VStack(spacing: 0) {
-                tabPicker(includeInlineNewTab: showsNewTabButton && !stickyNewTab, stickyNewTab: stickyNewTab)
-                    .padding(.horizontal, BrowserChromeMetrics.railInset)
-                if stickyNewTab {
-                    Divider()
-                    verticalNewTabButton
+                if tabSearchActive {
+                    verticalTabSearchInput
                         .padding(.horizontal, BrowserChromeMetrics.railInset)
                         .padding(.vertical, BrowserChromeMetrics.railInset)
+                    Divider()
+                    verticalTabSearchResultsList
+                        .padding(.horizontal, BrowserChromeMetrics.railInset)
+                } else {
+                    tabPicker(includeInlineNewTab: showsNewTabButton && !stickyNewTab, stickyNewTab: stickyNewTab)
+                        .padding(.horizontal, BrowserChromeMetrics.railInset)
+                    if stickyNewTab {
+                        Divider()
+                        verticalNewTabButton
+                            .padding(.horizontal, BrowserChromeMetrics.railInset)
+                            .padding(.vertical, BrowserChromeMetrics.railInset)
+                    }
                 }
             }
             .frame(maxHeight: .infinity, alignment: .top)
@@ -354,6 +455,295 @@ struct EmbeddedBrowserPane: View {
         .onHover { railHovered = $0 }
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.14), value: railExpanded)
         .onDisappear { railHovered = false }
+    }
+
+    private var verticalSearchButton: some View {
+        let scale = BrowserChromeMetrics.tabScale
+        let compact = !railExpanded
+        return Button { openTabSearch() } label: {
+            HStack(spacing: 6 * scale) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 13 * scale, weight: .medium))
+                    .frame(width: 14 * scale, height: 14 * scale)
+                if !compact {
+                    Text("Search tabs")
+                        .font(.system(size: BrowserChromeMetrics.textSize))
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, compact ? 0 : 8 * scale)
+            .frame(width: compact ? BrowserChromeMetrics.verticalTabHeight : BrowserChromeMetrics.tabWidth,
+                   height: BrowserChromeMetrics.verticalTabHeight)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .background(
+            BrowserChromeMetrics.tabFill(selected: false, hovered: searchButtonHovered, colorScheme: colorScheme),
+            in: RoundedRectangle(cornerRadius: 7 * scale)
+        )
+        .contentShape(RoundedRectangle(cornerRadius: 7 * scale))
+        .onHover { searchButtonHovered = $0 }
+        .onDisappear { searchButtonHovered = false }
+        .help("Search browser tabs (⇧⌘L)")
+        .accessibilityLabel("Search browser tabs")
+        .accessibilityIdentifier("browser-tab-search-button")
+    }
+
+    private var verticalTabSearchInput: some View {
+        let scale = BrowserChromeMetrics.tabScale
+        return HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(.secondary)
+                .frame(width: 15)
+            BrowserTabSearchField(
+                text: $tabSearchQuery,
+                focusRequest: tabSearchFocusRequest,
+                placeholder: "Search tabs",
+                protectFocus: { field, active in
+                    if let id = selectedTab?.id {
+                        session.protectCommandField(field, on: id, active: active)
+                    }
+                },
+                onMoveSelection: moveTabSearchSelection,
+                onSubmit: { commitTabSearchSelection() },
+                onCancel: { closeTabSearch(focusPage: true) },
+                onBlur: { closeTabSearch(focusPage: false) }
+            )
+            if !tabSearchQuery.isEmpty {
+                Button {
+                    tabSearchQuery = ""
+                    tabSearchFocusRequest &+= 1
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Clear tab search")
+            }
+        }
+        .padding(.horizontal, 8)
+        .frame(width: BrowserChromeMetrics.tabWidth, height: BrowserChromeMetrics.verticalTabHeight)
+        .background(.primary.opacity(0.065), in: RoundedRectangle(cornerRadius: 7 * scale))
+        .overlay {
+            RoundedRectangle(cornerRadius: 7 * scale)
+                .strokeBorder(Color.accentColor.opacity(0.55), lineWidth: 1.25)
+                .allowsHitTesting(false)
+        }
+    }
+
+    private var verticalTabSearchResultsList: some View {
+        let results = tabSearchResults
+        let highlightedIndex = clampedTabSearchIndex
+        let scale = BrowserChromeMetrics.tabScale
+        return ScrollViewReader { scroll in
+            ScrollView(.vertical) {
+                if results.isEmpty {
+                    Text("No matching tabs")
+                        .font(.system(size: 13))
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 8 * scale)
+                        .padding(.vertical, 10)
+                } else {
+                    VStack(spacing: BrowserChromeMetrics.tabSpacing) {
+                        ForEach(Array(results.enumerated()), id: \.element.id) { index, tab in
+                            let highlighted = highlightedIndex == index
+                            let hovered = hoveredTabSearchID == tab.id
+                            let isCurrent = tab.id == selectedTab?.id
+                            let title = tab.title.isEmpty ? "New tab" : tab.title
+                            Button { commitTabSearchSelection(tab: tab) } label: {
+                                HStack(spacing: 6 * scale) {
+                                    tabSearchFavicon(for: tab)
+                                        .frame(width: 14 * scale, height: 14 * scale)
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(title)
+                                            .font(.system(size: 13.5, weight: highlighted || isCurrent ? .medium : .regular))
+                                            .lineLimit(1)
+                                            .foregroundStyle(.primary)
+                                        if let host = tab.url?.host, !host.isEmpty {
+                                            Text(host.hasPrefix("www.") ? String(host.dropFirst(4)) : host)
+                                                .font(.system(size: 11))
+                                                .lineLimit(1)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    if isCurrent {
+                                        Circle()
+                                            .fill(Color.accentColor)
+                                            .frame(width: 5, height: 5)
+                                    }
+                                }
+                                .padding(.horizontal, 8 * scale)
+                                .frame(width: BrowserChromeMetrics.tabWidth, height: max(BrowserChromeMetrics.verticalTabHeight, 38))
+                                .background(
+                                    tabSearchRowFill(highlighted: highlighted, hovered: hovered),
+                                    in: RoundedRectangle(cornerRadius: 7 * scale)
+                                )
+                                .contentShape(RoundedRectangle(cornerRadius: 7 * scale))
+                            }
+                            .buttonStyle(.plain)
+                            .onHover { hoveredTabSearchID = $0 ? tab.id : (hoveredTabSearchID == tab.id ? nil : hoveredTabSearchID) }
+                            .accessibilityIdentifier("browser-tab-search-result-\(index)")
+                            .id(tab.id)
+                        }
+                    }
+                    .padding(.vertical, BrowserChromeMetrics.railInset)
+                }
+            }
+            .scrollIndicators(.hidden)
+            .onChange(of: highlightedIndex) { _, idx in
+                if let idx, results.indices.contains(idx) {
+                    scroll.scrollTo(results[idx].id)
+                }
+            }
+        }
+    }
+
+    private var horizontalTabSearchOverlay: some View {
+        let results = tabSearchResults
+        let highlightedIndex = clampedTabSearchIndex
+        return GeometryReader { geometry in
+            let width = min(340, max(240, geometry.size.width - 24))
+            ZStack(alignment: .topTrailing) {
+                Color.clear
+                    .contentShape(Rectangle())
+                    .onTapGesture { closeTabSearch(focusPage: true) }
+                VStack(spacing: 0) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.system(size: 13.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                        BrowserTabSearchField(
+                            text: $tabSearchQuery,
+                            focusRequest: tabSearchFocusRequest,
+                            placeholder: "Search tabs",
+                            protectFocus: { field, active in
+                                if let id = selectedTab?.id {
+                                    session.protectCommandField(field, on: id, active: active)
+                                }
+                            },
+                            onMoveSelection: moveTabSearchSelection,
+                            onSubmit: { commitTabSearchSelection() },
+                            onCancel: { closeTabSearch(focusPage: true) },
+                            onBlur: { closeTabSearch(focusPage: false) }
+                        )
+                        if !tabSearchQuery.isEmpty {
+                            Button {
+                                tabSearchQuery = ""
+                                tabSearchFocusRequest &+= 1
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.system(size: 12.5))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Clear tab search")
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .frame(height: 38)
+                    Divider()
+                    ScrollViewReader { scroll in
+                        ScrollView(.vertical) {
+                            if results.isEmpty {
+                                Text("No matching tabs")
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(.secondary)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 12)
+                            } else {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    ForEach(Array(results.enumerated()), id: \.element.id) { index, tab in
+                                        let highlighted = highlightedIndex == index
+                                        let hovered = hoveredTabSearchID == tab.id
+                                        let isCurrent = tab.id == selectedTab?.id
+                                        let title = tab.title.isEmpty ? "New tab" : tab.title
+                                        Button { commitTabSearchSelection(tab: tab) } label: {
+                                            HStack(spacing: 8) {
+                                                tabSearchFavicon(for: tab)
+                                                    .frame(width: 15, height: 15)
+                                                VStack(alignment: .leading, spacing: 1) {
+                                                    Text(title)
+                                                        .font(.system(size: 13.5, weight: highlighted || isCurrent ? .medium : .regular))
+                                                        .lineLimit(1)
+                                                        .foregroundStyle(.primary)
+                                                    if let url = tab.url?.absoluteString, !url.isEmpty {
+                                                        Text(url)
+                                                            .font(.system(size: 11.5))
+                                                            .lineLimit(1)
+                                                            .truncationMode(.middle)
+                                                            .foregroundStyle(.secondary)
+                                                    }
+                                                }
+                                                .frame(maxWidth: .infinity, alignment: .leading)
+                                                if isCurrent {
+                                                    Circle()
+                                                        .fill(Color.accentColor)
+                                                        .frame(width: 6, height: 6)
+                                                }
+                                            }
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 6)
+                                            .background(
+                                                tabSearchRowFill(highlighted: highlighted, hovered: hovered),
+                                                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                            )
+                                            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                                        }
+                                        .buttonStyle(.plain)
+                                        .onHover { hoveredTabSearchID = $0 ? tab.id : (hoveredTabSearchID == tab.id ? nil : hoveredTabSearchID) }
+                                        .accessibilityIdentifier("browser-tab-search-result-\(index)")
+                                        .id(tab.id)
+                                    }
+                                }
+                                .padding(6)
+                            }
+                        }
+                        .scrollIndicators(.hidden)
+                        .frame(maxHeight: min(320, max(120, geometry.size.height - tabRowHeight - 60)))
+                        .onChange(of: highlightedIndex) { _, idx in
+                            if let idx, results.indices.contains(idx) {
+                                scroll.scrollTo(results[idx].id)
+                            }
+                        }
+                    }
+                }
+                .frame(width: width)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(Color(nsColor: .separatorColor).opacity(0.75), lineWidth: 1)
+                }
+                .shadow(color: .black.opacity(colorScheme == .dark ? 0.36 : 0.14), radius: 16, y: 8)
+                .padding(.top, tabRowHeight + 4)
+                .padding(.trailing, 10)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func tabSearchFavicon(for tab: EmbeddedBrowserTab) -> some View {
+        if tab.isFaviconLoading {
+            LoadingFavicon()
+        } else if let data = tab.favicon, let image = NSImage(data: data) {
+            Image(nsImage: image).resizable().scaledToFit()
+        } else {
+            Image(systemName: tab.requestsMobileSite ? "iphone" : "globe")
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private func tabSearchRowFill(highlighted: Bool, hovered: Bool) -> Color {
+        if highlighted { return Color.accentColor.opacity(colorScheme == .dark ? 0.28 : 0.16) }
+        if hovered { return BrowserChromeMetrics.tabHoverFill(for: colorScheme) }
+        return .clear
     }
 
     private var verticalNewTabButton: some View {
@@ -415,6 +805,17 @@ struct EmbeddedBrowserPane: View {
                 .accessibilityLabel("New browser tab")
                 .accessibilityIdentifier("browser-new-tab")
             }
+            if !usesSidebarTabs && !vertical && !visibleTabs.isEmpty {
+                Button { openTabSearch() } label: {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 14, weight: .medium))
+                        .frame(width: 26, height: 26)
+                        .contentShape(Rectangle())
+                }
+                .help("Search browser tabs (⇧⌘L)")
+                .accessibilityLabel("Search browser tabs")
+                .accessibilityIdentifier("browser-tab-search-button")
+            }
         }
         .buttonStyle(.plain)
         .padding(.horizontal, 9)
@@ -436,6 +837,9 @@ struct EmbeddedBrowserPane: View {
                     ? AnyLayout(VStackLayout(spacing: BrowserChromeMetrics.tabSpacing))
                     : AnyLayout(HStackLayout(spacing: BrowserChromeMetrics.tabSpacing))
                 layout {
+                    if vertical {
+                        verticalSearchButton
+                    }
                     ForEach(visibleTabs) { tab in
                         let ref = WorkspaceTabID.browser(tab.workspaceID)
                         let pinned = workspace?.tabs.pinnedTabs.contains(ref) == true
@@ -858,6 +1262,50 @@ struct EmbeddedBrowserPane: View {
             }.value
             topSitesRevision &+= 1
         }
+    }
+
+    private func openTabSearch() {
+        guard !isInteractionBlocked, !usesSidebarTabs, !visibleTabs.isEmpty else { return }
+        if addressFocused { blurAddress(focusPage: false) }
+        if !tabSearchActive {
+            tabSearchQuery = ""
+            selectedTabSearchIndex = 0
+            hoveredTabSearchID = nil
+            tabSearchActive = true
+        }
+        tabSearchFocusRequest &+= 1
+    }
+
+    private func closeTabSearch(focusPage: Bool = false) {
+        guard tabSearchActive || !tabSearchQuery.isEmpty else { return }
+        tabSearchActive = false
+        tabSearchQuery = ""
+        selectedTabSearchIndex = 0
+        hoveredTabSearchID = nil
+        if focusPage, let id = selectedTab?.id {
+            session.focusPageAfterEditing(id)
+        }
+    }
+
+    private func moveTabSearchSelection(_ delta: Int) {
+        let count = tabSearchResults.count
+        guard count > 0 else { return }
+        let current = min(max(0, selectedTabSearchIndex), count - 1)
+        selectedTabSearchIndex = (current + delta + count) % count
+    }
+
+    private func commitTabSearchSelection(tab explicit: EmbeddedBrowserTab? = nil) {
+        let target: EmbeddedBrowserTab?
+        if let explicit {
+            target = explicit
+        } else {
+            let results = tabSearchResults
+            let index = min(max(0, selectedTabSearchIndex), max(0, results.count - 1))
+            target = results.indices.contains(index) ? results[index] : nil
+        }
+        guard let target else { return }
+        session.selectTab(target.id)
+        closeTabSearch(focusPage: true)
     }
 
     private func focusAddressFromCommand() {
@@ -1514,5 +1962,167 @@ private struct AddressFieldClickTarget: NSViewRepresentable {
 
     func updateNSView(_ view: ClickView, context: Context) {
         view.onPress = onPress
+    }
+}
+
+@MainActor
+private struct BrowserTabSearchField: NSViewRepresentable {
+    @Binding var text: String
+    let focusRequest: Int
+    let placeholder: String
+    let protectFocus: (NSTextField, Bool) -> Void
+    let onMoveSelection: (Int) -> Void
+    let onSubmit: () -> Void
+    let onCancel: () -> Void
+    let onBlur: () -> Void
+
+    @MainActor
+    final class Field: NSTextField {
+        var lastFocusRequest = 0
+        var pendingFocusRequest = 0
+        var protectFocus: ((NSTextField, Bool) -> Void)?
+        var onBlur: (() -> Void)?
+        private var protectionActive = false
+
+        override func viewWillMove(toWindow newWindow: NSWindow?) {
+            if window !== newWindow { releaseProtection() }
+            super.viewWillMove(toWindow: newWindow)
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            applyPendingFocusIfAttached()
+        }
+
+        func applyPendingFocusIfAttached() {
+            guard window != nil, pendingFocusRequest != lastFocusRequest else { return }
+            lastFocusRequest = pendingFocusRequest
+            focusAndSelect()
+        }
+
+        func focusAndSelect() {
+            guard let window else { return }
+            if let editor = currentEditor() as? NSTextView, window.firstResponder === editor {
+                if !editor.hasMarkedText() { editor.selectAll(nil) }
+            } else {
+                window.makeFirstResponder(self)
+                selectText(nil)
+            }
+            if let editor = currentEditor(), window.firstResponder === editor {
+                protectionActive = true
+                protectFocus?(self, true)
+            }
+        }
+
+        func releaseProtection() {
+            guard protectionActive else { return }
+            protectionActive = false
+            protectFocus?(self, false)
+        }
+
+        override func textDidEndEditing(_ notification: Notification) {
+            super.textDidEndEditing(notification)
+            let currentField = self
+            DispatchQueue.main.async { [weak currentField] in
+                guard let currentField else { return }
+                let active = currentField.currentEditor() != nil
+                    && currentField.window?.firstResponder === currentField.currentEditor()
+                if !active {
+                    currentField.releaseProtection()
+                    currentField.onBlur?()
+                }
+            }
+        }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, NSTextFieldDelegate {
+        var parent: BrowserTabSearchField
+        var lastPublishedText: String
+
+        init(_ parent: BrowserTabSearchField) {
+            self.parent = parent
+            self.lastPublishedText = parent.text
+        }
+
+        func controlTextDidChange(_ notification: Notification) {
+            guard let sender = notification.object as? NSTextField else { return }
+            let editor = sender.currentEditor() as? NSTextView
+            if editor?.hasMarkedText() == true { return }
+            let value = sender.stringValue
+            lastPublishedText = value
+            parent.text = value
+        }
+
+        func control(_ control: NSControl, textView: NSTextView, doCommandBy command: Selector) -> Bool {
+            guard !textView.hasMarkedText() else { return false }
+            switch command {
+            case #selector(NSResponder.moveDown(_:)), #selector(NSResponder.insertTab(_:)):
+                parent.onMoveSelection(1)
+                return true
+            case #selector(NSResponder.moveUp(_:)), #selector(NSResponder.insertBacktab(_:)):
+                parent.onMoveSelection(-1)
+                return true
+            case #selector(NSResponder.insertNewline(_:)):
+                parent.onSubmit()
+                return true
+            case #selector(NSResponder.cancelOperation(_:)):
+                parent.onCancel()
+                return true
+            default:
+                return false
+            }
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeNSView(context: Context) -> Field {
+        let field = Field()
+        field.isBordered = false
+        field.drawsBackground = false
+        field.focusRingType = .none
+        field.usesSingleLineMode = true
+        field.cell?.isScrollable = true
+        field.cell?.wraps = false
+        field.lineBreakMode = .byClipping
+        field.font = .systemFont(ofSize: 13.5)
+        field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        field.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        field.setContentHuggingPriority(.required, for: .vertical)
+        field.placeholderString = placeholder
+        field.setAccessibilityLabel("Search browser tabs")
+        field.setAccessibilityIdentifier("browser-tab-search")
+        field.identifier = NSUserInterfaceItemIdentifier("browser-tab-search")
+        field.stringValue = text
+        field.lastFocusRequest = 0
+        field.pendingFocusRequest = focusRequest
+        field.protectFocus = protectFocus
+        field.onBlur = onBlur
+        field.delegate = context.coordinator
+        return field
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: Field, context: Context) -> CGSize? {
+        let height = nsView.intrinsicContentSize.height
+        return CGSize(width: proposal.width ?? nsView.intrinsicContentSize.width, height: height)
+    }
+
+    func updateNSView(_ field: Field, context: Context) {
+        context.coordinator.parent = self
+        field.protectFocus = protectFocus
+        field.onBlur = onBlur
+        if text != context.coordinator.lastPublishedText {
+            context.coordinator.lastPublishedText = text
+            if field.stringValue != text {
+                field.stringValue = text
+                if let editor = field.currentEditor() as? NSTextView, editor.string != text {
+                    editor.string = text
+                    editor.selectedRange = NSRange(location: text.utf16.count, length: 0)
+                }
+            }
+        }
+        field.pendingFocusRequest = focusRequest
+        field.applyPendingFocusIfAttached()
     }
 }

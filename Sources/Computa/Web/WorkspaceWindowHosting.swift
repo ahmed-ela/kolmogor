@@ -148,6 +148,8 @@ final class WorkspaceWindowHosting: NSObject {
 
     func bringForward(_ tabs: WorkspaceTabs) { hosts[tabs.id]?.window?.makeKeyAndOrderFront(nil) }
 
+    static let browserTabSearchRequestNotification = Notification.Name("Computa.BrowserTabSearch.Request")
+
     enum ReservedBrowserShortcut: Equatable {
         case previousTab
         case nextTab
@@ -157,6 +159,7 @@ final class WorkspaceWindowHosting: NSObject {
         case reloadPage
         case zoom(BrowserPageZoomCommand)
         case focusAddress
+        case searchTabs
 
         static func match(_ event: NSEvent) -> Self? {
             guard event.type == .keyDown else { return nil }
@@ -174,6 +177,7 @@ final class WorkspaceWindowHosting: NSObject {
                 case "[", "{": return .previousTab
                 case "]", "}": return .nextTab
                 case "t": return .reopenClosedTab
+                case "l": return .searchTabs
                 case "+", "=": return .zoom(.zoomIn)
                 default: return nil
                 }
@@ -255,8 +259,29 @@ final class WorkspaceWindowHosting: NSObject {
             case .focusAddress:
                 _ = focusBrowserAddress(in: window)
                 return true
+            case .searchTabs:
+                _ = openBrowserTabSearch(in: window)
+                return true
             }
         }
+    }
+
+    @discardableResult
+    func openBrowserTabSearch(in window: NSWindow?) -> Bool {
+        guard let state, let window, let host = host(for: window),
+              window.attachedSheet == nil, window.sheetParent == nil,
+              !state.approvalGateBlocksInteraction,
+              host.tabs.presentedSheet == nil, !host.tabs.isAPIProvidersPresented,
+              host.browserCommandsAllowed()
+        else { return false }
+        let hasTabs = state.workspaceWindows.withWindow(host.tabs) { () -> Bool in
+            guard !state.windowBrowserTabs.isEmpty else { return false }
+            if !state.isBrowserPresented { state.isBrowserPresented = true }
+            return true
+        }
+        guard hasTabs else { return false }
+        NotificationCenter.default.post(name: Self.browserTabSearchRequestNotification, object: window)
+        return true
     }
 
     @discardableResult
