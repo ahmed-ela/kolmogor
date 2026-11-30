@@ -4008,6 +4008,16 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
         XCTAssertEqual(darkHover.blueComponent, 0x2d / 255.0, accuracy: 0.005)
         XCTAssertEqual(idleFill.alphaComponent, 0, accuracy: 0.001)
 
+        // Close button ("x") shows only on the selected tab or on hover (never in compact icon-only mode).
+        XCTAssertTrue(BrowserChromeMetrics.showsTabCloseButton(compact: false, selected: true, hovered: false))
+        XCTAssertTrue(BrowserChromeMetrics.showsTabCloseButton(compact: false, selected: true, hovered: true))
+        XCTAssertTrue(BrowserChromeMetrics.showsTabCloseButton(compact: false, selected: false, hovered: true))
+        XCTAssertFalse(BrowserChromeMetrics.showsTabCloseButton(compact: false, selected: false, hovered: false))
+        XCTAssertFalse(BrowserChromeMetrics.showsTabCloseButton(compact: true, selected: true, hovered: false))
+        XCTAssertFalse(BrowserChromeMetrics.showsTabCloseButton(compact: true, selected: true, hovered: true))
+        XCTAssertFalse(BrowserChromeMetrics.showsTabCloseButton(compact: true, selected: false, hovered: true))
+        XCTAssertFalse(BrowserChromeMetrics.showsTabCloseButton(compact: true, selected: false, hovered: false))
+
         // Rendered pixel check: selected tab (third) uses the highlighted grey fill, unselected tab (first) has no outline or fill.
         let isDarkPane = pane.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         let expectedSelected = isDarkPane ? darkSelected : lightSelected
@@ -4107,6 +4117,39 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
         let expandedTabRect = expandedTabAnchor.convert(expandedTabAnchor.bounds, to: nil)
         XCTAssertEqual(expandedTabRect.width, BrowserChromeMetrics.tabWidth, accuracy: 2, "Expanded rail should show full-width tabs")
         XCTAssertEqual(paneRect.maxX - expandedTabRect.maxX, BrowserChromeMetrics.railInset, accuracy: 2, "Expanded vertical tab rail should remain anchored to the right edge")
+
+        // Rendered pixel check on expanded vertical tabs: only the selected tab renders the trailing "x" close button at rest.
+        let expandedAnchors = nativeViews(in: pane).compactMap { $0 as? BrowserTabAnchorView }
+        let selectedWorkspaceID = try XCTUnwrap(session.humanTab(id: try XCTUnwrap(session.selectedTabID))?.workspaceID)
+        let selectedExpandedAnchor = try XCTUnwrap(expandedAnchors.first { $0.tab == .browser(selectedWorkspaceID) })
+        let unselectedExpandedAnchor = try XCTUnwrap(expandedAnchors.first { $0.tab != .browser(selectedWorkspaceID) })
+        let expandedBitmap = try XCTUnwrap(pane.bitmapImageRepForCachingDisplay(in: pane.bounds))
+        pane.cacheDisplay(in: pane.bounds, to: expandedBitmap)
+        func hasCloseGlyphPixels(in anchor: BrowserTabAnchorView, background: NSColor) throws -> Bool {
+            let rect = anchor.convert(anchor.bounds, to: pane)
+            let sx = CGFloat(expandedBitmap.pixelsWide) / pane.bounds.width
+            let sy = CGFloat(expandedBitmap.pixelsHigh) / pane.bounds.height
+            let xStart = Int(round((rect.maxX - 30) * sx))
+            let xEnd = Int(round((rect.maxX - 8) * sx))
+            let yStart = Int(round((pane.bounds.height - (rect.maxY - 6)) * sy))
+            let yEnd = Int(round((pane.bounds.height - (rect.minY + 6)) * sy))
+            for py in min(yStart, yEnd)...max(yStart, yEnd) {
+                for px in min(xStart, xEnd)...max(xStart, xEnd) {
+                    if let c = expandedBitmap.colorAt(x: px, y: py)?.usingColorSpace(.sRGB) {
+                        let diff = abs(c.redComponent - background.redComponent)
+                            + abs(c.greenComponent - background.greenComponent)
+                            + abs(c.blueComponent - background.blueComponent)
+                        if diff > 0.15 { return true }
+                    }
+                }
+            }
+            return false
+        }
+        XCTAssertTrue(try hasCloseGlyphPixels(in: selectedExpandedAnchor, background: expectedSelected),
+                      "Selected tab should render its trailing x close button")
+        XCTAssertFalse(try hasCloseGlyphPixels(in: unselectedExpandedAnchor, background: railBgSRGB),
+                       "Unselected non-hovered tab should hide its trailing x close button")
+
         let expandedWebRect = selectedWebView.convert(selectedWebView.bounds, to: nil)
         XCTAssertEqual(expandedWebRect.minX, paneRect.minX, accuracy: 2)
         XCTAssertEqual(paneRect.maxX - expandedWebRect.maxX, BrowserChromeMetrics.expandedRailWidth, accuracy: 2, "Web content should make room on the right beside the fixed expanded tab bar")

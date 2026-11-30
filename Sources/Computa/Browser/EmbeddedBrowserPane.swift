@@ -48,6 +48,10 @@ enum BrowserChromeMetrics {
         if hovered { return tabHoverFill(for: colorScheme) }
         return .clear
     }
+
+    static func showsTabCloseButton(compact: Bool, selected: Bool, hovered: Bool) -> Bool {
+        !compact && (selected || hovered)
+    }
 }
 
 /// A presentation-only component. The injected session owns tab lifetimes, so
@@ -858,7 +862,7 @@ private struct EmbeddedBrowserTabButton: View {
             .accessibilityLabel(tabDescription)
             .accessibilityValue([selected ? "Selected" : nil, pinned ? "Pinned" : nil].compactMap { $0 }.joined(separator: ", "))
 
-            if !compact {
+            if BrowserChromeMetrics.showsTabCloseButton(compact: compact, selected: selected, hovered: hovered) {
                 Button(action: onClose) {
                     Image(systemName: "xmark").font(.system(size: 9 * scale, weight: .semibold))
                         .frame(width: 18 * scale, height: 24 * scale)
