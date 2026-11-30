@@ -89,7 +89,7 @@ final class BrowserSavedLoginTests: XCTestCase {
         XCTAssertNil(state.chromeProfileImportStatus)
         await run { _, profiles in
             XCTAssertTrue(state.importingChromeProfile)
-            return .init(profile: profiles[0], categories: .init(history: false, bookmarks: false, passwords: true))
+            return .init(profile: profiles[0], categories: .init(history: false, bookmarks: false, passwords: true, passwordSource: .csv))
         }
         XCTAssertEqual(state.chromeProfileImportStatus, "Imported 1 saved login.")
         XCTAssertFalse(state.importingChromeProfile)

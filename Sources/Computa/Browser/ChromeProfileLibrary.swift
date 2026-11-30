@@ -10,9 +10,16 @@ struct ChromeProfileLibrary: Sendable {
         var id: URL { folder }
     }
     struct Categories: Sendable {
+        enum PasswordSource: Sendable, Hashable {
+            /// Read Chrome's saved logins directly after the person approves Keychain access.
+            case chrome
+            /// Import a CSV file exported from Chrome Password Manager.
+            case csv
+        }
         var history = true
         var bookmarks = true
-        var passwords = false
+        var passwords = true
+        var passwordSource = PasswordSource.chrome
     }
     struct Suggestion: Identifiable, Equatable, Sendable {
         let url: URL
@@ -57,7 +64,7 @@ struct ChromeProfileLibrary: Sendable {
         let fm = FileManager.default
         if !fm.fileExists(atPath: root.path) { return [] }
         let folders = try fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey], options: [.skipsHiddenFiles])
-        return folders.compactMap { folder in
+        let profiles: [Profile] = folders.compactMap { folder in
             let id = folder.lastPathComponent
             guard id == "Default" || (id.hasPrefix("Profile ") && Int(id.dropFirst(8)) != nil),
                   let attrs = try? folder.resourceValues(forKeys: [.isDirectoryKey,.isSymbolicLinkKey]),
@@ -70,6 +77,12 @@ struct ChromeProfileLibrary: Sendable {
             }
             return Profile(folder: folder, name: label)
         }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        // Chrome's last-used profile is only a hint for ordering among directories verified above, never a path.
+        guard let file = try? source("Local State", in: root), let data = try? Data(contentsOf: file),
+              let state = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let preferences = state["profile"] as? [String: Any], let lastUsed = preferences["last_used"] as? String,
+              let preferred = profiles.first(where: { $0.folder.lastPathComponent == lastUsed }) else { return profiles }
+        return [preferred] + profiles.filter { $0 != preferred }
     }
 
     private static func source(_ name: String, in folder: URL) throws -> URL? {
@@ -157,7 +170,11 @@ struct ChromeProfileLibrary: Sendable {
         defer { try? target.execute("ROLLBACK") }
         try Self.ensureSchema(in: target)
         if categories.history, let file = try Self.source("History", in: profile.folder) {
-            let source = try Connection(file, readOnly: true)
+            // Chrome holds an exclusive lock on History while it runs, so read a private copy instead.
+            let snapshot: ChromeDatabaseSnapshot
+            do { snapshot = try ChromeDatabaseSnapshot.make(of: file) } catch { throw Failure.read }
+            defer { snapshot.remove() }
+            let source = try Connection(snapshot.database, readOnly: false, tuneJournal: false)
             let urlColumns = try Self.tableColumns("urls", in: source)
             let visitCountExpr = urlColumns.contains("visit_count") ? "MAX(1, COALESCE(visit_count, 1))" : "1"
             let typedCountExpr = urlColumns.contains("typed_count") ? "MAX(0, COALESCE(typed_count, 0))" : "0"
@@ -190,32 +207,39 @@ struct ChromeProfileLibrary: Sendable {
                 counts.history += 1
             }
         }
-        if categories.bookmarks, let file = try Self.source("Bookmarks", in: profile.folder) {
-            let json = try JSONSerialization.jsonObject(with: Data(contentsOf: file))
-            guard let object = json as? [String: Any], let roots = object["roots"] as? [String: Any] else { throw Failure.read }
-            let save = try target.statement("""
-                INSERT INTO places(url,title,bookmark) VALUES(?,'',?)
-                ON CONFLICT(url) DO UPDATE SET bookmark=excluded.bookmark
-                """)
-            let saveLocation = try target.statement("INSERT OR IGNORE INTO bookmark_locations(url,folder,title) VALUES(?,?,?)")
-            var nodes = roots.values.compactMap { ($0 as? [String: Any]).map { (node: $0, path: [String]()) } }
-            while let (node, path) = nodes.popLast() {
-                if node["type"] as? String == "folder" {
-                    let name = node["name"] as? String ?? ""
-                    let next = name.isEmpty ? path : path + [name]
-                    nodes.append(contentsOf: (node["children"] as? [[String: Any]] ?? []).map { (node: $0, path: next) })
-                } else if node["type"] as? String == "url", let raw = node["url"] as? String, let url = Self.safeURL(raw) {
-                    try save.bind(url.absoluteString, 1)
-                    let title = String((node["name"] as? String ?? "").prefix(2048))
-                    try save.bind(title, 2)
-                    try save.write()
-                    try saveLocation.bind(url.absoluteString, 1)
-                    try saveLocation.bind(path.joined(separator: " / "), 2)
-                    try saveLocation.bind(title, 3)
-                    try saveLocation.write()
-                    counts.bookmarks += 1
+        if categories.bookmarks {
+            // Profiles signed in to Chrome keep synced bookmarks in AccountBookmarks and local ones in Bookmarks.
+            var seen = Set<[String]>()
+            for name in ["Bookmarks", "AccountBookmarks"] {
+                guard let file = try Self.source(name, in: profile.folder) else { continue }
+                let json = try JSONSerialization.jsonObject(with: Data(contentsOf: file))
+                guard let object = json as? [String: Any], let roots = object["roots"] as? [String: Any] else { throw Failure.read }
+                let save = try target.statement("""
+                    INSERT INTO places(url,title,bookmark) VALUES(?,'',?)
+                    ON CONFLICT(url) DO UPDATE SET bookmark=excluded.bookmark
+                    """)
+                let saveLocation = try target.statement("INSERT OR IGNORE INTO bookmark_locations(url,folder,title) VALUES(?,?,?)")
+                var nodes = roots.values.compactMap { ($0 as? [String: Any]).map { (node: $0, path: [String]()) } }
+                while let (node, path) = nodes.popLast() {
+                    if node["type"] as? String == "folder" {
+                        let name = node["name"] as? String ?? ""
+                        let next = name.isEmpty ? path : path + [name]
+                        nodes.append(contentsOf: (node["children"] as? [[String: Any]] ?? []).map { (node: $0, path: next) })
+                    } else if node["type"] as? String == "url", let raw = node["url"] as? String, let url = Self.safeURL(raw) {
+                        let title = String((node["name"] as? String ?? "").prefix(2048))
+                        let folder = path.joined(separator: " / ")
+                        guard seen.insert([url.absoluteString, folder, title]).inserted else { continue }
+                        try save.bind(url.absoluteString, 1)
+                        try save.bind(title, 2)
+                        try save.write()
+                        try saveLocation.bind(url.absoluteString, 1)
+                        try saveLocation.bind(folder, 2)
+                        try saveLocation.bind(title, 3)
+                        try saveLocation.write()
+                    }
                 }
             }
+            counts.bookmarks = seen.count
         }
         try target.execute("COMMIT")
         return counts
@@ -526,7 +550,7 @@ struct ChromeProfileLibrary: Sendable {
 
     private final class Connection {
         let handle: OpaquePointer
-        init(_ url: URL, readOnly: Bool) throws {
+        init(_ url: URL, readOnly: Bool, tuneJournal: Bool = true) throws {
             var raw: OpaquePointer?
             let mode = readOnly ? SQLITE_OPEN_READONLY : SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE
             // macOS hands out temporary roots under /var, a symlink to /private/var.
@@ -539,7 +563,7 @@ struct ChromeProfileLibrary: Sendable {
             handle = raw
             sqlite3_busy_timeout(raw, 1500)
             try execute("PRAGMA trusted_schema=OFF")
-            if !readOnly {
+            if !readOnly && tuneJournal {
                 try? execute("PRAGMA journal_mode=WAL")
                 try? execute("PRAGMA synchronous=NORMAL")
             }

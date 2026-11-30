@@ -24,14 +24,25 @@ enum ChromeProfileImport {
                 }
                 Toggle("Browsing and search history", isOn: $categories.history)
                 Toggle("Bookmarks", isOn: $categories.bookmarks)
-                Toggle("Saved passwords from a Chrome export", isOn: $categories.passwords)
+                Toggle("Saved passwords", isOn: $categories.passwords)
                 if categories.passwords {
-                    Text("In Chrome Password Manager → Settings, export passwords for this profile. You’ll choose the CSV next. Delete the export after importing.")
-                        .font(.callout).foregroundStyle(.secondary)
-                    Button("Open Chrome Password Manager") {
-                        managerUnavailable = !ChromeProfileImport.openPasswordManager(for: profile)
+                    Picker("Passwords", selection: $categories.passwordSource) {
+                        Text("Directly from Chrome").tag(Categories.PasswordSource.chrome)
+                        Text("From a Chrome CSV export").tag(Categories.PasswordSource.csv)
                     }
-                    if managerUnavailable { Text("Open Password Manager in Chrome to export your passwords.").font(.callout) }
+                    .pickerStyle(.radioGroup)
+                    .labelsHidden()
+                    if categories.passwordSource == .chrome {
+                        Text("macOS will ask you to allow Kolmogor to use “Chrome Safe Storage”. Enter your Mac password and choose Allow. Imported passwords stay in this Mac’s Keychain.")
+                            .font(.callout).foregroundStyle(.secondary)
+                    } else {
+                        Text("In Chrome Password Manager → Settings, export passwords for this profile. You’ll choose the CSV next. Delete the export after importing.")
+                            .font(.callout).foregroundStyle(.secondary)
+                        Button("Open Chrome Password Manager") {
+                            managerUnavailable = !ChromeProfileImport.openPasswordManager(for: profile)
+                        }
+                        if managerUnavailable { Text("Open Password Manager in Chrome to export your passwords.").font(.callout) }
+                    }
                 }
                 HStack {
                     Spacer()
@@ -40,7 +51,7 @@ enum ChromeProfileImport {
                         .keyboardShortcut(.defaultAction)
                         .disabled(!categories.history && !categories.bookmarks && !categories.passwords)
                 }
-            }.padding(22).frame(width: 400)
+            }.padding(22).frame(width: 420)
         }
     }
 
@@ -73,39 +84,66 @@ enum ChromeProfileImport {
 
     static func run(in window: NSWindow, state: AppState, root: URL = ChromeProfileLibrary.chromeRoot,
                     library: ChromeProfileLibrary, vault: BrowserSavedLogins,
+                    passwords source: ChromePasswordSource = .chrome,
                     chooseProfile: (NSWindow, [Profile]) async -> Selection? = choose,
                     chooseCSV: (NSWindow) async -> URL? = BrowserLoginControls.chooseCSV) async {
         func eligible() -> Bool { state.presentedSheet == .settings && !state.approvalGateBlocksInteraction }
         guard eligible(), !state.importingChromeProfile else { return }
         state.importingChromeProfile = true
+        state.chromeProfileImportStatus = nil
         defer { state.importingChromeProfile = false }
+        let profiles: [Profile]
         do {
-            let profiles = try await Task.detached { try ChromeProfileLibrary.profiles(in: root) }.value
-            guard eligible() else { return }
-            guard !profiles.isEmpty else { state.chromeProfileImportStatus = "No Chrome profiles were found on this Mac."; return }
-            guard let selection = await chooseProfile(window, profiles), eligible(), profiles.contains(selection.profile) else { return }
-            var file: URL?
-            if selection.categories.passwords {
-                guard let chosen = await chooseCSV(window), eligible() else { return }
-                file = chosen
-            }
-            let selectedFile = file
-            let summary = try await Task.detached {
-                let selected = selection.categories
-                var parts: [String] = []
-                if selected.history || selected.bookmarks {
-                    let counts = try library.importPlaces(from: selection.profile, categories: selected)
-                    parts.append(counts.summary(for: selected))
-                }
-                if let file = selectedFile {
-                    do { parts.append(try vault.importCSV(at: file).summary) }
-                    catch { parts.append((error as? BrowserSavedLogins.Failure ?? .file).localizedDescription) }
-                }
-                return parts.joined(separator: " ")
-            }.value
-            state.chromeProfileImportStatus = summary
+            profiles = try await Task.detached { try ChromeProfileLibrary.profiles(in: root) }.value
         } catch {
-            state.chromeProfileImportStatus = (error as? ChromeProfileLibrary.Failure ?? .read).localizedDescription
+            state.chromeProfileImportStatus = ChromeProfileLibrary.Failure.read.localizedDescription
+            return
         }
+        guard eligible() else { return }
+        guard !profiles.isEmpty else { state.chromeProfileImportStatus = "No Chrome profiles were found on this Mac."; return }
+        guard let selection = await chooseProfile(window, profiles), eligible(), profiles.contains(selection.profile) else { return }
+        let selected = selection.categories
+        var file: URL?
+        if selected.passwords, selected.passwordSource == .csv {
+            guard let chosen = await chooseCSV(window), eligible() else { return }
+            file = chosen
+        }
+
+        // Each category reports separately, so a problem with one never discards another's result.
+        var parts: [String] = []
+        if selected.history || selected.bookmarks {
+            state.chromeProfileImportStatus = "Importing the selected Chrome data…"
+            do {
+                let counts = try await Task.detached { try library.importPlaces(from: selection.profile, categories: selected) }.value
+                parts.append(counts.summary(for: selected))
+            } catch {
+                parts.append((error as? ChromeProfileLibrary.Failure ?? .read).localizedDescription)
+            }
+        }
+        if selected.passwords {
+            if let file {
+                parts.append(await Task.detached { () -> String in
+                    do { return try vault.importCSV(at: file).summary }
+                    catch { return (error as? BrowserSavedLogins.Failure ?? .file).localizedDescription }
+                }.value)
+            } else {
+                state.chromeProfileImportStatus = (parts + ["Waiting for you to allow access to Chrome’s saved passwords…"])
+                    .joined(separator: " ")
+                let folder = selection.profile.folder
+                parts.append(await Task.detached { () -> String in
+                    do {
+                        let found = try source.read(profile: folder)
+                        if found == ChromePasswordSource.Result() { return "No saved passwords were found in this Chrome profile." }
+                        var result = vault.importLogins(found.logins)
+                        result.skipped += found.skipped
+                        result.undecryptable += found.undecryptable
+                        return result.summary
+                    } catch {
+                        return (error as? ChromePasswordSource.Failure ?? .unreadable).localizedDescription
+                    }
+                }.value)
+            }
+        }
+        state.chromeProfileImportStatus = parts.joined(separator: " ")
     }
 }

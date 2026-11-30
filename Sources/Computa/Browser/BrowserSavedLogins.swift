@@ -37,11 +37,13 @@ struct BrowserSavedLogins: Sendable {
         var existing = 0
         var skipped = 0
         var keychainFailure = false
+        var undecryptable = 0
 
         var summary: String {
             var parts = ["Imported \(added) saved \(added == 1 ? "login" : "logins")."]
             if existing > 0 { parts.append("\(existing) already saved.") }
             if skipped > 0 { parts.append("\(skipped) missing a password or supported HTTPS address.") }
+            if undecryptable > 0 { parts.append("\(undecryptable) couldn’t be decrypted.") }
             if keychainFailure { parts.append("Import stopped at a Keychain error. Unlock the Keychain and retry.") }
             return parts.joined(separator: " ")
         }
@@ -65,12 +67,21 @@ struct BrowserSavedLogins: Sendable {
         } catch let error as Failure { throw error }
         catch { throw Failure.file } // Parser errors can include cell contents.
 
+        return importLogins(frame.rows.map {
+            ChromePasswordSource.Login(url: $0["url"] as? String ?? "", username: $0["username"] as? String ?? "",
+                                       password: $0["password"] as? String ?? "")
+        })
+    }
+
+    /// Saves logins read from a CSV export or directly from Chrome. Existing logins for the same origin and
+    /// username are preserved.
+    func importLogins(_ logins: [ChromePasswordSource.Login]) -> ImportResult {
         var result = ImportResult()
-        for row in frame.rows {
-            guard let address = row["url"] as? String, let origin = Self.origin(for: URL(string: address)),
-                  let password = row["password"] as? String, !password.isEmpty else { result.skipped += 1; continue }
+        for login in logins {
+            guard let origin = Self.origin(for: URL(string: login.url)), !login.password.isEmpty else { result.skipped += 1; continue }
+            let password = login.password
             var item = query(origin)
-            item[kSecAttrAccount as String] = row["username"] as? String ?? ""
+            item[kSecAttrAccount as String] = login.username
             item[kSecValueData as String] = Data(password.utf8)
             item[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
             item[kSecAttrLabel as String] = "Kolmogor · " + origin
