@@ -323,9 +323,11 @@ extension AppState {
         agentAvatarStore.delete(filename: profile?.avatarFile)
 
         if !preserveInFlightTurn, let task = target.task, isBusy(taskID: task.id), let runtime = conversationRuntime {
-            let taskID = task.id
-            Task { try? await runtime.interrupt(taskID: taskID) }
+            let runtimeTaskID = backendTaskID(for: task.id)
+            Task { try? await runtime.interrupt(taskID: runtimeTaskID) }
         }
+
+        allIDs.append(contentsOf: removeModelSwitchRecords(forKeys: allIDs))
 
         let lowerIDs = Set(allIDs.map { $0.lowercased() })
         for window in workspaceWindows.all {
