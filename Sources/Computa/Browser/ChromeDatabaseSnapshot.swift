@@ -20,14 +20,30 @@ struct ChromeDatabaseSnapshot: Sendable {
     let folder: URL
     let database: URL
 
+    /// Returns `true` when macOS TCC or POSIX permissions blocked reading a file or folder.
+    static func isPermissionError(_ error: Error) -> Bool {
+        if let cocoa = error as? CocoaError, cocoa.code == .fileReadNoPermission { return true }
+        if let posix = error as? POSIXError, posix.code == .EPERM || posix.code == .EACCES { return true }
+        let ns = error as NSError
+        if ns.domain == NSCocoaErrorDomain, ns.code == CocoaError.fileReadNoPermission.rawValue { return true }
+        if ns.domain == NSPOSIXErrorDomain, ns.code == Int(EPERM) || ns.code == Int(EACCES) { return true }
+        if let underlying = ns.userInfo[NSUnderlyingErrorKey] as? Error { return isPermissionError(underlying) }
+        return false
+    }
+
+    private static func openError(_ code: Int32) -> CocoaError {
+        switch code {
+        case ENOENT: CocoaError(.fileReadNoSuchFile)
+        case EPERM, EACCES: CocoaError(.fileReadNoPermission)
+        default: CocoaError(.fileReadInvalidFileName)
+        }
+    }
+
     /// Reads a regular, non-symlink file owned by the current user up to `maxBytes`, avoiding TOCTOU races.
     static func readRegularFile(_ url: URL, maxBytes: Int, requireOwnership: Bool = true) throws -> Data {
         guard url.isFileURL else { throw CocoaError(.fileReadInvalidFileName) }
         let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
-        guard fd >= 0 else {
-            if errno == ENOENT { throw CocoaError(.fileReadNoSuchFile) }
-            throw CocoaError(.fileReadInvalidFileName)
-        }
+        guard fd >= 0 else { throw openError(errno) }
         defer { Darwin.close(fd) }
         var info = stat()
         guard fstat(fd, &info) == 0,
@@ -59,7 +75,7 @@ struct ChromeDatabaseSnapshot: Sendable {
         let fd = open(file.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         if fd < 0 {
             if errno == ENOENT { return nil }
-            throw CocoaError(.fileReadInvalidFileName)
+            throw openError(errno)
         }
         defer { Darwin.close(fd) }
         var info = stat()
@@ -174,10 +190,7 @@ struct ChromeDatabaseSnapshot: Sendable {
 
     private static func copyRegularFile(_ source: URL, to destination: URL, maxBytes: Int) throws {
         let srcFD = open(source.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
-        guard srcFD >= 0 else {
-            if errno == ENOENT { throw CocoaError(.fileReadNoSuchFile) }
-            throw CocoaError(.fileReadInvalidFileName)
-        }
+        guard srcFD >= 0 else { throw openError(errno) }
         defer { Darwin.close(srcFD) }
         var info = stat()
         guard fstat(srcFD, &info) == 0,

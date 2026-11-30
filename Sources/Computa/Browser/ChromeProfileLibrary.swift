@@ -39,12 +39,13 @@ struct ChromeProfileLibrary: Sendable {
         }
     }
     enum Failure: LocalizedError {
-        case read, database, profile
+        case read, database, profile, permissionDenied
         var errorDescription: String? {
             switch self {
             case .read: "Couldn’t read the selected Chrome data. Check file access and try again."
             case .database: "Couldn’t finish importing browsing data. Close Chrome if it is busy and retry."
             case .profile: "Choose an available Chrome profile."
+            case .permissionDenied: "macOS blocked access to Google Chrome’s folder. Allow Kolmogor under System Settings → Privacy & Security → Files & Folders (or Full Disk Access), then try again."
             }
         }
     }
@@ -63,21 +64,15 @@ struct ChromeProfileLibrary: Sendable {
     static func profiles(in root: URL) throws -> [Profile] {
         let fm = FileManager.default
         if !fm.fileExists(atPath: root.path) { return [] }
-        let folders = try fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey], options: [.skipsHiddenFiles])
-        let profiles: [Profile] = folders.compactMap { folder in
-            let id = folder.lastPathComponent
-            guard id == "Default" || (id.hasPrefix("Profile ") && Int(id.dropFirst(8)) != nil),
-                  let attrs = try? folder.resourceValues(forKeys: [.isDirectoryKey,.isSymbolicLinkKey]),
-                  attrs.isDirectory == true, attrs.isSymbolicLink != true else { return nil }
-            var label = id
-            if let file = try? source("Preferences", in: folder),
-               let data = try? ChromeDatabaseSnapshot.readRegularFile(file, maxBytes: ChromeDatabaseSnapshot.maxJSONBytes),
-               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let profile = object["profile"] as? [String: Any], let name = profile["name"] as? String, !name.isEmpty {
-                label = name == id ? id : "\(name) (\(id))"
-            }
-            return Profile(folder: folder, name: label)
-        }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        let folders: [URL]
+        do {
+            folders = try fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey], options: [.skipsHiddenFiles])
+        } catch {
+            if ChromeDatabaseSnapshot.isPermissionError(error) { throw Failure.permissionDenied }
+            throw Failure.read
+        }
+        let profiles: [Profile] = folders.compactMap(Self.profile(at:))
+            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
         // Chrome's last-used profile is only a hint for ordering among directories verified above, never a path.
         guard let file = try? source("Local State", in: root),
               let data = try? ChromeDatabaseSnapshot.readRegularFile(file, maxBytes: ChromeDatabaseSnapshot.maxJSONBytes),
@@ -87,11 +82,28 @@ struct ChromeProfileLibrary: Sendable {
         return [preferred] + profiles.filter { $0 != preferred }
     }
 
+    /// Validates a single Chrome profile folder (`Default` or `Profile N`) and reads its display label if available.
+    static func profile(at folder: URL) -> Profile? {
+        let id = folder.lastPathComponent
+        guard id == "Default" || (id.hasPrefix("Profile ") && Int(id.dropFirst(8)) != nil),
+              let attrs = try? folder.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+              attrs.isDirectory == true, attrs.isSymbolicLink != true else { return nil }
+        var label = id
+        if let file = try? source("Preferences", in: folder),
+           let data = try? ChromeDatabaseSnapshot.readRegularFile(file, maxBytes: ChromeDatabaseSnapshot.maxJSONBytes),
+           let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let profile = object["profile"] as? [String: Any], let name = profile["name"] as? String, !name.isEmpty {
+            label = name == id ? id : "\(name) (\(id))"
+        }
+        return Profile(folder: folder, name: label)
+    }
+
     private static func source(_ name: String, in folder: URL) throws -> URL? {
         let limit = name == "History" ? ChromeDatabaseSnapshot.maxHistoryDatabaseBytes : ChromeDatabaseSnapshot.maxJSONBytes
         do {
             return try ChromeDatabaseSnapshot.existing(name, in: folder, maxBytes: limit)
         } catch {
+            if ChromeDatabaseSnapshot.isPermissionError(error) { throw Failure.permissionDenied }
             throw Failure.read
         }
     }
@@ -174,7 +186,12 @@ struct ChromeProfileLibrary: Sendable {
         if categories.history, let file = try Self.source("History", in: profile.folder) {
             // Chrome holds an exclusive lock on History while it runs, so read a private copy instead.
             let snapshot: ChromeDatabaseSnapshot
-            do { snapshot = try ChromeDatabaseSnapshot.make(of: file, maxBytes: ChromeDatabaseSnapshot.maxHistoryDatabaseBytes) } catch { throw Failure.read }
+            do {
+                snapshot = try ChromeDatabaseSnapshot.make(of: file, maxBytes: ChromeDatabaseSnapshot.maxHistoryDatabaseBytes)
+            } catch {
+                if ChromeDatabaseSnapshot.isPermissionError(error) { throw Failure.permissionDenied }
+                throw Failure.read
+            }
             defer { snapshot.remove() }
             let source = try Connection(snapshot.database, readOnly: false, tuneJournal: false)
             try source.execute("PRAGMA query_only=ON")
@@ -216,7 +233,12 @@ struct ChromeProfileLibrary: Sendable {
             for name in ["Bookmarks", "AccountBookmarks"] {
                 guard let file = try Self.source(name, in: profile.folder) else { continue }
                 let data: Data
-                do { data = try ChromeDatabaseSnapshot.readRegularFile(file, maxBytes: ChromeDatabaseSnapshot.maxJSONBytes) } catch { throw Failure.read }
+                do {
+                    data = try ChromeDatabaseSnapshot.readRegularFile(file, maxBytes: ChromeDatabaseSnapshot.maxJSONBytes)
+                } catch {
+                    if ChromeDatabaseSnapshot.isPermissionError(error) { throw Failure.permissionDenied }
+                    throw Failure.read
+                }
                 let json = try JSONSerialization.jsonObject(with: data)
                 guard let object = json as? [String: Any], let roots = object["roots"] as? [String: Any] else { throw Failure.read }
                 let save = try target.statement("""
