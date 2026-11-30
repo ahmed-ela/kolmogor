@@ -172,7 +172,15 @@ struct WorkspaceCommands: Commands {
 
             Button("Fill Saved Login…") {
                 guard let tabWorkspace, let window = NSApp.keyWindow else { return }
-                Task { @MainActor in await BrowserLoginControls.fill(in: tabWorkspace, window: window) }
+                if tabNavigationInBrowserPane,
+                   let page = BrowserLoginControls.selectedPage(in: tabWorkspace) {
+                    tabWorkspace.browserSession.requestAutofillPrompt(for: page.tabID)
+                    if tabWorkspace.browserSession.workspaceBrowserTabs.first(where: { $0.id == page.tabID })?.savedLoginAccounts.isEmpty != false {
+                        Task { @MainActor in await BrowserLoginControls.fill(in: tabWorkspace, window: window) }
+                    }
+                } else {
+                    Task { @MainActor in await BrowserLoginControls.fill(in: tabWorkspace, window: window) }
+                }
             }
             .disabled(workspaceUnavailable || tabWorkspace.flatMap { BrowserLoginControls.selectedPage(in: $0) } == nil)
             Button("Reload Page") {

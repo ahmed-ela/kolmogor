@@ -166,6 +166,11 @@ struct EmbeddedBrowserPane: View {
     @State private var tabSearchFocusRequest = 0
     @State private var lastExternalTabSearchRequest = 0
     @State private var hoveredTabSearchID: UUID?
+    @State private var autofillError: String?
+    @State private var hoveredAutofillAccount: String?
+    @State private var saveLoginUsername = ""
+    @State private var saveLoginRevealPassword = false
+    @State private var saveLoginError: String?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
 
@@ -288,9 +293,19 @@ struct EmbeddedBrowserPane: View {
         }
         .onChange(of: selectedTab?.id) { _, _ in
             addressError = nil
+            autofillError = nil
             clearAddressSuggestions()
             if tabSearchActive { closeTabSearch(focusPage: false) }
             address = selectedTab?.url?.absoluteString ?? ""
+        }
+        .onChange(of: session.pendingLoginSave?.id, initial: true) { _, _ in
+            saveLoginUsername = session.pendingLoginSave?.username ?? ""
+            saveLoginRevealPassword = false
+            saveLoginError = nil
+        }
+        .onChange(of: session.autofillPromptTabID) { _, _ in
+            autofillError = nil
+            hoveredAutofillAccount = nil
         }
         .onChange(of: selectedTab?.url) { _, _ in synchronizeAddress() }
         .onChange(of: tabSearchQuery) { _, _ in
@@ -943,16 +958,44 @@ struct EmbeddedBrowserPane: View {
                         focusAddressAndSelectAll(protectPage: false)
                     }
                 }
-                Button { submitAddress(address) } label: {
-                    Image(systemName: "arrow.right")
-                        .font(.system(size: 14.5))
+                let hasSavedLogins = !(selectedTab?.savedLoginAccounts.isEmpty ?? true)
+                let hasPendingSave = selectedTab != nil && session.pendingLoginSave?.tabID == selectedTab?.id
+                let showsLoginKey = !addressFocused && !usesSidebarTabs && (hasSavedLogins || hasPendingSave)
+                let loginKeyActive = hasPendingSave || (selectedTab != nil && session.autofillPromptTabID == selectedTab?.id)
+                ZStack {
+                    Button { submitAddress(address) } label: {
+                        Image(systemName: "arrow.right")
+                            .font(.system(size: 14.5))
+                    }
+                        .disabled(!addressFocused || address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .opacity(addressFocused ? 1 : 0)
+                        .allowsHitTesting(addressFocused)
+                        .accessibilityHidden(!addressFocused)
+                        .help("Go to address")
+                        .accessibilityLabel("Go to address")
+                    Button {
+                        guard let tabID = selectedTab?.id else { return }
+                        if hasPendingSave {
+                            // Keep save popover visible when clicking the active key badge.
+                        } else if session.autofillPromptTabID == tabID {
+                            session.dismissAutofillPrompt(for: tabID, suppressForDocument: false)
+                        } else {
+                            autofillError = nil
+                            session.requestAutofillPrompt(for: tabID)
+                        }
+                    } label: {
+                        Image(systemName: "key.fill")
+                            .font(.system(size: 13.5, weight: .medium))
+                            .foregroundStyle(loginKeyActive ? Color.accentColor : Color.secondary)
+                    }
+                        .opacity(showsLoginKey ? 1 : 0)
+                        .allowsHitTesting(showsLoginKey)
+                        .accessibilityHidden(!showsLoginKey)
+                        .help(hasPendingSave ? "Save login for this site" : "Autofill saved login")
+                        .accessibilityLabel(hasPendingSave ? "Save login for this site" : "Autofill saved login")
+                        .accessibilityIdentifier("browser-login-key")
                 }
-                    .disabled(!addressFocused || address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    .opacity(addressFocused ? 1 : 0)
-                    .allowsHitTesting(addressFocused)
-                    .accessibilityHidden(!addressFocused)
-                    .help("Go to address")
-                    .accessibilityLabel("Go to address")
+                .frame(width: 22, height: 22)
             }
             .padding(.horizontal, 13)
             .frame(height: BrowserChromeMetrics.addressHeight)
@@ -1004,6 +1047,11 @@ struct EmbeddedBrowserPane: View {
         let items = visibleAddressSuggestions
         let active = addressFocused && !isInteractionBlocked && !usesSidebarTabs
         let showsDropdown = active && !items.isEmpty
+        let pendingSave = (!active && !tabSearchActive && !isInteractionBlocked && !usesSidebarTabs
+            && session.pendingLoginSave?.tabID == selectedTab?.id) ? session.pendingLoginSave : nil
+        let autofillTab = (!active && !tabSearchActive && !isInteractionBlocked && !usesSidebarTabs && pendingSave == nil
+            && session.autofillPromptTabID == selectedTab?.id) ? selectedTab : nil
+        let showsAutofill = autofillTab.map { !$0.savedLoginAccounts.isEmpty } == true
         if let anchor {
             GeometryReader { geometry in
                 let rect = geometry[anchor]
@@ -1013,6 +1061,8 @@ struct EmbeddedBrowserPane: View {
                 let railReservedWidth: CGFloat = vertical
                     ? (railPinnedExpanded ? BrowserChromeMetrics.expandedRailWidth : BrowserChromeMetrics.railWidth)
                     : 0
+                let loginPopoverWidth = min(310, max(240, geometry.size.width - railReservedWidth - 16))
+                let loginPopoverX = max(8, min(rect.maxX - loginPopoverWidth, geometry.size.width - railReservedWidth - loginPopoverWidth - 8))
                 ZStack(alignment: .topLeading) {
                     if active && addressFocusProtectsPage {
                         Color.clear
@@ -1030,11 +1080,230 @@ struct EmbeddedBrowserPane: View {
                                     .combined(with: .scale(scale: 0.985, anchor: .top))
                                     .combined(with: .offset(y: -4))
                             )
+                    } else if let pendingSave {
+                        saveLoginPopover(pendingSave, width: loginPopoverWidth)
+                            .offset(x: loginPopoverX, y: rect.maxY + 4)
+                            .transition(
+                                .opacity
+                                    .combined(with: .scale(scale: 0.985, anchor: .top))
+                                    .combined(with: .offset(y: -4))
+                            )
+                    } else if showsAutofill, let autofillTab {
+                        autofillLoginPopover(for: autofillTab, width: loginPopoverWidth)
+                            .offset(x: loginPopoverX, y: rect.maxY + 4)
+                            .transition(
+                                .opacity
+                                    .combined(with: .scale(scale: 0.985, anchor: .top))
+                                    .combined(with: .offset(y: -4))
+                            )
                     }
                 }
                 .animation(reduceMotion ? nil : .spring(response: 0.22, dampingFraction: 0.88), value: showsDropdown)
+                .animation(reduceMotion ? nil : .spring(response: 0.22, dampingFraction: 0.88), value: pendingSave?.id)
+                .animation(reduceMotion ? nil : .spring(response: 0.22, dampingFraction: 0.88), value: showsAutofill)
             }
         }
+    }
+
+    private func autofillLoginPopover(for tab: EmbeddedBrowserTab, width: CGFloat) -> some View {
+        let host = tab.savedLoginOrigin.map(BrowserSavedLogins.displayHost(for:)) ?? (tab.url?.host ?? "this site")
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: "key.fill")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Color.accentColor)
+                Text("Autofill · \(host)")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Button {
+                    session.dismissAutofillPrompt(for: tab.id, suppressForDocument: true)
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 20, height: 20)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Dismiss autofill")
+                .accessibilityIdentifier("browser-autofill-dismiss")
+            }
+            .padding(.horizontal, 6)
+            .padding(.top, 2)
+
+            VStack(alignment: .leading, spacing: 2) {
+                ForEach(Array(tab.savedLoginAccounts.enumerated()), id: \.offset) { index, account in
+                    let hovered = hoveredAutofillAccount == account
+                    Button {
+                        autofillError = nil
+                        Task { @MainActor in
+                            if let error = await session.fillSavedLogin(account: account, in: tab.id) {
+                                autofillError = error
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "person.circle.fill")
+                                .font(.system(size: 16))
+                                .foregroundStyle(.secondary)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(account.isEmpty ? "(No username)" : account)
+                                    .font(.system(size: 13, weight: .medium))
+                                    .lineLimit(1)
+                                    .foregroundStyle(.primary)
+                                Text("••••••••")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            Text("Fill")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(Color.accentColor)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 6)
+                        .background(
+                            hovered ? BrowserChromeMetrics.tabHoverFill(for: colorScheme) : Color.clear,
+                            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        )
+                        .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .onHover { hoveredAutofillAccount = $0 ? account : (hoveredAutofillAccount == account ? nil : hoveredAutofillAccount) }
+                    .accessibilityIdentifier("browser-autofill-account-\(index)")
+                }
+            }
+
+            if let autofillError {
+                Text(autofillError)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 8)
+                    .padding(.bottom, 2)
+            }
+        }
+        .padding(8)
+        .frame(width: width, alignment: .leading)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color(nsColor: .separatorColor).opacity(0.75), lineWidth: 1)
+        }
+        .shadow(color: .black.opacity(colorScheme == .dark ? 0.36 : 0.14), radius: 16, y: 8)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("browser-autofill-popover")
+    }
+
+    private func saveLoginPopover(_ pending: EmbeddedBrowserSession.PendingLoginSave, width: CGFloat) -> some View {
+        let host = BrowserSavedLogins.displayHost(for: pending.origin)
+        let title = pending.isUpdate ? "Update password for \(host)?" : "Save login for \(host)?"
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                Image(systemName: "key.fill")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(Color.accentColor)
+                Text(title)
+                    .font(.system(size: 13, weight: .semibold))
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Button {
+                    session.dismissPendingLoginSave()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 20, height: 20)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Close save login prompt")
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Username")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.secondary)
+                    TextField("Username or email", text: $saveLoginUsername)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 12.5))
+                        .accessibilityIdentifier("browser-save-login-username")
+                }
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Password")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.secondary)
+                    HStack(spacing: 6) {
+                        Text(saveLoginRevealPassword ? pending.password : String(repeating: "•", count: min(max(8, pending.password.count), 16)))
+                            .font(.system(size: 12.5, design: saveLoginRevealPassword ? .monospaced : .default))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Button {
+                            saveLoginRevealPassword.toggle()
+                        } label: {
+                            Image(systemName: saveLoginRevealPassword ? "eye.slash" : "eye")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 20, height: 20)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(saveLoginRevealPassword ? "Hide password" : "Show password")
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                }
+            }
+
+            if let saveLoginError {
+                Text(saveLoginError)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.red)
+            }
+
+            HStack(spacing: 8) {
+                if !pending.isUpdate {
+                    Button("Never") {
+                        session.neverSavePendingLoginOrigin()
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .help("Never ask to save logins for \(host)")
+                    .accessibilityIdentifier("browser-save-login-never")
+                }
+                Spacer(minLength: 4)
+                Button("Not Now") {
+                    session.dismissPendingLoginSave()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .accessibilityIdentifier("browser-save-login-dismiss")
+
+                Button(pending.isUpdate ? "Update" : "Save") {
+                    if let error = session.savePendingLogin(username: saveLoginUsername) {
+                        saveLoginError = error
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .accessibilityIdentifier("browser-save-login-confirm")
+            }
+        }
+        .padding(12)
+        .frame(width: width, alignment: .leading)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color(nsColor: .separatorColor).opacity(0.75), lineWidth: 1)
+        }
+        .shadow(color: .black.opacity(colorScheme == .dark ? 0.36 : 0.14), radius: 16, y: 8)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("browser-save-login-popover")
     }
 
     private func addressSuggestionsDropdown(items: [ChromeProfileLibrary.Suggestion], width: CGFloat) -> some View {
