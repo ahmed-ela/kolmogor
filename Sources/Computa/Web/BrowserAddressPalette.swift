@@ -15,8 +15,9 @@ struct BrowserTitlebarAddressControls: View {
     let edit: () -> Void
 
     var body: some View {
+        let scale: CGFloat = rowHeight > 36 ? BrowserChromeMetrics.topBarScale : 1
         HStack(spacing: 4) {
-            BrowserHistoryButtons(session: session, selectedTab: tab)
+            BrowserHistoryButtons(session: session, selectedTab: tab, scale: scale)
             Button(action: edit) {
                 BrowserAddressPill(height: min(BrowserChromeMetrics.addressHeight, max(24, rowHeight - 4)), editing: false) {
                     Text(tab.url?.absoluteString ?? "Search or enter a website address")
@@ -37,12 +38,15 @@ struct BrowserAddressPill<Content: View>: View {
     let editing: Bool
     @ViewBuilder let content: () -> Content
 
+    private var scale: CGFloat { height > BrowserChromeMetrics.verticalTabHeight ? BrowserChromeMetrics.topBarScale : 1 }
+
     var body: some View {
-        HStack(spacing: 7) {
+        HStack(spacing: (7 * scale).rounded()) {
             Image(systemName: editing ? "magnifyingglass" : "globe").foregroundStyle(.secondary).accessibilityHidden(true)
             content()
         }
-        .padding(.horizontal, 12)
+        .font(.system(size: NSFont.systemFontSize * scale))
+        .padding(.horizontal, (12 * scale).rounded())
         .frame(height: height)
         .background(Color.primary.opacity(0.055), in: Capsule())
         .overlay { if editing { Capsule().strokeBorder(.secondary.opacity(0.7), lineWidth: 1.5).allowsHitTesting(false) } }

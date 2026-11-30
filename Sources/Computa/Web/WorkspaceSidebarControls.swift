@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 struct SidebarRailGeometry: Codable, Equatable, Sendable {
@@ -29,9 +30,9 @@ struct SidebarTitlebarToggle: View {
             state.workspaceWindows.withWindow(tabs) { state.isTaskSidebarCollapsed.toggle() }
         } label: {
             Image(systemName: "sidebar.left")
-                .font(.system(size: 15, weight: .medium))
+                .font(.system(size: 16.5, weight: .medium))
                 .foregroundStyle(.secondary)
-                .frame(width: 28, height: 22)
+                .frame(width: 31, height: 24)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.borderless)
@@ -45,19 +46,33 @@ struct SidebarTitlebarToggle: View {
 struct BrowserHistoryButtons: View {
     let session: EmbeddedBrowserSession
     let selectedTab: EmbeddedBrowserTab?
+    var scale: CGFloat = 1
+
+    private var buttonSize: CGFloat { (22 * scale).rounded() }
+    private var iconSize: CGFloat { NSFont.systemFontSize * scale }
 
     var body: some View {
         HStack(spacing: 2) {
             Button {
                 if let id = selectedTab?.id { session.goBack(tabID: id) }
-            } label: { Image(systemName: "chevron.left").frame(width: 22, height: 22).contentShape(Rectangle()) }
+            } label: {
+                Image(systemName: "chevron.left")
+                    .font(.system(size: iconSize))
+                    .frame(width: buttonSize, height: buttonSize)
+                    .contentShape(Rectangle())
+            }
             .disabled(selectedTab?.canGoBack != true)
             .help("Back")
             .accessibilityLabel("Back")
 
             Button {
                 if let id = selectedTab?.id { session.goForward(tabID: id) }
-            } label: { Image(systemName: "chevron.right").frame(width: 22, height: 22).contentShape(Rectangle()) }
+            } label: {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: iconSize))
+                    .frame(width: buttonSize, height: buttonSize)
+                    .contentShape(Rectangle())
+            }
             .disabled(selectedTab?.canGoForward != true)
             .help("Forward")
             .accessibilityLabel("Forward")
@@ -68,7 +83,9 @@ struct BrowserHistoryButtons: View {
                 else { session.reload(tabID: tab.id) }
             } label: {
                 Image(systemName: selectedTab?.isLoading == true ? "xmark" : "arrow.clockwise")
-                    .frame(width: 22, height: 22).contentShape(Rectangle())
+                    .font(.system(size: iconSize))
+                    .frame(width: buttonSize, height: buttonSize)
+                    .contentShape(Rectangle())
             }
             .disabled(selectedTab == nil || (selectedTab?.url == nil && selectedTab?.isLoading != true))
             .help(selectedTab?.isLoading == true ? "Stop loading" : "Reload")

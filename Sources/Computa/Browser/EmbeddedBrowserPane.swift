@@ -2,27 +2,33 @@ import AppKit
 import SwiftUI
 import WebKit
 
-/// The address pill and its insets define the window chrome. The original
-/// tab artwork and hit regions were laid out on a 160 × 26 point grid.
+/// The address pill and its insets define the top bar chrome (scaled +10% to 44pt).
+/// The right-side vertical browser tab rail retains its original 34pt tab sizing.
 enum BrowserChromeMetrics {
-    static let addressHeight: CGFloat = 34
+    static let topBarScale: CGFloat = 1.1
+    static let addressHeight: CGFloat = 38
     static let rowInset: CGFloat = 3
     static let rowHeight = addressHeight + 2 * rowInset
-    static let tabScale = addressHeight / 26
+    static let horizontalTabScale = addressHeight / 26
+    static let horizontalTabWidth = 160 * horizontalTabScale
+
+    static let verticalTabHeight: CGFloat = 34
+    static let tabScale = verticalTabHeight / 26
     static let tabWidth = 160 * tabScale
     static let railInset: CGFloat = 4
-    static let railWidth = addressHeight + 2 * railInset
+    static let railWidth = verticalTabHeight + 2 * railInset
     static let expandedRailWidth = tabWidth + 2 * railInset
     static let tabSpacing: CGFloat = 4
 
-    static func headerHeight(nativeInset: CGFloat) -> CGFloat {
-        nativeInset > 0 ? nativeInset : rowHeight
+    static func headerHeight(nativeInset: CGFloat, scaled: Bool = true) -> CGFloat {
+        guard nativeInset > 0 else { return rowHeight }
+        return scaled ? max(rowHeight, (nativeInset * topBarScale).rounded()) : nativeInset
     }
 
     static func verticalRailInlineHeight(tabCount: Int, showsNewTabButton: Bool) -> CGFloat {
         let rows = tabCount + (showsNewTabButton ? 1 : 0)
         guard rows > 0 else { return 0 }
-        return 2 * railInset + CGFloat(rows) * addressHeight + CGFloat(rows - 1) * tabSpacing
+        return 2 * railInset + CGFloat(rows) * verticalTabHeight + CGFloat(rows - 1) * tabSpacing
     }
 
     static func verticalRailPinsNewTab(tabCount: Int, showsNewTabButton: Bool, availableHeight: CGFloat) -> Bool {
@@ -328,8 +334,8 @@ struct EmbeddedBrowserPane: View {
             }
             .foregroundStyle(.secondary)
             .padding(.horizontal, compact ? 0 : 8 * scale)
-            .frame(width: compact ? BrowserChromeMetrics.addressHeight : BrowserChromeMetrics.tabWidth,
-                   height: BrowserChromeMetrics.addressHeight)
+            .frame(width: compact ? BrowserChromeMetrics.verticalTabHeight : BrowserChromeMetrics.tabWidth,
+                   height: BrowserChromeMetrics.verticalTabHeight)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -359,8 +365,8 @@ struct EmbeddedBrowserPane: View {
             if showsNewTabButton && !vertical {
                 Button { createTab() } label: {
                     Image(systemName: "plus")
-                        .font(.system(size: 16, weight: .medium))
-                        .frame(width: 24, height: 24)
+                        .font(.system(size: 17.5, weight: .medium))
+                        .frame(width: 26, height: 26)
                         .contentShape(Rectangle())
                 }
                 .contextMenu {
@@ -372,7 +378,7 @@ struct EmbeddedBrowserPane: View {
             }
         }
         .buttonStyle(.plain)
-        .padding(.horizontal, 8)
+        .padding(.horizontal, 9)
         .padding(.leading, titlebarLeadingInset)
         // The globe is a native accessory at the trailing edge of this row.
         .padding(.trailing, titlebarTrailingInset)
@@ -398,6 +404,7 @@ struct EmbeddedBrowserPane: View {
                             tab: tab,
                             selected: tab.id == selectedTab?.id,
                             compact: vertical && !railExpanded,
+                            vertical: vertical,
                             pinned: pinned,
                             isKimiProfile: session.isKimiProfileTab(tab.id),
                             onSelect: { session.selectTab(tab.id) },
@@ -444,13 +451,14 @@ struct EmbeddedBrowserPane: View {
     }
 
     private var navigationBar: some View {
-        HStack(spacing: 8) {
-            BrowserHistoryButtons(session: session, selectedTab: selectedTab)
+        HStack(spacing: 9) {
+            BrowserHistoryButtons(session: session, selectedTab: selectedTab, scale: BrowserChromeMetrics.topBarScale)
 
-            HStack(spacing: 7) {
-                HStack(spacing: 7) {
+            HStack(spacing: 8) {
+                HStack(spacing: 8) {
                     Image(systemName: addressFocused || address.isEmpty ? "magnifyingglass" : "globe")
-                        .frame(width: 16)
+                        .font(.system(size: 14.5))
+                        .frame(width: 18)
                         .foregroundStyle(.secondary)
                         .allowsHitTesting(false)
                         .accessibilityHidden(true)
@@ -479,7 +487,10 @@ struct EmbeddedBrowserPane: View {
                         focusAddressAndSelectAll()
                     }
                 }
-                Button { submitAddress(address) } label: { Image(systemName: "arrow.right") }
+                Button { submitAddress(address) } label: {
+                    Image(systemName: "arrow.right")
+                        .font(.system(size: 14.5))
+                }
                     .disabled(!addressFocused || address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     .opacity(addressFocused ? 1 : 0)
                     .allowsHitTesting(addressFocused)
@@ -487,14 +498,15 @@ struct EmbeddedBrowserPane: View {
                     .help("Go to address")
                     .accessibilityLabel("Go to address")
             }
-            .padding(.horizontal, 12)
+            .padding(.horizontal, 13)
             .frame(height: BrowserChromeMetrics.addressHeight)
             .background(.primary.opacity(0.055), in: Capsule())
             .overlay { Capsule().strokeBorder(Color.secondary.opacity(addressFocused ? 0.7 : 0), lineWidth: 1.5).allowsHitTesting(false) }
             if let workspace, !usesSidebarTabs {
                 Button { workspace.state.usesVerticalBrowserTabs.toggle() } label: {
                     Image(systemName: vertical ? "rectangle.topthird.inset.filled" : "sidebar.trailing")
-                        .frame(width: 24, height: 24)
+                        .font(.system(size: 14.5))
+                        .frame(width: 26, height: 26)
                         .contentShape(Rectangle())
                 }
                 .accessibilityLabel(vertical ? "Use horizontal browser tabs" : "Use vertical browser tabs")
@@ -509,12 +521,12 @@ struct EmbeddedBrowserPane: View {
                     if !workspace.state.keepsVerticalBrowserTabsExpanded { railHovered = false }
                 } label: {
                     Image(systemName: "sidebar.right")
-                        .font(.system(size: 14, weight: .medium))
+                        .font(.system(size: 15.5, weight: .medium))
                         .foregroundStyle(pinned ? .primary : .secondary)
-                        .frame(width: 24, height: 24)
+                        .frame(width: 26, height: 26)
                         .background(
                             BrowserChromeMetrics.tabFill(selected: pinned, hovered: expandButtonHovered, colorScheme: colorScheme),
-                            in: RoundedRectangle(cornerRadius: 6)
+                            in: RoundedRectangle(cornerRadius: 6.5)
                         )
                         .contentShape(Rectangle())
                 }
@@ -812,6 +824,7 @@ private struct EmbeddedBrowserTabButton: View {
     let tab: EmbeddedBrowserTab
     let selected: Bool
     let compact: Bool
+    let vertical: Bool
     let pinned: Bool
     let isKimiProfile: Bool
     let onSelect: () -> Void
@@ -828,7 +841,12 @@ private struct EmbeddedBrowserTabButton: View {
         return isKimiProfile ? "Kimi sign-in, " + pageTitle : pageTitle
     }
 
-    private let scale = BrowserChromeMetrics.tabScale
+    private var tabHeight: CGFloat { vertical ? BrowserChromeMetrics.verticalTabHeight : BrowserChromeMetrics.addressHeight }
+    private var tabWidth: CGFloat {
+        if compact { return tabHeight }
+        return vertical ? BrowserChromeMetrics.tabWidth : BrowserChromeMetrics.horizontalTabWidth
+    }
+    private var scale: CGFloat { vertical ? BrowserChromeMetrics.tabScale : BrowserChromeMetrics.horizontalTabScale }
     @State private var hovered = false
     @Environment(\.colorScheme) private var colorScheme
 
@@ -874,8 +892,7 @@ private struct EmbeddedBrowserTabButton: View {
         }
         .buttonStyle(.plain)
         .padding(.horizontal, compact ? 0 : 8 * scale)
-        .frame(width: compact ? BrowserChromeMetrics.addressHeight : BrowserChromeMetrics.tabWidth,
-               height: BrowserChromeMetrics.addressHeight)
+        .frame(width: tabWidth, height: tabHeight)
         .background(
             BrowserChromeMetrics.tabFill(selected: selected, hovered: hovered, colorScheme: colorScheme),
             in: RoundedRectangle(cornerRadius: 7 * scale)
@@ -1143,7 +1160,7 @@ private struct EmbeddedBrowserAddressField: NSViewRepresentable {
         field.cell?.isScrollable = true
         field.cell?.wraps = false
         field.lineBreakMode = .byClipping
-        field.font = .systemFont(ofSize: NSFont.systemFontSize)
+        field.font = .systemFont(ofSize: NSFont.systemFontSize * BrowserChromeMetrics.topBarScale)
         field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         field.setContentHuggingPriority(.defaultLow, for: .horizontal)
         field.setContentHuggingPriority(.required, for: .vertical)

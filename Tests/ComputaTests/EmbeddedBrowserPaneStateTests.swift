@@ -1753,6 +1753,7 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
             XCTAssertTrue(sidebarBehindLights)
             let leading = try XCTUnwrap(window.titlebarAccessoryViewControllers.first { $0.layoutAttribute == .left }?.view)
             let leadingEnd = leading.convert(leading.bounds, to: nil).maxX
+            let expectedHeaderHeight = BrowserChromeMetrics.headerHeight(nativeInset: window.frame.height - window.contentLayoutRect.maxY)
             let titleAligned = await waitForScriptBool(on: chat, script: """
                 (() => {
                     const title = document.querySelector('.toolbar-title-block strong');
@@ -1760,11 +1761,11 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
                     if (!row || title.textContent !== 'Review the layout') return false;
                     const text = title.getBoundingClientRect();
                     return text.left >= \(leadingEnd)
-                        && Math.abs(row.bottom - 1 - \(window.frame.height - window.contentLayoutRect.maxY)) <= 1
-                        && Math.abs((text.top + text.bottom) / 2 - \(window.frame.height - trafficLight.midY)) <= 2;
+                        && Math.abs(row.bottom - 1 - \(expectedHeaderHeight)) <= 1
+                        && Math.abs((text.top + text.bottom) / 2 - \(expectedHeaderHeight / 2)) <= 2;
                 })()
                 """)
-            XCTAssertTrue(titleAligned, "The chat title and its divider should line up with the native title bar")
+            XCTAssertTrue(titleAligned, "The chat title and its divider should line up with the scaled top menubar")
 
             let blankTitlebar = NSPoint(x: 300, y: trafficLight.midY)
             let dragTarget = try XCTUnwrap(frameView.hitTest(frameView.convert(blankTitlebar, from: nil)))
@@ -3887,12 +3888,17 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
         defer { window.close() }
         await settleLayout(hosting)
 
-        // Native .unifiedCompact toolbar raises the titlebar container above 32pt and centers the traffic lights.
+        // Native .unifiedCompact toolbar raises the titlebar container above 32pt and centers the traffic lights,
+        // while the top menubar scales up +10% (44pt) and the right-side vertical tab rail stays at 34pt / 42pt.
         XCTAssertNotNil(window.toolbar)
         XCTAssertEqual(window.toolbarStyle, .unifiedCompact)
         let titlebarHeight = window.frame.height - window.contentLayoutRect.maxY
-        XCTAssertEqual(titlebarHeight, BrowserChromeMetrics.rowHeight, accuracy: 2)
         XCTAssertGreaterThan(titlebarHeight, 36)
+        let scaledHeaderHeight = BrowserChromeMetrics.headerHeight(nativeInset: titlebarHeight)
+        XCTAssertEqual(scaledHeaderHeight, BrowserChromeMetrics.rowHeight, accuracy: 2)
+        XCTAssertEqual(BrowserChromeMetrics.rowHeight, 44)
+        XCTAssertEqual(BrowserChromeMetrics.verticalTabHeight, 34)
+        XCTAssertEqual(BrowserChromeMetrics.railWidth, 42)
         let close = try XCTUnwrap(window.standardWindowButton(.closeButton))
         let trafficLight = close.convert(close.bounds, to: nil)
         XCTAssertEqual(window.frame.height - trafficLight.midY, titlebarHeight / 2, accuracy: 2)
@@ -3907,7 +3913,7 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
         XCTAssertEqual(horizontalFrames[0].midY, trafficLight.midY, accuracy: 3)
 
         // Switch to vertical browser tabs: preference persists, address bar moves into the titlebar row,
-        // and tabs stack vertically in the trailing (right) rail.
+        // and tabs stack vertically in the trailing (right) rail at their original 34pt size.
         state.usesVerticalBrowserTabs = true
         let restoredSession = EmbeddedBrowserSession(persistent: false, defaults: prefs)
         defer { restoredSession.shutdown() }
@@ -3923,22 +3929,22 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
         let secondAnchor = try XCTUnwrap(verticalAnchors.first { $0.tab == .browser(secondWorkspaceID) })
         let firstRect = firstAnchor.convert(firstAnchor.bounds, to: nil)
         let secondRect = secondAnchor.convert(secondAnchor.bounds, to: nil)
-        XCTAssertEqual(firstRect.width, BrowserChromeMetrics.addressHeight, accuracy: 1)
-        XCTAssertEqual(firstRect.height, BrowserChromeMetrics.addressHeight, accuracy: 1)
-        XCTAssertEqual(secondRect.width, BrowserChromeMetrics.addressHeight, accuracy: 1)
-        XCTAssertEqual(secondRect.height, BrowserChromeMetrics.addressHeight, accuracy: 1)
+        XCTAssertEqual(firstRect.width, BrowserChromeMetrics.verticalTabHeight, accuracy: 1)
+        XCTAssertEqual(firstRect.height, BrowserChromeMetrics.verticalTabHeight, accuracy: 1)
+        XCTAssertEqual(secondRect.width, BrowserChromeMetrics.verticalTabHeight, accuracy: 1)
+        XCTAssertEqual(secondRect.height, BrowserChromeMetrics.verticalTabHeight, accuracy: 1)
         XCTAssertEqual(paneRect.maxX - firstRect.maxX, BrowserChromeMetrics.railInset, accuracy: 2, "Vertical tabs should align inside the right rail")
         // Newer browser tabs spawn below earlier tabs in the vertical rail (AppKit Y grows upward).
         XCTAssertEqual(state.windowBrowserTabs.map(\.workspaceID), [firstWorkspaceID, secondWorkspaceID])
         XCTAssertGreaterThan(firstRect.minY, secondRect.maxY - 1, "Newer vertical tabs should spawn below earlier tabs")
         XCTAssertEqual(firstRect.minX, secondRect.minX, accuracy: 1)
-        XCTAssertLessThanOrEqual(firstRect.maxY, window.contentLayoutRect.maxY + 1)
+        XCTAssertLessThanOrEqual(firstRect.maxY, window.frame.height - scaledHeaderHeight + 1)
 
         // The vertical rail scroll container spans all the way to the bottom of the window while tabs + "+" fit.
         let railScroll = try XCTUnwrap(nativeViews(in: pane).compactMap { $0 as? NSScrollView }.first)
         let railScrollRect = railScroll.convert(railScroll.bounds, to: nil)
         XCTAssertEqual(railScrollRect.minY, 0, accuracy: 1)
-        XCTAssertGreaterThan(railScrollRect.height, window.contentLayoutRect.height - 8)
+        XCTAssertGreaterThan(railScrollRect.height, window.frame.height - scaledHeaderHeight - 8)
         let inlineDoc = try XCTUnwrap(railScroll.documentView)
         XCTAssertEqual(
             inlineDoc.frame.height,
@@ -3950,7 +3956,7 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
         // Clicking the inline "+" directly below the newest tab spawns a 3rd tab at the bottom of the list.
         let inlinePlusPoint = NSPoint(
             x: secondRect.midX,
-            y: secondRect.minY - BrowserChromeMetrics.tabSpacing - BrowserChromeMetrics.addressHeight / 2
+            y: secondRect.minY - BrowserChromeMetrics.tabSpacing - BrowserChromeMetrics.verticalTabHeight / 2
         )
         XCTAssertGreaterThan(inlinePlusPoint.y, 100, "New-tab button should follow the last tab inline until the list fills the rail")
         try await clickInWindow(at: inlinePlusPoint, window: window, throughApplication: true)
@@ -4073,7 +4079,7 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
         await settleLayout(hosting)
         let overflowScroll = try XCTUnwrap(nativeViews(in: pane).compactMap { $0 as? NSScrollView }.first)
         let overflowScrollRect = overflowScroll.convert(overflowScroll.bounds, to: nil)
-        let expectedFooterHeight = BrowserChromeMetrics.addressHeight + 2 * BrowserChromeMetrics.railInset + 1
+        let expectedFooterHeight = BrowserChromeMetrics.verticalTabHeight + 2 * BrowserChromeMetrics.railInset + 1
         XCTAssertEqual(overflowScrollRect.minY, expectedFooterHeight, accuracy: 2, "Scrolling tabs should sit above the sticky + footer")
         let overflowDoc = try XCTUnwrap(overflowScroll.documentView)
         XCTAssertEqual(
@@ -4086,7 +4092,7 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
         // Clicking the sticky "+" at the bottom of the rail still spawns a new tab at the end of the list.
         let stickyPlusPoint = NSPoint(
             x: secondRect.midX,
-            y: BrowserChromeMetrics.railInset + BrowserChromeMetrics.addressHeight / 2
+            y: BrowserChromeMetrics.railInset + BrowserChromeMetrics.verticalTabHeight / 2
         )
         try await clickInWindow(at: stickyPlusPoint, window: window, throughApplication: true)
         await settleLayout(hosting)
@@ -4099,7 +4105,7 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
 
         // Clicking the top-right expand toggle pins the right vertical tab bar expanded and shrinks page content on the right; clicking again undoes it.
         XCTAssertFalse(state.keepsVerticalBrowserTabsExpanded)
-        let expandButtonPoint = NSPoint(x: paneRect.maxX - 34 - 8 - 12, y: trafficLight.midY)
+        let expandButtonPoint = NSPoint(x: paneRect.maxX - 38 - 9 - 13, y: trafficLight.midY)
         let selectedWebView = try XCTUnwrap(session.webView(for: try XCTUnwrap(session.selectedTabID)))
         let collapsedWebRect = selectedWebView.convert(selectedWebView.bounds, to: nil)
         XCTAssertEqual(collapsedWebRect.minX, paneRect.minX, accuracy: 2, "Web content should start at the browser pane's leading edge")
@@ -4159,7 +4165,7 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
         await settleLayout(hosting)
         XCTAssertFalse(state.keepsVerticalBrowserTabsExpanded, "Clicking the top-right toggle again should unpin and collapse the vertical tab rail")
         let recollapsedTabRect = expandedTabAnchor.convert(expandedTabAnchor.bounds, to: nil)
-        XCTAssertEqual(recollapsedTabRect.width, BrowserChromeMetrics.addressHeight, accuracy: 2)
+        XCTAssertEqual(recollapsedTabRect.width, BrowserChromeMetrics.verticalTabHeight, accuracy: 2)
         let recollapsedWebRect = selectedWebView.convert(selectedWebView.bounds, to: nil)
         XCTAssertEqual(recollapsedWebRect.minX, paneRect.minX, accuracy: 2)
         XCTAssertEqual(paneRect.maxX - recollapsedWebRect.maxX, BrowserChromeMetrics.railWidth, accuracy: 2)

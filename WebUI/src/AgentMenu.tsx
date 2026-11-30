@@ -19,7 +19,7 @@ export function AgentMenu({ taskID, name, profile, canStartFresh, post }: {
   }
   return <>
     <DropdownMenu>
-      <DropdownMenuTrigger asChild><Button variant="ghost" size="icon-xs" aria-label="Agent menu" title="Agent menu"><Icon name="more" size={16} /></Button></DropdownMenuTrigger>
+      <DropdownMenuTrigger asChild><Button variant="ghost" size="icon-xs" className="toolbar-icon-button" aria-label="Agent menu" title="Agent menu"><Icon name="more" size={18} /></Button></DropdownMenuTrigger>
       <DropdownMenuContent align="end" className="queue-menu-content">
         <DropdownMenuItem disabled={!canStartFresh} onSelect={() => post({action:'startFresh', taskID})}>Start fresh</DropdownMenuItem>
         <DropdownMenuItem disabled={!profile?.history.length} onSelect={() => setPanel('history')}>History</DropdownMenuItem>
