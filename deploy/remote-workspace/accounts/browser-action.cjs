@@ -303,6 +303,20 @@ async function verificationMethod(item, action) {
     method:result.kind})};
 }
 
+// Only disclose the kind of visible control, never field values or private URLs.
+async function signInHandoff(item, action) {
+  const location = item.page.url();
+  let message = 'This tab opened a private sign-in page.';
+  if (action.tool === 'browser_read' && item.id === action.tab &&
+      new URL(location).origin === 'https://login.microsoftonline.com') {
+    const password = await item.page.evaluate(() => Array.from(document.querySelectorAll('input[type=password]'))
+      .some(field => !field.disabled && field.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}))).catch(() => false);
+    if (password && item.page.url() === location && await continuesSignIn(item,action.url,false))
+      message = 'Microsoft is asking for a password in the original sign-in tab.';
+  }
+  return {ok:false,signInRequired:true,output:message+' Continue sign-in opens the original tab. Sign-in is unverified.'};
+}
+
 async function githubReturn(item, observedURL) {
   if (new URL(observedURL).origin !== 'https://github.com') return;
   const history = await item.cdp.send('Page.getNavigationHistory');
@@ -319,6 +333,103 @@ async function githubReturn(item, observedURL) {
     ? document.querySelector('meta[name="user-login"]')?.content : null, entry.url);
   if (/^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?$/i.test(login || '') && item.page.url() === entry.url)
     return {host:'github.com',step:'signed-in',login};
+}
+
+// Runs in the isolated world on the exact AX node resolved by Chrome. Input
+// coordinates and keystrokes never come from the foreground desktop.
+function prepareInput(tool, expectedURL, receipt, key) {
+  const target = this;
+  const sensitive = 'input[type=password],input[type=file],[autocomplete~="one-time-code"],[autocomplete~="current-password"],[autocomplete~="new-password"]';
+  function available() {
+    const anchor = target.closest('a[href]');
+    return window === top && target.ownerDocument === document && location.href === expectedURL && target.isConnected &&
+      target.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}) &&
+      !target.closest('[inert],:disabled,[aria-disabled=true]') && !target.matches(sensitive) &&
+      !target.closest('label')?.control?.matches(sensitive) &&
+      !target.form?.querySelector(sensitive) &&
+      (!anchor || ['http:', 'https:'].includes(new URL(anchor.href).protocol));
+  }
+  if (!available()) return;
+  const mouse = tool === 'browser_click';
+  if (mouse) target.scrollIntoView({block:'nearest',inline:'nearest',behavior:'instant'});
+  else target.focus({preventScroll:true});
+  if (!available() || (!mouse && target.getRootNode().activeElement !== target)) return;
+  const rect = target.getBoundingClientRect();
+  const x = (Math.max(0,rect.left) + Math.min(innerWidth,rect.right)) / 2;
+  const y = (Math.max(0,rect.top) + Math.min(innerHeight,rect.bottom)) / 2;
+  if (mouse && !target.contains(target.getRootNode().elementFromPoint(x,y))) return;
+  const events = mouse ? ['pointerdown','mousedown','pointerup','mouseup','click'] : ['keydown','keyup'];
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 2000);
+  const finish = () => {clearTimeout(timer); controller.abort();};
+  window[receipt + 'Stop'] = finish;
+  for (const type of events) window.addEventListener(type, event => {
+    if (!event.isTrusted || (mouse ? event.button !== 0 : event.key !== (key === 'Space' ? ' ' : key))) return;
+    if (!available() || !event.composedPath().includes(target) ||
+        (!mouse && target.getRootNode().activeElement !== target)) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      return;
+    }
+    if (type === (mouse ? 'click' : 'keydown')) window[receipt]('observed');
+  }, {capture:true,signal:controller.signal});
+  return {x,y};
+}
+
+// If the renderer navigates between the final check and input dispatch, the
+// replacement document must not receive that gesture. Install before its scripts.
+function guardReplacementDocument(name) {
+  const controller = new AbortController();
+  for (const type of ['pointerdown','mousedown','pointerup','mouseup','click','keydown','keypress','keyup','beforeinput'])
+    window.addEventListener(type,event => {
+      if (event.isTrusted) { event.preventDefault(); event.stopImmediatePropagation(); }
+    },{capture:true,signal:controller.signal});
+  window[name] = () => controller.abort();
+  setTimeout(()=>controller.abort(),5000);
+}
+
+async function nativeInput(page, cdp, frame, objectId, executionContextId, action) {
+  const mouse = action.tool === 'browser_click';
+  if (!mouse && !['Enter','Escape','Space','ArrowUp','ArrowDown','ArrowLeft','ArrowRight'].includes(action.key)) return {ok:false,output:'Unsupported key.'};
+  const name = 'kolmogorInput' + require('node:crypto').randomBytes(12).toString('hex');
+  let received = false, navigationGuard;
+  const expires = Date.now() + 1500;
+  const observed = event => {
+    if (event.name === name && event.executionContextId === executionContextId && event.payload === 'observed') received = true;
+  };
+  cdp.on('Runtime.bindingCalled',observed);
+  try {
+    await cdp.send('Page.enable');
+    await cdp.send('Runtime.enable');
+    navigationGuard = await cdp.send('Page.addScriptToEvaluateOnNewDocument',{
+      source:'('+guardReplacementDocument.toString()+')('+JSON.stringify(name+'Release')+')',worldName:'Kolmogor workspace actions'
+    });
+    await cdp.send('Runtime.addBinding',{name,executionContextId});
+    const ready = await cdp.send('Runtime.callFunctionOn',{objectId,functionDeclaration:prepareInput.toString(),
+      arguments:[action.tool,action.url,name,action.key || ''].map(value=>({value})),returnByValue:true});
+    const point = ready.result.value;
+    if (ready.exceptionDetails || !point) return {ok:false,output:'The observed control is unavailable, covered, or lost focus.'};
+    const current = (await cdp.send('Page.getFrameTree')).frameTree.frame;
+    if (Date.now() > expires - 500 || current.loaderId !== frame.loaderId || current.url !== action.url) return {ok:false,output:'The page changed. Read it again.'};
+    if (mouse) await page.mouse.click(point.x,point.y);
+    else await page.keyboard.press(action.key);
+    // Flush earlier binding notifications even when the action navigated.
+    await cdp.send('Page.getFrameTree');
+    if (!received) throw Error('Input outcome unconfirmed');
+    return {ok:true,output:'Chrome delivered the input to the observed control. The result is unverified.'};
+  } finally {
+    if (navigationGuard) {
+      await cdp.send('Page.removeScriptToEvaluateOnNewDocument',navigationGuard).catch(()=>{});
+      const world = await cdp.send('Page.createIsolatedWorld',{frameId:frame.id,worldName:'Kolmogor workspace actions'}).catch(()=>null);
+      if (world) await cdp.send('Runtime.callFunctionOn',{executionContextId:world.executionContextId,
+        functionDeclaration:'function(name){window[name]?.(); delete window[name];}',arguments:[{value:name+'Release'}]}).catch(()=>{});
+    }
+    cdp.off('Runtime.bindingCalled',observed);
+    await cdp.send('Runtime.callFunctionOn',{objectId,functionDeclaration:
+      'function(name){ window[name+"Stop"]?.(); delete window[name+"Stop"]; delete window[name]; }',
+      arguments:[{value:name}]}).catch(()=>{});
+    await cdp.send('Runtime.removeBinding',{name}).catch(()=>{});
+  }
 }
 
 async function browserAction(context, action) {
@@ -410,7 +521,7 @@ async function browserAction(context, action) {
     if (action.tool === 'browser_resume_sms') return result(false,'The SMS choice has changed. The previous reference has expired.');
     const choice = await googleAccountChoice(matching[0],action,action.verifiedGoogleEmail);
     if (choice) return choice;
-    return {ok:false, signInRequired:true, output:'This tab opened a private sign-in page. Continue sign-in opens the original tab. Sign-in is unverified.'};
+    return signInHandoff(matching[0],action);
   }
   if (action.tool === 'focus_sign_in') return result(false,'The sign-in tab is no longer available.');
   if (['browser_choose_method','browser_resume_sms','browser_resend_sms'].includes(action.tool)) return result(false,'The original SMS choice is unavailable.');
@@ -445,53 +556,25 @@ async function browserAction(context, action) {
     return result(false,'The control changed.');
   const {executionContextId} = await cdp.send('Page.createIsolatedWorld',{frameId:frame.id,worldName:'Kolmogor workspace actions'});
   const {object} = await cdp.send('DOM.resolveNode',{backendNodeId,executionContextId});
-  // This fixed function runs in an isolated world. The agent supplies data arguments only.
-  function act(tool, value, expectedURL) {
-    if (location.href!==expectedURL || !this.isConnected || !this.getClientRects().length ||
-        this.matches(':disabled,[aria-disabled=true],input[type=password],input[type=file]') ||
+  if (action.tool === 'browser_click' || action.tool === 'browser_press')
+    return nativeInput(page,cdp,frame,object.objectId,executionContextId,action);
+  if (action.tool !== 'browser_fill') return result(false,'Unknown action.');
+  function fill(value, expectedURL) {
+    if (this.ownerDocument!==document || location.href!==expectedURL || !this.isConnected || !this.getClientRects().length ||
+        this.matches(':disabled,[aria-disabled=true],[autocomplete~="one-time-code"],[autocomplete~="current-password"],[autocomplete~="new-password"]') ||
         this.closest('[inert]')) return 'Control unavailable';
-    if (tool === 'browser_click') {
-      const link = this.closest('a[href]');
-      if (link && !['http:','https:'].includes(new URL(link.href).protocol)) return 'Unsupported link';
-      this.click();
-    } else if (tool === 'browser_fill') {
-      const proto = this instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype :
-        this instanceof HTMLInputElement && ['text','email','url','tel','number','search'].includes(this.type) ? HTMLInputElement.prototype : null;
-      if (this.readOnly || (!proto && !this.isContentEditable)) return 'Field unavailable';
-      this.focus();
-      if (proto) Object.getOwnPropertyDescriptor(proto,'value').set.call(this,value);
-      else this.textContent = value;
-      this.dispatchEvent(new Event('input',{bubbles:true}));
-      this.dispatchEvent(new Event('change',{bubbles:true}));
-    } else if (tool === 'browser_press') {
-      // Dispatch inside the same document and on the element the user approved.
-      // A focus or navigation change must never redirect a keystroke to another control.
-      this.focus();
-      if (document.activeElement !== this || location.href !== expectedURL) return 'Control lost focus';
-      const key = value === 'Space' ? ' ' : value;
-      const event = type => new KeyboardEvent(type, {key, code:value, bubbles:true, cancelable:true});
-      const allowDefault = this.dispatchEvent(event('keydown'));
-      if (!this.isConnected || location.href !== expectedURL || document.activeElement !== this) return 'dispatched';
-      const released = this.dispatchEvent(event('keyup'));
-      if (allowDefault && released) {
-        if (this.matches('button,input[type=button],input[type=submit],input[type=reset]') ||
-            (value === 'Space' && this.matches('input[type=checkbox],input[type=radio]')) ||
-            (value === 'Enter' && this.matches('a[href]'))) {
-          if (value === 'Enter' || value === 'Space') {
-            if (this.matches('a[href]') && !['http:','https:'].includes(new URL(this.href).protocol)) return 'Unsupported link';
-            this.click();
-          }
-        } else if (value === 'Enter' && this instanceof HTMLInputElement && this.form) {
-          this.form.requestSubmit();
-        }
-      }
-    }
-    else return 'Unknown action';
+    const proto = this instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype :
+      this instanceof HTMLInputElement && ['text','email','url','tel','number','search'].includes(this.type) ? HTMLInputElement.prototype : null;
+    if (this.readOnly || (!proto && !this.isContentEditable)) return 'Field unavailable';
+    this.focus();
+    if (proto) Object.getOwnPropertyDescriptor(proto,'value').set.call(this,value);
+    else this.textContent = value;
+    this.dispatchEvent(new Event('input',{bubbles:true}));
+    this.dispatchEvent(new Event('change',{bubbles:true}));
     return 'dispatched';
   }
-  if (action.tool === 'browser_press' && !['Enter','Escape','Space'].includes(action.key)) return result(false,'Unsupported key.');
-  const observed = await cdp.send('Runtime.callFunctionOn',{objectId:object.objectId,functionDeclaration:act.toString(),
-    arguments:[{value:action.tool},{value:action.key ?? action.text ?? ''},{value:url}],returnByValue:true});
+  const observed = await cdp.send('Runtime.callFunctionOn',{objectId:object.objectId,functionDeclaration:fill.toString(),
+    arguments:[{value:action.text},{value:url}],returnByValue:true});
   if (observed.exceptionDetails) throw Error('Action outcome unconfirmed');
   if (observed.result.value !== 'dispatched') return result(false,observed.result.value);
   return result(true,'Action dispatched to the observed control. The result is unverified.');
