@@ -84,8 +84,8 @@ function SiteIcon({ tab }: { tab: WorkspaceBrowser }) {
   return letter ? <span aria-hidden="true" className="site-initial">{letter}</span> : <Icon name="browser" size={16} />;
 }
 
-export function WorkspaceSidebar({ snapshot, search, setSearch, nativeHost, post }: {
-  snapshot: AppSnapshot; search: string; setSearch: (value: string) => void; nativeHost: boolean; post: Action;
+export function WorkspaceSidebar({ snapshot, search, setSearch, nativeHost, post, onNewChat }: {
+  snapshot: AppSnapshot; search: string; setSearch: (value: string) => void; nativeHost: boolean; post: Action; onNewChat?: () => void;
 }) {
   const dragging = useRef<WorkspaceTab | null>(null);
   const tabList = useRef<HTMLElement | null>(null);
@@ -135,6 +135,11 @@ export function WorkspaceSidebar({ snapshot, search, setSearch, nativeHost, post
     onMouseLeave={() => { if (!nativeHost && snapshot.isTaskSidebarCollapsed) post({ action: 'setTaskSidebarPeeked', peeked: false }); }}>
     <div className="window-drag-strip" style={snapshot.titlebarHeight ? { height: snapshot.titlebarHeight + 'px' } : undefined}>
       {!snapshot.mixesBrowserTabsInSidebar && !nativeControls && sidebarToggle}
+      {!snapshot.mixesBrowserTabsInSidebar && !nativeControls && onNewChat && (
+        <Button variant="ghost" size="icon-xs" aria-label="New agent" title="New agent (⇧⌘N)" onClick={onNewChat}>
+          <Icon name="compose" size={18} />
+        </Button>
+      )}
     </div>
     {snapshot.mixesBrowserTabsInSidebar && <div className="sidebar-controls-row">
       {sidebarToggle}

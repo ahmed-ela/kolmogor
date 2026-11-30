@@ -1779,22 +1779,34 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
             XCTAssertTrue(dragTarget.mouseDownCanMoveWindow)
             XCTAssertFalse(dragTarget === chat || dragTarget.isDescendant(of: chat))
 
-            let compose = try composeButton(in: chat)
-            let button = compose.convert(compose.bounds, to: nil)
-            let chatFrame = chat.convert(chat.bounds, to: nil)
-            XCTAssertFalse(compose.isHidden)
-            XCTAssertEqual(button.midY, trafficLight.midY, accuracy: 3)
-            if presented {
-                XCTAssertEqual(button.maxX, chatFrame.maxX - 6, accuracy: 1)
-            } else {
-                XCTAssertLessThanOrEqual(button.maxX, frame.minX)
-            }
+            XCTAssertFalse(nativeViews(in: chat).contains { $0.identifier?.rawValue == "chat-new" },
+                           "New chat button should live in the leading titlebar accessory beside the sidebar toggle")
+            let leadingFrame = leading.convert(leading.bounds, to: nil)
+            XCTAssertGreaterThanOrEqual(leadingFrame.width, 60)
+            XCTAssertEqual(leadingFrame.midY, trafficLight.midY, accuracy: 3)
+            XCTAssertGreaterThanOrEqual(leadingFrame.minX, trafficLight.maxX)
+            let newChatPoint = NSPoint(x: leadingFrame.maxX - 15.5, y: leadingFrame.midY)
             let count = state.tasks.count
-            try await clickInWindow(at: NSPoint(x: button.midX, y: button.midY), window: window)
+            try await clickInWindow(at: newChatPoint, window: window)
             XCTAssertEqual(state.tasks.count, count)
             XCTAssertEqual(state.selectedTaskID, state.workspaceTabs.newAgentDraft?.task.id)
             XCTAssertNotEqual(state.selectedTaskID, task.id)
             state.selectTask(task.id)
+
+            if width == 1100 {
+                state.isTaskSidebarCollapsed = true
+                await settleLayout(hosting)
+                let collapsedTitleClears = await waitForScriptBool(on: chat, script: """
+                    (() => {
+                        const title = document.querySelector('.toolbar-title-block strong');
+                        if (!title) return false;
+                        return title.getBoundingClientRect().left >= \(leadingFrame.maxX);
+                    })()
+                    """)
+                XCTAssertTrue(collapsedTitleClears, "Collapsed chat title should clear both sidebar toggle and new chat button")
+                state.isTaskSidebarCollapsed = false
+                await settleLayout(hosting)
+            }
 
             guard presented else { continue }
             let split = try XCTUnwrap(nativeViews(in: hosting).compactMap { $0 as? NSSplitView }.first)
@@ -1802,9 +1814,9 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
             if width == 1280 {
                 split.setPosition(760, ofDividerAt: 0)
                 await settleLayout(hosting)
-                let moved = compose.convert(compose.bounds, to: nil)
-                XCTAssertEqual(moved.maxX, chat.convert(chat.bounds, to: nil).maxX - 6, accuracy: 1)
-                XCTAssertLessThan(moved.maxX, pane.convert(pane.bounds, to: nil).minX)
+                let movedLeading = leading.convert(leading.bounds, to: nil)
+                XCTAssertEqual(movedLeading.minX, leadingFrame.minX, accuracy: 1)
+                XCTAssertLessThan(movedLeading.maxX, pane.convert(pane.bounds, to: nil).minX)
             }
             let tabs = try XCTUnwrap(nativeViews(in: pane).compactMap { $0 as? NSScrollView }.first)
             let strip = tabs.convert(tabs.bounds, to: nil)

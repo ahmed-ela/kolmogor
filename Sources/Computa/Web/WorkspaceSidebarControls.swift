@@ -20,6 +20,22 @@ final class SidebarRail: NSResponder {
     override func mouseExited(with event: NSEvent) { onHover(false) }
 }
 
+struct LeadingTitlebarControls: View {
+    let state: AppState
+    let tabs: WorkspaceTabs
+    let showsNewChat: Bool
+    let onNewChat: () -> Void
+
+    var body: some View {
+        HStack(spacing: 2) {
+            SidebarTitlebarToggle(state: state, tabs: tabs)
+            if showsNewChat {
+                NewChatTitlebarButton(state: state, tabs: tabs, action: onNewChat)
+            }
+        }
+    }
+}
+
 struct SidebarTitlebarToggle: View {
     let state: AppState
     let tabs: WorkspaceTabs
@@ -40,6 +56,30 @@ struct SidebarTitlebarToggle: View {
         .accessibilityLabel(label)
         .help(label)
         .disabled(tabs.presentedSheet != nil || state.approvalGateBlocksInteraction)
+    }
+}
+
+struct NewChatTitlebarButton: View {
+    let state: AppState
+    let tabs: WorkspaceTabs
+    let action: () -> Void
+
+    var body: some View {
+        let hidden = tabs.presentedSheet != nil || tabs.showsPrimaryBrowser
+        Button(action: action) {
+            Image(systemName: "square.and.pencil")
+                .font(.system(size: 16.5, weight: .medium))
+                .foregroundStyle(.secondary)
+                .frame(width: 31, height: 24)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.borderless)
+        .accessibilityIdentifier("chat-new")
+        .accessibilityLabel("New agent")
+        .help("New agent (⇧⌘N)")
+        .opacity(hidden ? 0 : 1)
+        .allowsHitTesting(!hidden)
+        .disabled(hidden || state.approvalGateBlocksInteraction)
     }
 }
 
