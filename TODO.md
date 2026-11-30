@@ -18,6 +18,14 @@ not remaining feature requirements or instructions to reconnect Chrome.
   revival, or action replay (building on [agent instructions](docs/AGENT-INSTRUCTIONS.md)),
   layered memory vs. rolling conversation context to prevent multi-compaction
   drift, and longitudinal multi-compaction qualification benchmarks.
+- [ ] **Support agent-created automations and decide whether to expose an automations UI — [issue #210](https://github.com/ahmed-ela/kolmogor/issues/210).**
+  Future TODO (do not implement until scheduled). Allow agents to create,
+  manage, run, and clean up automations (recurring schedules, one-shot timers,
+  watchers, and background workflows) with clear permission, restart, and
+  run-budget boundaries. Explicitly decide the UX question: keep automations
+  agent-managed / conversational, provide a minimal visibility & kill-switch
+  surface (e.g., per-agent settings/badges), or expose a dedicated Automations
+  interface.
 
 ## Reduce the Swift footprint
 
