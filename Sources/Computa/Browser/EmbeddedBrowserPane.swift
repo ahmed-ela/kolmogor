@@ -61,6 +61,13 @@ enum BrowserChromeMetrics {
     }
 }
 
+private struct InlineBrowserAddressBounds: PreferenceKey {
+    static var defaultValue: Anchor<CGRect>? { nil }
+    static func reduce(value: inout Anchor<CGRect>?, nextValue: () -> Anchor<CGRect>?) {
+        value = nextValue() ?? value
+    }
+}
+
 /// A presentation-only component. The injected session owns tab lifetimes, so
 /// collapsing this pane or showing Settings never closes pages or loses logins.
 @MainActor
@@ -71,6 +78,7 @@ struct EmbeddedBrowserPane: View {
     var workspacePageID: UUID?
     var workspace: (state: AppState, tabs: WorkspaceTabs)?
     var openTitlebarAddress: (() -> Void)?
+    var externalAddressFocusRequest = 0
     var reservesWindowTitlebar = false
     var showsNewTabButton = true
     var titlebarLeadingInset: CGFloat = 0
@@ -89,6 +97,7 @@ struct EmbeddedBrowserPane: View {
     @State private var addressEdited = false
     @State private var suppressInlineAutofill = false
     @State private var addressSuggestions = ChromeProfileLibrary.Results()
+    @State private var recentHistory: [ChromeProfileLibrary.Suggestion] = []
     @State private var selectedSuggestionIndex: Int?
     @State private var hoveredSuggestionURL: URL?
     @State private var topSites: [ChromeProfileLibrary.Suggestion] = []
@@ -96,6 +105,8 @@ struct EmbeddedBrowserPane: View {
     @State private var addressError: String?
     @State private var addressFocused = false
     @State private var addressFocusRequest = 0
+    @State private var lastExternalAddressFocusRequest = 0
+    @State private var addressFocusProtectsPage = false
     @State private var addressBlurRequest = 0
     @State private var railHovered = false
     @State private var newTabHovered = false
@@ -108,19 +119,35 @@ struct EmbeddedBrowserPane: View {
     private var railExpanded: Bool { railPinnedExpanded || railHovered }
 
     private var visibleAddressSuggestions: [ChromeProfileLibrary.Suggestion] {
-        guard addressFocused, addressEdited,
-              !addressTypedQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              addressSuggestions.query == addressTypedQuery else { return [] }
-        return addressSuggestions.entries
+        guard addressFocused, !isInteractionBlocked, !usesSidebarTabs else { return [] }
+        let trimmed = addressTypedQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !addressEdited || trimmed.isEmpty {
+            let currentURL = selectedTab?.url
+            let filtered = addressEdited ? recentHistory : recentHistory.filter { $0.url != currentURL }
+            return Array(filtered.prefix(6))
+        }
+        if addressSuggestions.query == addressTypedQuery {
+            return addressSuggestions.entries
+        }
+        return ChromeProfileLibrary.filterCached(addressSuggestions.entries + recentHistory + topSites,
+                                                 for: addressTypedQuery, limit: 6)
+    }
+
+    private var inlineAddressCompletionMatch: (completed: String, suggestion: ChromeProfileLibrary.Suggestion)? {
+        guard addressFocused, addressEdited, !suppressInlineAutofill, selectedSuggestionIndex == nil else { return nil }
+        return ChromeProfileLibrary.inlineCompletionMatch(for: addressTypedQuery, from: visibleAddressSuggestions)
     }
 
     private var inlineAddressCompletion: String? {
-        guard addressFocused, addressEdited, !suppressInlineAutofill, selectedSuggestionIndex == nil else { return nil }
-        return ChromeProfileLibrary.inlineCompletion(for: addressTypedQuery, from: visibleAddressSuggestions)
+        inlineAddressCompletionMatch?.completed
     }
 
     private var addressSearchKey: String {
         addressFocused && addressEdited ? addressTypedQuery : ""
+    }
+
+    private var recentHistoryLoadKey: String {
+        "\(addressFocused)-\(topSitesRevision)"
     }
 
     private var showsEmptyPage: Bool {
@@ -160,19 +187,23 @@ struct EmbeddedBrowserPane: View {
                 .overlay(alignment: .trailing) {
                     if vertical { verticalRail }
                 }
-                .overlay(alignment: .top) {
-                    if !visibleAddressSuggestions.isEmpty {
-                        addressSuggestionsDropdown
-                    }
-                }
                 .animation(reduceMotion ? nil : .easeInOut(duration: 0.14), value: railPinnedExpanded)
         }
         .background(Color(nsColor: .windowBackgroundColor))
+        .overlayPreferenceValue(InlineBrowserAddressBounds.self) { anchor in
+            anchoredAddressDropdown(at: anchor)
+        }
         .accessibilityIdentifier("embedded-browser-pane")
         .focusedSceneValue(\.browserZoomTabID, selectedTab?.id)
         .focusedValue(\.browserPaneFocused, true)
-        .focusedSceneValue(\.focusBrowserAddress, focusAddressAndSelectAll)
+        .focusedSceneValue(\.focusBrowserAddress, focusAddressFromCommand)
         .onAppear { synchronizeAddress() }
+        .onChange(of: externalAddressFocusRequest, initial: true) { _, request in
+            guard request > lastExternalAddressFocusRequest else { return }
+            lastExternalAddressFocusRequest = request
+            synchronizeAddress()
+            focusAddressAndSelectAll(protectPage: true)
+        }
         .onChange(of: selectedTab?.id) { _, _ in
             addressError = nil
             clearAddressSuggestions()
@@ -181,12 +212,20 @@ struct EmbeddedBrowserPane: View {
         .onChange(of: selectedTab?.url) { _, _ in synchronizeAddress() }
         .onChange(of: addressFocused) { _, focused in
             if !focused {
+                addressFocusProtectsPage = false
                 clearAddressSuggestions()
                 synchronizeAddress()
             }
         }
         .onChange(of: isInteractionBlocked) { _, blocked in
             if blocked { blurAddress() }
+        }
+        .task(id: recentHistoryLoadKey) {
+            guard addressFocused, let library = session.historyLibrary else { return }
+            let places = await Task.detached(priority: .userInitiated) {
+                (try? library.recentPlaces(limit: 6)) ?? []
+            }.value
+            if !Task.isCancelled { recentHistory = places }
         }
         .task(id: addressSearchKey) {
             guard !addressSearchKey.isEmpty else {
@@ -467,25 +506,38 @@ struct EmbeddedBrowserPane: View {
                         text: $address,
                         isFocused: $addressFocused,
                         focusRequest: addressFocusRequest,
+                        protectOnFocusRequest: addressFocusProtectsPage,
                         blurRequest: addressBlurRequest,
                         placeholder: "Search or enter a website address",
                         typedPrefix: addressTypedQuery,
                         inlineCompletion: inlineAddressCompletion,
+                        protectFocus: { field, active in
+                            if let id = selectedTab?.id {
+                                session.protectCommandField(field, on: id, active: active)
+                            }
+                        },
                         onUserEdit: { value, isDeletion in
                             addressEdited = true
                             selectedSuggestionIndex = nil
                             suppressInlineAutofill = isDeletion
                             addressTypedQuery = value
                         },
+                        onAcceptInlineCompletion: { accepted in
+                            addressEdited = true
+                            selectedSuggestionIndex = nil
+                            suppressInlineAutofill = false
+                            addressTypedQuery = accepted
+                            address = accepted
+                        },
                         onMoveSelection: moveSuggestionSelection,
                         onSubmit: submitAddress,
-                        onCancel: blurAddress
+                        onCancel: { blurAddress(focusPage: true) }
                     )
                 }
                 .frame(maxHeight: .infinity)
                 .background {
                     AddressFieldClickTarget {
-                        focusAddressAndSelectAll()
+                        focusAddressAndSelectAll(protectPage: false)
                     }
                 }
                 Button { submitAddress(address) } label: {
@@ -503,6 +555,7 @@ struct EmbeddedBrowserPane: View {
             .frame(height: BrowserChromeMetrics.addressHeight)
             .background(.primary.opacity(0.055), in: Capsule())
             .overlay { Capsule().strokeBorder(Color.secondary.opacity(addressFocused ? 0.7 : 0), lineWidth: 1.5).allowsHitTesting(false) }
+            .anchorPreference(key: InlineBrowserAddressBounds.self, value: .bounds) { $0 }
             if let workspace, !usesSidebarTabs {
                 Button { workspace.state.usesVerticalBrowserTabs.toggle() } label: {
                     Image(systemName: vertical ? "rectangle.topthird.inset.filled" : "sidebar.trailing")
@@ -543,11 +596,50 @@ struct EmbeddedBrowserPane: View {
         .buttonStyle(.borderless)
     }
 
-    private var addressSuggestionsDropdown: some View {
+    @ViewBuilder
+    private func anchoredAddressDropdown(at anchor: Anchor<CGRect>?) -> some View {
         let items = visibleAddressSuggestions
+        let active = addressFocused && !isInteractionBlocked && !usesSidebarTabs
+        let showsDropdown = active && !items.isEmpty
+        if let anchor {
+            GeometryReader { geometry in
+                let rect = geometry[anchor]
+                let maxAvailableWidth = max(200, geometry.size.width - 16)
+                let dropdownWidth = min(max(rect.width, min(320, maxAvailableWidth)), maxAvailableWidth)
+                let dropdownX = min(max(8, rect.minX), max(8, geometry.size.width - dropdownWidth - 8))
+                let railReservedWidth: CGFloat = vertical
+                    ? (railPinnedExpanded ? BrowserChromeMetrics.expandedRailWidth : BrowserChromeMetrics.railWidth)
+                    : 0
+                ZStack(alignment: .topLeading) {
+                    if active && addressFocusProtectsPage {
+                        Color.clear
+                            .contentShape(Rectangle())
+                            .frame(width: max(0, geometry.size.width - railReservedWidth),
+                                   height: max(0, geometry.size.height - rect.maxY))
+                            .offset(y: rect.maxY)
+                            .onTapGesture { blurAddress(focusPage: true) }
+                    }
+                    if showsDropdown {
+                        addressSuggestionsDropdown(items: items, width: dropdownWidth)
+                            .offset(x: dropdownX, y: rect.maxY + 4)
+                            .transition(
+                                .opacity
+                                    .combined(with: .scale(scale: 0.985, anchor: .top))
+                                    .combined(with: .offset(y: -4))
+                            )
+                    }
+                }
+                .animation(reduceMotion ? nil : .spring(response: 0.22, dampingFraction: 0.88), value: showsDropdown)
+            }
+        }
+    }
+
+    private func addressSuggestionsDropdown(items: [ChromeProfileLibrary.Suggestion], width: CGFloat) -> some View {
+        let inlineURL = inlineAddressCompletionMatch?.suggestion.url
         return VStack(alignment: .leading, spacing: 2) {
             ForEach(Array(items.enumerated()), id: \.element.id) { index, suggestion in
                 let selected = selectedSuggestionIndex == index
+                let isInlineTarget = selectedSuggestionIndex == nil && inlineURL == suggestion.url
                 let hovered = hoveredSuggestionURL == suggestion.url
                 HStack(spacing: 8) {
                     Button { navigate(to: suggestion.url) } label: {
@@ -555,7 +647,7 @@ struct EmbeddedBrowserPane: View {
                             cachedSiteIcon(for: suggestion, size: 15)
                             VStack(alignment: .leading, spacing: 1) {
                                 Text(suggestion.title)
-                                    .font(.system(size: 12.5, weight: selected ? .medium : .regular))
+                                    .font(.system(size: 12.5, weight: (selected || isInlineTarget) ? .medium : .regular))
                                     .lineLimit(1)
                                 if let host = suggestion.url.host, host != suggestion.title {
                                     Text(displaySubtitle(for: suggestion.url))
@@ -565,12 +657,29 @@ struct EmbeddedBrowserPane: View {
                                 }
                             }
                             .frame(maxWidth: .infinity, alignment: .leading)
+                            if isInlineTarget {
+                                Text("Tab")
+                                    .font(.system(size: 10, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 2)
+                                    .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 4))
+                            } else if selected {
+                                Image(systemName: "return")
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                            }
                         }
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .background {
+                        AddressFieldClickTarget {
+                            navigate(to: suggestion.url)
+                        }
+                    }
                     .accessibilityLabel(suggestion.label)
-                    .accessibilityAddTraits(selected ? .isSelected : [])
+                    .accessibilityAddTraits((selected || isInlineTarget) ? .isSelected : [])
                     if !suggestion.bookmark, hovered || selected {
                         Button { removeHistoryEntry(suggestion.url) } label: {
                             Image(systemName: "xmark")
@@ -580,6 +689,11 @@ struct EmbeddedBrowserPane: View {
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .background {
+                            AddressFieldClickTarget {
+                                removeHistoryEntry(suggestion.url)
+                            }
+                        }
                         .help("Remove from history")
                         .accessibilityLabel("Remove \(suggestion.title) from history")
                     }
@@ -587,7 +701,9 @@ struct EmbeddedBrowserPane: View {
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
                 .background(
-                    BrowserChromeMetrics.tabFill(selected: selected, hovered: hovered, colorScheme: colorScheme),
+                    isInlineTarget
+                        ? Color.accentColor.opacity(colorScheme == .dark ? 0.20 : 0.12)
+                        : BrowserChromeMetrics.tabFill(selected: selected, hovered: hovered, colorScheme: colorScheme),
                     in: RoundedRectangle(cornerRadius: 7)
                 )
                 .onHover { inside in
@@ -597,16 +713,14 @@ struct EmbeddedBrowserPane: View {
             }
         }
         .padding(6)
-        .frame(maxWidth: 520, alignment: .leading)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
+        .frame(width: width, alignment: .leading)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
         .overlay {
-            RoundedRectangle(cornerRadius: 10)
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
                 .strokeBorder(Color(nsColor: .separatorColor).opacity(0.6), lineWidth: 1)
                 .allowsHitTesting(false)
         }
-        .shadow(color: .black.opacity(0.14), radius: 10, y: 4)
-        .padding(.horizontal, 14)
-        .padding(.top, 6)
+        .shadow(color: .black.opacity(0.16), radius: 14, y: 6)
         .accessibilityIdentifier("browser-address-suggestions")
     }
 
@@ -714,7 +828,8 @@ struct EmbeddedBrowserPane: View {
     }
 
     private func moveSuggestionSelection(_ delta: Int) -> Bool {
-        let count = visibleAddressSuggestions.count
+        let items = visibleAddressSuggestions
+        let count = items.count
         guard count > 0 else { return false }
         if let current = selectedSuggestionIndex {
             let next = current + delta
@@ -722,11 +837,17 @@ struct EmbeddedBrowserPane: View {
         } else {
             selectedSuggestionIndex = delta > 0 ? 0 : count - 1
         }
+        if let selected = selectedSuggestionIndex, items.indices.contains(selected) {
+            address = items[selected].url.absoluteString
+        } else {
+            address = addressEdited ? addressTypedQuery : (selectedTab?.url?.absoluteString ?? "")
+        }
         return true
     }
 
     private func removeHistoryEntry(_ url: URL) {
         addressSuggestions.entries.removeAll { $0.url == url }
+        recentHistory.removeAll { $0.url == url }
         topSites.removeAll { $0.url == url }
         if let selected = selectedSuggestionIndex, selected >= visibleAddressSuggestions.count {
             selectedSuggestionIndex = nil
@@ -740,15 +861,25 @@ struct EmbeddedBrowserPane: View {
         }
     }
 
-    private func focusAddressAndSelectAll() {
+    private func focusAddressFromCommand() {
+        focusAddressAndSelectAll(protectPage: true)
+    }
+
+    private func focusAddressAndSelectAll(protectPage: Bool = false) {
         guard !isInteractionBlocked else { return }
+        if protectPage { addressFocusProtectsPage = true }
         addressFocusRequest &+= 1
     }
 
-    private func blurAddress() {
+    private func blurAddress(focusPage: Bool = false) {
+        let shouldRestorePage = focusPage || addressFocusProtectsPage
+        addressFocusProtectsPage = false
         addressBlurRequest &+= 1
         addressFocused = false
         clearAddressSuggestions()
+        if shouldRestorePage, let id = selectedTab?.id {
+            session.focusPageAfterEditing(id)
+        }
     }
 
     private func synchronizeAddress() {
@@ -766,6 +897,7 @@ struct EmbeddedBrowserPane: View {
             addressError = nil
             address = ""
             // Only an explicit human new-tab action changes editor focus.
+            addressFocusProtectsPage = true
             addressFocusRequest &+= 1
         } catch { addressError = error.localizedDescription }
     }
@@ -775,6 +907,18 @@ struct EmbeddedBrowserPane: View {
         if let index = selectedSuggestionIndex, visibleAddressSuggestions.indices.contains(index) {
             navigate(to: visibleAddressSuggestions[index].url)
             return
+        }
+        if let match = inlineAddressCompletionMatch, rawInput == match.completed {
+            if rawInput.lowercased().hasPrefix("http://") || rawInput.lowercased().hasPrefix("https://") {
+                if let url = try? EmbeddedBrowserURLPolicy.normalize(rawInput) {
+                    navigate(to: url)
+                    return
+                }
+            } else if let scheme = match.suggestion.url.scheme?.lowercased(), scheme == "http",
+                      let url = try? EmbeddedBrowserURLPolicy.normalize("http://" + rawInput) {
+                navigate(to: url)
+                return
+            }
         }
         do {
             let url = try EmbeddedBrowserURLPolicy.normalize(rawInput)
@@ -793,7 +937,7 @@ struct EmbeddedBrowserPane: View {
             }
             addressError = nil
             address = url.absoluteString
-            blurAddress()
+            blurAddress(focusPage: true)
         } catch { addressError = error.localizedDescription }
     }
 }
@@ -1025,20 +1169,27 @@ private struct EmbeddedBrowserAddressField: NSViewRepresentable {
     @Binding var text: String
     @Binding var isFocused: Bool
     let focusRequest: Int
+    let protectOnFocusRequest: Bool
     let blurRequest: Int
     let placeholder: String
     let typedPrefix: String
     let inlineCompletion: String?
+    var protectFocus: ((NSTextField, Bool) -> Void)?
     let onUserEdit: (String, Bool) -> Void
+    let onAcceptInlineCompletion: (String) -> Void
     let onMoveSelection: (Int) -> Bool
     let onSubmit: (String) -> Void
     let onCancel: () -> Void
 
     final class Field: NSTextField {
         var lastFocusRequest = 0
+        var pendingFocusRequest = 0
+        var pendingProtectFocus = false
         var lastBlurRequest = 0
         var onFocusChange: ((Bool) -> Void)?
+        var protectFocus: ((NSTextField, Bool) -> Void)?
         private var selectAllAfterFirstMouseDown = false
+        private var protectionActive = false
 
         override func becomeFirstResponder() -> Bool {
             let accepted = super.becomeFirstResponder()
@@ -1077,11 +1228,28 @@ private struct EmbeddedBrowserAddressField: NSViewRepresentable {
 
         override func textDidEndEditing(_ notification: Notification) {
             selectAllAfterFirstMouseDown = false
+            releaseProtection()
             super.textDidEndEditing(notification)
             onFocusChange?(false)
         }
 
-        func focusAndSelect() {
+        override func viewWillMove(toWindow newWindow: NSWindow?) {
+            if window !== newWindow { releaseProtection() }
+            super.viewWillMove(toWindow: newWindow)
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            applyPendingFocusIfAttached()
+        }
+
+        func applyPendingFocusIfAttached() {
+            guard window != nil, pendingFocusRequest != lastFocusRequest else { return }
+            lastFocusRequest = pendingFocusRequest
+            focusAndSelect(protectPage: pendingProtectFocus)
+        }
+
+        func focusAndSelect(protectPage: Bool) {
             guard let window else { return }
             if let editor = currentEditor() as? NSTextView, window.firstResponder === editor {
                 if !editor.hasMarkedText() { editor.selectAll(nil) }
@@ -1089,9 +1257,20 @@ private struct EmbeddedBrowserAddressField: NSViewRepresentable {
                 window.makeFirstResponder(self)
                 selectText(nil)
             }
+            if protectPage {
+                protectionActive = true
+                protectFocus?(self, true)
+            }
+        }
+
+        func releaseProtection() {
+            guard protectionActive else { return }
+            protectionActive = false
+            protectFocus?(self, false)
         }
 
         func blurIfFocused() {
+            releaseProtection()
             guard let window, let editor = currentEditor(), window.firstResponder === editor else { return }
             window.makeFirstResponder(nil)
         }
@@ -1101,11 +1280,14 @@ private struct EmbeddedBrowserAddressField: NSViewRepresentable {
     final class Coordinator: NSObject, NSTextFieldDelegate {
         var parent: EmbeddedBrowserAddressField
         var lastPublishedText: String
+        var lastTypedPrefix: String
+        var activeInlineCompletion: String?
         var pendingDeletion = false
 
         init(_ parent: EmbeddedBrowserAddressField) {
             self.parent = parent
             self.lastPublishedText = parent.text
+            self.lastTypedPrefix = parent.typedPrefix
         }
 
         func controlTextDidChange(_ notification: Notification) {
@@ -1113,11 +1295,35 @@ private struct EmbeddedBrowserAddressField: NSViewRepresentable {
             let editor = sender.currentEditor() as? NSTextView
             if editor?.hasMarkedText() == true { return }
             let value = sender.stringValue
-            let isDeletion = pendingDeletion || value.count < lastPublishedText.count
+            let isDeletion = pendingDeletion || value.count < lastTypedPrefix.count
             pendingDeletion = false
+            activeInlineCompletion = nil
+            lastTypedPrefix = value
             lastPublishedText = value
             parent.text = value
             parent.onUserEdit(value, isDeletion)
+        }
+
+        private func hasActiveInlineSelection(in textView: NSTextView) -> String? {
+            guard let completion = parent.inlineCompletion ?? activeInlineCompletion,
+                  !parent.typedPrefix.isEmpty,
+                  completion.hasPrefix(parent.typedPrefix),
+                  textView.string == completion else { return nil }
+            let selected = textView.selectedRange()
+            let typedLength = parent.typedPrefix.utf16.count
+            guard selected.location == typedLength,
+                  selected.length == completion.utf16.count - typedLength,
+                  selected.length > 0 else { return nil }
+            return completion
+        }
+
+        private func acceptInlineCompletion(_ completion: String, in textView: NSTextView) {
+            textView.selectedRange = NSRange(location: completion.utf16.count, length: 0)
+            activeInlineCompletion = nil
+            lastTypedPrefix = completion
+            lastPublishedText = completion
+            parent.text = completion
+            parent.onAcceptInlineCompletion(completion)
         }
 
         func control(_ control: NSControl, textView: NSTextView, doCommandBy command: Selector) -> Bool {
@@ -1131,17 +1337,34 @@ private struct EmbeddedBrowserAddressField: NSViewRepresentable {
                  #selector(NSResponder.deleteToEndOfLine(_:)):
                 pendingDeletion = true
                 return false
+            case #selector(NSResponder.insertTab(_:)):
+                if let completion = hasActiveInlineSelection(in: textView) {
+                    acceptInlineCompletion(completion, in: textView)
+                    return true
+                }
+                return parent.onMoveSelection(1)
+            case #selector(NSResponder.insertBacktab(_:)):
+                return parent.onMoveSelection(-1)
+            case #selector(NSResponder.moveRight(_:)):
+                if let completion = hasActiveInlineSelection(in: textView) {
+                    acceptInlineCompletion(completion, in: textView)
+                    return true
+                }
+                return false
             case #selector(NSResponder.moveDown(_:)):
                 return parent.onMoveSelection(1)
             case #selector(NSResponder.moveUp(_:)):
                 return parent.onMoveSelection(-1)
             case #selector(NSResponder.insertNewline(_:)):
                 let submitted = textView.string
+                activeInlineCompletion = nil
+                lastTypedPrefix = submitted
                 lastPublishedText = submitted
                 parent.text = submitted
                 parent.onSubmit(submitted)
                 return true
             case #selector(NSResponder.cancelOperation(_:)):
+                activeInlineCompletion = nil
                 parent.onCancel()
                 return true
             default:
@@ -1170,8 +1393,11 @@ private struct EmbeddedBrowserAddressField: NSViewRepresentable {
         field.setAccessibilityIdentifier("browser-address")
         field.identifier = NSUserInterfaceItemIdentifier("browser-address")
         field.stringValue = text
-        field.lastFocusRequest = focusRequest
+        field.lastFocusRequest = 0
+        field.pendingFocusRequest = focusRequest
+        field.pendingProtectFocus = protectOnFocusRequest
         field.lastBlurRequest = blurRequest
+        field.protectFocus = protectFocus
         field.delegate = context.coordinator
         field.onFocusChange = { [weak field] focused in
             DispatchQueue.main.async {
@@ -1190,12 +1416,16 @@ private struct EmbeddedBrowserAddressField: NSViewRepresentable {
 
     func updateNSView(_ field: Field, context: Context) {
         context.coordinator.parent = self
+        field.protectFocus = protectFocus
         if text != context.coordinator.lastPublishedText {
             context.coordinator.lastPublishedText = text
+            context.coordinator.lastTypedPrefix = typedPrefix
+            context.coordinator.activeInlineCompletion = nil
             if field.stringValue != text {
                 field.stringValue = text
                 if let editor = field.currentEditor() as? NSTextView, editor.string != text {
                     editor.string = text
+                    editor.selectedRange = NSRange(location: text.utf16.count, length: 0)
                 }
             }
         }
@@ -1205,20 +1435,28 @@ private struct EmbeddedBrowserAddressField: NSViewRepresentable {
            completion.count > typedPrefix.count,
            let editor = field.currentEditor() as? NSTextView,
            field.window?.firstResponder === editor,
-           !editor.hasMarkedText(),
-           editor.string == typedPrefix,
-           editor.selectedRange() == NSRange(location: typedPrefix.utf16.count, length: 0) {
-            editor.string = completion
-            editor.selectedRange = NSRange(
-                location: typedPrefix.utf16.count,
-                length: completion.utf16.count - typedPrefix.utf16.count
-            )
-            context.coordinator.lastPublishedText = completion
+           !editor.hasMarkedText() {
+            let typedLength = typedPrefix.utf16.count
+            let isCaretAtEndOfTyped = editor.string == typedPrefix
+                && editor.selectedRange() == NSRange(location: typedLength, length: 0)
+            let isReplacingPreviousInline = context.coordinator.activeInlineCompletion.map { prev in
+                editor.string == prev
+                    && prev != completion
+                    && editor.selectedRange() == NSRange(location: typedLength, length: prev.utf16.count - typedLength)
+            } ?? false
+            if isCaretAtEndOfTyped || isReplacingPreviousInline {
+                editor.string = completion
+                editor.selectedRange = NSRange(
+                    location: typedLength,
+                    length: completion.utf16.count - typedLength
+                )
+                context.coordinator.activeInlineCompletion = completion
+                context.coordinator.lastTypedPrefix = typedPrefix
+            }
         }
-        if field.lastFocusRequest != focusRequest {
-            field.lastFocusRequest = focusRequest
-            field.focusAndSelect()
-        }
+        field.pendingFocusRequest = focusRequest
+        field.pendingProtectFocus = protectOnFocusRequest
+        field.applyPendingFocusIfAttached()
         if field.lastBlurRequest != blurRequest {
             field.lastBlurRequest = blurRequest
             field.blurIfFocused()

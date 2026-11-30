@@ -156,6 +156,9 @@ final class ChromeProfileLibraryTests: XCTestCase {
         XCTAssertEqual(ChromeProfileLibrary.inlineCompletion(for: "github.com/ah", from: gitMatches), "github.com/ahmed-ela/kolmogor")
         XCTAssertEqual(ChromeProfileLibrary.inlineCompletion(for: "https://git", from: gitMatches), "https://github.com")
         XCTAssertNil(ChromeProfileLibrary.inlineCompletion(for: "git guide", from: gitMatches))
+        XCTAssertEqual(ChromeProfileLibrary.inlineCompletionMatch(for: "git", from: gitMatches)?.suggestion.url, githubRepo)
+        XCTAssertEqual(ChromeProfileLibrary.filterCached(gitMatches, for: "git").first?.url, githubRepo)
+        XCTAssertFalse(try library.recentPlaces(limit: 6).isEmpty)
 
         // Top sites aggregates by distinct origin (no duplicate github.com tiles) and orders by combined origin frecency.
         let sites = try library.topSites(limit: 8, now: now)

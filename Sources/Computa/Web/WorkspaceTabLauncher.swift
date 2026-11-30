@@ -126,7 +126,11 @@ struct WorkspaceCommandField: NSViewRepresentable {
     let label: String
     let identifier: String
     var focusRequest: Int = 0
+    var typedPrefix: String = ""
+    var inlineCompletion: String? = nil
     var protectFocus: ((NSTextField, Bool) -> Void)?
+    var onUserEdit: ((String, Bool) -> Void)? = nil
+    var onAcceptInlineCompletion: ((String) -> Void)? = nil
     let move: (Int) -> Void
     let submit: (String) -> Void
     let cancel: () -> Void
@@ -157,24 +161,95 @@ struct WorkspaceCommandField: NSViewRepresentable {
         }
     }
 
+    @MainActor
     final class Coordinator: NSObject, NSTextFieldDelegate {
         var field: WorkspaceCommandField
-        init(_ field: WorkspaceCommandField) { self.field = field }
+        var lastTypedPrefix: String
+        var activeInlineCompletion: String?
+        var pendingDeletion = false
+
+        init(_ field: WorkspaceCommandField) {
+            self.field = field
+            self.lastTypedPrefix = field.typedPrefix
+        }
 
         func controlTextDidChange(_ notification: Notification) {
-            if let sender = notification.object as? NSTextField { field.text = sender.stringValue }
+            guard let sender = notification.object as? NSTextField else { return }
+            let editor = sender.currentEditor() as? NSTextView
+            if editor?.hasMarkedText() == true { return }
+            let value = sender.stringValue
+            let isDeletion = pendingDeletion || value.count < lastTypedPrefix.count
+            pendingDeletion = false
+            activeInlineCompletion = nil
+            lastTypedPrefix = value
+            field.text = value
+            field.onUserEdit?(value, isDeletion)
+        }
+
+        private func hasActiveInlineSelection(in textView: NSTextView) -> String? {
+            guard let completion = field.inlineCompletion ?? activeInlineCompletion,
+                  !field.typedPrefix.isEmpty,
+                  completion.hasPrefix(field.typedPrefix),
+                  textView.string == completion else { return nil }
+            let selected = textView.selectedRange()
+            let typedLength = field.typedPrefix.utf16.count
+            guard selected.location == typedLength,
+                  selected.length == completion.utf16.count - typedLength,
+                  selected.length > 0 else { return nil }
+            return completion
+        }
+
+        private func acceptInlineCompletion(_ completion: String, in textView: NSTextView) {
+            textView.selectedRange = NSRange(location: completion.utf16.count, length: 0)
+            activeInlineCompletion = nil
+            lastTypedPrefix = completion
+            field.text = completion
+            field.onAcceptInlineCompletion?(completion)
         }
 
         func control(_ control: NSControl, textView: NSTextView, doCommandBy command: Selector) -> Bool {
             guard !textView.hasMarkedText() else { return false }
             switch command {
-            case #selector(NSResponder.moveDown(_:)): field.move(1)
-            case #selector(NSResponder.moveUp(_:)): field.move(-1)
-            case #selector(NSResponder.insertNewline(_:)): field.submit(textView.string)
-            case #selector(NSResponder.cancelOperation(_:)): field.cancel()
+            case #selector(NSResponder.deleteBackward(_:)),
+                 #selector(NSResponder.deleteForward(_:)),
+                 #selector(NSResponder.deleteWordBackward(_:)),
+                 #selector(NSResponder.deleteWordForward(_:)),
+                 #selector(NSResponder.deleteToBeginningOfLine(_:)),
+                 #selector(NSResponder.deleteToEndOfLine(_:)):
+                pendingDeletion = true
+                return false
+            case #selector(NSResponder.insertTab(_:)):
+                if let completion = hasActiveInlineSelection(in: textView) {
+                    acceptInlineCompletion(completion, in: textView)
+                    return true
+                }
+                field.move(1)
+                return true
+            case #selector(NSResponder.insertBacktab(_:)):
+                field.move(-1)
+                return true
+            case #selector(NSResponder.moveRight(_:)):
+                if let completion = hasActiveInlineSelection(in: textView) {
+                    acceptInlineCompletion(completion, in: textView)
+                    return true
+                }
+                return false
+            case #selector(NSResponder.moveDown(_:)):
+                field.move(1)
+                return true
+            case #selector(NSResponder.moveUp(_:)):
+                field.move(-1)
+                return true
+            case #selector(NSResponder.insertNewline(_:)):
+                activeInlineCompletion = nil
+                field.submit(textView.string)
+                return true
+            case #selector(NSResponder.cancelOperation(_:)):
+                activeInlineCompletion = nil
+                field.cancel()
+                return true
             default: return false
             }
-            return true
         }
     }
 
@@ -198,6 +273,31 @@ struct WorkspaceCommandField: NSViewRepresentable {
 
     func updateNSView(_ field: Field, context: Context) {
         context.coordinator.field = self
+        if let completion = inlineCompletion,
+           !typedPrefix.isEmpty,
+           completion.hasPrefix(typedPrefix),
+           completion.count > typedPrefix.count,
+           let editor = field.currentEditor() as? NSTextView,
+           field.window?.firstResponder === editor,
+           !editor.hasMarkedText() {
+            let typedLength = typedPrefix.utf16.count
+            let isCaretAtEndOfTyped = editor.string == typedPrefix
+                && editor.selectedRange() == NSRange(location: typedLength, length: 0)
+            let isReplacingPreviousInline = context.coordinator.activeInlineCompletion.map { prev in
+                editor.string == prev
+                    && prev != completion
+                    && editor.selectedRange() == NSRange(location: typedLength, length: prev.utf16.count - typedLength)
+            } ?? false
+            if isCaretAtEndOfTyped || isReplacingPreviousInline {
+                editor.string = completion
+                editor.selectedRange = NSRange(
+                    location: typedLength,
+                    length: completion.utf16.count - typedLength
+                )
+                context.coordinator.activeInlineCompletion = completion
+                context.coordinator.lastTypedPrefix = typedPrefix
+            }
+        }
         if field.lastFocusRequest != focusRequest {
             field.lastFocusRequest = focusRequest
             field.focusAndSelect()

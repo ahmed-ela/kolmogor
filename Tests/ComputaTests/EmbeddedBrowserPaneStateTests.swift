@@ -4195,6 +4195,115 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
     }
 
     @MainActor
+    func testSidePaneAddressUsesAnchoredBarWithMultiKeystrokeInlineAutocompleteTabAndDirectEnter() async throws {
+        let profile = UUID()
+        let library = try XCTUnwrap(ChromeProfileLibrary(profile: profile))
+        defer { try? FileManager.default.removeItem(at: library.database.deletingLastPathComponent()) }
+        let now = Date()
+        let monkeyURL = try XCTUnwrap(URL(string: "https://monkeytype.com/"))
+        let repoURL = try XCTUnwrap(URL(string: "https://github.com/ahmed-ela/kolmogor"))
+        try library.recordVisit(url: monkeyURL, title: "Monkeytype", typed: true, at: now)
+        try library.recordVisit(url: repoURL, title: "Kolmogor", typed: true, at: now.addingTimeInterval(-60))
+
+        let prefs = isolatedTestPreferences()
+        let session = EmbeddedBrowserSession(profileID: profile, defaults: prefs)
+        defer { session.shutdown() }
+        let state = AppState(tasks: [], preferences: prefs, browserSession: session)
+        let host = NSHostingView(rootView: WebWorkspaceView(state: state))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1120, height: 740),
+                              styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+                              backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+        await settleLayout(host)
+
+        // Cmd+T opens the browser pane and focuses the browser's own top URL bar (NOT a centered modal).
+        state.windowHosting.open(.browser, from: window) { _ in XCTFail("Browser tab belongs in the current window") }
+        let editor = try await commandEditor("browser-address", in: host, window: window)
+        let field = try XCTUnwrap(editor.delegate as? NSTextField)
+        let fieldRect = field.convert(field.bounds, to: nil)
+        XCTAssertGreaterThan(fieldRect.midY, window.frame.height - 120,
+                             "New browser tab URL editor should stay anchored in the browser bar, not centered in the window")
+        let tabID = try XCTUnwrap(session.selectedTabID)
+        let page = try XCTUnwrap(session.webView(for: tabID))
+        XCTAssertFalse(page.acceptsFirstResponder, "Loading new-tab page must not steal focus from the inline URL bar")
+
+        func waitForCompletion(_ expected: String, typedLength: Int) async -> Bool {
+            for _ in 0..<80 {
+                if editor.string == expected && editor.selectedRange() == NSRange(location: typedLength, length: expected.utf16.count - typedLength) {
+                    return true
+                }
+                try? await Task.sleep(for: .milliseconds(15))
+            }
+            return false
+        }
+
+        // Typing 1st, 2nd, and 3rd characters continuously keeps blue-highlighted inline completion alive.
+        editor.insertText("m", replacementRange: editor.selectedRange())
+        let firstCompleted = await waitForCompletion("monkeytype.com", typedLength: 1)
+        XCTAssertTrue(firstCompleted, "Expected 'm' to inline-complete 'monkeytype.com', got '\(editor.string)' sel=\(editor.selectedRange())")
+
+        editor.insertText("o", replacementRange: editor.selectedRange())
+        let secondCompleted = await waitForCompletion("monkeytype.com", typedLength: 2)
+        XCTAssertTrue(secondCompleted, "Expected 2nd keystroke 'mo' to keep inline completion alive, got '\(editor.string)' sel=\(editor.selectedRange())")
+
+        editor.insertText("n", replacementRange: editor.selectedRange())
+        let thirdCompleted = await waitForCompletion("monkeytype.com", typedLength: 3)
+        XCTAssertTrue(thirdCompleted, "Expected 3rd keystroke 'mon' to keep inline completion alive, got '\(editor.string)' sel=\(editor.selectedRange())")
+
+        // Pressing Tab accepts the blue-highlighted suggestion, keeps focus in the URL bar, and places caret at end.
+        editor.doCommand(by: #selector(NSResponder.insertTab(_:)))
+        await settleLayout(host)
+        XCTAssertTrue(window.firstResponder === editor, "Tab should accept inline completion without leaving the URL bar")
+        XCTAssertEqual(editor.string, "monkeytype.com")
+        XCTAssertEqual(editor.selectedRange(), NSRange(location: "monkeytype.com".utf16.count, length: 0))
+
+        // Continuing to type after Tab and pressing Enter navigates to the extended URL.
+        editor.insertText("/about", replacementRange: editor.selectedRange())
+        editor.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+        await settleLayout(host)
+        XCTAssertEqual(page.url?.absoluteString, "https://monkeytype.com/about")
+
+        // Direct Enter on blue-highlighted prefill (without Down or Tab) navigates straight to the suggested site.
+        BrowserAddressPalette.request(in: window)
+        let editor2 = try await commandEditor("browser-address", in: host, window: window)
+        editor2.insertText("git", replacementRange: editor2.selectedRange())
+        var gitCompleted = false
+        for _ in 0..<80 {
+            if editor2.string == "github.com" && editor2.selectedRange() == NSRange(location: 3, length: 7) {
+                gitCompleted = true; break
+            }
+            try? await Task.sleep(for: .milliseconds(15))
+        }
+        XCTAssertTrue(gitCompleted, "Expected 'git' to inline-complete 'github.com', got '\(editor2.string)' sel=\(editor2.selectedRange())")
+        editor2.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+        await settleLayout(host)
+        XCTAssertEqual(page.url?.host, "github.com")
+
+        // Backspace clears the blue-highlighted suffix without re-inserting it, so Enter searches Google instead.
+        BrowserAddressPalette.request(in: window)
+        let editor3 = try await commandEditor("browser-address", in: host, window: window)
+        editor3.insertText("mon", replacementRange: editor3.selectedRange())
+        var monCompleted = false
+        for _ in 0..<80 {
+            if editor3.string == "monkeytype.com" && editor3.selectedRange() == NSRange(location: 3, length: 11) {
+                monCompleted = true; break
+            }
+            try? await Task.sleep(for: .milliseconds(15))
+        }
+        XCTAssertTrue(monCompleted)
+        editor3.doCommand(by: #selector(NSResponder.deleteBackward(_:)))
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(editor3.string, "mon")
+        XCTAssertEqual(editor3.selectedRange(), NSRange(location: 3, length: 0))
+        editor3.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+        await settleLayout(host)
+        XCTAssertEqual(page.url, try EmbeddedBrowserURLPolicy.searchURL(for: "mon"))
+    }
+
+    @MainActor
     private func nativeViews(in root: NSView) -> [NSView] {
         var pending = [root]
         var result: [NSView] = []
