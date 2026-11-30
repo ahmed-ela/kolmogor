@@ -8,6 +8,7 @@ import plistlib
 import shutil
 import subprocess
 import sys
+from urllib.parse import quote
 
 REPO = "ahmed-ela/kolmogor"
 RUNTIME = Path("Sources/Computa/Resources/AgentRuntime")
@@ -105,6 +106,10 @@ def notarize(file):
         raise RuntimeError(f"Apple notarization returned {result['status']}")
 
 
+def build_jobs():
+    return str(max(4, min(8, (os.cpu_count() or 8) - 2)))
+
+
 def package(state, tag, job):
     stage = job / "staging"
     if stage.exists():
@@ -125,11 +130,18 @@ def package(state, tag, job):
     product = derived / "Build/Products/Release/Kolmogor.app"
     if product.exists():
         shutil.rmtree(product)
-    run("xcodebuild", "-project", "Kolmogor.xcodeproj", "-scheme", "Kolmogor", "-configuration", "Release",
+    xcodebuild_args = [
+        "xcodebuild", "-project", "Kolmogor.xcodeproj", "-scheme", "Kolmogor", "-configuration", "Release",
         "-xcconfig", "Config/Distribution.xcconfig",
         "-destination", "platform=macOS,arch=arm64", "-derivedDataPath", derived, "-onlyUsePackageVersionsFromResolvedFile",
-        "-jobs", "3", "ARCHS=arm64", "ONLY_ACTIVE_ARCH=YES", "CODE_SIGN_STYLE=Manual", "CODE_SIGN_IDENTITY=-",
-        "DEVELOPMENT_TEAM=", "SWIFT_ACTIVE_COMPILATION_CONDITIONS=", "CURRENT_PROJECT_VERSION=" + tag.split(".")[-1], "build")
+        "-jobs", build_jobs(), "ARCHS=arm64", "ONLY_ACTIVE_ARCH=YES", "CODE_SIGN_STYLE=Manual", "CODE_SIGN_IDENTITY=-",
+        "DEVELOPMENT_TEAM=", "SWIFT_ACTIVE_COMPILATION_CONDITIONS=", "CURRENT_PROJECT_VERSION=" + tag.split(".")[-1],
+    ]
+    if "-alpha." in tag:
+        # Keep Release -O optimization while allowing incremental per-file rebuilds for alpha merges.
+        xcodebuild_args.append("SWIFT_COMPILATION_MODE=singlefile")
+    xcodebuild_args.append("build")
+    run(*xcodebuild_args)
     app = stage / "signed/Kolmogor.app"
     identity = os.environ["COMPUTA_SIGN_IDENTITY"]
     run("bun", "Scripts/sign-release.ts", "--app", product,
@@ -157,9 +169,23 @@ def package(state, tag, job):
     shutil.rmtree(stage)
 
 
-def release_info(tag):
+def release_info(tag, has_remote_tag=True):
+    page = json.loads(read("gh", "api", f"repos/{REPO}/releases?per_page=30"))
+    matches = [r for r in page if r["tag_name"] == tag]
+    if len(matches) > 1:
+        raise RuntimeError("Ambiguous release tag")
+    if matches:
+        return matches[0]
+    if not has_remote_tag:
+        return None
+    by_tag = subprocess.run(["gh", "api", f"repos/{REPO}/releases/tags/{quote(tag, safe='')}"],
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    if by_tag.returncode == 0:
+        return json.loads(by_tag.stdout)
+    if len(page) < 30:
+        return None
     pages = json.loads(read("gh", "api", "--paginate", "--slurp", f"repos/{REPO}/releases?per_page=100"))
-    matches = [r for page in pages for r in page if r["tag_name"] == tag]
+    matches = [r for p in pages for r in p if r["tag_name"] == tag]
     if len(matches) > 1:
         raise RuntimeError("Ambiguous release tag")
     return matches[0] if matches else None
@@ -172,7 +198,7 @@ def main(state, tag):
     remote = read("git", "ls-remote", "--refs", "origin", f"refs/tags/{tag}")
     if remote and remote.split()[0] != commit:
         raise RuntimeError("Existing tag belongs to another commit")
-    release = release_info(tag)
+    release = release_info(tag, has_remote_tag=bool(remote))
     names = {f"Kolmogor-{tag[1:]}-arm64.dmg", f"Kolmogor-{tag[1:]}-arm64.manifest.json", "appcast.xml", "SHA256SUMS"}
     if release and not release["draft"]:
         if not remote or not release["prerelease"] or {a["name"] for a in release["assets"] if a["state"] == "uploaded"} != names:
