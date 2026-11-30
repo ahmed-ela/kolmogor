@@ -510,4 +510,72 @@ final class WorkspaceWindowTests: XCTestCase {
         XCTAssertEqual(main.order, [tab])
         XCTAssertTrue(other.order.isEmpty)
     }
+
+    func testBrowserTabShortcutsTraverseAndJumpAcrossTwentyTabs() throws {
+        let prefs = isolatedTestPreferences()
+        let session = EmbeddedBrowserSession(persistent: false, defaults: prefs)
+        defer { session.shutdown() }
+        let agents = (1...3).map { AgentTask(title: "Agent \($0)", summary: "", status: .draft, workspace: "", model: "local") }
+        let state = AppState(tasks: agents, preferences: prefs, browserSession: session)
+        for agent in agents { state.workspaceTabs.open(.agent(agent.id)) }
+        state.selectTask(agents[1].id)
+        XCTAssertTrue(state.tabNavigationTargetsBrowserPane)
+
+        var browserTabs: [WorkspaceTabID] = []
+        for _ in 1...20 {
+            let id = try session.createTab()
+            let page = try XCTUnwrap(session.humanTab(id: id))
+            browserTabs.append(.browser(page.workspaceID))
+        }
+        let inBrowser = state.tabNavigationTargetsBrowserPane
+        XCTAssertEqual(state.commandTabs(inBrowserPane: inBrowser), browserTabs)
+
+        // Cmd+1..8 jump directly to browser tabs 1..8 without switching the selected agent.
+        for number in 1...8 {
+            state.selectNumberedWorkspaceTab(number, inBrowserPane: inBrowser)
+            XCTAssertEqual(state.commandTab(inBrowserPane: inBrowser), browserTabs[number - 1])
+            XCTAssertEqual(state.selectedTaskID, agents[1].id)
+        }
+        // Cmd+9 always jumps to the last browser tab (tab 20 of 20).
+        state.selectNumberedWorkspaceTab(9, inBrowserPane: inBrowser)
+        XCTAssertEqual(state.commandTab(inBrowserPane: inBrowser), browserTabs[19])
+        XCTAssertEqual(state.selectedTaskID, agents[1].id)
+
+        // Cmd+Shift+] wraps from last (20) to first (1); Cmd+Shift+[ wraps from first (1) to last (20).
+        state.selectAdjacentWorkspaceTab(.next, inBrowserPane: inBrowser)
+        XCTAssertEqual(state.commandTab(inBrowserPane: inBrowser), browserTabs[0])
+        state.selectAdjacentWorkspaceTab(.next, inBrowserPane: inBrowser)
+        XCTAssertEqual(state.commandTab(inBrowserPane: inBrowser), browserTabs[1])
+        state.selectAdjacentWorkspaceTab(.previous, inBrowserPane: inBrowser)
+        XCTAssertEqual(state.commandTab(inBrowserPane: inBrowser), browserTabs[0])
+        state.selectAdjacentWorkspaceTab(.previous, inBrowserPane: inBrowser)
+        XCTAssertEqual(state.commandTab(inBrowserPane: inBrowser), browserTabs[19])
+
+        // Re-selecting the current browser tab while the browser pane is collapsed reveals the pane.
+        state.isBrowserPresented = false
+        XCTAssertFalse(state.isBrowserPresented)
+        state.selectNumberedWorkspaceTab(9, inBrowserPane: inBrowser)
+        XCTAssertTrue(state.isBrowserPresented)
+        XCTAssertEqual(state.commandTab(inBrowserPane: inBrowser), browserTabs[19])
+
+        // With fewer than 9 tabs, Cmd+4..8 are no-ops and Cmd+9 selects the last tab.
+        let detached = state.workspaceWindows.createTemporary()
+        state.focusWorkspace(detached)
+        var fewTabs: [WorkspaceTabID] = []
+        for _ in 1...3 {
+            let id = try session.createTab()
+            let page = try XCTUnwrap(session.humanTab(id: id))
+            fewTabs.append(.browser(page.workspaceID))
+        }
+        state.selectNumberedWorkspaceTab(1, inBrowserPane: inBrowser)
+        XCTAssertEqual(state.commandTab(inBrowserPane: inBrowser), fewTabs[0])
+        state.selectNumberedWorkspaceTab(5, inBrowserPane: inBrowser)
+        XCTAssertEqual(state.commandTab(inBrowserPane: inBrowser), fewTabs[0])
+        state.selectNumberedWorkspaceTab(9, inBrowserPane: inBrowser)
+        XCTAssertEqual(state.commandTab(inBrowserPane: inBrowser), fewTabs[2])
+
+        // Mixed-tabs layout keeps legacy mixed-sidebar targeting.
+        let mixed = AppState(tasks: [], preferences: isolatedTestPreferences(), browserSession: session, workspaceLayout: .mixedTabs)
+        XCTAssertFalse(mixed.tabNavigationTargetsBrowserPane)
+    }
 }

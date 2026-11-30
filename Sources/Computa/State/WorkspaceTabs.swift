@@ -456,6 +456,10 @@ extension AppState {
         return tab.id
     }
 
+    /// In the default agent-sidebar + browser-pane layout, tab-switching shortcuts
+    /// (`Cmd+Shift+[`/`]` and `Cmd+1..9`) always target browser tabs.
+    var tabNavigationTargetsBrowserPane: Bool { !mixesBrowserTabsInSidebar }
+
     func commandTabs(inBrowserPane: Bool) -> [WorkspaceTabID] {
         inBrowserPane ? windowBrowserTabs.map { .browser($0.workspaceID) } : openWorkspaceTabs
     }
@@ -470,7 +474,9 @@ extension AppState {
             target = last
         default: return
         }
-        if target != commandTab(inBrowserPane: inBrowserPane) { selectWorkspaceTab(target) }
+        if target != commandTab(inBrowserPane: inBrowserPane) || (inBrowserPane && !isBrowserPresented) {
+            selectWorkspaceTab(target)
+        }
     }
 
     func selectAdjacentWorkspaceTab(_ direction: TabDirection, inBrowserPane: Bool = false) {
@@ -483,7 +489,9 @@ extension AppState {
         } else {
             target = direction == .next ? first : last
         }
-        if target != current { selectWorkspaceTab(target) }
+        if target != current || (inBrowserPane && !isBrowserPresented) {
+            selectWorkspaceTab(target)
+        }
     }
 
     func selectWorkspaceTab(_ tab: WorkspaceTabID) {
