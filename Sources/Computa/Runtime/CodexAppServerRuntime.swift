@@ -1183,6 +1183,10 @@ final class CodexAppServerRuntime: AgentRuntimeClient, @unchecked Sendable {
         await core.configureEmbeddedBrowserTools(controller)
     }
 
+    func configureWorkspaceBrowserTools(_ controller: WorkspaceBrowserToolController) async {
+        await core.configureWorkspaceBrowserTools(controller)
+    }
+
     func configureAgentManagementTools(_ controller: AgentManagementToolController) async {
         await core.configureAgentManagementTools(controller)
     }
@@ -1391,6 +1395,7 @@ private extension CodexAppServerRuntime {
         private let configuration: Configuration
         private let events: AsyncStream<AgentRuntimeEvent>.Continuation
         private var embeddedBrowserTools: EmbeddedBrowserToolController?
+        private var workspaceBrowserTools: WorkspaceBrowserToolController?
         private var agentManagementTools: AgentManagementToolController?
         private var embeddedBrowserAvailabilityInstallation: Task<Void, Never>?
         private struct EmbeddedBrowserTurnLease: Equatable {
@@ -1785,6 +1790,11 @@ private extension CodexAppServerRuntime {
         func configureAgentManagementTools(_ controller: AgentManagementToolController) async {
             guard !isShuttingDown, !isPreparingCommandShutdown else { return }
             agentManagementTools = controller
+        }
+
+        func configureWorkspaceBrowserTools(_ controller: WorkspaceBrowserToolController) async {
+            guard !isShuttingDown, !isPreparingCommandShutdown else { return }
+            workspaceBrowserTools = controller
         }
 
         func configureEmbeddedBrowserTools(_ controller: EmbeddedBrowserToolController) async {
@@ -4842,6 +4852,7 @@ private extension CodexAppServerRuntime {
                 }
                 + [ComputerOutcomeToolContract.spec]
                 + (embeddedBrowserTools == nil ? [] : EmbeddedBrowserTools.definitions())
+                + (workspaceBrowserTools == nil ? [] : WorkspaceBrowserTools.definitions())
                 + (agentManagementTools == nil ? [] : AgentManagementTools.definitions())
                 + (GroqToolCatalog.supports(modelID: modelID) ? [GroqToolCatalog.specification] : [])
                 + (GroqHistoryTool.supports(modelID: modelID) ? [GroqHistoryTool.specification] : [])
@@ -5306,7 +5317,9 @@ private extension CodexAppServerRuntime {
                 } else if tool == GroqToolCatalog.name {
                     execution = try await executeGroqToolLoad(params: params, taskID: taskID,
                                                              generation: generation)
-                } else if tool.hasPrefix("browser_") {
+                } else if WorkspaceBrowserTools.names.contains(tool) {
+                    execution = try await executeWorkspaceBrowserTool(tool, arguments: arguments, taskID: taskID)
+                } else if EmbeddedBrowserTools.names.contains(tool) {
                     execution = try await executeEmbeddedBrowserTool(tool, arguments: arguments,
                         taskID: taskID, prepared: browserMutation)
                 } else {
@@ -5951,6 +5964,51 @@ private extension CodexAppServerRuntime {
             return DynamicToolExecution(contentItems: marker + receipt + [textContent(result.response)], nativeRead: result.nativeRead)
         }
 
+        private func executeWorkspaceBrowserTool(
+            _ tool: String,
+            arguments: [String: Any],
+            taskID: AgentTask.ID?
+        ) async throws -> DynamicToolExecution {
+            guard let controller = workspaceBrowserTools, WorkspaceBrowserTools.names.contains(tool),
+                  !isShuttingDown, !isPreparingCommandShutdown else {
+                throw RuntimeError.serverError("Built-in browser tab tools are unavailable.")
+            }
+            if let taskID {
+                guard let turnID = turnIdentity.activeTurnID(for: taskID),
+                      commandStoppedTurns[taskID] != turnID,
+                      nativeStoppedTurns[taskID] != turnID,
+                      contextStoppedTurns[taskID] != turnID else {
+                    throw RuntimeError.serverError("Built-in browser tab tools require an active user turn.")
+                }
+            }
+            try WorkspaceBrowserTools.validate(tool: tool, arguments: arguments)
+            let scope = taskID.flatMap { computerTaskScopes[$0] }
+            if let violation = scope?.embeddedBrowserToolViolation() {
+                throw RuntimeError.serverError(violation)
+            }
+            if let rawURL = arguments["url"] as? String,
+               let url = URL(string: rawURL),
+               let violation = scope?.siteViolation(url: url) {
+                throw RuntimeError.serverError(violation)
+            }
+            let generation = serverGeneration
+            if WorkspaceBrowserTools.requiresApproval(tool: tool), let taskID {
+                guard await requestComputerUseApproval(
+                    taskID: taskID,
+                    title: "Allow built-in browser tab action?",
+                    summary: tool,
+                    details: prettyJSON(arguments)
+                ) else {
+                    throw RuntimeError.serverError("The user declined the built-in browser tab action.")
+                }
+            }
+            guard !Task.isCancelled, !isShuttingDown, !isPreparingCommandShutdown,
+                  generation == serverGeneration else { throw CancellationError() }
+            let argumentsData = try JSONSerialization.data(withJSONObject: arguments, options: [.sortedKeys])
+            let response = try await controller.execute(tool: tool, argumentsData: argumentsData, callingTaskID: taskID)
+            return DynamicToolExecution(contentItems: [textContent(response)], nativeRead: nil)
+        }
+
         private func executeDynamicTool(
             _ tool: String,
             arguments: [String: Any],
@@ -5969,7 +6027,10 @@ private extension CodexAppServerRuntime {
                 let response = try await controller.execute(tool: tool, argumentsData: argumentsData, callingTaskID: taskID)
                 return [textContent(response)]
             }
-            if tool.hasPrefix("browser_") {
+            if WorkspaceBrowserTools.names.contains(tool) {
+                return try await executeWorkspaceBrowserTool(tool, arguments: arguments, taskID: taskID).contentItems
+            }
+            if EmbeddedBrowserTools.names.contains(tool) {
                 return try await executeEmbeddedBrowserTool(tool, arguments: arguments, taskID: taskID, prepared: browserMutation).contentItems
             }
             if tool.hasPrefix("computer_v2_"), tool != ComputerOutcomeToolContract.name {

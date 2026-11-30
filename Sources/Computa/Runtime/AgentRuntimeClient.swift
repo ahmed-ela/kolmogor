@@ -39,6 +39,7 @@ protocol AgentRuntimeClient: Sendable {
     func resolveApproval(requestID: String, approved: Bool) async throws
     func configureEmbeddedWebModelTransport(_ transport: any WebModelTransport) async
     func configureEmbeddedBrowserTools(_ controller: EmbeddedBrowserToolController) async
+    func configureWorkspaceBrowserTools(_ controller: WorkspaceBrowserToolController) async
     func configureAgentManagementTools(_ controller: AgentManagementToolController) async
     func configureAPIProviders(_ providers: [APIProviderDefinition],
                                credentialMutation: @escaping @Sendable () throws -> Void) async throws
@@ -92,6 +93,7 @@ extension AgentRuntimeClient {
 
     func configureEmbeddedWebModelTransport(_ transport: any WebModelTransport) async {}
     func configureEmbeddedBrowserTools(_ controller: EmbeddedBrowserToolController) async {}
+    func configureWorkspaceBrowserTools(_ controller: WorkspaceBrowserToolController) async {}
     func configureAgentManagementTools(_ controller: AgentManagementToolController) async {}
 
     func configureAPIProviders(_ providers: [APIProviderDefinition]) async throws {
