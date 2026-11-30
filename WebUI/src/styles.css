@@ -179,7 +179,6 @@ pre, code, .mono { font-family: ui-monospace, "SFMono-Regular", Menlo, monospace
 .app-shell[data-allows-side-pane][data-native-sidebar-controls]:not([data-browser-pane]) .task-toolbar { padding-right: 74px; }
 .toolbar-title-block { display: flex; min-width: 0; align-items: baseline; gap: 8px; }
 .toolbar-title-block strong { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 500; }
-.toolbar-workspace { display: block; max-width: 40%; color: var(--text-tertiary); font-size: 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .review-toolbar-button { gap: 6px; }
 .review-toolbar-button.active { background: var(--surface-selected); }
 .toolbar-actions { display: flex; align-items: center; gap: 12px; }
