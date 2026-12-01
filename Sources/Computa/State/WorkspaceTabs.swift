@@ -149,6 +149,11 @@ final class WorkspaceTabs {
     var desktopReader: CodexSidebarSync.Reader?
     var savedChatSelection: AppState.SavedChatSelection?
     var isSidebarCollapsed = false
+    // nil outside browser expansion. Never store this window-local layout override in preferences.
+    var expandedBrowserRailCollapsed: Bool?
+    var isBrowserExpanded: Bool { expandedBrowserRailCollapsed != nil }
+    var effectiveSidebarCollapsed: Bool { expandedBrowserRailCollapsed ?? isSidebarCollapsed }
+    var presentsBrowserSidePane: Bool { isBrowserExpanded || browserSidePaneOpen }
     var presentedSheet: SheetDestination?
     var isAPIProvidersPresented = false
     var browserTabOpenError: String?
@@ -494,7 +499,7 @@ extension AppState {
 
     /// In the default agent-sidebar + browser-pane layout, tab-switching and reordering
     /// shortcuts (`Cmd+Shift+[`/`]`, `Cmd+Ctrl+Shift+[`/`]`, and `Cmd+1..9`) always target browser tabs.
-    var tabNavigationTargetsBrowserPane: Bool { !mixesBrowserTabsInSidebar }
+    var tabNavigationTargetsBrowserPane: Bool { !mixesBrowserTabsInSidebar || workspaceTabs.isBrowserExpanded }
 
     func commandTabs(inBrowserPane: Bool) -> [WorkspaceTabID] {
         inBrowserPane ? windowBrowserTabs.map { .browser($0.workspaceID) } : openWorkspaceTabs
@@ -559,6 +564,7 @@ extension AppState {
             guard workspaceTabs.order.contains(tab), let id = UUID(uuidString: tab.id),
                   let page = browserSession.workspaceBrowserTabs.first(where: { $0.workspaceID == id }) else { return }
             browserSession.selectTab(page.id)
+            if workspaceTabs.isBrowserExpanded { return } // Keep the chat selection to restore on exit.
             if mixesBrowserTabsInSidebar {
                 workspaceTabs.showsNewAgent = false
                 savedChatSelection = nil
@@ -568,7 +574,7 @@ extension AppState {
     }
 
     func addressableBrowserPage(in window: WorkspaceTabs) -> UUID? {
-        window.showsPrimaryBrowser || (!mixesBrowserTabsInSidebar && window.browserSidePaneOpen) ? window.selectedPage : nil
+        window.showsPrimaryBrowser || window.isBrowserExpanded || (!mixesBrowserTabsInSidebar && window.browserSidePaneOpen) ? window.selectedPage : nil
     }
 
     @discardableResult
@@ -657,9 +663,18 @@ extension AppState {
         }
     }
 
+    func toggleBrowserExpansion() {
+        guard workspaceLayout.allowsBrowserSidePane, !workspaceTabs.isClosed, presentedSheet == nil,
+              !workspaceTabs.isAPIProvidersPresented, !approvalGateBlocksInteraction else { return }
+        workspaceTabs.expandedBrowserRailCollapsed = workspaceTabs.isBrowserExpanded ? nil : true
+    }
+
     func toggleWorkspaceBrowser() {
         guard workspaceLayout.allowsBrowserSidePane else { return }
-        if primaryBrowserID != nil {
+        if workspaceTabs.isBrowserExpanded {
+            workspaceTabs.browserIsPrimary = false
+            isBrowserPresented = false
+        } else if primaryBrowserID != nil {
             workspaceTabs.browserIsPrimary = false
             isBrowserPresented = selectedTaskID != nil
         } else {

@@ -696,7 +696,7 @@ function Conversation({ snapshot, task, draftState }: { snapshot: AppSnapshot; t
   useEffect(() => {
     const launch = snapshot.launcherChat;
     if (!launch || launch.taskID !== task.id || handledLaunch.current === launch.id ||
-        snapshot.pendingApprovalCount || snapshot.isSettingsPresented || snapshot.primaryBrowserID) return;
+        snapshot.pendingApprovalCount || snapshot.isSettingsPresented || snapshot.primaryBrowserID || snapshot.isBrowserExpanded) return;
     handledLaunch.current = launch.id;
     if (launch.unsentDraft) {
       setDraft(launch.unsentDraft);
@@ -705,7 +705,7 @@ function Conversation({ snapshot, task, draftState }: { snapshot: AppSnapshot; t
     }
     document.getElementById('task-prompt')?.focus();
     post({ action: 'launcherChatReady', taskID: task.id, requestID: launch.id });
-  }, [snapshot.launcherChat?.id, snapshot.launcherChat?.taskID, task.id, snapshot.pendingApprovalCount, snapshot.isSettingsPresented, snapshot.primaryBrowserID]);
+  }, [snapshot.launcherChat?.id, snapshot.launcherChat?.taskID, task.id, snapshot.pendingApprovalCount, snapshot.isSettingsPresented, snapshot.primaryBrowserID, snapshot.isBrowserExpanded]);
   const rows = activityTimeline(task);
   return (
     <div className={`conversation-column ${rows.length === 0 && !snapshot.isReviewPresented ? 'is-empty' : ''} ${snapshot.isReviewPresented ? 'is-reviewing' : ''}`}>
@@ -1114,7 +1114,7 @@ export function App() {
       style={nativeHost && !snapshot.allowsBrowserSidePane ? {
         '--window-controls-width': (snapshot.trafficLightClearance ?? 0) + 'px',
       } : undefined}
-      data-browser-primary={snapshot.primaryBrowserID && !snapshot.isSettingsPresented ? (nativeHost ? "native" : "preview") : undefined}
+      data-browser-primary={(snapshot.primaryBrowserID || snapshot.isBrowserExpanded) && !snapshot.isSettingsPresented ? (nativeHost ? "native" : "preview") : undefined}
       data-sidebar-peeked={snapshot.isTaskSidebarCollapsed && snapshot.isTaskSidebarPeeked || undefined}
       data-sidebar-collapsed={sidebarIsCompact(snapshot) ? 'true' : undefined}
       data-allows-side-pane={snapshot.allowsBrowserSidePane || undefined}

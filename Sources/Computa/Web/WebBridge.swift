@@ -314,6 +314,7 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKScriptMessageHandlerW
             guard state.codexImportAndSyncEnabled, let source = state.desktopSidebar, !windowTabs.isClosed, !windowTabs.isAPIProvidersPresented,
                   !state.approvalGateBlocksInteraction, state.presentedSheet == nil else { return }
             if action == "showDesktopChats", let enabled = body["enabled"] as? Bool {
+                windowTabs.expandedBrowserRailCollapsed = nil
                 windowTabs.showsDesktopChats = enabled
             } else if action == "browseCodexImports" {
                 Task { await source.browse(in: windowTabs) }
@@ -323,6 +324,7 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKScriptMessageHandlerW
                       let id = body["id"] as? String, let collapsed = body["collapsed"] as? Bool {
                 source.setCollapsed(collapsed, sectionID: id, in: windowTabs)
             } else if action == "openDesktopChat", let id = body["id"] as? String {
+                windowTabs.expandedBrowserRailCollapsed = nil
                 source.open(id, in: windowTabs)
             }
         case "selectTask":

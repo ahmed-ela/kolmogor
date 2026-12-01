@@ -153,8 +153,12 @@ final class AppState {
         didSet { preferences.set(browserAddressPlacement.rawValue, forKey: Self.addressPlacementKey) }
     }
     var isTaskSidebarCollapsed: Bool {
-        get { workspaceTabs.isSidebarCollapsed }
+        get { workspaceTabs.effectiveSidebarCollapsed }
         set {
+            if workspaceTabs.isBrowserExpanded {
+                workspaceTabs.expandedBrowserRailCollapsed = newValue
+                return
+            }
             workspaceTabs.isSidebarCollapsed = newValue
             if workspaceTabs === workspaceWindows.primary { preferences.set(newValue, forKey: Self.sidebarCollapsedKey) }
         }
@@ -191,9 +195,11 @@ final class AppState {
     var workspaceTabs: WorkspaceTabs { workspaceWindows.current }
     @ObservationIgnored lazy var windowHosting = WorkspaceWindowHosting(state: self)
     var isBrowserPresented: Bool {
-        get { workspaceTabs.browserSidePaneOpen }
+        get { workspaceTabs.presentsBrowserSidePane }
         set {
-            guard workspaceLayout.allowsBrowserSidePane, newValue != workspaceTabs.browserSidePaneOpen else { return }
+            guard workspaceLayout.allowsBrowserSidePane, newValue != workspaceTabs.presentsBrowserSidePane else { return }
+            if !newValue { workspaceTabs.expandedBrowserRailCollapsed = nil }
+            guard newValue != workspaceTabs.browserSidePaneOpen else { return }
             workspaceTabs.browserSidePaneOpen = newValue
             workspaceTabs.onChange?()
         }
@@ -1463,6 +1469,7 @@ final class AppState {
     }
 
     func updateSelectedConversation(_ id: AgentTask.ID?, acknowledging: Bool) {
+        workspaceTabs.expandedBrowserRailCollapsed = nil
         workspaceTabs.showsDesktopChats = false
         workspaceTabs.showsNewAgent = false
         savedChatSelection = nil
@@ -1493,7 +1500,7 @@ final class AppState {
     /// completion identity prevents an old rendered snapshot reading a new turn.
     @discardableResult
     func acknowledgeTaskCompletion(taskID: AgentTask.ID, completionID: String) -> Bool {
-        guard primaryBrowserID == nil, selectedTaskID == taskID, !isBusy(taskID: taskID),
+        guard primaryBrowserID == nil, !workspaceTabs.isBrowserExpanded, selectedTaskID == taskID, !isBusy(taskID: taskID),
               tasks.first(where: { $0.id == taskID })?.status == .completed,
               unreadCompletionID(for: taskID) == completionID else { return false }
         return markTaskCompletionRead(taskID: taskID)
@@ -1619,6 +1626,7 @@ final class AppState {
 
     @discardableResult
     func presentNewAgent() -> AgentTask {
+        workspaceTabs.expandedBrowserRailCollapsed = nil
         let draft = workspaceTabs.newAgentDraft ?? .init(task: AgentTask(
             title: "Untitled task", summary: "A new local task", status: .draft,
             workspace: "No workspace selected", model: defaultModel, thinkingEffort: defaultThinkingEffort

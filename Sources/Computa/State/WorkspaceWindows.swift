@@ -64,7 +64,7 @@ extension AppState {
         guard !window.isClosed else { return }
         workspaceWindows.focus(window)
         if let page = window.selectedPage, let tab = browserSession.workspaceBrowserTabs.first(where: { $0.workspaceID == page }),
-           browserSession.selectedTabID != tab.id, window.showsPrimaryBrowser || window.browserSidePaneOpen {
+           browserSession.selectedTabID != tab.id, window.showsPrimaryBrowser || window.presentsBrowserSidePane {
             browserSession.selectTab(tab.id)
         }
     }
