@@ -151,6 +151,10 @@ struct AgentTask: Identifiable, Hashable, Codable, Sendable {
     /// Foundation and the runtime serialize the same UUID with different casing.
     static func identityKey(_ id: String) -> String { UUID(uuidString: id)?.uuidString ?? id }
 
+    func matchesAnyAgentID(in normalizedIDs: Set<String>) -> Bool {
+        normalizedIDs.contains(id.lowercased()) || runtimeThreadID.map { normalizedIDs.contains($0.lowercased()) } == true
+    }
+
     let id: String
     /// Engine thread identity survives restarts; the UI's initial task UUID does not.
     var runtimeThreadID: String?
