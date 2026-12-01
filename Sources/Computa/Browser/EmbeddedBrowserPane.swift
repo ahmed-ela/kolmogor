@@ -61,6 +61,10 @@ enum BrowserChromeMetrics {
     static func showsTabCloseButton(compact: Bool, selected: Bool, hovered: Bool) -> Bool {
         !compact && (selected || hovered)
     }
+
+    static func showsTabSearchCloseButton(highlighted: Bool, selected: Bool, hovered: Bool) -> Bool {
+        showsTabCloseButton(compact: false, selected: highlighted || selected, hovered: hovered)
+    }
 }
 
 private struct InlineBrowserAddressBounds: PreferenceKey {
@@ -168,6 +172,7 @@ struct EmbeddedBrowserPane: View {
     @State private var tabSearchFocusRequest = 0
     @State private var lastExternalTabSearchRequest = 0
     @State private var hoveredTabSearchID: UUID?
+    @State private var closingTabSearchTabID: UUID?
     @State private var autofillError: String?
     @State private var hoveredAutofillAccount: String?
     @State private var saveLoginUsername = ""
@@ -293,12 +298,25 @@ struct EmbeddedBrowserPane: View {
             lastExternalTabSearchRequest = request
             openTabSearch()
         }
-        .onChange(of: selectedTab?.id) { _, _ in
+        .onChange(of: selectedTab?.id) { oldID, _ in
             addressError = nil
             autofillError = nil
             clearAddressSuggestions()
-            if tabSearchActive { closeTabSearch(focusPage: false) }
+            if tabSearchActive {
+                if let closingID = closingTabSearchTabID, closingID == oldID {
+                    closingTabSearchTabID = nil
+                } else {
+                    closeTabSearch(focusPage: false)
+                }
+            } else {
+                closingTabSearchTabID = nil
+            }
             address = selectedTab?.url?.absoluteString ?? ""
+        }
+        .onChange(of: visibleTabs.isEmpty) { _, isEmpty in
+            if isEmpty && tabSearchActive {
+                closeTabSearch(focusPage: false)
+            }
         }
         .onChange(of: session.pendingLoginSave?.id, initial: true) { _, _ in
             saveLoginUsername = session.pendingLoginSave?.username ?? ""
@@ -518,6 +536,7 @@ struct EmbeddedBrowserPane: View {
             BrowserTabSearchField(
                 text: $tabSearchQuery,
                 focusRequest: tabSearchFocusRequest,
+                protectedTabID: selectedTab?.id,
                 placeholder: "Search tabs",
                 protectFocus: { field, active in
                     if let id = selectedTab?.id {
@@ -572,44 +591,85 @@ struct EmbeddedBrowserPane: View {
                             let hovered = hoveredTabSearchID == tab.id
                             let isCurrent = tab.id == selectedTab?.id
                             let title = tab.title.isEmpty ? "New tab" : tab.title
-                            Button { commitTabSearchSelection(tab: tab) } label: {
-                                HStack(spacing: 6 * scale) {
-                                    tabSearchFavicon(for: tab)
-                                        .frame(width: 14 * scale, height: 14 * scale)
-                                    VStack(alignment: .leading, spacing: 1) {
-                                        FadingSingleLineText(
-                                            text: title,
-                                            font: .system(size: 13.5, weight: highlighted || isCurrent ? .medium : .regular)
-                                        )
-                                        .foregroundStyle(.primary)
-                                        if let host = tab.url?.host, !host.isEmpty {
+                            let showsClose = BrowserChromeMetrics.showsTabSearchCloseButton(
+                                highlighted: highlighted,
+                                selected: isCurrent,
+                                hovered: hovered
+                            )
+                            HStack(spacing: 4 * scale) {
+                                Button { commitTabSearchSelection(tab: tab) } label: {
+                                    HStack(spacing: 6 * scale) {
+                                        tabSearchFavicon(for: tab)
+                                            .frame(width: 14 * scale, height: 14 * scale)
+                                        VStack(alignment: .leading, spacing: 1) {
                                             FadingSingleLineText(
-                                                text: host.hasPrefix("www.") ? String(host.dropFirst(4)) : host,
-                                                font: .system(size: 11)
+                                                text: title,
+                                                font: .system(size: 13.5, weight: highlighted || isCurrent ? .medium : .regular)
                                             )
-                                            .foregroundStyle(.secondary)
+                                            .foregroundStyle(.primary)
+                                            if let host = tab.url?.host, !host.isEmpty {
+                                                FadingSingleLineText(
+                                                    text: host.hasPrefix("www.") ? String(host.dropFirst(4)) : host,
+                                                    font: .system(size: 11)
+                                                )
+                                                .foregroundStyle(.secondary)
+                                            }
+                                        }
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        if isCurrent {
+                                            Circle()
+                                                .fill(Color.accentColor)
+                                                .frame(width: 5, height: 5)
                                         }
                                     }
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    if isCurrent {
-                                        Circle()
-                                            .fill(Color.accentColor)
-                                            .frame(width: 5, height: 5)
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .background {
+                                    AddressFieldClickTarget(identifier: "browser-tab-search-result-\(index)") {
+                                        commitTabSearchSelection(tab: tab)
                                     }
                                 }
-                                .padding(.horizontal, 8 * scale)
-                                .frame(width: BrowserChromeMetrics.tabWidth, height: max(BrowserChromeMetrics.verticalTabHeight, 38))
-                                .background(
-                                    tabSearchRowFill(highlighted: highlighted, hovered: hovered),
-                                    in: RoundedRectangle(cornerRadius: 7 * scale)
-                                )
-                                .contentShape(RoundedRectangle(cornerRadius: 7 * scale))
+                                .accessibilityIdentifier("browser-tab-search-result-\(index)")
+
+                                if showsClose {
+                                    Button { closeTabFromSearch(tab) } label: {
+                                        Image(systemName: "xmark")
+                                            .font(.system(size: 9 * scale, weight: .semibold))
+                                            .frame(width: 18 * scale, height: 24 * scale)
+                                            .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .background {
+                                        AddressFieldClickTarget(
+                                            identifier: "browser-tab-search-close-\(index)",
+                                            toolTip: "Close tab"
+                                        ) {
+                                            closeTabFromSearch(tab)
+                                        }
+                                    }
+                                    .help("Close tab")
+                                    .accessibilityLabel("Close " + title)
+                                    .accessibilityIdentifier("browser-tab-search-close-\(index)")
+                                }
                             }
-                            .buttonStyle(.plain)
+                            .padding(.horizontal, 8 * scale)
+                            .frame(width: BrowserChromeMetrics.tabWidth, height: max(BrowserChromeMetrics.verticalTabHeight, 38))
+                            .background(
+                                tabSearchRowFill(highlighted: highlighted, hovered: hovered),
+                                in: RoundedRectangle(cornerRadius: 7 * scale)
+                            )
+                            .contentShape(RoundedRectangle(cornerRadius: 7 * scale))
                             .onHover { hoveredTabSearchID = $0 ? tab.id : (hoveredTabSearchID == tab.id ? nil : hoveredTabSearchID) }
-                            .accessibilityIdentifier("browser-tab-search-result-\(index)")
+                            .contextMenu {
+                                Button("Close Tab") { closeTabFromSearch(tab) }
+                            }
                             .id(tab.id)
                         }
+                    }
+                    .onHover { inside in
+                        if !inside { hoveredTabSearchID = nil }
                     }
                     .padding(.vertical, BrowserChromeMetrics.railInset)
                 }
@@ -640,6 +700,7 @@ struct EmbeddedBrowserPane: View {
                         BrowserTabSearchField(
                             text: $tabSearchQuery,
                             focusRequest: tabSearchFocusRequest,
+                            protectedTabID: selectedTab?.id,
                             placeholder: "Search tabs",
                             protectFocus: { field, active in
                                 if let id = selectedTab?.id {
@@ -683,44 +744,85 @@ struct EmbeddedBrowserPane: View {
                                         let hovered = hoveredTabSearchID == tab.id
                                         let isCurrent = tab.id == selectedTab?.id
                                         let title = tab.title.isEmpty ? "New tab" : tab.title
-                                        Button { commitTabSearchSelection(tab: tab) } label: {
-                                            HStack(spacing: 8) {
-                                                tabSearchFavicon(for: tab)
-                                                    .frame(width: 15, height: 15)
-                                                VStack(alignment: .leading, spacing: 1) {
-                                                    FadingSingleLineText(
-                                                        text: title,
-                                                        font: .system(size: 13.5, weight: highlighted || isCurrent ? .medium : .regular)
-                                                    )
-                                                    .foregroundStyle(.primary)
-                                                    if let url = tab.url?.absoluteString, !url.isEmpty {
-                                                        Text(url)
-                                                            .font(.system(size: 11.5))
-                                                            .lineLimit(1)
-                                                            .truncationMode(.middle)
-                                                            .foregroundStyle(.secondary)
+                                        let showsClose = BrowserChromeMetrics.showsTabSearchCloseButton(
+                                            highlighted: highlighted,
+                                            selected: isCurrent,
+                                            hovered: hovered
+                                        )
+                                        HStack(spacing: 6) {
+                                            Button { commitTabSearchSelection(tab: tab) } label: {
+                                                HStack(spacing: 8) {
+                                                    tabSearchFavicon(for: tab)
+                                                        .frame(width: 15, height: 15)
+                                                    VStack(alignment: .leading, spacing: 1) {
+                                                        FadingSingleLineText(
+                                                            text: title,
+                                                            font: .system(size: 13.5, weight: highlighted || isCurrent ? .medium : .regular)
+                                                        )
+                                                        .foregroundStyle(.primary)
+                                                        if let url = tab.url?.absoluteString, !url.isEmpty {
+                                                            Text(url)
+                                                                .font(.system(size: 11.5))
+                                                                .lineLimit(1)
+                                                                .truncationMode(.middle)
+                                                                .foregroundStyle(.secondary)
+                                                        }
+                                                    }
+                                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                                    if isCurrent {
+                                                        Circle()
+                                                            .fill(Color.accentColor)
+                                                            .frame(width: 6, height: 6)
                                                     }
                                                 }
                                                 .frame(maxWidth: .infinity, alignment: .leading)
-                                                if isCurrent {
-                                                    Circle()
-                                                        .fill(Color.accentColor)
-                                                        .frame(width: 6, height: 6)
+                                                .contentShape(Rectangle())
+                                            }
+                                            .buttonStyle(.plain)
+                                            .background {
+                                                AddressFieldClickTarget(identifier: "browser-tab-search-result-\(index)") {
+                                                    commitTabSearchSelection(tab: tab)
                                                 }
                                             }
-                                            .padding(.horizontal, 10)
-                                            .padding(.vertical, 6)
-                                            .background(
-                                                tabSearchRowFill(highlighted: highlighted, hovered: hovered),
-                                                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                            )
-                                            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                                            .accessibilityIdentifier("browser-tab-search-result-\(index)")
+
+                                            if showsClose {
+                                                Button { closeTabFromSearch(tab) } label: {
+                                                    Image(systemName: "xmark")
+                                                        .font(.system(size: 10, weight: .semibold))
+                                                        .frame(width: 22, height: 22)
+                                                        .contentShape(Rectangle())
+                                                }
+                                                .buttonStyle(.plain)
+                                                .background {
+                                                    AddressFieldClickTarget(
+                                                        identifier: "browser-tab-search-close-\(index)",
+                                                        toolTip: "Close tab"
+                                                    ) {
+                                                        closeTabFromSearch(tab)
+                                                    }
+                                                }
+                                                .help("Close tab")
+                                                .accessibilityLabel("Close " + title)
+                                                .accessibilityIdentifier("browser-tab-search-close-\(index)")
+                                            }
                                         }
-                                        .buttonStyle(.plain)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 6)
+                                        .background(
+                                            tabSearchRowFill(highlighted: highlighted, hovered: hovered),
+                                            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                        )
+                                        .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
                                         .onHover { hoveredTabSearchID = $0 ? tab.id : (hoveredTabSearchID == tab.id ? nil : hoveredTabSearchID) }
-                                        .accessibilityIdentifier("browser-tab-search-result-\(index)")
+                                        .contextMenu {
+                                            Button("Close Tab") { closeTabFromSearch(tab) }
+                                        }
                                         .id(tab.id)
                                     }
+                                }
+                                .onHover { inside in
+                                    if !inside { hoveredTabSearchID = nil }
                                 }
                                 .padding(6)
                             }
@@ -1548,6 +1650,7 @@ struct EmbeddedBrowserPane: View {
             tabSearchQuery = ""
             selectedTabSearchIndex = 0
             hoveredTabSearchID = nil
+            closingTabSearchTabID = nil
             tabSearchActive = true
         }
         tabSearchFocusRequest &+= 1
@@ -1559,8 +1662,50 @@ struct EmbeddedBrowserPane: View {
         tabSearchQuery = ""
         selectedTabSearchIndex = 0
         hoveredTabSearchID = nil
+        closingTabSearchTabID = nil
         if focusPage, let id = selectedTab?.id {
             session.focusPageAfterEditing(id)
+        }
+    }
+
+    private func closeTabFromSearch(_ tab: EmbeddedBrowserTab) {
+        guard !isInteractionBlocked,
+              visibleTabs.contains(where: { $0.id == tab.id }) else { return }
+        let resultsBefore = tabSearchResults
+        let closedResultIndex = resultsBefore.firstIndex(where: { $0.id == tab.id })
+        let wasHovered = hoveredTabSearchID == tab.id
+        let remainingTabs = visibleTabs.count - 1
+        let closingSelectedTab = tab.id == selectedTab?.id
+        if closingSelectedTab && remainingTabs > 0 {
+            closingTabSearchTabID = tab.id
+        } else {
+            closingTabSearchTabID = nil
+        }
+
+        onCloseTab(.browser(tab.workspaceID))
+
+        if selectedTab?.id == tab.id {
+            closingTabSearchTabID = nil
+        }
+        if visibleTabs.isEmpty {
+            closingTabSearchTabID = nil
+            closeTabSearch(focusPage: false)
+            return
+        }
+        let resultsAfter = tabSearchResults
+        if wasHovered {
+            if let closedResultIndex, resultsAfter.indices.contains(closedResultIndex) {
+                hoveredTabSearchID = resultsAfter[closedResultIndex].id
+            } else {
+                hoveredTabSearchID = nil
+            }
+        }
+        if resultsAfter.isEmpty {
+            selectedTabSearchIndex = 0
+        } else if let closedResultIndex, closedResultIndex < selectedTabSearchIndex {
+            selectedTabSearchIndex = max(0, selectedTabSearchIndex - 1)
+        } else {
+            selectedTabSearchIndex = min(max(0, selectedTabSearchIndex), resultsAfter.count - 1)
         }
     }
 
@@ -2257,6 +2402,8 @@ private struct EmbeddedBrowserAddressField: NSViewRepresentable {
 
 @MainActor
 private struct AddressFieldClickTarget: NSViewRepresentable {
+    var identifier: String? = nil
+    var toolTip: String? = nil
     let onPress: () -> Void
 
     final class ClickView: NSView {
@@ -2283,11 +2430,15 @@ private struct AddressFieldClickTarget: NSViewRepresentable {
 
     func makeNSView(context: Context) -> ClickView {
         let view = ClickView()
+        view.identifier = identifier.map { NSUserInterfaceItemIdentifier($0) }
+        view.toolTip = toolTip
         view.onPress = onPress
         return view
     }
 
     func updateNSView(_ view: ClickView, context: Context) {
+        view.identifier = identifier.map { NSUserInterfaceItemIdentifier($0) }
+        view.toolTip = toolTip
         view.onPress = onPress
     }
 }
@@ -2296,6 +2447,7 @@ private struct AddressFieldClickTarget: NSViewRepresentable {
 private struct BrowserTabSearchField: NSViewRepresentable {
     @Binding var text: String
     let focusRequest: Int
+    let protectedTabID: UUID?
     let placeholder: String
     let protectFocus: (NSTextField, Bool) -> Void
     let onMoveSelection: (Int) -> Void
@@ -2307,6 +2459,7 @@ private struct BrowserTabSearchField: NSViewRepresentable {
     final class Field: NSTextField {
         var lastFocusRequest = 0
         var pendingFocusRequest = 0
+        var lastProtectedTabID: UUID?
         var protectFocus: ((NSTextField, Bool) -> Void)?
         var onBlur: (() -> Void)?
         private var protectionActive = false
@@ -2339,6 +2492,12 @@ private struct BrowserTabSearchField: NSViewRepresentable {
                 protectionActive = true
                 protectFocus?(self, true)
             }
+        }
+
+        func refreshProtectionIfFocused() {
+            guard let window, let editor = currentEditor(), window.firstResponder === editor else { return }
+            protectionActive = true
+            protectFocus?(self, true)
         }
 
         func releaseProtection() {
@@ -2424,6 +2583,7 @@ private struct BrowserTabSearchField: NSViewRepresentable {
         field.stringValue = text
         field.lastFocusRequest = 0
         field.pendingFocusRequest = focusRequest
+        field.lastProtectedTabID = protectedTabID
         field.protectFocus = protectFocus
         field.onBlur = onBlur
         field.delegate = context.coordinator
@@ -2451,5 +2611,9 @@ private struct BrowserTabSearchField: NSViewRepresentable {
         }
         field.pendingFocusRequest = focusRequest
         field.applyPendingFocusIfAttached()
+        if field.lastProtectedTabID != protectedTabID {
+            field.lastProtectedTabID = protectedTabID
+            field.refreshProtectionIfFocused()
+        }
     }
 }

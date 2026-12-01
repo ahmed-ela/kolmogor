@@ -231,7 +231,7 @@ final class AppState {
     @ObservationIgnored var backendTaskIDByTask: [AgentTask.ID: String] = [:]
     @ObservationIgnored var taskIDByBackendTaskID: [String: AgentTask.ID] = [:]
     @ObservationIgnored var modelSwitchRecordsByKey: [String: ModelSwitchTranscriptStore.Record] = [:]
-    @ObservationIgnored private lazy var embeddedBrowserTools = EmbeddedBrowserToolController(
+    @ObservationIgnored lazy var embeddedBrowserTools = EmbeddedBrowserToolController(
         transport: EmbeddedBrowserTabTransport(session: browserSession))
     @ObservationIgnored private lazy var workspaceBrowserTools = WorkspaceBrowserToolController { [weak self] tool, argumentsData, callingTaskID in
         guard let self else {
@@ -2815,9 +2815,9 @@ final class AppState {
                 }
                 tasks[index] = replacement
             } else {
-                let superseded = modelSwitchSupersededIDs()
-                guard !superseded.contains(task.id.lowercased()),
-                      task.runtimeThreadID.map({ !superseded.contains($0.lowercased()) }) != false else { return }
+                let hidden = workspaceWindows.primary.deletedAgentIDs.union(modelSwitchSupersededIDs())
+                guard !hidden.contains(task.id.lowercased()),
+                      task.runtimeThreadID.map({ !hidden.contains($0.lowercased()) }) != false else { return }
                 var inserted = task
                 stitchModelSwitchHistory(onto: &inserted)
                 if inserted.runtimeThreadID != nil, boundModelByTask[inserted.id] == nil {

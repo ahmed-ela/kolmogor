@@ -11,9 +11,18 @@ export function AgentMenu({ taskID, name, profile, avatarURL, canStartFresh, can
   const [panel, setPanel] = useState<'settings' | 'history' | null>(null);
   const [label, setLabel] = useState('');
   const [instructions, setInstructions] = useState('');
+  const dirtyLabel = useRef(false);
+  const dirtyInstructions = useRef(false);
   const dialog = useRef<HTMLDialogElement | null>(null);
   useEffect(() => { if (panel && !dialog.current?.open) dialog.current?.showModal(); }, [panel]);
+  useEffect(() => {
+    if (panel !== 'settings') return;
+    if (!dirtyLabel.current) setLabel(profile?.name ?? (name === 'Untitled task' ? '' : name));
+    if (!dirtyInstructions.current) setInstructions(profile?.instructions ?? '');
+  }, [panel, profile?.name, profile?.instructions, name]);
   function settings() {
+    dirtyLabel.current = false;
+    dirtyInstructions.current = false;
     setLabel(profile?.name ?? (name === 'Untitled task' ? '' : name));
     setInstructions(profile?.instructions ?? '');
     setPanel('settings');
@@ -45,8 +54,8 @@ export function AgentMenu({ taskID, name, profile, avatarURL, canStartFresh, can
             {avatarURL && <Button type="button" variant="ghost" size="sm" onClick={() => post({action:'deleteAgentAvatar', taskID})}>Remove</Button>}
           </div>
         </div>
-        <label>Agent name<input required maxLength={64} value={label} onInput={event => setLabel(event.currentTarget.value)} /></label>
-        <label>Instructions for new conversations<textarea rows={4} maxLength={1024} value={instructions} onInput={event => setInstructions(event.currentTarget.value)} /></label>
+        <label>Agent name<input required maxLength={64} value={label} onInput={event => { dirtyLabel.current = true; setLabel(event.currentTarget.value); }} /></label>
+        <label>Instructions for new conversations<textarea rows={4} maxLength={1024} value={instructions} onInput={event => { dirtyInstructions.current = true; setInstructions(event.currentTarget.value); }} /></label>
         <footer><Button type="button" variant="ghost" onClick={() => dialog.current?.close()}>Cancel</Button><Button type="submit" disabled={!label.trim()}>Save</Button></footer>
       </form> : <>
         <h3>Conversation history</h3>

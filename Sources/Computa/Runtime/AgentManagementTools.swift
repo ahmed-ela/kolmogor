@@ -18,6 +18,8 @@ enum AgentManagementTools {
     static let names: Set<String> = [
         "agent_list",
         "agent_create",
+        "agent_select",
+        "agent_start_fresh",
         "agent_rename",
         "agent_delete",
         "agent_set_avatar",
@@ -49,6 +51,32 @@ enum AgentManagementTools {
                         "avatar_base64": ["type": "string", "description": "Base64-encoded image bytes (or data:image/... URI) for the agent's profile picture."],
                         "avatar_svg": ["type": "string", "description": "Inline <svg>...</svg> markup rendered as the agent's profile picture."],
                         "select": ["type": "boolean", "description": "If true, switch the active UI selection to the newly created agent. Defaults to false."],
+                    ],
+                    "additionalProperties": false,
+                ],
+            ],
+            [
+                "type": "function",
+                "name": "agent_select",
+                "description": "Switch Kolmogor's active UI selection to an existing agent (live or saved chat) by agent_id.",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "agent_id": ["type": "string", "description": "ID of the agent to select and focus in the UI."],
+                    ],
+                    "required": ["agent_id"],
+                    "additionalProperties": false,
+                ],
+            ],
+            [
+                "type": "function",
+                "name": "agent_start_fresh",
+                "description": "Start a fresh empty conversation thread inside an existing Kolmogor agent while preserving its display name, standing instructions, custom avatar, and prior conversation history. Defaults to the current agent when agent_id is omitted.",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "agent_id": ["type": "string", "description": "ID of the agent to start a fresh conversation for. Omit to target the current agent."],
+                        "select": ["type": "boolean", "description": "Whether to focus the fresh conversation in the UI (defaults to true if the target agent was selected, otherwise false)."],
                     ],
                     "additionalProperties": false,
                 ],
@@ -119,6 +147,10 @@ enum AgentManagementTools {
             allowed = []
         case "agent_create":
             allowed = ["name", "instructions", "avatar_path", "avatar_base64", "avatar_svg", "select"]
+        case "agent_select":
+            allowed = ["agent_id"]
+        case "agent_start_fresh":
+            allowed = ["agent_id", "select"]
         case "agent_rename":
             allowed = ["agent_id", "name", "instructions"]
         case "agent_delete":
@@ -149,6 +181,12 @@ enum AgentManagementTools {
                 throw ValidationError.invalidArguments("'\(key)' must be a string.")
             }
         }
+        func checkOptionalBool(_ key: String) throws {
+            guard let raw = arguments[key], !(raw is NSNull) else { return }
+            guard let number = raw as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else {
+                throw ValidationError.invalidArguments("'\(key)' must be a boolean.")
+            }
+        }
         switch tool {
         case "agent_list":
             break
@@ -158,11 +196,7 @@ enum AgentManagementTools {
             try checkOptionalString("avatar_path")
             try checkOptionalString("avatar_base64")
             try checkOptionalString("avatar_svg")
-            if let rawSelect = arguments["select"], !(rawSelect is NSNull) {
-                guard let number = rawSelect as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else {
-                    throw ValidationError.invalidArguments("'select' must be a boolean.")
-                }
-            }
+            try checkOptionalBool("select")
             let sources = ["avatar_path", "avatar_base64", "avatar_svg"].filter {
                 guard let value = arguments[$0] as? String else { return false }
                 return !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -170,6 +204,11 @@ enum AgentManagementTools {
             if sources.count > 1 {
                 throw ValidationError.invalidArguments("Provide at most one of avatar_path, avatar_base64, or avatar_svg.")
             }
+        case "agent_select":
+            _ = try requireNonEmptyString("agent_id")
+        case "agent_start_fresh":
+            try checkOptionalString("agent_id")
+            try checkOptionalBool("select")
         case "agent_rename":
             try checkOptionalString("agent_id")
             let name = try requireNonEmptyString("name")

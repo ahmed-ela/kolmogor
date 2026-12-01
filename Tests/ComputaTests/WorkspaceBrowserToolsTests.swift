@@ -14,15 +14,16 @@ final class WorkspaceBrowserToolsTests: XCTestCase {
         XCTAssertNoThrow(try WorkspaceBrowserTools.validate(tool: "browser_tab_navigate", arguments: [
             "action": "back",
         ]))
+        XCTAssertNoThrow(try WorkspaceBrowserTools.validate(tool: "browser_tab_reopen", arguments: [:]))
+        XCTAssertNoThrow(try WorkspaceBrowserTools.validate(tool: "browser_tab_reopen", arguments: ["show_browser": false]))
+        XCTAssertNoThrow(try WorkspaceBrowserTools.validate(tool: "browser_tab_reorder", arguments: [
+            "tab_id": UUID().uuidString, "index": 0,
+        ]))
         XCTAssertNoThrow(try WorkspaceBrowserTools.validate(tool: "browser_pane", arguments: ["visible": true]))
 
-        XCTAssertTrue(WorkspaceBrowserTools.requiresApproval(tool: "browser_tab_create"))
-        XCTAssertTrue(WorkspaceBrowserTools.requiresApproval(tool: "browser_tab_close"))
-        XCTAssertTrue(WorkspaceBrowserTools.requiresApproval(tool: "browser_tab_navigate"))
-        XCTAssertFalse(WorkspaceBrowserTools.requiresApproval(tool: "browser_tab_list"))
-        XCTAssertFalse(WorkspaceBrowserTools.requiresApproval(tool: "browser_tab_select"))
-        XCTAssertFalse(WorkspaceBrowserTools.requiresApproval(tool: "browser_tab_pin"))
-        XCTAssertFalse(WorkspaceBrowserTools.requiresApproval(tool: "browser_pane"))
+        for name in WorkspaceBrowserTools.names {
+            XCTAssertFalse(WorkspaceBrowserTools.requiresApproval(tool: name), "\(name) should not require user approval")
+        }
 
         XCTAssertThrowsError(try WorkspaceBrowserTools.validate(tool: "browser_tab_create", arguments: ["url": "file:///etc/passwd"]))
         XCTAssertThrowsError(try WorkspaceBrowserTools.validate(tool: "browser_tab_create", arguments: ["url": "javascript:alert(1)"]))
@@ -30,6 +31,9 @@ final class WorkspaceBrowserToolsTests: XCTestCase {
         XCTAssertThrowsError(try WorkspaceBrowserTools.validate(tool: "browser_tab_navigate", arguments: ["action": "url"]))
         XCTAssertThrowsError(try WorkspaceBrowserTools.validate(tool: "browser_tab_navigate", arguments: ["action": "reload", "url": "https://example.com"]))
         XCTAssertThrowsError(try WorkspaceBrowserTools.validate(tool: "browser_tab_pin", arguments: ["tab_id": UUID().uuidString]))
+        XCTAssertThrowsError(try WorkspaceBrowserTools.validate(tool: "browser_tab_reorder", arguments: ["tab_id": UUID().uuidString, "index": -1]))
+        XCTAssertThrowsError(try WorkspaceBrowserTools.validate(tool: "browser_tab_reorder", arguments: ["tab_id": UUID().uuidString, "index": true]))
+        XCTAssertThrowsError(try WorkspaceBrowserTools.validate(tool: "browser_tab_reorder", arguments: ["tab_id": UUID().uuidString, "index": 1.5]))
         XCTAssertThrowsError(try WorkspaceBrowserTools.validate(tool: "browser_pane", arguments: ["visible": "yes"]))
         XCTAssertThrowsError(try WorkspaceBrowserTools.validate(tool: "browser_tab_list", arguments: ["extra": 1]))
     }
@@ -76,9 +80,11 @@ final class WorkspaceBrowserToolsTests: XCTestCase {
         let createdOne = try await call("browser_tab_create", ["url": pageOneURL, "select": true, "show_browser": true])
         XCTAssertEqual(createdOne["success"] as? Bool, true)
         XCTAssertEqual(createdOne["browser_pane_open"] as? Bool, true)
+        XCTAssertEqual(createdOne["ready_timed_out"] as? Bool, false)
         let tabOne = try XCTUnwrap(createdOne["tab"] as? [String: Any])
         let tabOneID = try XCTUnwrap(tabOne["tab_id"] as? String)
         XCTAssertEqual(tabOne["selected"] as? Bool, true)
+        XCTAssertEqual(tabOne["busy"] as? Bool, false)
         XCTAssertTrue(state.isBrowserPresented)
         XCTAssertEqual(session.workspaceBrowserTabs.count, 1)
         XCTAssertEqual(session.workspaceBrowserTabs[0].id.uuidString, tabOneID)
@@ -93,6 +99,14 @@ final class WorkspaceBrowserToolsTests: XCTestCase {
         XCTAssertEqual(session.workspaceBrowserTabs.count, 2)
         XCTAssertEqual(session.selectedTabID?.uuidString, tabOneID)
 
+        // Reordering an unpinned tab across the pin boundary must fail cleanly.
+        do {
+            _ = try await call("browser_tab_reorder", ["tab_id": tabOneID, "index": 0])
+            XCTFail("Expected pin-boundary reorder rejection")
+        } catch let error as AppState.WorkspaceBrowserError {
+            if case .cannotReorder = error {} else { XCTFail("Unexpected error: \(error)") }
+        }
+
         // 4. Switch to tab two via browser_tab_select and unpin it via browser_tab_pin.
         let selectedTwo = try await call("browser_tab_select", ["tab_id": tabTwoID])
         XCTAssertEqual((selectedTwo["tab"] as? [String: Any])?["tab_id"] as? String, tabTwoID)
@@ -101,41 +115,83 @@ final class WorkspaceBrowserToolsTests: XCTestCase {
         let unpinned = try await call("browser_tab_pin", ["tab_id": tabTwoID, "pinned": false])
         XCTAssertEqual((unpinned["tab"] as? [String: Any])?["pinned"] as? Bool, false)
 
+        // Reorder unpinned tab one ahead of unpinned tab two.
+        let reordered = try await call("browser_tab_reorder", ["tab_id": tabOneID, "index": 0])
+        let reorderedTabs = try XCTUnwrap(reordered["tabs"] as? [[String: Any]])
+        XCTAssertEqual(reorderedTabs.first?["tab_id"] as? String, tabOneID)
+
         // 5. Navigate tab one to pageTwoURL, then test reload & back navigation.
         let navigated = try await call("browser_tab_navigate", [
             "tab_id": tabOneID, "action": "url", "url": pageTwoURL,
         ])
+        XCTAssertEqual(navigated["ready_timed_out"] as? Bool, false)
         XCTAssertEqual((navigated["tab"] as? [String: Any])?["url"] as? String, pageTwoURL)
         _ = try await call("browser_tab_navigate", ["tab_id": tabOneID, "action": "reload"])
         let wentBack = try await call("browser_tab_navigate", ["tab_id": tabOneID, "action": "back"])
         XCTAssertEqual((wentBack["tab"] as? [String: Any])?["url"] as? String, pageOneURL)
 
-        // 6. Seamless handoff to EmbeddedBrowserToolController: read page DOM of the visible tab created above!
-        let embedded = EmbeddedBrowserToolController(transport: EmbeddedBrowserTabTransport(session: session))
-        let tabsJSON = try await embedded.execute(taskKey: "turn-1", tool: "browser_tabs", arguments: Data("{}".utf8))
+        // 6. Seamless handoff to EmbeddedBrowserToolController AND busy-tab lease protection.
+        let embedded = state.embeddedBrowserTools
+        let tabsJSON = try await embedded.execute(taskKey: "turn-other", tool: "browser_tabs", arguments: Data("{}".utf8), ownerTaskID: "other-agent")
         XCTAssertTrue(tabsJSON.contains(tabOneID), "Visible tab created via browser_tab_create must be listed by browser_tabs")
         let bindArgs = try JSONSerialization.data(withJSONObject: ["tab_id": tabOneID])
-        _ = try await embedded.execute(taskKey: "turn-1", tool: "browser_bind", arguments: bindArgs)
-        let readOutput = try await embedded.execute(taskKey: "turn-1", tool: "browser_read", arguments: Data(#"{"view":"overview"}"#.utf8))
+        _ = try await embedded.execute(taskKey: "turn-other", tool: "browser_bind", arguments: bindArgs, ownerTaskID: "other-agent")
+        let readOutput = try await embedded.execute(taskKey: "turn-other", tool: "browser_read", arguments: Data(#"{"view":"overview"}"#.utf8), ownerTaskID: "other-agent")
         XCTAssertTrue(readOutput.contains("Page One Heading"), "Agent should read DOM of visible workspace tab")
-        _ = await embedded.release(taskKey: "turn-1")
+
+        // Another agent sees tabOne as busy and cannot close or navigate it while leased.
+        let listedWhileBusy = try await call("browser_tab_list", [:])
+        let listedTabs = try XCTUnwrap(listedWhileBusy["tabs"] as? [[String: Any]])
+        let busyTabOne = try XCTUnwrap(listedTabs.first { $0["tab_id"] as? String == tabOneID })
+        XCTAssertEqual(busyTabOne["busy"] as? Bool, true)
+        do {
+            _ = try await call("browser_tab_close", ["tab_id": tabOneID])
+            XCTFail("Closing a tab leased by another active agent must be rejected")
+        } catch let error as AppState.WorkspaceBrowserError {
+            XCTAssertEqual(error, .tabBusy(tabOneID))
+        }
+        do {
+            _ = try await call("browser_tab_navigate", ["tab_id": tabOneID, "action": "reload"])
+            XCTFail("Navigating a tab leased by another active agent must be rejected")
+        } catch let error as AppState.WorkspaceBrowserError {
+            XCTAssertEqual(error, .tabBusy(tabOneID))
+        }
+        // The owning agent itself sees busy=false.
+        let ownerListRaw = try await controller.execute(tool: "browser_tab_list", argumentsData: Data("{}".utf8), callingTaskID: "other-agent")
+        let ownerListJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(ownerListRaw.utf8)) as? [String: Any])
+        let ownerTabs = try XCTUnwrap(ownerListJSON["tabs"] as? [[String: Any]])
+        XCTAssertEqual(ownerTabs.first { $0["tab_id"] as? String == tabOneID }?["busy"] as? Bool, false)
+
+        _ = await embedded.release(taskKey: "turn-other")
         // Turn cleanup must NOT destroy the visible workspace tab!
         XCTAssertEqual(session.workspaceBrowserTabs.count, 2, "Visible workspace tabs must survive turn release")
 
-        // 7. Toggle browser pane closed and reopened.
+        // 7. Toggle browser pane closed and reopened, and verify multi-window scoping.
+        let secondaryWindow = state.workspaceWindows.createTemporary()
+        state.workspaceWindows.focus(secondaryWindow)
         let hidden = try await call("browser_pane", ["visible": false])
         XCTAssertEqual(hidden["browser_pane_open"] as? Bool, false)
-        XCTAssertFalse(state.isBrowserPresented)
+        XCTAssertFalse(state.workspaceWindows.primary.browserSidePaneOpen, "Tool should target calling agent's owning window")
         let shown = try await call("browser_pane", ["visible": true])
         XCTAssertEqual(shown["browser_pane_open"] as? Bool, true)
-        XCTAssertTrue(state.isBrowserPresented)
+        XCTAssertTrue(state.workspaceWindows.primary.browserSidePaneOpen)
+        XCTAssertFalse(secondaryWindow.browserSidePaneOpen)
+        state.workspaceWindows.focus(state.workspaceWindows.primary)
+        state.workspaceWindows.remove(secondaryWindow)
 
-        // 8. Close tab two explicitly, then close active tab (tab one) with omitted tab_id.
+        // 8. Close tab two explicitly, reopen it with browser_tab_reopen, then close all tabs.
         let closedTwo = try await call("browser_tab_close", ["tab_id": tabTwoID])
         XCTAssertEqual(closedTwo["closed_tab_id"] as? String, tabTwoID)
         XCTAssertEqual(closedTwo["remaining_count"] as? Int, 1)
         XCTAssertTrue(state.canReopenClosedTab, "Closed workspace tab should remain undoable for user")
 
+        let reopenedTwo = try await call("browser_tab_reopen", [:])
+        XCTAssertEqual(reopenedTwo["success"] as? Bool, true)
+        XCTAssertEqual((reopenedTwo["tab"] as? [String: Any])?["url"] as? String, pageTwoURL)
+        XCTAssertEqual(session.workspaceBrowserTabs.count, 2)
+        let reopenedTwoID = try XCTUnwrap((reopenedTwo["tab"] as? [String: Any])?["tab_id"] as? String)
+
+        _ = try await call("browser_tab_close", ["tab_id": reopenedTwoID])
         let closedOne = try await call("browser_tab_close", [:])
         XCTAssertEqual(closedOne["closed_tab_id"] as? String, tabOneID)
         XCTAssertEqual(closedOne["remaining_count"] as? Int, 0)
@@ -182,6 +238,64 @@ final class WorkspaceBrowserToolsTests: XCTestCase {
             let observed = await spy.observedTools
             XCTAssertEqual(observed, ["browser_tab_create"])
             XCTAssertNotNil(call["result"])
+
+            // Concurrent distinct tool calls must queue cleanly in order without spurious rejection.
+            async let firstParallel = post([
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": ["name": "agent_list", "arguments": [:]],
+            ])
+            async let secondParallel = post([
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": ["name": "browser_tab_list", "arguments": [:]],
+            ])
+            let (firstResult, secondResult) = try await (firstParallel, secondParallel)
+            XCTAssertNotNil(firstResult["result"])
+            XCTAssertNotNil(secondResult["result"])
+            XCTAssertNil(firstResult["error"])
+            XCTAssertNil(secondResult["error"])
+
+            // Duplicate request IDs are still rejected cleanly.
+            let duplicate = try await post([
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": ["name": "browser_tab_list", "arguments": [:]],
+            ])
+            XCTAssertNotNil(duplicate["error"])
+
+            // Stdio ACP fallback descriptor must bridge stdin/stdout JSON-RPC to the same endpoint.
+            let stdio = endpoint.stdioDescriptor
+            XCTAssertNil(stdio["type"], "ACP McpServerStdio uses the untagged variant without type")
+            let command = try XCTUnwrap(stdio["command"] as? String)
+            let args = try XCTUnwrap(stdio["args"] as? [String])
+            let envList = try XCTUnwrap(stdio["env"] as? [[String: String]])
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: command)
+            proc.arguments = args
+            var env = ProcessInfo.processInfo.environment
+            for entry in envList {
+                if let name = entry["name"], let value = entry["value"] {
+                    env[name] = value
+                }
+            }
+            proc.environment = env
+            let stdinPipe = Pipe()
+            let stdoutPipe = Pipe()
+            proc.standardInput = stdinPipe
+            proc.standardOutput = stdoutPipe
+            try proc.run()
+            let payload = """
+            {"jsonrpc":"2.0","id":10,"method":"tools/list","params":{}}
+            {"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"agent_list","arguments":{}}}
+            """ + "\n"
+            stdinPipe.fileHandleForWriting.write(Data(payload.utf8))
+            stdinPipe.fileHandleForWriting.closeFile()
+            proc.waitUntilExit()
+            let stdoutData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+            let lines = String(decoding: stdoutData, as: UTF8.self)
+                .split(separator: "\n")
+                .compactMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any] }
+            XCTAssertEqual(lines.count, 2)
+            XCTAssertNotNil(lines.first?["result"])
+            XCTAssertNotNil(lines.last?["result"])
         } catch {
             await bridge.close()
             throw error
