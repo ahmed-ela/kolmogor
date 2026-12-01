@@ -117,7 +117,7 @@ actor AgentCLIConnection {
         try input.write(contentsOf: data + Data([10]))
     }
 
-    func request(_ method: String, params: Data, timeout: Duration) async throws -> Data {
+    func request(_ method: String, params: Data, timeout: Duration?) async throws -> Data {
         guard !stopped else { throw AgentCLIError.cancelled }
         startReading()
         sequence += 1
@@ -125,12 +125,17 @@ actor AgentCLIConnection {
         var frame: [String: Any] = ["method": method, "id": id, "params": try JSONSerialization.jsonObject(with: params)]
         if !codexProtocol { frame["jsonrpc"] = "2.0" }
         let message = try JSONSerialization.data(withJSONObject: frame)
-        let timer = Task {
-            do { try await Task.sleep(for: timeout) } catch { return }
-            guard self.requests[id] != nil else { return }
-            await self.close(reason: .protocolError("The CLI timed out during " + method + "."))
+        let timer: Task<Void, Never>?
+        if let timeout {
+            timer = Task {
+                do { try await Task.sleep(for: timeout) } catch { return }
+                guard self.requests[id] != nil else { return }
+                await self.close(reason: .protocolError("The CLI timed out during " + method + "."))
+            }
+        } else {
+            timer = nil
         }
-        defer { timer.cancel() }
+        defer { timer?.cancel() }
         return try await withTaskCancellationHandler {
             try Task.checkCancellation()
             return try await withCheckedThrowingContinuation { continuation in

@@ -2440,13 +2440,6 @@ final class AppState {
                     await resumeInterruptedAgent(receipt, store: store, loaded: history.tasks)
                 }
             }
-            for task in tasks {
-                guard let key = QueuedPromptStore.canonicalKey(task.runtimeThreadID ?? task.id),
-                      restoredUnpausedQueueKeys.contains(key),
-                      queuedPrompts[task.id]?.isEmpty == false,
-                      isBusy(taskID: task.id) else { continue }
-                pausedQueueTaskIDs.remove(task.id)
-            }
             restoredUnpausedQueueKeys.removeAll()
             startRemoteQueueSync()
             for provider in Set([defaultModel, selectedTask?.model].compactMap { $0 }.compactMap(ProviderCLI.init(modelID:))) {
@@ -2496,9 +2489,15 @@ final class AppState {
               }), let continuation = AgentRestartStore.continuation(for: restored.entries[original...]) else { return }
         let request = restored.entries[original].body
         tasks[index].model = receipt.model
-        await AgentRestartStore.$originalRequest.withValue(request) {
-            _ = await submitDelivery(prompt: continuation, toTaskID: restored.id)
+        let accepted = await AgentRestartStore.$originalRequest.withValue(request) {
+            await submit(prompt: continuation, toTaskID: restored.id)
         }
+        // A busy status alone is not proof that this particular turn resumed.
+        // Queue mutations while awaiting acceptance invalidate the startup key.
+        guard accepted, !Task.isCancelled, !isShuttingDown, activeTurnTaskIDs.contains(restored.id),
+              let key = QueuedPromptStore.canonicalKey(receipt.threadID), restoredUnpausedQueueKeys.contains(key),
+              queuedPrompts[restored.id]?.isEmpty == false else { return }
+        pausedQueueTaskIDs.remove(restored.id)
     }
 
     func prepareWorkspaceForQuit() {

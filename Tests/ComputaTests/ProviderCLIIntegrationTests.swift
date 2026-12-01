@@ -3,6 +3,34 @@ import XCTest
 @testable import Computa
 
 final class ProviderCLIIntegrationTests: XCTestCase {
+    func testQuietTurnCanCompleteWhileControlRequestsStillTimeOut() async throws {
+        let fixture = #"""
+        import json, sys, time
+        for line in sys.stdin:
+            request = json.loads(line)
+            time.sleep(0.2)
+            print(json.dumps({"jsonrpc":"2.0", "id":request["id"], "result":{"stopReason":"end_turn"}}), flush=True)
+        """#
+        let conn = try AgentCLIConnection(executable: URL(fileURLWithPath: "/usr/bin/python3"),
+            arguments: ["-c", fixture], directory: FileManager.default.temporaryDirectory,
+            environment: ["PATH": "/usr/bin:/bin"]) { _ in }
+        do {
+            let params = Data("{}".utf8)
+            let result = try await conn.request("session/prompt", params: params, timeout: nil)
+            XCTAssertEqual(try JSONDecoder().decode([String: String].self, from: result)["stopReason"], "end_turn")
+            do {
+                _ = try await conn.request("initialize", params: params, timeout: .milliseconds(20))
+                XCTFail("The control request did not time out")
+            } catch AgentCLIError.protocolError(let reason) {
+                XCTAssertEqual(reason, "The CLI timed out during initialize.")
+            }
+        } catch {
+            await conn.close()
+            throw error
+        }
+        await conn.close()
+    }
+
     func testCurrentAndLegacyModelCatalog() {
         let current = AgentCLIModels(session: ["configOptions": [["id": "engine", "category": "model", "options": [
             ["group": "Group", "options": [["value": "p/m", "name": "My model"]]]]]]])

@@ -208,36 +208,46 @@ enum WorkspaceQueueSyncError: Error, Equatable {
     case unreachable
 }
 
-final class RemoteWorkspaceQueueTransport: NSObject, WorkspaceQueueSyncTransport, URLSessionTaskDelegate, @unchecked Sendable {
+final class RemoteWorkspaceQueueTransport: WorkspaceQueueSyncTransport, @unchecked Sendable {
+    private final class NoRedirects: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            completionHandler(nil)
+        }
+    }
+
     private let origin: URL
     private let cookieProvider: @Sendable () async -> String?
-    private lazy var session: URLSession = {
-        let config = URLSessionConfiguration.ephemeral
-        config.httpCookieAcceptPolicy = .never
-        config.httpShouldSetCookies = false
-        config.timeoutIntervalForRequest = 15
-        config.timeoutIntervalForResource = 30
-        return URLSession(configuration: config, delegate: self, delegateQueue: nil)
-    }()
+    private let sessionLock = NSLock()
+    private var _session: URLSession?
 
     init(origin: URL = WorkspaceAccountWindow.defaultOrigin, cookieProvider: @escaping @Sendable () async -> String?) {
         self.origin = origin
         self.cookieProvider = cookieProvider
-        super.init()
     }
 
     deinit {
-        session.invalidateAndCancel()
+        // Never lazily create a URLSession in deinit; only invalidate one that was used.
+        sessionLock.withLock { _session }?.invalidateAndCancel()
     }
 
-    func urlSession(
-        _ session: URLSession,
-        task: URLSessionTask,
-        willPerformHTTPRedirection response: HTTPURLResponse,
-        newRequest request: URLRequest,
-        completionHandler: @escaping (URLRequest?) -> Void
-    ) {
-        completionHandler(nil)
+    private func activeSession() -> URLSession {
+        sessionLock.withLock {
+            if let _session { return _session }
+            let config = URLSessionConfiguration.ephemeral
+            config.httpCookieAcceptPolicy = .never
+            config.httpShouldSetCookies = false
+            config.timeoutIntervalForRequest = 15
+            config.timeoutIntervalForResource = 30
+            let created = URLSession(configuration: config, delegate: NoRedirects(), delegateQueue: nil)
+            _session = created
+            return created
+        }
     }
 
     private func originHeader() -> String {
@@ -281,7 +291,7 @@ final class RemoteWorkspaceQueueTransport: NSObject, WorkspaceQueueSyncTransport
 
         let (data, response): (Data, URLResponse)
         do {
-            (data, response) = try await session.data(for: request)
+            (data, response) = try await activeSession().data(for: request)
         } catch is CancellationError {
             throw CancellationError()
         } catch let error as URLError where error.code == .cancelled {
@@ -372,7 +382,7 @@ final class RemoteWorkspaceQueueTransport: NSObject, WorkspaceQueueSyncTransport
 
         let (_, response): (Data, URLResponse)
         do {
-            (_, response) = try await session.data(for: request)
+            (_, response) = try await activeSession().data(for: request)
         } catch is CancellationError {
             throw CancellationError()
         } catch let error as URLError where error.code == .cancelled {

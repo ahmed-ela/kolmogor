@@ -376,6 +376,13 @@ final class AgentManagementAndAvatarTests: XCTestCase {
             try await wv.evaluateJavaScript(js)
         }
 
+        func checkThreadTitle() async throws {
+            let title = try await eval("document.querySelector('.toolbar-title-block strong')?.textContent") as? String
+            let avatars = try await eval("document.querySelectorAll('.toolbar-title-block .agent-avatar').length") as? Int
+            XCTAssertEqual(title, "WebKit Bot")
+            XCTAssertEqual(avatars, 0, "The sidebar avatar must not be duplicated next to the thread title")
+        }
+
         // Wait for sidebar row to render with default robot placeholder and no pin/close controls.
         var rendered = false
         while !rendered, ContinuousClock.now < deadline {
@@ -386,10 +393,11 @@ final class AgentManagementAndAvatarTests: XCTestCase {
         XCTAssertTrue(rendered, "WebUI sidebar row should render")
         let pinCount = try await eval("document.querySelectorAll('.workspace-pin').length") as? Int
         let closeCount = try await eval("document.querySelectorAll('.workspace-close').length") as? Int
-        let defaultCount = try await eval("document.querySelectorAll('.agent-avatar-default').length") as? Int
+        let defaultCount = try await eval("document.querySelectorAll('.task-row-chat.selected .agent-avatar-default').length") as? Int
         XCTAssertEqual(pinCount, 0)
         XCTAssertEqual(closeCount, 0)
-        XCTAssertGreaterThanOrEqual(defaultCount ?? 0, 2, "Default robot avatar should render in sidebar and titlebar")
+        XCTAssertEqual(defaultCount, 1, "The selected chat tab should show its default avatar")
+        try await checkThreadTitle()
 
         // Upload a custom avatar and verify localcodex-app://ui/agent-avatar/<UUID>.png loads in <img>.
         let avatarFile = try store.saveRasterImage(data: samplePNGData(width: 128, height: 128))
@@ -399,24 +407,25 @@ final class AgentManagementAndAvatarTests: XCTestCase {
         let imgDeadline = ContinuousClock.now + .seconds(8)
         while ContinuousClock.now < imgDeadline {
             loadedImages = (try? await eval("""
-                Array.from(document.querySelectorAll('img.agent-avatar-img'))
+                Array.from(document.querySelectorAll('.task-row-chat.selected img.agent-avatar-img'))
                   .filter(img => img.complete && img.naturalWidth > 0).length
             """)) as? Int ?? 0
-            if loadedImages >= 2 { break }
+            if loadedImages == 1 { break }
             try await Task.sleep(for: .milliseconds(40))
         }
-        XCTAssertGreaterThanOrEqual(loadedImages, 2, "Custom avatar image should load via localcodex-app:// in sidebar and titlebar")
+        XCTAssertEqual(loadedImages, 1, "The custom avatar should load in the selected chat tab")
+        try await checkThreadTitle()
 
         // Delete the custom avatar and verify it reverts to the robot placeholder.
         _ = try state.deleteAgentAvatar(id: task.id)
         var reverted = false
         let revertDeadline = ContinuousClock.now + .seconds(5)
         while ContinuousClock.now < revertDeadline {
-            let imgs = (try? await eval("document.querySelectorAll('img.agent-avatar-img').length")) as? Int ?? -1
-            let defaults = (try? await eval("document.querySelectorAll('.agent-avatar-default').length")) as? Int ?? 0
-            if imgs == 0 && defaults >= 2 { reverted = true; break }
+            let defaults = (try? await eval("document.querySelectorAll('.task-row-chat.selected .agent-avatar-default').length")) as? Int ?? 0
+            if defaults == 1 { reverted = true; break }
             try await Task.sleep(for: .milliseconds(40))
         }
         XCTAssertTrue(reverted, "Removing avatar should revert to robot icon placeholder")
+        try await checkThreadTitle()
     }
 }

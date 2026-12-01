@@ -23,6 +23,19 @@ enum ComputaLaunchMode: Equatable {
             ? .testHost : .application
     }
 
+    static func applyPlatformWorkarounds(
+        osVersion: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion,
+        defaults: UserDefaults = .standard
+    ) {
+        // macOS 27 ViewBridge can raise an uncaught NSInternalInconsistencyException in
+        // -[NSRemoteView containingWindowWillOrderOnScreen:] when WebKit presents AppKit's
+        // floating NSCorrectionPanel. Disabling automatic correction bubbles prevents the
+        // crash while keeping continuous spell-check underlines intact.
+        if osVersion.majorVersion >= 27 {
+            defaults.set(false, forKey: "WebAutomaticSpellingCorrectionEnabled")
+        }
+    }
+
     @MainActor
     func makeState(
         runtimeFactory: () -> any AgentRuntimeClient = { SelectableCodexRuntime() },
@@ -70,8 +83,15 @@ private struct InertTestHostPermissions: AutomationPermissionClient {
     func requestScreenRecording() -> AutomationPermissionSnapshot { current() }
 }
 
+private struct FocusBrowserAddressKey: FocusedValueKey {
+    typealias Value = () -> Void
+}
+
 extension FocusedValues {
-    @Entry var focusBrowserAddress: (() -> Void)?
+    var focusBrowserAddress: (() -> Void)? {
+        get { self[FocusBrowserAddressKey.self] }
+        set { self[FocusBrowserAddressKey.self] = newValue }
+    }
     @Entry var browserPageCommandsAllowed: Bool?
     @Entry var browserZoomTabID: UUID?
     @Entry var workspaceSidebarCollapsed: Binding<Bool>?
@@ -280,6 +300,9 @@ struct ComputaApp: App {
     init() {
         let launchMode = ComputaLaunchMode.current
         self.launchMode = launchMode
+        if launchMode == .application {
+            ComputaLaunchMode.applyPlatformWorkarounds()
+        }
         #if !SWIFT_PACKAGE
         updates = launchMode == .application && Bundle.main.bundleIdentifier == "com.ahmedelamin.LocalCodex"
             ? ComputaUpdates() : nil

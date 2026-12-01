@@ -66,7 +66,11 @@ private final class APIFailureDiagnosticRecorder: @unchecked Sendable {
     func snapshot() -> [String] { lock.lock(); defer { lock.unlock() }; return records }
 }
 private final class APILoopbackFixture: @unchecked Sendable {
-    struct Response: Sendable { let status: String; let headers: [String: String]; let body: Data }
+    struct Response: Sendable {
+        let status: String; let headers: [String: String]; let body: Data
+        var tail: [Data] = []
+        var interval: Duration = .zero
+    }
     let listener: NWListener
     private let queue = DispatchQueue(label: "ComputaTests.API.loopback")
     private let lock = NSLock()
@@ -93,13 +97,21 @@ private final class APILoopbackFixture: @unchecked Sendable {
                         buffer.append(data)
                         if let request = try APIModelServer.parseRequest(buffer) {
                             let response = await handler(request)
-                            var head = "HTTP/1.1 \(response.status)\r\nContent-Length: \(response.body.count)\r\nConnection: close\r\n"
+                            let length = response.tail.reduce(response.body.count) { $0 + $1.count }
+                            var head = "HTTP/1.1 \(response.status)\r\nContent-Length: \(length)\r\nConnection: close\r\n"
                             for (key, value) in response.headers { head += "\(key): \(value)\r\n" }
                             var output = Data((head + "\r\n").utf8); output.append(response.body)
-                            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                                connection.send(content: output, completion: .contentProcessed { error in
-                                    if let error { continuation.resume(throwing: error) } else { continuation.resume() }
-                                })
+                            func send(_ chunk: Data) async throws {
+                                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                                    connection.send(content: chunk, completion: .contentProcessed { error in
+                                        if let error { continuation.resume(throwing: error) } else { continuation.resume() }
+                                    })
+                                }
+                            }
+                            try await send(output)
+                            for chunk in response.tail {
+                                try await Task.sleep(for: response.interval)
+                                try await send(chunk)
                             }
                             break
                         }
@@ -1200,6 +1212,48 @@ final class APIModelServerTests: XCTestCase, @unchecked Sendable {
         }
         await server.shutdown()
     }
+    func testSSEEventsRenewOnlyTheActiveInferenceAndIdleStreamsAreNotReplayed() async throws {
+        let first = #"data: {"id":"r","model":"fixture-model","choices":[{"index":0,"delta":{"role":"assistant","content":"Hi"}}]}"#
+        let delta = #"data: {"id":"r","model":"fixture-model","choices":[{"index":0,"delta":{"content":"."}}]}"#
+        let last = #"data: {"id":"r","model":"fixture-model","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#
+        for active in [true, false] {
+            let recorder = APIRequestRecorder()
+            let remote = try APILoopbackFixture { request in
+                await recorder.record(request)
+                // The body always finishes later than one idle window. Mere
+                // traffic on the socket must not keep a stalled response alive.
+                let pulse = active ? delta : ": keepalive"
+                return .init(status: "200 OK", headers: ["Content-Type": "text/event-stream; charset=utf-8"],
+                    body: Data((first + "\r\n\r\n").utf8),
+                    tail: Array(repeating: Data((pulse + "\r\n\r\n").utf8), count: 8)
+                        + [Data((last + "\n\ndata: [DONE]\n\n").utf8)], interval: .milliseconds(200))
+            }
+            defer { remote.stop() }
+            let p = provider(try await remote.start())
+            let server = APIModelServer(credentials: APIFixtureCredentials(value: "fixture"),
+                capsules: try .init(key: Data(repeating: 1, count: 32)), inferenceTimeout: .seconds(1))
+            let base = try await server.start()
+            let task = UUID().uuidString, thread = UUID().uuidString, turn = UUID().uuidString, prep = UUID()
+            try await server.updateProviders([p])
+            try await server.prepareInferenceTurn(taskID: task, threadID: thread, preparationID: prep)
+            try await server.registerInferenceTurn(taskID: task, threadID: thread, turnID: turn, preparationID: prep)
+            let request = try localRequest(base: base, token: server.bearerToken, task: task, thread: thread, turn: turn, provider: p)
+            let (bytes, response) = try await URLSession.shared.data(for: request)
+            let body = String(decoding: bytes, as: UTF8.self)
+            XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, active ? 200 : 400, body)
+            if active {
+                XCTAssertTrue(body.contains("response.completed"), body)
+                XCTAssertTrue(body.contains("Hi........"), body)
+            } else {
+                XCTAssertTrue(body.contains("timeout"), body)
+                XCTAssertFalse(body.contains("response.completed"))
+            }
+            let count = await recorder.count()
+            XCTAssertEqual(count, 1)
+            await server.shutdown()
+        }
+    }
+
     func testCancelledContextOrSharedDeadlineBeforeCorrectionStartsNoSecondRequestAndKeepsFirstUsage() async throws {
         for cancelContext in [true, false] {
             let recorder = APIRequestRecorder(), root = try namingRoot(); defer { try? FileManager.default.removeItem(at: root) }

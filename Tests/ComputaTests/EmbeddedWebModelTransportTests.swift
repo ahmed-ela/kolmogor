@@ -20974,9 +20974,11 @@ final class EmbeddedWebModelTransportTests: XCTestCase {
         let flags = ["pendingPrivate", "initialRoute", "provisional", "currentNodesObserved", "currentRootMatches", "currentBodyMatches"]
         func assertRejected(_ raw: Any, file: StaticString = #filePath, line: UInt = #line) {
             var changed = valid; changed["pendingRouteGuard"] = raw
-            XCTAssertNil(EmbeddedWebModelTransport.sanitizedBoundCertificateDiagnostic(changed, provider: .chatgpt), file: file, line: line)
+            let sanitized = EmbeddedWebModelTransport.sanitizedBoundCertificateDiagnostic(changed, provider: .chatgpt)
+            XCTAssertNil(sanitized, file: file, line: line)
             var observation: [String: Any] = ["error": "conversation_changed", "detail": "first_user_message", "boundCertificateDiagnostic": changed]
-            XCTAssertNil(EmbeddedWebModelTransport.removeBoundCertificateDiagnostic(from: &observation, provider: .chatgpt), file: file, line: line)
+            let removed = EmbeddedWebModelTransport.removeBoundCertificateDiagnostic(from: &observation, provider: .chatgpt)
+            XCTAssertNil(removed, file: file, line: line)
             XCTAssertEqual(observation as NSDictionary, ["error": "conversation_changed", "detail": "first_user_message"] as NSDictionary, file: file, line: line)
         }
         for key in pending.keys {
