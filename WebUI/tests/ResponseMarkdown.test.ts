@@ -190,11 +190,43 @@ describe('ResponseMarkdown', () => {
     expect(html).not.toMatch(/\bhref=/i);
   });
 
-  test('does not create image/network-loading elements from Markdown images', () => {
+  test('does not create image/network-loading elements from remote Markdown images', () => {
     const html = render('![Image description](https://example.com/tracking.png)');
     expect(html).toContain('Image description');
     expect(html).not.toMatch(/<(?:img|picture|source|iframe|object)\b/i);
     expect(html).not.toMatch(/\bsrc(?:set)?=/i);
+  });
+
+  const bluePixel = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYPj/HwADAgH/5ncLrgAAAABJRU5ErkJggg==';
+  const embedded = 'data:image/png;base64,' + bluePixel;
+  const pixelBytes = atob(bluePixel);
+  test('renders a self-contained PNG and preserves its accessible description', () => {
+    const html = render(`![Proposed badge](${embedded})`);
+    expect(tags(html, 'img')).toBe(1);
+    expect(html).toContain(`src="${embedded}"`);
+    expect(html).toContain('alt="Proposed badge"');
+  });
+
+  test.each([
+    'file:///tmp/avatar.png', 'localcodex-app://ui/avatar.png', '/path/preview.png',
+    'data:image/svg+xml;base64,' + btoa('<svg/>'),
+    'data:image/png;base64,' + btoa('<svg/>'),
+    'data:image/png;base64,_broken_', embedded.slice(0, -8),
+    'data:image/png;base64,' + 'A'.repeat(4 * Math.ceil(256 * 1024 / 3) + 4),
+    'data:image/png;base64,' + btoa(pixelBytes.slice(0, 16) + '\x00\x01\x00\x00' + pixelBytes.slice(20)),
+    'data:image/png;base64,' + btoa(pixelBytes.slice(0, 33) + '\x00\x00\x00\x08acTL' + '\x00'.repeat(12) + pixelBytes.slice(33)),
+  ])('keeps unsupported or over-budget image input inert', (src) => {
+    const html = render(`![badge](${src})`);
+    expect(tags(html, 'img')).toBe(0);
+    expect(html).toContain('[Image: badge]');
+  });
+
+  test('shares the image budget across nested markup and resets it per reply', () => {
+    const sample = `![dot](${embedded})`;
+    const html = render(`> ${sample} ${sample}\n\n- ${sample}\n\n| a | b |\n|---|---|\n| ${sample} | ${sample} |`);
+    expect(tags(html, 'img')).toBe(4);
+    expect(html).toContain('[Image: dot]');
+    expect(tags(render(sample), 'img')).toBe(1);
   });
 
   test('renders table cells and inline formatting without exposing Markdown pipes', () => {
