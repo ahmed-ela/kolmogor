@@ -70,6 +70,16 @@ final class BrowserModelCatalogTests: XCTestCase {
     func testSavedWaitCatalogsRefreshOnlyExactNativeVersionsAndRetainBindingGate() throws {
         let legacy = try XCTUnwrap(EmbeddedBrowserTools.legacyWaitDefinition["inputSchema"] as? [String: Any])
         let current = try XCTUnwrap(EmbeddedBrowserTools.waitDefinition["inputSchema"] as? [String: Any])
+        // Previous releases added after_snapshot to the legacy wait, without
+        // changing its top-level or nested text pattern.
+        var previous = legacy
+        var fields = try XCTUnwrap(legacy["properties"] as? [String: [String: Any]])
+        let branches = try XCTUnwrap(current["oneOf"] as? [[String: Any]])
+        let snapshotBranch = try XCTUnwrap(branches.last)
+        let snapshotFields = try XCTUnwrap(snapshotBranch["properties"] as? [String: [String: Any]])
+        fields["after_snapshot"] = try XCTUnwrap(snapshotFields["after_snapshot"])
+        previous["properties"] = fields
+        previous["oneOf"] = [legacy, snapshotBranch]
         let dropped: Set<String> = ["description", "minimum", "maximum", "minLength", "maxLength", "pattern"]
         func engineProjection(_ value: Any) -> Any {
             if let object = value as? [String: Any] {
@@ -78,7 +88,7 @@ final class BrowserModelCatalogTests: XCTestCase {
             if let array = value as? [Any] { return array.map(engineProjection) }
             return value
         }
-        for schema in [legacy, current, engineProjection(legacy) as! [String: Any], engineProjection(current) as! [String: Any]] {
+        for schema in [legacy, previous, current, engineProjection(legacy) as! [String: Any], engineProjection(current) as! [String: Any]] {
             for key in ["parameters", "inputSchema"] {
                 let saved: [String: Any] = ["type": "function", "name": "browser_wait", "description": "Saved description", key: schema]
                 for namespace: String? in [nil, "functions"] {

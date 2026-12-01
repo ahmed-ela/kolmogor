@@ -22,7 +22,7 @@ pub fn catalog() -> Value {
         URL, use a user-named known service's official homepage or sign-in entrypoint, then \
         observed controls. Never invent deep links, account paths, message IDs or address \
         variants.", "minLength": 1, "type": "string"});
-    let text = json!({"description": "Nonblank visible text to wait for, at most 512 UTF-8 bytes. Omit text to wait for \
+    let mut text = json!({"description": "Nonblank visible text to wait for, at most 512 UTF-8 bytes. Omit text to wait for \
         readable text or controls outside the footer after document readiness; never send an \
         empty or whitespace-only string.", "minLength": 1, "pattern": "[^\\u0009-\\u000D\\u0020\\u0085\\u00A0\\u1680\\u2000-\\u200B\\u2028\\u2029\\u202F\\u205F\\u3000]", "type": "string"});
     let timeout = json!({"maximum": 10000, "minimum": 1, "type": "integer"});
@@ -70,6 +70,11 @@ pub fn catalog() -> Value {
         json!({"text":text, "timeout_ms":timeout}),
         &[],
     );
+    // The legacy spelling above is frozen for saved chats. Hand regex engines
+    // literal scalars in live schemas: Go's regexp rejects regex-level \uXXXX.
+    text["pattern"] = json!(
+        "[^\u{0009}-\u{000D}\u{0020}\u{0085}\u{00A0}\u{1680}\u{2000}-\u{200B}\u{2028}\u{2029}\u{202F}\u{205F}\u{3000}]"
+    );
     let mut wait = tool(
         "browser_wait",
         "Bounded event-driven wait. after_snapshot waits for a native document or URL \
@@ -83,7 +88,7 @@ pub fn catalog() -> Value {
         &[],
     );
     wait["inputSchema"]["oneOf"] = json!([
-        legacy_wait["inputSchema"],
+        object(json!({"text":text, "timeout_ms":timeout}), &[]),
         object(
             json!({"after_snapshot":after, "timeout_ms":timeout}),
             &["after_snapshot"]
