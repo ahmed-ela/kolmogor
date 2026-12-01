@@ -284,6 +284,50 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
     }
 
     @MainActor
+    func testComposerCommandEnterSteersDraftWhileEnterQueues() async throws {
+        let runtime = QueueControlledRuntime()
+        let task = AgentTask(title: "Shortcut fixture", summary: "", status: .draft, workspace: "/tmp", model: "local")
+        let session = EmbeddedBrowserSession(persistent: false)
+        defer { session.shutdown() }
+        let state = AppState(tasks: [task], runtime: runtime, preferences: isolatedTestPreferences(), browserSession: session)
+        state.connectionState = .connected(provider: runtime.providerName)
+        _ = await state.submitOrQueue(prompt: "Original", toTaskID: task.id)
+        state.apply(.taskStatusChanged(taskID: task.id, status: .running))
+        let host = NSHostingView(rootView: WebWorkspaceView(state: state))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1000, height: 680), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer { window.close() }
+        await settleLayout(host)
+        let chat = try XCTUnwrap(nativeViews(in: host).compactMap { $0 as? WKWebView }.first {
+            $0.configuration.urlSchemeHandler(forURLScheme: WebUIResourceLocator.scheme) != nil
+        })
+        let ready = await waitForScriptBool(on: chat, script: "document.querySelector('#task-prompt')?.placeholder.includes('⌘Enter')")
+        XCTAssertTrue(ready)
+        guard ready else { return }
+        for (text, modifier) in [("Later", false), ("Right now", true)] {
+            _ = try await chat.evaluateJavaScript("""
+                (() => { const t = document.querySelector('#task-prompt'); t.value = '\(text)';
+                    t.dispatchEvent(new Event('input', {bubbles:true})); })(); true
+                """)
+            let editable = await waitForScriptBool(on: chat, script: "document.querySelector('.composer-action')?.disabled === false && document.querySelector('.composer-action')?.getAttribute('aria-label') === 'Queue prompt'")
+            XCTAssertTrue(editable)
+            _ = try await chat.evaluateJavaScript("""
+                document.querySelector('#task-prompt').dispatchEvent(new KeyboardEvent('keydown',
+                    {key:'Enter', metaKey:\(modifier), bubbles:true, cancelable:true})); true
+                """)
+            let cleared = await waitForScriptBool(on: chat, script: "document.querySelector('#task-prompt')?.value === ''")
+            XCTAssertTrue(cleared)
+        }
+        let settled = await waitForScriptBool(on: chat, script: "Array.from(document.querySelectorAll('.queue-item-text'), row => row.textContent).join(',') === 'Later' && document.querySelector('.conversation-content')?.textContent.includes('Right now')")
+        XCTAssertTrue(settled)
+        let steers = await runtime.steers, starts = await runtime.submissions, stops = await runtime.interruptions
+        XCTAssertEqual(steers.map(\.prompt), ["Right now"])
+        XCTAssertEqual(starts.map(\.prompt), ["Original"])
+        XCTAssertTrue(stops.isEmpty)
+    }
+
+    @MainActor
     func testSendNowInSecondQueueRowSteersOnlyThatPrompt() async throws {
         try await verifySecondQueueRow(afterFailure: false)
     }
@@ -4301,6 +4345,532 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
         editor3.doCommand(by: #selector(NSResponder.insertNewline(_:)))
         await settleLayout(host)
         XCTAssertEqual(page.url, try EmbeddedBrowserURLPolicy.searchURL(for: "mon"))
+    }
+
+    @MainActor
+    func testInlineBrowserAddressBarKeepsFocusWhenAutofocusGoogleLikePageLoads() async throws {
+        let autofocusSite = try InitialRequestHTTPFixture(
+            finalStatus: 200,
+            finalHTML: """
+            <!doctype html>
+            <html><body>
+              <textarea id="q" autofocus></textarea>
+              <script>
+                document.getElementById('q').focus();
+                setTimeout(() => document.getElementById('q').focus(), 40);
+              </script>
+            </body></html>
+            """
+        )
+        let siteURL = try await autofocusSite.start().appendingPathComponent("human/final")
+        defer { autofocusSite.stop() }
+
+        let prefs = isolatedTestPreferences()
+        let session = EmbeddedBrowserSession(persistent: false, defaults: prefs)
+        defer { session.shutdown() }
+        let state = AppState(tasks: [], preferences: prefs, browserSession: session)
+        let host = NSHostingView(rootView: WebWorkspaceView(state: state))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1120, height: 740),
+                              styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+                              backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+        await settleLayout(host)
+
+        // Open a new browser tab via Cmd+T -> focuses inline URL bar while page loads.
+        state.windowHosting.open(.browser, from: window) { _ in XCTFail("Browser tab belongs in the current window") }
+        let editor = try await commandEditor("browser-address", in: host, window: window)
+        let field = try XCTUnwrap(editor.delegate as? NSTextField)
+        let tabID = try XCTUnwrap(session.selectedTabID)
+        let page = try XCTUnwrap(session.webView(for: tabID))
+
+        // Navigate the background page to an autofocus page (mimicking google.com finishing its load).
+        page.load(URLRequest(url: siteURL))
+        let loaded = await waitForScriptBool(on: page, script: "document.readyState === 'complete' && document.getElementById('q') !== null")
+        XCTAssertTrue(loaded)
+        try await Task.sleep(for: .milliseconds(100))
+
+        // First focus-steal attempt (like google.com's autofocus / JS .focus() calling makeFirstResponder(page)).
+        XCTAssertFalse(page.acceptsFirstResponder)
+        _ = window.makeFirstResponder(page)
+        XCTAssertTrue(window.firstResponder === field.currentEditor(),
+                      "Autofocus page must not steal focus from the inline URL bar on first attempt")
+        let restoredEditor = try XCTUnwrap(field.currentEditor() as? NSTextView)
+
+        // User types into the URL bar, then page tries to steal focus a second time (delayed JS .focus()).
+        restoredEditor.insertText("openai.com", replacementRange: restoredEditor.selectedRange())
+        let selection = NSRange(location: 3, length: 4)
+        restoredEditor.setSelectedRange(selection)
+        _ = window.makeFirstResponder(page)
+        XCTAssertTrue(window.firstResponder === field.currentEditor(),
+                      "Delayed JS focus() must not steal focus from the inline URL bar on second attempt")
+        let secondEditor = try XCTUnwrap(field.currentEditor() as? NSTextView)
+        XCTAssertEqual(secondEditor.string, "openai.com")
+        XCTAssertEqual(secondEditor.selectedRange(), selection)
+        XCTAssertFalse(page.acceptsFirstResponder)
+
+        // Pressing Escape blurs the URL bar cleanly and restores normal webpage focusability.
+        secondEditor.doCommand(by: #selector(NSResponder.cancelOperation(_:)))
+        await settleLayout(host)
+        XCTAssertTrue(page.acceptsFirstResponder)
+        XCTAssertTrue(window.firstResponder === page || (window.firstResponder as? NSView)?.isDescendant(of: page) == true)
+
+        // Re-focusing via Cmd+L must ALSO stay protected against a subsequent autofocus steal.
+        state.windowHosting.focusBrowserAddress(in: window)
+        let cmdLEditor = try await commandEditor("browser-address", in: host, window: window)
+        XCTAssertTrue(cmdLEditor === field.currentEditor())
+        XCTAssertFalse(page.acceptsFirstResponder)
+        _ = window.makeFirstResponder(page)
+        XCTAssertTrue(window.firstResponder === field.currentEditor(),
+                      "Cmd+L focused URL bar must also stay protected from webpage focus steals")
+    }
+
+    @MainActor
+    func testBrowserTabSearchShortcutAndVerticalRailSearchFilterArrowAndEnter() async throws {
+        let prefs = isolatedTestPreferences()
+        let session = EmbeddedBrowserSession(persistent: false, defaults: prefs)
+        defer { session.shutdown() }
+        let state = AppState(tasks: [], preferences: prefs, browserSession: session)
+        state.usesVerticalBrowserTabs = true
+
+        let pythonURL = try XCTUnwrap(URL(string: "https://docs.python.org/3/"))
+        let githubRepoURL = try XCTUnwrap(URL(string: "https://github.com/ahmed-ela/kolmogor"))
+        let monkeyURL = try XCTUnwrap(URL(string: "https://monkeytype.com/"))
+        let githubIssuesURL = try XCTUnwrap(URL(string: "https://github.com/ahmed-ela/kolmogor/issues"))
+
+        let pythonTab = try session.createTab(url: pythonURL)
+        let githubRepoTab = try session.createTab(url: githubRepoURL)
+        let monkeyTab = try session.createTab(url: monkeyURL)
+        let githubIssuesTab = try session.createTab(url: githubIssuesURL)
+        session.selectTab(monkeyTab)
+        state.isBrowserPresented = true
+
+        let host = NSHostingView(rootView: WebWorkspaceView(state: state))
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1_200, height: 740),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            backing: .buffered, defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+        await settleLayout(host)
+
+        // Verify matcher ranking: empty query preserves tab order, prefix/host match beats substring, multi-token works.
+        let ordered = state.windowBrowserTabs
+        XCTAssertEqual(BrowserTabSearchMatcher.filter(ordered, query: "").map(\.id), ordered.map(\.id))
+        XCTAssertEqual(BrowserTabSearchMatcher.filter(ordered, query: "github").map(\.id), [githubRepoTab, githubIssuesTab])
+        XCTAssertEqual(BrowserTabSearchMatcher.filter(ordered, query: "github issues").map(\.id), [githubIssuesTab])
+        XCTAssertEqual(BrowserTabSearchMatcher.filter(ordered, query: "monkey").map(\.id), [monkeyTab])
+        XCTAssertTrue(BrowserTabSearchMatcher.filter(ordered, query: "no-such-tab-xyz").isEmpty)
+
+        // Search icon sits as the very first item at the top of the vertical tab rail (above the first tab).
+        let split = try XCTUnwrap(nativeViews(in: host).compactMap { $0 as? NSSplitView }.first)
+        let pane = try XCTUnwrap(split.arrangedSubviews.last)
+        let firstWorkspaceID = try XCTUnwrap(session.humanTab(id: pythonTab)?.workspaceID)
+        let firstTabAnchor = try XCTUnwrap(nativeViews(in: pane).compactMap { $0 as? BrowserTabAnchorView }
+            .first { $0.tab == .browser(firstWorkspaceID) })
+        let firstTabRect = firstTabAnchor.convert(firstTabAnchor.bounds, to: nil)
+        let searchIconPoint = NSPoint(
+            x: firstTabRect.midX,
+            y: firstTabRect.maxY + BrowserChromeMetrics.tabSpacing + BrowserChromeMetrics.verticalTabHeight / 2
+        )
+        try await clickInWindow(at: searchIconPoint, window: window, throughApplication: true)
+        let searchEditor = try await commandEditor("browser-tab-search", in: host, window: window)
+
+        // Typing "github" and pressing Enter jumps directly to the first matching result.
+        searchEditor.insertText("github", replacementRange: searchEditor.selectedRange())
+        await settleLayout(host)
+        searchEditor.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+        await settleLayout(host)
+        XCTAssertEqual(session.selectedTabID, githubRepoTab)
+
+        // Pressing Cmd+Shift+L autofocuses tab search; Down arrow moves to the second result and Enter selects it.
+        let cmdShiftL = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [.command, .shift],
+            timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: window.windowNumber,
+            context: nil,
+            characters: "L",
+            charactersIgnoringModifiers: "L",
+            isARepeat: false,
+            keyCode: 37
+        ))
+        XCTAssertTrue(state.windowHosting.handleReservedBrowserShortcut(cmdShiftL))
+        let editor2 = try await commandEditor("browser-tab-search", in: host, window: window)
+        editor2.insertText("github", replacementRange: editor2.selectedRange())
+        await settleLayout(host)
+        editor2.doCommand(by: #selector(NSResponder.moveDown(_:)))
+        await settleLayout(host)
+        editor2.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+        await settleLayout(host)
+        XCTAssertEqual(session.selectedTabID, githubIssuesTab)
+
+        // Escape cancels tab search without switching away from the current tab.
+        XCTAssertTrue(state.windowHosting.handleReservedBrowserShortcut(cmdShiftL))
+        let editor3 = try await commandEditor("browser-tab-search", in: host, window: window)
+        editor3.insertText("monkey", replacementRange: editor3.selectedRange())
+        await settleLayout(host)
+        editor3.doCommand(by: #selector(NSResponder.cancelOperation(_:)))
+        await settleLayout(host)
+        XCTAssertEqual(session.selectedTabID, githubIssuesTab)
+
+        // In horizontal tab mode with browser pane collapsed, Cmd+Shift+L reveals the browser pane,
+        // focuses tab search, and Enter jumps to the first result.
+        state.usesVerticalBrowserTabs = false
+        state.isBrowserPresented = false
+        await settleLayout(host)
+        XCTAssertTrue(state.windowHosting.handleReservedBrowserShortcut(cmdShiftL))
+        XCTAssertTrue(state.isBrowserPresented)
+        let horizontalEditor = try await commandEditor("browser-tab-search", in: host, window: window)
+        horizontalEditor.insertText("python", replacementRange: horizontalEditor.selectedRange())
+        await settleLayout(host)
+        horizontalEditor.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+        await settleLayout(host)
+        XCTAssertEqual(session.selectedTabID, pythonTab)
+    }
+
+    @MainActor
+    func testBrowserTabSearchShowsCloseButtonAndClosesTabsInVerticalAndHorizontalModes() async throws {
+        // Search results keep showing the close button on highlighted, active, or hovered rows.
+        XCTAssertTrue(BrowserChromeMetrics.showsTabSearchCloseButton(highlighted: true, selected: false, hovered: false))
+        XCTAssertTrue(BrowserChromeMetrics.showsTabSearchCloseButton(highlighted: false, selected: true, hovered: false))
+        XCTAssertTrue(BrowserChromeMetrics.showsTabSearchCloseButton(highlighted: false, selected: false, hovered: true))
+        XCTAssertFalse(BrowserChromeMetrics.showsTabSearchCloseButton(highlighted: false, selected: false, hovered: false))
+
+        let prefs = isolatedTestPreferences()
+        let session = EmbeddedBrowserSession(persistent: false, defaults: prefs)
+        defer { session.shutdown() }
+        let state = AppState(tasks: [], preferences: prefs, browserSession: session)
+        state.usesVerticalBrowserTabs = true
+        state.keepsVerticalBrowserTabsExpanded = false
+
+        let pythonURL = try XCTUnwrap(URL(string: "https://docs.python.org/3/"))
+        let githubRepoURL = try XCTUnwrap(URL(string: "https://github.com/openai/codex"))
+        let monkeyURL = try XCTUnwrap(URL(string: "https://monkeytype.com/"))
+        let githubIssuesURL = try XCTUnwrap(URL(string: "https://github.com/openai/codex/issues"))
+        let pythonTab = try session.createTab(url: pythonURL)
+        let githubRepoTab = try session.createTab(url: githubRepoURL)
+        let monkeyTab = try session.createTab(url: monkeyURL)
+        let githubIssuesTab = try session.createTab(url: githubIssuesURL)
+        session.selectTab(monkeyTab)
+        state.isBrowserPresented = true
+
+        let host = NSHostingView(rootView: WebWorkspaceView(state: state))
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1_200, height: 740),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            backing: .buffered, defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+        await settleLayout(host)
+
+        func pressCmdShiftL() throws {
+            let cmdShiftL = try XCTUnwrap(NSEvent.keyEvent(
+                with: .keyDown,
+                location: .zero,
+                modifierFlags: [.command, .shift],
+                timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: window.windowNumber,
+                context: nil,
+                characters: "L",
+                charactersIgnoringModifiers: "L",
+                isARepeat: false,
+                keyCode: 37
+            ))
+            XCTAssertTrue(state.windowHosting.handleReservedBrowserShortcut(cmdShiftL))
+        }
+
+        func clickSearchControl(_ identifier: String) async throws {
+            var target: NSView?
+            for _ in 0..<40 {
+                host.layoutSubtreeIfNeeded()
+                target = nativeViews(in: host).first {
+                    $0.identifier?.rawValue == identifier && $0.bounds.width > 1 && $0.bounds.height > 1
+                }
+                if target != nil { break }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            let view = try XCTUnwrap(target, "Expected search control \(identifier) to be rendered")
+            let rect = view.convert(view.bounds, to: nil)
+            try await clickInWindow(at: NSPoint(x: rect.midX, y: rect.midY), window: window, throughApplication: true)
+            await settleLayout(host)
+        }
+
+        // 1. Vertical tab search: filter "github", click "x" on the first match, verify it closes
+        // while keeping search active and focused so remaining matches stay actionable.
+        try pressCmdShiftL()
+        let verticalEditor = try await commandEditor("browser-tab-search", in: host, window: window)
+        verticalEditor.insertText("github", replacementRange: verticalEditor.selectedRange())
+        await settleLayout(host)
+
+        try await clickSearchControl("browser-tab-search-close-0")
+        XCTAssertFalse(session.workspaceBrowserTabs.contains { $0.id == githubRepoTab })
+        XCTAssertTrue(session.workspaceBrowserTabs.contains { $0.id == githubIssuesTab })
+        XCTAssertEqual(session.selectedTabID, monkeyTab)
+        XCTAssertTrue(state.canReopenClosedTab)
+        let stillFocusedVertical = try await commandEditor("browser-tab-search", in: host, window: window)
+        XCTAssertEqual(stillFocusedVertical.string, "github")
+
+        // Clicking the remaining matching row itself selects that tab and dismisses search.
+        try await clickSearchControl("browser-tab-search-result-0")
+        XCTAssertEqual(session.selectedTabID, githubIssuesTab)
+        XCTAssertFalse(nativeViews(in: host).contains { $0.identifier?.rawValue == "browser-tab-search" })
+
+        // 2. Closing the currently selected tab from vertical search keeps search active as long as other tabs remain.
+        session.selectTab(monkeyTab)
+        await settleLayout(host)
+        try pressCmdShiftL()
+        let verticalEditor2 = try await commandEditor("browser-tab-search", in: host, window: window)
+        verticalEditor2.insertText("monkey", replacementRange: verticalEditor2.selectedRange())
+        await settleLayout(host)
+
+        try await clickSearchControl("browser-tab-search-close-0")
+        XCTAssertFalse(session.workspaceBrowserTabs.contains { $0.id == monkeyTab })
+        XCTAssertNotEqual(session.selectedTabID, monkeyTab)
+        let stillFocusedAfterActiveClose = try await commandEditor("browser-tab-search", in: host, window: window)
+        XCTAssertEqual(stillFocusedAfterActiveClose.string, "monkey")
+
+        // Dismiss vertical search before testing horizontal mode.
+        stillFocusedAfterActiveClose.doCommand(by: #selector(NSResponder.cancelOperation(_:)))
+        await settleLayout(host)
+
+        // 3. Horizontal tab search overlay: filter "github", click "x" to close the match while keeping search open.
+        state.usesVerticalBrowserTabs = false
+        await settleLayout(host)
+        try pressCmdShiftL()
+        let horizontalEditor = try await commandEditor("browser-tab-search", in: host, window: window)
+        horizontalEditor.insertText("github", replacementRange: horizontalEditor.selectedRange())
+        await settleLayout(host)
+
+        try await clickSearchControl("browser-tab-search-close-0")
+        XCTAssertFalse(session.workspaceBrowserTabs.contains { $0.id == githubIssuesTab })
+        XCTAssertEqual(session.workspaceBrowserTabs.map(\.id), [pythonTab])
+        let stillFocusedHorizontal = try await commandEditor("browser-tab-search", in: host, window: window)
+        XCTAssertEqual(stillFocusedHorizontal.string, "github")
+
+        // 4. Closing the very last remaining tab from search closes tab search cleanly.
+        stillFocusedHorizontal.selectAll(nil)
+        stillFocusedHorizontal.insertText("python", replacementRange: stillFocusedHorizontal.selectedRange())
+        await settleLayout(host)
+        try await clickSearchControl("browser-tab-search-close-0")
+        XCTAssertTrue(session.workspaceBrowserTabs.isEmpty)
+        XCTAssertFalse(nativeViews(in: host).contains { $0.identifier?.rawValue == "browser-tab-search" })
+    }
+
+    @MainActor
+    func testBrowserTabTitleUsesTrailingFadeMaskWithoutEllipsis() async throws {
+        XCTAssertEqual(BrowserChromeMetrics.tabTitleFadeWidth, 20)
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 760, height: 420),
+            styleMask: [.titled, .closable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.appearance = NSAppearance(named: .aqua)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+
+        // 1. Direct FadingSingleLineText rendering: overflowing text must clip with a smooth
+        // 20pt trailing alpha fade (no ellipsis), while fitting text stays crisp.
+        let boxWidth: CGFloat = 140
+        let boxHeight: CGFloat = 24
+        let overflowingText = String(repeating: "M", count: 40)
+        let fadingHost = NSHostingView(
+            rootView: FadingSingleLineText(
+                text: overflowingText,
+                font: .system(size: BrowserChromeMetrics.textSize)
+            )
+            .foregroundStyle(Color.black)
+            .frame(width: boxWidth, height: boxHeight)
+            .background(Color.white)
+            .environment(\.colorScheme, .light)
+        )
+        fadingHost.frame = NSRect(x: 0, y: 0, width: boxWidth, height: boxHeight)
+        window.contentView = fadingHost
+        window.layoutIfNeeded()
+        await settleLayout(fadingHost)
+
+        let fadeBitmap = try XCTUnwrap(fadingHost.bitmapImageRepForCachingDisplay(in: fadingHost.bounds))
+        fadingHost.cacheDisplay(in: fadingHost.bounds, to: fadeBitmap)
+        let sx = CGFloat(fadeBitmap.pixelsWide) / fadingHost.bounds.width
+
+        func maxDarkness(
+            in bitmap: NSBitmapImageRep,
+            xRange: ClosedRange<CGFloat>,
+            yFractionRange: ClosedRange<CGFloat> = 0.0...1.0
+        ) -> CGFloat {
+            let minX = max(0, Int(floor(xRange.lowerBound * sx)))
+            let maxX = min(bitmap.pixelsWide - 1, Int(ceil(xRange.upperBound * sx)))
+            let minY = max(0, Int(floor(CGFloat(bitmap.pixelsHigh) * yFractionRange.lowerBound)))
+            let maxY = min(bitmap.pixelsHigh - 1, Int(ceil(CGFloat(bitmap.pixelsHigh) * yFractionRange.upperBound)))
+            var peak: CGFloat = 0
+            for py in minY...maxY {
+                for px in minX...maxX {
+                    if let c = bitmap.colorAt(x: px, y: py)?.usingColorSpace(.sRGB) {
+                        let darkness = 1 - (c.redComponent + c.greenComponent + c.blueComponent) / 3
+                        if darkness > peak { peak = darkness }
+                    }
+                }
+            }
+            return peak
+        }
+
+        let solidDarkness = maxDarkness(in: fadeBitmap, xRange: 30...90, yFractionRange: 0.25...0.50)
+        let midFadeUpperDarkness = maxDarkness(in: fadeBitmap, xRange: 126...132, yFractionRange: 0.25...0.50)
+        let midFadeAllDarkness = maxDarkness(in: fadeBitmap, xRange: 126...132)
+        let trailingEdgeDarkness = maxDarkness(in: fadeBitmap, xRange: 138...139.5)
+
+        XCTAssertGreaterThan(solidDarkness, 0.70, "Text in the opaque leading region should render at full contrast")
+        XCTAssertGreaterThan(
+            midFadeUpperDarkness,
+            0.12,
+            "Overflowing text should continue rendering full glyphs into the fade zone rather than replacing them with an ellipsis"
+        )
+        XCTAssertLessThan(
+            midFadeAllDarkness,
+            solidDarkness - 0.12,
+            "Trailing 20pt fade zone should reduce ink opacity compared to the opaque region"
+        )
+        XCTAssertLessThan(
+            trailingEdgeDarkness,
+            0.22,
+            "Far trailing edge should fade smoothly toward transparent"
+        )
+
+        // Fitting text (even extending into the last 20pt of the container) stays unmasked and crisp.
+        let fittingHost = NSHostingView(
+            rootView: FadingSingleLineText(
+                text: "MMMMMMMMMM",
+                font: .system(size: BrowserChromeMetrics.textSize)
+            )
+            .foregroundStyle(Color.black)
+            .frame(width: boxWidth, height: boxHeight)
+            .background(Color.white)
+            .environment(\.colorScheme, .light)
+        )
+        fittingHost.frame = NSRect(x: 0, y: 0, width: boxWidth, height: boxHeight)
+        window.contentView = fittingHost
+        window.layoutIfNeeded()
+        await settleLayout(fittingHost)
+
+        let fittingBitmap = try XCTUnwrap(fittingHost.bitmapImageRepForCachingDisplay(in: fittingHost.bounds))
+        fittingHost.cacheDisplay(in: fittingHost.bounds, to: fittingBitmap)
+        let fittingEndDarkness = maxDarkness(in: fittingBitmap, xRange: 118...134, yFractionRange: 0.25...0.50)
+        XCTAssertGreaterThan(
+            fittingEndDarkness,
+            0.70,
+            "Text that fits inside the available width should remain crisp without fading"
+        )
+
+        // 2. End-to-end EmbeddedBrowserPane check in expanded vertical rail and horizontal tabs:
+        // long tab titles keep exact tab dimensions and fade cleanly without bleeding past the tab.
+        let prefs = isolatedTestPreferences()
+        let session = EmbeddedBrowserSession(persistent: false, defaults: prefs)
+        defer { session.shutdown() }
+        let longHostURL = try XCTUnwrap(URL(string: "https://\(String(repeating: "m", count: 40)).example.com/"))
+        let longTabID = try session.createTab(url: longHostURL)
+        session.selectTab(longTabID)
+
+        let state = AppState(tasks: [], preferences: prefs, browserSession: session)
+        state.usesVerticalBrowserTabs = true
+        state.keepsVerticalBrowserTabsExpanded = true
+        state.isBrowserPresented = true
+
+        let workspaceHost = NSHostingView(
+            rootView: WebWorkspaceView(state: state)
+                .environment(\.colorScheme, .light)
+        )
+        let workspaceWindow = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1_200, height: 740),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        workspaceWindow.appearance = NSAppearance(named: .aqua)
+        workspaceWindow.isReleasedWhenClosed = false
+        workspaceWindow.contentView = workspaceHost
+        workspaceWindow.makeKeyAndOrderFront(nil)
+        defer { workspaceWindow.close() }
+        await settleLayout(workspaceHost)
+
+        let split = try XCTUnwrap(nativeViews(in: workspaceHost).compactMap { $0 as? NSSplitView }.first)
+        let pane = try XCTUnwrap(split.arrangedSubviews.last)
+        let longWorkspaceID = try XCTUnwrap(session.humanTab(id: longTabID)?.workspaceID)
+        let verticalAnchor = try XCTUnwrap(
+            nativeViews(in: pane)
+                .compactMap { $0 as? BrowserTabAnchorView }
+                .first { $0.tab == .browser(longWorkspaceID) }
+        )
+        let verticalRect = verticalAnchor.convert(verticalAnchor.bounds, to: pane)
+        XCTAssertEqual(verticalRect.width, BrowserChromeMetrics.tabWidth, accuracy: 2)
+        XCTAssertEqual(verticalRect.height, BrowserChromeMetrics.verticalTabHeight, accuracy: 1)
+
+        let verticalBitmap = try XCTUnwrap(pane.bitmapImageRepForCachingDisplay(in: pane.bounds))
+        pane.cacheDisplay(in: pane.bounds, to: verticalBitmap)
+        let vsx = CGFloat(verticalBitmap.pixelsWide) / pane.bounds.width
+        let vsy = CGFloat(verticalBitmap.pixelsHigh) / pane.bounds.height
+        let selectedBg = try XCTUnwrap(
+            NSColor(BrowserChromeMetrics.tabSelectedFill(for: .light)).usingColorSpace(.sRGB)
+        )
+
+        func maxContrastAgainstSelectedTab(xRange: ClosedRange<CGFloat>, yInset: CGFloat = 8) -> CGFloat {
+            let minX = max(0, Int(floor(xRange.lowerBound * vsx)))
+            let maxX = min(verticalBitmap.pixelsWide - 1, Int(ceil(xRange.upperBound * vsx)))
+            let topY = pane.bounds.height - (verticalRect.maxY - yInset)
+            let bottomY = pane.bounds.height - (verticalRect.minY + yInset)
+            let minY = max(0, Int(floor(min(topY, bottomY) * vsy)))
+            let maxY = min(verticalBitmap.pixelsHigh - 1, Int(ceil(max(topY, bottomY) * vsy)))
+            var peak: CGFloat = 0
+            for py in minY...maxY {
+                for px in minX...maxX {
+                    if let c = verticalBitmap.colorAt(x: px, y: py)?.usingColorSpace(.sRGB) {
+                        let dr = abs(c.redComponent - selectedBg.redComponent)
+                        let dg = abs(c.greenComponent - selectedBg.greenComponent)
+                        let db = abs(c.blueComponent - selectedBg.blueComponent)
+                        let diff = (dr + dg + db) / 3
+                        if diff > peak { peak = diff }
+                    }
+                }
+            }
+            return peak
+        }
+
+        // Selected vertical tab layout: 8*scale padding + 14*scale favicon + 6*scale spacing on left,
+        // 4*scale spacing + 18*scale close button + 8*scale padding on right (~39.2pt from maxX).
+        let scale = BrowserChromeMetrics.tabScale
+        let titleStartX = verticalRect.minX + (8 + 14 + 6) * scale
+        let titleEndX = verticalRect.maxX - (8 + 18 + 4) * scale
+        let tabSolidContrast = maxContrastAgainstSelectedTab(xRange: (titleStartX + 10)...(titleEndX - 30))
+        let tabTrailingContrast = maxContrastAgainstSelectedTab(xRange: (titleEndX - 2)...(titleEndX - 0.5))
+        XCTAssertGreaterThan(tabSolidContrast, 0.45, "Vertical browser tab title should render crisp ink before the fade")
+        XCTAssertLessThan(
+            tabTrailingContrast,
+            tabSolidContrast * 0.45,
+            "Vertical browser tab title should fade out smoothly before the close button"
+        )
+
+        // Switching to horizontal tabs keeps exact horizontal tab dimensions.
+        state.usesVerticalBrowserTabs = false
+        await settleLayout(workspaceHost)
+
+        let horizontalAnchor = try XCTUnwrap(
+            nativeViews(in: pane)
+                .compactMap { $0 as? BrowserTabAnchorView }
+                .first { $0.tab == .browser(longWorkspaceID) }
+        )
+        let horizontalRect = horizontalAnchor.convert(horizontalAnchor.bounds, to: pane)
+        XCTAssertEqual(horizontalRect.width, BrowserChromeMetrics.horizontalTabWidth, accuracy: 2)
+        XCTAssertEqual(horizontalRect.height, BrowserChromeMetrics.addressHeight, accuracy: 1)
     }
 
     @MainActor

@@ -137,6 +137,7 @@ const previewTasks: TaskSnapshot[] = [
     statusTone: 'blue',
     updatedAt: now - 28,
     activeTurnStartedAt: now - 95,
+    activeActivityGroupID: 'preview-running-user',
     workspace: previewWorkspace,
     model: modelClaude,
     modelSelectable: false,
@@ -478,11 +479,13 @@ export function installPreviewBridge(receive: (snapshot: AppSnapshot) => void): 
         return;
       }
 
+      case 'steerPrompt':
       case 'submitPrompt': {
         const task = taskByID(action.taskID);
         const prompt = action.prompt.trim();
         const accepted = Boolean(
           task
+          && (action.action !== 'steerPrompt' || (task.canSteer && action.activityGroupID === task.activeActivityGroupID))
           && (task.modelSelectable || task.isBusy || task.queuePaused || task.queuedPrompts.length > 0)
           && prompt
           && new TextEncoder().encode(prompt).length <= 200_000,
@@ -500,6 +503,12 @@ export function installPreviewBridge(receive: (snapshot: AppSnapshot) => void): 
           snapshot = { ...snapshot, tasks: [task, ...snapshot.tasks], workspaceOrder: openTab({ kind: 'agent', id: task.id }) };
         }
         const timestamp = Math.floor(Date.now() / 1000);
+        if (action.action === 'steerPrompt') {
+          const entry: EntrySnapshot = { id: issueID(), kind: 'user', title: 'You · steered', body: prompt, timestamp, activityGroupID: action.activityGroupID };
+          publish({ ...snapshot, promptReceipts, tasks: snapshot.tasks.map(candidate => candidate.id === task.id
+            ? { ...candidate, updatedAt: timestamp, entries: [...candidate.entries, entry] } : candidate) });
+          return;
+        }
         if (task.isBusy || task.queuePaused || task.queuedPrompts.length > 0) {
           const queuedPrompt = { id: issueID(), text: prompt, status: 'queued' as const };
           publish({

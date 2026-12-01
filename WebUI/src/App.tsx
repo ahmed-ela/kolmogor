@@ -30,6 +30,7 @@ import { formatWorkedFor } from './duration';
 import { displayedConversationID, observeDisplayedCompletion } from './completionAcknowledgment';
 import { previewSnapshot, installPreviewBridge } from './preview';
 import {
+  composerKeyAction,
   composerPrimaryAction,
   dropQueuedPrompt,
   isValidPrompt,
@@ -92,12 +93,19 @@ const toolNames: Record<string, string> = {
   computer_v2_click: 'Click target', computer_v2_pointer: 'Move pointer',
   computer_v2_keypress: 'Press keys', computer_v2_type: 'Type text',
   agent_list: 'List agents', agent_create: 'Create agent',
+  agent_select: 'Switch agent', agent_start_fresh: 'Start fresh conversation',
   agent_rename: 'Rename agent', agent_delete: 'Delete agent',
   agent_set_avatar: 'Update agent avatar', agent_delete_avatar: 'Remove agent avatar',
   browser_tab_list: 'List browser tabs', browser_tab_create: 'Open browser tab',
   browser_tab_select: 'Switch browser tab', browser_tab_close: 'Close browser tab',
   browser_tab_navigate: 'Navigate browser tab', browser_tab_pin: 'Pin browser tab',
+  browser_tab_reopen: 'Reopen closed tab', browser_tab_reorder: 'Reorder browser tab',
   browser_pane: 'Toggle browser pane',
+  browser_tabs: 'Inspect browser tabs', browser_open: 'Open background tab',
+  browser_bind: 'Bind browser tab', browser_navigate: 'Navigate page',
+  browser_read: 'Read webpage', browser_continue: 'Continue reading webpage',
+  browser_click: 'Click webpage control', browser_fill: 'Fill webpage field',
+  browser_wait: 'Wait for webpage', browser_close: 'Release browser tab',
 };
 
 function TaskToolbar({ task, snapshot, allowFresh, rowHeight }: { snapshot: AppSnapshot; allowFresh: boolean; task?: TaskSnapshot; rowHeight?: number }) {
@@ -496,7 +504,7 @@ function Composer({
   setValue: (value: string) => void;
   pending: boolean;
   submissionError?: string;
-  onSubmit: () => void;
+  onSubmit: (mode: 'submit' | 'steer') => void;
 }) {
   const textarea = useRef<HTMLTextAreaElement | null>(null);
   const websitePrepareDemand = useRef<{ taskID: string; model: string; at: number | null }>({ taskID: task.id, model: task.model, at: null });
@@ -525,7 +533,7 @@ function Composer({
 
   const submit = () => {
     if (!canSubmit) return;
-    onSubmit();
+    onSubmit('submit');
   };
 
   return (
@@ -538,7 +546,7 @@ function Composer({
           id="task-prompt"
           value={value}
           rows={2}
-          placeholder={task.isBusy ? 'Type your next message to queue it…' : 'Ask a question or describe a task…'}
+          placeholder={task.canSteer && task.activeActivityGroupID ? 'Enter to queue · ⌘Enter to steer this turn' : task.isBusy ? 'Type your next message to queue it…' : 'Ask a question or describe a task…'}
           aria-label="Task prompt"
           maxLength={200000}
           onFocus={prepareWebsiteModel}
@@ -547,9 +555,10 @@ function Composer({
             prepareWebsiteModel();
           }}
           onKeyDown={(event) => {
-            if (shouldSubmitPromptKey(event)) {
+            const action = composerKeyAction(event, willQueue);
+            if (action) {
               event.preventDefault();
-              submit();
+              if (canSubmit) onSubmit(action);
             }
           }}
         />
@@ -658,23 +667,33 @@ function Conversation({ snapshot, task, draftState }: { snapshot: AppSnapshot; t
     });
   };
 
-  const submitDraft = () => {
+  const submitDraft = (mode: 'submit' | 'steer') => {
     if (pendingSubmissions[task.id]) return;
     const draft = drafts[task.id] ?? '';
     const prompt = draft.trim();
     const canSubmit = task.modelSelectable && availableForNewPrompt(task.model, snapshot) || task.isBusy || task.queuePaused || task.queuedPrompts.length > 0;
     if (!canSubmit || !isValidPrompt(draft)) return;
 
-    followingOutput.current = true;
     const requestID = crypto.randomUUID();
-    setPendingSubmissions((current) => ({ ...current, [task.id]: { requestID, draft } }));
+    let action: NativeAction;
+    if (mode === 'steer') {
+      if (!task.canSteer || !task.activeActivityGroupID) {
+        setSubmissionErrors(current => ({ ...current, [task.id]: 'This turn cannot take a message right now. Press Enter to queue it instead.' }));
+        return;
+      }
+      action = { action: 'steerPrompt', requestID, taskID: task.id, prompt, activityGroupID: task.activeActivityGroupID };
+    } else {
+      action = { action: 'submitPrompt', requestID, taskID: task.id, prompt };
+    }
+    followingOutput.current = true;
+    setPendingSubmissions((current) => ({ ...current, [task.id]: { requestID, draft, steering: mode === 'steer' } }));
     setSubmissionErrors((current) => {
       if (!(task.id in current)) return current;
       const next = { ...current };
       delete next[task.id];
       return next;
     });
-    post({ action: 'submitPrompt', requestID, taskID: task.id, prompt });
+    post(action);
   };
   const handledLaunch = useRef<string>();
   useEffect(() => {

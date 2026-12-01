@@ -693,6 +693,9 @@ final class WorkspaceWindowTests: XCTestCase {
         XCTAssertNil(WorkspaceWindowHosting.ReservedBrowserShortcut.match(try keyEvent("4", mods: [.command, .shift])))
         XCTAssertNil(WorkspaceWindowHosting.ReservedBrowserShortcut.match(try keyEvent("1", mods: [.command, .option])))
         XCTAssertNil(WorkspaceWindowHosting.ReservedBrowserShortcut.match(try keyEvent("c", mods: .command)))
+        XCTAssertEqual(WorkspaceWindowHosting.ReservedBrowserShortcut.match(try keyEvent("l", mods: [.command, .shift])), .searchTabs)
+        XCTAssertEqual(WorkspaceWindowHosting.ReservedBrowserShortcut.match(try keyEvent("L", mods: [.command, .shift])), .searchTabs)
+        XCTAssertNil(WorkspaceWindowHosting.ReservedBrowserShortcut.match(try keyEvent("l", mods: [.command, .option])))
     }
 
     func testLocalEventMonitorRoutesBrowserShortcutsEvenWhenChatWebViewIsFirstResponder() throws {
@@ -754,5 +757,111 @@ final class WorkspaceWindowTests: XCTestCase {
         XCTAssertEqual(state.windowBrowserTabs.count, 3)
         XCTAssertEqual(state.openWorkspaceTabs.count, 3)
         XCTAssertEqual(state.selectedTaskID, agents[0].id)
+    }
+
+    func testCmdCtrlShiftBracketsMoveActiveBrowserTabAndRespectBoundaries() throws {
+        let prefs = isolatedTestPreferences()
+        let session = EmbeddedBrowserSession(persistent: false, defaults: prefs)
+        defer { session.shutdown() }
+        let agents = (1...2).map { AgentTask(title: "Agent \($0)", summary: "", status: .draft, workspace: "", model: "local") }
+        let state = AppState(tasks: agents, preferences: prefs, browserSession: session)
+        for agent in agents { state.workspaceTabs.open(.agent(agent.id)) }
+        state.selectTask(agents[0].id)
+
+        let window = showWindow(state.workspaceWindows.primary, state: state)
+        defer { window.close() }
+        let chatWebView = try XCTUnwrap(window.contentView as? WKWebView)
+        window.makeFirstResponder(chatWebView)
+
+        func keyEvent(_ chars: String, mods: NSEvent.ModifierFlags, keyCode: UInt16 = 0) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.keyEvent(
+                with: .keyDown,
+                location: .zero,
+                modifierFlags: mods,
+                timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: window.windowNumber,
+                context: nil,
+                characters: chars,
+                charactersIgnoringModifiers: chars,
+                isARepeat: false,
+                keyCode: keyCode
+            ))
+        }
+
+        // Shortcut matching: Cmd+Ctrl+Shift+[/] moves tabs; Cmd+[/] is history Back/Forward; Ctrl-only or Option chords do not match.
+        XCTAssertEqual(WorkspaceWindowHosting.ReservedBrowserShortcut.match(try keyEvent("{", mods: [.command, .control, .shift], keyCode: 33)), .moveTabPrevious)
+        XCTAssertEqual(WorkspaceWindowHosting.ReservedBrowserShortcut.match(try keyEvent("[", mods: [.command, .control, .shift], keyCode: 33)), .moveTabPrevious)
+        XCTAssertEqual(WorkspaceWindowHosting.ReservedBrowserShortcut.match(try keyEvent("}", mods: [.command, .control, .shift], keyCode: 30)), .moveTabNext)
+        XCTAssertEqual(WorkspaceWindowHosting.ReservedBrowserShortcut.match(try keyEvent("]", mods: [.command, .control, .shift], keyCode: 30)), .moveTabNext)
+        XCTAssertEqual(WorkspaceWindowHosting.ReservedBrowserShortcut.match(try keyEvent("[", mods: .command, keyCode: 33)), .navigateBack)
+        XCTAssertEqual(WorkspaceWindowHosting.ReservedBrowserShortcut.match(try keyEvent("]", mods: .command, keyCode: 30)), .navigateForward)
+        XCTAssertNil(WorkspaceWindowHosting.ReservedBrowserShortcut.match(try keyEvent("[", mods: [.command, .control], keyCode: 33)))
+        XCTAssertNil(WorkspaceWindowHosting.ReservedBrowserShortcut.match(try keyEvent("{", mods: [.command, .option, .shift], keyCode: 33)))
+
+        // With zero browser tabs, Cmd+Ctrl+Shift+[/] is reserved (no-op) and never disturbs chats; Back/Forward passes through when hidden.
+        XCTAssertTrue(state.windowHosting.handleReservedBrowserShortcut(try keyEvent("{", mods: [.command, .control, .shift], keyCode: 33)))
+        XCTAssertTrue(state.windowHosting.handleReservedBrowserShortcut(try keyEvent("}", mods: [.command, .control, .shift], keyCode: 30)))
+        XCTAssertFalse(state.windowHosting.handleReservedBrowserShortcut(try keyEvent("[", mods: .command, keyCode: 33)))
+        XCTAssertEqual(state.selectedTaskID, agents[0].id)
+
+        // Open 4 browser tabs: [T1, T2, T3, T4], with T4 selected.
+        var tabs: [WorkspaceTabID] = []
+        for idx in 1...4 {
+            let id = try XCTUnwrap(state.newWorkspaceBrowserTab(url: URL(string: "https://example.test/move-\(idx)")!))
+            tabs.append(.browser(id))
+        }
+        XCTAssertEqual(state.commandTabs(inBrowserPane: true), tabs)
+        XCTAssertEqual(state.commandTab(inBrowserPane: true), tabs[3])
+
+        // Back/Forward is reserved while browser pane is visible.
+        XCTAssertTrue(state.windowHosting.handleReservedBrowserShortcut(try keyEvent("[", mods: .command, keyCode: 33)))
+        XCTAssertTrue(state.windowHosting.handleReservedBrowserShortcut(try keyEvent("]", mods: .command, keyCode: 30)))
+
+        // Real AppKit dispatch: move T4 up/left step-by-step to the top, clamping at index 0.
+        NSApp.sendEvent(try keyEvent("{", mods: [.command, .control, .shift], keyCode: 33))
+        XCTAssertEqual(state.commandTabs(inBrowserPane: true), [tabs[0], tabs[1], tabs[3], tabs[2]])
+        XCTAssertEqual(state.commandTab(inBrowserPane: true), tabs[3])
+
+        NSApp.sendEvent(try keyEvent("{", mods: [.command, .control, .shift], keyCode: 33))
+        NSApp.sendEvent(try keyEvent("{", mods: [.command, .control, .shift], keyCode: 33))
+        XCTAssertEqual(state.commandTabs(inBrowserPane: true), [tabs[3], tabs[0], tabs[1], tabs[2]])
+        XCTAssertEqual(state.commandTab(inBrowserPane: true), tabs[3])
+
+        // Clamps at top (does not wrap to bottom).
+        NSApp.sendEvent(try keyEvent("{", mods: [.command, .control, .shift], keyCode: 33))
+        XCTAssertEqual(state.commandTabs(inBrowserPane: true), [tabs[3], tabs[0], tabs[1], tabs[2]])
+        XCTAssertEqual(state.selectedTaskID, agents[0].id)
+
+        // Move T4 down/right twice, then clamp at bottom.
+        NSApp.sendEvent(try keyEvent("}", mods: [.command, .control, .shift], keyCode: 30))
+        XCTAssertEqual(state.commandTabs(inBrowserPane: true), [tabs[0], tabs[3], tabs[1], tabs[2]])
+        NSApp.sendEvent(try keyEvent("}", mods: [.command, .control, .shift], keyCode: 30))
+        NSApp.sendEvent(try keyEvent("}", mods: [.command, .control, .shift], keyCode: 30))
+        NSApp.sendEvent(try keyEvent("}", mods: [.command, .control, .shift], keyCode: 30))
+        XCTAssertEqual(state.commandTabs(inBrowserPane: true), [tabs[0], tabs[1], tabs[2], tabs[3]])
+        XCTAssertEqual(state.commandTab(inBrowserPane: true), tabs[3])
+
+        // Pinned boundary: pin T1 and T2; pinned tabs stay within pinned section, unpinned stay within unpinned section.
+        state.setWorkspaceTabPinned(tabs[0], pinned: true)
+        state.setWorkspaceTabPinned(tabs[1], pinned: true)
+        XCTAssertEqual(state.commandTabs(inBrowserPane: true), [tabs[0], tabs[1], tabs[2], tabs[3]])
+
+        // Select T3 (first unpinned) and try moving up into pinned section -> clamped!
+        state.selectWorkspaceTab(tabs[2])
+        XCTAssertFalse(state.moveSelectedWorkspaceTab(.previous, inBrowserPane: true))
+        XCTAssertEqual(state.commandTabs(inBrowserPane: true), [tabs[0], tabs[1], tabs[2], tabs[3]])
+
+        // Select T2 (last pinned) -> cannot cross down into unpinned, CAN move up past T1.
+        state.selectWorkspaceTab(tabs[1])
+        XCTAssertFalse(state.moveSelectedWorkspaceTab(.next, inBrowserPane: true))
+        XCTAssertTrue(state.moveSelectedWorkspaceTab(.previous, inBrowserPane: true))
+        XCTAssertEqual(state.commandTabs(inBrowserPane: true), [tabs[1], tabs[0], tabs[2], tabs[3]])
+        XCTAssertEqual(state.commandTab(inBrowserPane: true), tabs[1])
+
+        // Moving a tab while the browser pane is collapsed reveals the pane.
+        state.isBrowserPresented = false
+        XCTAssertTrue(state.moveSelectedWorkspaceTab(.next, inBrowserPane: true))
+        XCTAssertTrue(state.isBrowserPresented)
+        XCTAssertEqual(state.commandTabs(inBrowserPane: true), [tabs[0], tabs[1], tabs[2], tabs[3]])
     }
 }

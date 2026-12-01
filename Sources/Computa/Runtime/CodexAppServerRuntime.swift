@@ -2388,7 +2388,12 @@ private extension CodexAppServerRuntime {
                             "sandbox": accessMode.sandboxMode,
                             "approvalPolicy": accessMode.approvalPolicy,
                             "baseInstructions": baseInstructions(for: modelID, referenceTools: usesReferenceToolThread(threadID)),
-                            "developerInstructions": ComputaAgentInstructions.developerInstructions(referenceTools: usesReferenceToolThread(threadID), embeddedBrowserTools: embeddedBrowserTools != nil),
+                            "developerInstructions": ComputaAgentInstructions.developerInstructions(
+                                referenceTools: usesReferenceToolThread(threadID),
+                                embeddedBrowserTools: embeddedBrowserTools != nil,
+                                workspaceBrowserTools: workspaceBrowserTools != nil,
+                                agentManagementTools: agentManagementTools != nil
+                            ),
                             "config": threadConfig(for: modelID, taskID: taskID),
                             "excludeTurns": true,
                             "initialTurnsPage": ["limit": 3, "sortDirection": "desc", "itemsView": "full"],
@@ -2427,7 +2432,11 @@ private extension CodexAppServerRuntime {
                         "ephemeral": false,
                         "threadSource": "local_codex",
                         "baseInstructions": baseInstructions(for: modelID),
-                        "developerInstructions": ComputaAgentInstructions.developerInstructions(embeddedBrowserTools: embeddedBrowserTools != nil),
+                        "developerInstructions": ComputaAgentInstructions.developerInstructions(
+                            embeddedBrowserTools: embeddedBrowserTools != nil,
+                            workspaceBrowserTools: workspaceBrowserTools != nil,
+                            agentManagementTools: agentManagementTools != nil
+                        ),
                         "config": threadConfig(for: modelID, taskID: taskID),
                         "dynamicTools": dynamicToolSpecs(for: modelID),
                     ]
@@ -5322,6 +5331,8 @@ private extension CodexAppServerRuntime {
                 } else if tool == GroqToolCatalog.name {
                     execution = try await executeGroqToolLoad(params: params, taskID: taskID,
                                                              generation: generation)
+                } else if AgentManagementTools.names.contains(tool) {
+                    execution = try await executeAgentManagementTool(tool, arguments: arguments, taskID: taskID)
                 } else if WorkspaceBrowserTools.names.contains(tool) {
                     execution = try await executeWorkspaceBrowserTool(tool, arguments: arguments, taskID: taskID)
                 } else if EmbeddedBrowserTools.names.contains(tool) {
@@ -5953,7 +5964,8 @@ private extension CodexAppServerRuntime {
             do {
                 result = try await controller.executeResult(taskKey: key, tool: tool, arguments: input,
                     scope: scope, prepared: invocation,
-                    lifecycleObservationsEnabled: runtimeCapabilities.contains(.browserLifecycleObservationsV1))
+                    lifecycleObservationsEnabled: runtimeCapabilities.contains(.browserLifecycleObservationsV1),
+                    ownerTaskID: taskID)
             }
             catch let recovery as EmbeddedBrowserPreflightRecoveryFailure {
                 try observeReadScope(recovery.readFailureScope)
@@ -6014,6 +6026,32 @@ private extension CodexAppServerRuntime {
             return DynamicToolExecution(contentItems: [textContent(response)], nativeRead: nil)
         }
 
+        private func executeAgentManagementTool(
+            _ tool: String,
+            arguments: [String: Any],
+            taskID: AgentTask.ID?
+        ) async throws -> DynamicToolExecution {
+            guard let controller = agentManagementTools, AgentManagementTools.names.contains(tool),
+                  !isShuttingDown, !isPreparingCommandShutdown else {
+                throw RuntimeError.serverError("Agent management tools are unavailable.")
+            }
+            if let taskID {
+                guard let turnID = turnIdentity.activeTurnID(for: taskID),
+                      commandStoppedTurns[taskID] != turnID,
+                      nativeStoppedTurns[taskID] != turnID,
+                      contextStoppedTurns[taskID] != turnID else {
+                    throw RuntimeError.serverError("Agent management tools require an active user turn.")
+                }
+            }
+            try AgentManagementTools.validate(tool: tool, arguments: arguments)
+            let generation = serverGeneration
+            let argumentsData = try JSONSerialization.data(withJSONObject: arguments, options: [.sortedKeys])
+            let response = try await controller.execute(tool: tool, argumentsData: argumentsData, callingTaskID: taskID)
+            guard !Task.isCancelled, !isShuttingDown, !isPreparingCommandShutdown,
+                  generation == serverGeneration else { throw CancellationError() }
+            return DynamicToolExecution(contentItems: [textContent(response)], nativeRead: nil)
+        }
+
         private func executeDynamicTool(
             _ tool: String,
             arguments: [String: Any],
@@ -6024,13 +6062,7 @@ private extension CodexAppServerRuntime {
 
             if let legacyProcessIdentity { try await requireNativeToolProcessIdentity(legacyProcessIdentity) }
             if AgentManagementTools.names.contains(tool) {
-                guard let controller = agentManagementTools, !isShuttingDown, !isPreparingCommandShutdown else {
-                    throw RuntimeError.serverError("Agent management tools are unavailable.")
-                }
-                try AgentManagementTools.validate(tool: tool, arguments: arguments)
-                let argumentsData = try JSONSerialization.data(withJSONObject: arguments, options: [.sortedKeys])
-                let response = try await controller.execute(tool: tool, argumentsData: argumentsData, callingTaskID: taskID)
-                return [textContent(response)]
+                return try await executeAgentManagementTool(tool, arguments: arguments, taskID: taskID).contentItems
             }
             if WorkspaceBrowserTools.names.contains(tool) {
                 return try await executeWorkspaceBrowserTool(tool, arguments: arguments, taskID: taskID).contentItems

@@ -159,13 +159,68 @@ final class AgentManagementAndAvatarTests: XCTestCase {
         let createdAvatarFile = try XCTUnwrap(state.workspaceTabs.agent(forKey: createdID)?.avatarFile)
         XCTAssertNotNil(store.data(forFilename: createdAvatarFile))
 
-        // 5. Delete the newly created agent: removes it from tasks/open tabs, deletes avatar, and persists tombstone.
-        _ = try await callTool("agent_delete", ["agent_id": createdID], callingTaskID: initial.id)
+        // 5. Select another agent via agent_select and start a fresh thread via agent_start_fresh.
+        _ = try await callTool("agent_select", ["agent_id": initial.id], callingTaskID: createdID)
+        XCTAssertEqual(state.selectedTaskID, initial.id)
+
+        // Attach a bound thread ID to initial so agent_start_fresh can roll it over into history.
+        if let idx = state.tasks.firstIndex(where: { $0.id == initial.id }) {
+            state.tasks[idx].runtimeThreadID = "thread-initial"
+        }
+        let freshRaw = try await callTool("agent_start_fresh", ["agent_id": initial.id, "select": true], callingTaskID: createdID)
+        let freshJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(freshRaw.utf8)) as? [String: Any])
+        XCTAssertEqual(freshJSON["previous_agent_id"] as? String, initial.id)
+        let freshAgent = try XCTUnwrap(freshJSON["agent"] as? [String: Any])
+        let freshID = try XCTUnwrap(freshAgent["id"] as? String)
+        XCTAssertNotEqual(freshID, initial.id)
+        XCTAssertEqual(freshAgent["name"] as? String, "Release Bot")
+        XCTAssertEqual(freshAgent["instructions"] as? String, "Keep releases tidy.")
+        XCTAssertEqual(state.selectedTaskID, freshID)
+        XCTAssertEqual(state.workspaceTabs.agent(forKey: freshID)?.history.first?.id, "thread-initial")
+
+        // Multi-window scoping: agent_create invoked by a primary-window agent while a secondary window is focused still opens in primary.
+        let secondaryWindow = state.workspaceWindows.createTemporary()
+        state.workspaceWindows.focus(secondaryWindow)
+        let scopedRaw = try await callTool("agent_create", ["name": "Scoped Bot"], callingTaskID: freshID)
+        let scopedJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(scopedRaw.utf8)) as? [String: Any])
+        let scopedID = try XCTUnwrap((scopedJSON["agent"] as? [String: Any])?["id"] as? String)
+        XCTAssertTrue(state.workspaceWindows.primary.order.contains(.agent(scopedID)))
+        XCTAssertFalse(secondaryWindow.order.contains(.agent(scopedID)))
+        state.workspaceWindows.focus(state.workspaceWindows.primary)
+        state.workspaceWindows.remove(secondaryWindow)
+
+        // newAgentDraft profile name must populate snapshot.agentNames.
+        let draft = state.presentNewAgent()
+        state.workspaceTabs.newAgentDraft?.profile = SavedWorkspace.Agent(name: "Draft Name")
+        XCTAssertEqual(WebUISnapshot(state: state).agentNames[draft.id], "Draft Name")
+        state.selectTask(freshID)
+
+        // 6. Delete the newly created agent: removes it from tasks/open tabs, deletes avatar, persists tombstone,
+        // and blocks late .taskUpserted resurrection.
+        _ = try await callTool("agent_delete", ["agent_id": createdID], callingTaskID: freshID)
         XCTAssertFalse(state.tasks.contains { $0.id == createdID })
         XCTAssertFalse(state.openWorkspaceTabs.contains(.agent(createdID)))
         XCTAssertNil(store.data(forFilename: createdAvatarFile))
         XCTAssertTrue(state.workspaceTabs.deletedAgentIDs.contains(createdID.lowercased()))
-        XCTAssertEqual(state.selectedTaskID, initial.id)
+        XCTAssertEqual(state.selectedTaskID, freshID)
+
+        state.apply(.taskUpserted(AgentTask(id: createdID, title: "Ghost", summary: "", status: .completed, workspace: "/tmp", model: "local")))
+        XCTAssertFalse(state.tasks.contains { $0.id == createdID }, "Deleted agent must not be resurrected by taskUpserted")
+
+        // Verify developer instructions include workspace browser & agent management sections only when enabled,
+        // without altering the default instructions output.
+        let baselineInstructions = ComputaAgentInstructions.developerInstructions(embeddedBrowserTools: true)
+        XCTAssertFalse(baselineInstructions.contains("browser_tab_create"))
+        XCTAssertFalse(baselineInstructions.contains("agent_start_fresh"))
+        let fullInstructions = ComputaAgentInstructions.developerInstructions(
+            embeddedBrowserTools: true,
+            workspaceBrowserTools: true,
+            agentManagementTools: true
+        )
+        XCTAssertTrue(fullInstructions.hasPrefix(baselineInstructions))
+        XCTAssertTrue(fullInstructions.contains("browser_tab_create"))
+        XCTAssertTrue(fullInstructions.contains("browser_tab_reopen"))
+        XCTAssertTrue(fullInstructions.contains("agent_start_fresh"))
 
         let reopenedSession = EmbeddedBrowserSession(persistent: false, defaults: prefs)
         defer { reopenedSession.shutdown() }

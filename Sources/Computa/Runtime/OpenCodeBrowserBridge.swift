@@ -1,10 +1,17 @@
 import Foundation
 import Network
 
-/// One authenticated streamable-HTTP MCP endpoint for one OpenCode process and turn.
+/// One authenticated loopback MCP endpoint for one ACP provider process and turn.
+/// Supports both streamable-HTTP (`descriptor`) and ACP stdio-proxy (`stdioDescriptor`)
+/// so CLIs without `mcpCapabilities.http` still receive Kolmogor's tools.
 /// Only the ACP session setup receives the credential. Discovery needs no endpoint.
 actor OpenCodeBrowserBridge {
     typealias Call = @Sendable (_ tool: String, _ arguments: Data) async throws -> [String]
+    private struct PendingCall {
+        let id: Data
+        let continuation: CheckedContinuation<Void, Error>
+    }
+
     private let definitions: [[String: Any]]
     private let allowedNames: Set<String>
     private let instructions: String
@@ -16,7 +23,9 @@ actor OpenCodeBrowserBridge {
     private var closed = false
     private var initialized = false
     private var sockets: [UUID: NWConnection] = [:]
+    private var busy = false
     private var inFlight: (id: Data, operation: Task<[String], Error>)?
+    private var pendingCalls: [PendingCall] = []
     private var dispatched = Set<Data>()
 
     init(
@@ -36,12 +45,12 @@ actor OpenCodeBrowserBridge {
         if includeWorkspaceBrowserTools {
             defs += WorkspaceBrowserTools.definitions()
             names.formUnion(WorkspaceBrowserTools.names)
-            notes.append("browser_tab_* and browser_pane tools list, create, select, close, navigate, and pin visible tabs and toggle Kolmogor's built-in browser pane.")
+            notes.append("browser_tab_* and browser_pane tools list, create, select, close, navigate, pin, reopen, and reorder visible tabs and toggle Kolmogor's built-in browser pane.")
         }
         if includeAgentManagementTools {
             defs += AgentManagementTools.definitions()
             names.formUnion(AgentManagementTools.names)
-            notes.append("agent_* tools list, create, rename, delete Kolmogor agents and manage agent profile pictures (avatars).")
+            notes.append("agent_* tools list, create, select, start fresh, rename, and delete Kolmogor agents and manage agent profile pictures (avatars).")
         }
         self.definitions = defs
         self.allowedNames = names
@@ -57,6 +66,43 @@ actor OpenCodeBrowserBridge {
             ["type": "http", "name": "computa", "url": url.absoluteString,
              "headers": [["name": "Authorization", "value": "Bearer " + credential]]]
         }
+        /// Untagged ACP `McpServerStdio` descriptor forwarding newline-delimited
+        /// JSON-RPC over stdin/stdout to this turn's authenticated loopback endpoint.
+        var stdioDescriptor: [String: Any] {
+            [
+                "name": "computa",
+                "command": "/usr/bin/python3",
+                "args": ["-u", "-c", Self.stdioBridgeScript],
+                "env": [
+                    ["name": "KOLMOGOR_MCP_URL", "value": url.absoluteString],
+                    ["name": "KOLMOGOR_MCP_TOKEN", "value": credential],
+                ],
+            ]
+        }
+
+        private static let stdioBridgeScript = """
+        import os, sys, urllib.error, urllib.request
+        url = os.environ["KOLMOGOR_MCP_URL"]
+        headers = {"Content-Type": "application/json", "Authorization": "Bearer " + os.environ["KOLMOGOR_MCP_TOKEN"]}
+        for raw in sys.stdin:
+            line = raw.strip()
+            if not line:
+                continue
+            req = urllib.request.Request(url, data=line.encode("utf-8"), headers=headers, method="POST")
+            try:
+                with urllib.request.urlopen(req, timeout=600) as resp:
+                    body = resp.read()
+                    if body:
+                        sys.stdout.write(body.decode("utf-8").rstrip("\\r\\n") + "\\n")
+                        sys.stdout.flush()
+            except urllib.error.HTTPError as err:
+                body = err.read()
+                if body:
+                    sys.stdout.write(body.decode("utf-8").rstrip("\\r\\n") + "\\n")
+                    sys.stdout.flush()
+            except Exception:
+                break
+        """
     }
 
     func start() async throws -> Endpoint {
@@ -78,6 +124,11 @@ actor OpenCodeBrowserBridge {
         closed = true
         listener?.cancel()
         inFlight?.operation.cancel()
+        let waiters = pendingCalls
+        pendingCalls.removeAll()
+        for waiter in waiters {
+            waiter.continuation.resume(throwing: AgentCLIError.cancelled)
+        }
         for socket in sockets.values { socket.cancel() }
     }
 
@@ -122,8 +173,13 @@ actor OpenCodeBrowserBridge {
             return data
         }
         guard let id = message["id"] else {
-            if method == "notifications/cancelled", let key = identity(params["requestId"]), key == inFlight?.id {
-                inFlight?.operation.cancel()
+            if method == "notifications/cancelled", let key = identity(params["requestId"]) {
+                if key == inFlight?.id {
+                    inFlight?.operation.cancel()
+                } else if let index = pendingCalls.firstIndex(where: { $0.id == key }) {
+                    let waiter = pendingCalls.remove(at: index)
+                    waiter.continuation.resume(throwing: AgentCLIError.cancelled)
+                }
             }
             return ("202 Accepted", Data())
         }
@@ -149,13 +205,37 @@ actor OpenCodeBrowserBridge {
                   let args = (params["arguments"] ?? [String: Any]()) as? [String: Any] else {
                 return try reply(["code": -32602, "message": "Invalid Kolmogor tool or arguments."], error: true)
             }
-            guard inFlight == nil, dispatched.count < 4096, dispatched.insert(key).inserted else {
-                return try reply(["code": -32600, "message": "Duplicate, concurrent or over-limit browser operation."], error: true)
+            guard dispatched.count < 4096, dispatched.insert(key).inserted else {
+                return try reply(["code": -32600, "message": "Duplicate or over-limit Kolmogor tool request."], error: true)
             }
+            while busy {
+                do {
+                    try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                        pendingCalls.append(PendingCall(id: key, continuation: continuation))
+                    }
+                } catch {
+                    return try reply(["isError": true, "content": [["type": "text", "text": error.localizedDescription]]])
+                }
+                guard !closed else {
+                    return try reply(["isError": true, "content": [["type": "text", "text": AgentCLIError.cancelled.localizedDescription]]])
+                }
+            }
+            busy = true
             let input = try JSONSerialization.data(withJSONObject: args, options: .sortedKeys)
             let operation = Task { try await call(tool, input) }
             inFlight = (key, operation)
-            defer { inFlight = nil }
+            defer {
+                inFlight = nil
+                busy = false
+                if !pendingCalls.isEmpty {
+                    let next = pendingCalls.removeFirst()
+                    if closed {
+                        next.continuation.resume(throwing: AgentCLIError.cancelled)
+                    } else {
+                        next.continuation.resume()
+                    }
+                }
+            }
             do {
                 let content = try await operation.value
                 return try reply(["content": content.map { ["type": "text", "text": $0] }])

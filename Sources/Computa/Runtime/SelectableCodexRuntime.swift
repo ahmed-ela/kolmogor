@@ -183,6 +183,13 @@ actor SelectableCodexRuntime: AgentRuntimeClient {
         if providerOwners[taskID] != nil { await providerChats.interrupt(taskID); return }
         try await runtime(for: taskID).interrupt(taskID: taskID)
     }
+    func deleteTask(id: AgentTask.ID, preserveInFlightTurn: Bool) async {
+        await providerChats.deleteTask(id, preserveInFlightTurn: preserveInFlightTurn)
+        if !preserveInFlightTurn {
+            providerOwners.removeValue(forKey: id)
+            owners.removeValue(forKey: id)
+        }
+    }
     func retryWebsiteSessionCleanup(taskID: String) async -> WebsiteSessionCleanupReceipt {
         await runtime(for: taskID).retryWebsiteSessionCleanup(taskID: taskID)
     }

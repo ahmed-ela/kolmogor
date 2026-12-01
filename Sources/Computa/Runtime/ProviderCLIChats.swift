@@ -48,6 +48,7 @@ actor ProviderCLIChats {
         let decision: CheckedContinuation<Bool, Never>
     }
     private var browserPermissions: [String: BrowserPermission] = [:]
+    private var deletedTaskIDs = Set<String>()
     private var shuttingDown = false
 
     func configureEmbeddedBrowserTools(_ controller: EmbeddedBrowserToolController) {
@@ -97,6 +98,12 @@ actor ProviderCLIChats {
 
     private func check(_ id: String, _ turnID: String) throws {
         guard !shuttingDown, active[id]?.id == turnID, active[id]?.ending == false else { throw AgentCLIError.cancelled }
+    }
+
+    private func checkActiveUpdates(_ id: String, _ turnID: String) throws {
+        try Task.checkCancellation()
+        try check(id, turnID)
+        guard active[id]?.acceptingUpdates == true else { throw AgentCLIError.cancelled }
     }
 
     private func rpc(_ conn: AgentCLIConnection, _ method: String, _ params: [String: Any],
@@ -292,6 +299,7 @@ actor ProviderCLIChats {
     func submit(_ prompt: String, id: String, provider: ProviderCLI, modelID: String, thinkingEffort: String? = nil) async throws {
         guard UUID(uuidString: id) != nil, !shuttingDown else { throw AgentCLIError.cancelled }
         guard active[id] == nil else { throw InstalledCodexCLI.Failure.busy }
+        deletedTaskIDs.remove(id)
         let saved = records[id]
         guard saved.map({ ProviderCLI(modelID: $0.task.model) == provider }) != false else { throw InstalledCodexCLI.Failure.differentRuntime }
         let directory: URL
@@ -317,7 +325,7 @@ actor ProviderCLIChats {
             if provider == .opencode, hasKolmogorTools, !supportsHTTPMCP {
                 throw AgentCLIError.unavailable("Update OpenCode to a version with HTTP MCP support to use Kolmogor’s built-in tools.")
             }
-            if hasKolmogorTools, supportsHTTPMCP {
+            if hasKolmogorTools {
                 let controller = browserController
                 let workspaceBrowser = workspaceBrowserController
                 let agentTools = agentManagementController
@@ -329,8 +337,9 @@ actor ProviderCLIChats {
                 ) { [weak self] tool, input in
                     guard let self else { throw AgentCLIError.cancelled }
                     if AgentManagementTools.names.contains(tool), let agentTools {
-                        try await self.check(id, turnID)
+                        try await self.checkActiveUpdates(id, turnID)
                         let response = try await agentTools.execute(tool: tool, argumentsData: input, callingTaskID: id)
+                        try await self.checkActiveUpdates(id, turnID)
                         return [response]
                     }
                     if WorkspaceBrowserTools.names.contains(tool), let workspaceBrowser {
@@ -343,7 +352,7 @@ actor ProviderCLIChats {
                 active[id]?.browserController = controller
                 let endpoint = try await bridge.start()
                 try check(id, turnID)
-                params["mcpServers"] = [endpoint.descriptor]
+                params["mcpServers"] = [supportsHTTPMCP ? endpoint.descriptor : endpoint.stdioDescriptor]
             }
             let session: String
             let config: [String: Any]
@@ -424,6 +433,14 @@ actor ProviderCLIChats {
         clearPermissions(id)
         let issues = await retireBrowser(current, task: id)
         active.removeValue(forKey: id)
+        if deletedTaskIDs.remove(id) != nil {
+            records.removeValue(forKey: id)
+            directories.removeValue(forKey: id)
+            if UUID(uuidString: id) != nil {
+                try? FileManager.default.removeItem(at: root.appendingPathComponent(id + ".json"))
+            }
+            return
+        }
         guard var row = records[id] else { return }
         let status = issues.isEmpty ? status : .failed
         row.task.updatedAt = .now
@@ -493,7 +510,7 @@ actor ProviderCLIChats {
         }
         try checkTurn()
         let result = try await controller.executeResult(taskKey: turn, tool: tool, arguments: input, scope: scope,
-            prepared: prepared, lifecycleObservationsEnabled: true)
+            prepared: prepared, lifecycleObservationsEnabled: true, ownerTaskID: task)
         try checkTurn()
         return [result.completeObservation ? BrowserCompleteObservation.marker : nil,
                 result.actionReceipt?.compactText ?? result.lifecycleReceipt?.compactText, result.response].compactMap { $0 }
@@ -618,6 +635,21 @@ actor ProviderCLIChats {
         guard let current = active[id] else { return }
         await finish(id, turn: current.id, entry: .init(kind: .system, title: "CLI interrupted", body: "The task was stopped."), status: .failed)
         await current.connection?.close()
+    }
+
+    func deleteTask(_ id: String, preserveInFlightTurn: Bool) async {
+        deletedTaskIDs.insert(id)
+        if !preserveInFlightTurn, active[id] != nil {
+            await interrupt(id)
+        }
+        records.removeValue(forKey: id)
+        directories.removeValue(forKey: id)
+        if UUID(uuidString: id) != nil {
+            try? FileManager.default.removeItem(at: root.appendingPathComponent(id + ".json"))
+        }
+        if !preserveInFlightTurn {
+            deletedTaskIDs.remove(id)
+        }
     }
 
     func shutdown() async -> [String] { await shutdownReport().issues }

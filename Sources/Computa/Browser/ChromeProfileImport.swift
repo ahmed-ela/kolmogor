@@ -83,6 +83,53 @@ enum ChromeProfileImport {
         return result
     }
 
+    enum AccessResolution: Equatable {
+        case openFilesAndFolders
+        case openFullDiskAccess
+        case chosenFolder(URL)
+        case cancel
+    }
+
+    static let filesAndFoldersSettingsURL = URL(
+        string: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_FilesAndFolders"
+    )!
+    static let fullDiskAccessSettingsURL = URL(
+        string: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_AllFiles"
+    )!
+
+    private static func requestFolderAccess(in window: NSWindow, root: URL) async -> AccessResolution {
+        let alert = NSAlert()
+        alert.messageText = "Allow Kolmogor to read Chrome’s data"
+        alert.informativeText = """
+            macOS blocked access to Google Chrome’s folder. Open System Settings → Privacy & Security → Files & Folders (or Full Disk Access), enable Kolmogor, and try again.
+
+            You can also select Google Chrome’s folder directly.
+            """
+        alert.addButton(withTitle: "Open Files & Folders")
+        alert.addButton(withTitle: "Open Full Disk Access")
+        alert.addButton(withTitle: "Choose Chrome Folder…")
+        alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
+        switch await alert.beginSheetModal(for: window) {
+        case .alertFirstButtonReturn:
+            return .openFilesAndFolders
+        case .alertSecondButtonReturn:
+            return .openFullDiskAccess
+        case .alertThirdButtonReturn:
+            let panel = NSOpenPanel()
+            panel.canChooseDirectories = true
+            panel.canChooseFiles = false
+            panel.allowsMultipleSelection = false
+            panel.showsHiddenFiles = true
+            panel.directoryURL = root
+            panel.prompt = "Choose Chrome Folder"
+            panel.message = "Choose your Google Chrome data folder (usually ~/Library/Application Support/Google/Chrome)."
+            guard await panel.beginSheetModal(for: window) == .OK, let folder = panel.url else { return .cancel }
+            return .chosenFolder(folder)
+        default:
+            return .cancel
+        }
+    }
+
     private static func authenticateOwner(for profileName: String) async throws -> Bool {
         try await LAContext().evaluatePolicy(.deviceOwnerAuthentication,
                                              localizedReason: "Import saved passwords from Chrome (\(profileName))")
@@ -93,17 +140,53 @@ enum ChromeProfileImport {
                     passwords source: ChromePasswordSource = .chrome,
                     chooseProfile: (NSWindow, [Profile]) async -> Selection? = choose,
                     chooseCSV: (NSWindow) async -> URL? = BrowserLoginControls.chooseCSV,
-                    authenticate: @Sendable (String) async throws -> Bool = authenticateOwner) async {
+                    authenticate: @Sendable (String) async throws -> Bool = authenticateOwner,
+                    requestAccess: (NSWindow, URL) async -> AccessResolution = requestFolderAccess,
+                    openSettings: (URL) -> Bool = { NSWorkspace.shared.open($0) }) async {
         func eligible() -> Bool { state.presentedSheet == .settings && !state.approvalGateBlocksInteraction }
         guard eligible(), !state.importingChromeProfile else { return }
         state.importingChromeProfile = true
         state.chromeProfileImportStatus = nil
         defer { state.importingChromeProfile = false }
+        var accessedScopedFolder: URL?
+        defer { accessedScopedFolder?.stopAccessingSecurityScopedResource() }
         let profiles: [Profile]
         do {
             profiles = try await Task.detached { try ChromeProfileLibrary.profiles(in: root) }.value
+        } catch ChromeProfileLibrary.Failure.permissionDenied {
+            guard eligible() else { return }
+            switch await requestAccess(window, root) {
+            case .openFilesAndFolders:
+                _ = openSettings(filesAndFoldersSettingsURL)
+                state.chromeProfileImportStatus = ChromeProfileLibrary.Failure.permissionDenied.localizedDescription
+                return
+            case .openFullDiskAccess:
+                _ = openSettings(fullDiskAccessSettingsURL)
+                state.chromeProfileImportStatus = ChromeProfileLibrary.Failure.permissionDenied.localizedDescription
+                return
+            case .chosenFolder(let chosen):
+                guard eligible() else { return }
+                if chosen.startAccessingSecurityScopedResource() { accessedScopedFolder = chosen }
+                do {
+                    profiles = try await Task.detached { () throws -> [Profile] in
+                        let inRoot = try ChromeProfileLibrary.profiles(in: chosen)
+                        if !inRoot.isEmpty { return inRoot }
+                        if let single = ChromeProfileLibrary.profile(at: chosen) { return [single] }
+                        return []
+                    }.value
+                } catch let failure as ChromeProfileLibrary.Failure {
+                    state.chromeProfileImportStatus = failure.localizedDescription
+                    return
+                } catch {
+                    state.chromeProfileImportStatus = ChromeProfileLibrary.Failure.read.localizedDescription
+                    return
+                }
+            case .cancel:
+                state.chromeProfileImportStatus = ChromeProfileLibrary.Failure.permissionDenied.localizedDescription
+                return
+            }
         } catch {
-            state.chromeProfileImportStatus = ChromeProfileLibrary.Failure.read.localizedDescription
+            state.chromeProfileImportStatus = (error as? ChromeProfileLibrary.Failure ?? .read).localizedDescription
             return
         }
         guard eligible() else { return }
@@ -178,6 +261,9 @@ enum ChromeProfileImport {
                 } catch {
                     parts.append((error as? ChromePasswordSource.Failure ?? .unreadable).localizedDescription)
                 }
+            }
+            for tab in state.browserSession.workspaceBrowserTabs {
+                state.browserSession.refreshSavedLogins(for: tab.id)
             }
         }
         state.chromeProfileImportStatus = parts.joined(separator: " ")

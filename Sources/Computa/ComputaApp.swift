@@ -192,9 +192,29 @@ struct WorkspaceCommands: Commands {
 
             Button("Fill Saved Login…") {
                 guard let tabWorkspace, let window = NSApp.keyWindow else { return }
-                Task { @MainActor in await BrowserLoginControls.fill(in: tabWorkspace, window: window) }
+                if tabNavigationInBrowserPane,
+                   let page = BrowserLoginControls.selectedPage(in: tabWorkspace) {
+                    tabWorkspace.browserSession.requestAutofillPrompt(for: page.tabID)
+                    if tabWorkspace.browserSession.workspaceBrowserTabs.first(where: { $0.id == page.tabID })?.savedLoginAccounts.isEmpty != false {
+                        Task { @MainActor in await BrowserLoginControls.fill(in: tabWorkspace, window: window) }
+                    }
+                } else {
+                    Task { @MainActor in await BrowserLoginControls.fill(in: tabWorkspace, window: window) }
+                }
             }
             .disabled(workspaceUnavailable || tabWorkspace.flatMap { BrowserLoginControls.selectedPage(in: $0) } == nil)
+            let historyTab: EmbeddedBrowserTab? = (!workspaceUnavailable && browserPageCommandsAllowed == true && (tabNavigationInBrowserPane ? browserPaneVisible : tabWorkspace?.primaryBrowserID != nil))
+                ? tabWorkspace?.displayedBrowserTab : nil
+            Button("Back") {
+                if let tab = historyTab, tab.canGoBack { tabWorkspace?.browserSession.goBack(tabID: tab.id) }
+            }
+            .keyboardShortcut("[", modifiers: .command)
+            .disabled(historyTab?.canGoBack != true)
+            Button("Forward") {
+                if let tab = historyTab, tab.canGoForward { tabWorkspace?.browserSession.goForward(tabID: tab.id) }
+            }
+            .keyboardShortcut("]", modifiers: .command)
+            .disabled(historyTab?.canGoForward != true)
             Button("Reload Page") {
                 if let id = reloadTabID { tabWorkspace?.browserSession.reload(tabID: id) }
             }
@@ -224,6 +244,13 @@ struct WorkspaceCommands: Commands {
                         ? state.displayedBrowserTab == nil
                         : (tabWorkspace?.primaryBrowserID == nil && focusBrowserAddress == nil)
                 ))
+            if tabNavigationInBrowserPane {
+                Button("Search Browser Tabs") {
+                    tabWorkspace?.windowHosting.openBrowserTabSearch(in: NSApp.keyWindow)
+                }
+                .keyboardShortcut("l", modifiers: [.command, .shift])
+                .disabled(workspaceUnavailable || tabWorkspace == nil || browserPageCommandsAllowed != true || navigationTabs.isEmpty)
+            }
             Group {
                 Button(tabNavigationInBrowserPane ? "Select Previous Browser Tab" : "Select Previous Workspace Tab") {
                     tabWorkspace?.selectAdjacentWorkspaceTab(.previous, inBrowserPane: tabNavigationInBrowserPane)
@@ -235,6 +262,17 @@ struct WorkspaceCommands: Commands {
                     .keyboardShortcut("]", modifiers: [.command, .shift])
             }
             .disabled(workspaceUnavailable || tabWorkspace == nil || browserPageCommandsAllowed != true || navigationTabs.isEmpty)
+            Group {
+                Button(tabNavigationInBrowserPane ? "Move Browser Tab Backward" : "Move Tab Backward") {
+                    tabWorkspace?.moveSelectedWorkspaceTab(.previous, inBrowserPane: tabNavigationInBrowserPane)
+                }
+                    .keyboardShortcut("[", modifiers: [.command, .control, .shift])
+                Button(tabNavigationInBrowserPane ? "Move Browser Tab Forward" : "Move Tab Forward") {
+                    tabWorkspace?.moveSelectedWorkspaceTab(.next, inBrowserPane: tabNavigationInBrowserPane)
+                }
+                    .keyboardShortcut("]", modifiers: [.command, .control, .shift])
+            }
+            .disabled(workspaceUnavailable || tabWorkspace == nil || browserPageCommandsAllowed != true || navigationTabs.count < 2)
             Menu(tabNavigationInBrowserPane ? "Select Browser Tab" : "Select Tab") {
                 ForEach(1...9, id: \.self) { number in
                     Button(number == 9 ? "Last Tab" : "Tab \(number)") {

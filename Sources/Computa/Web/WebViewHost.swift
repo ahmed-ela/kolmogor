@@ -22,6 +22,7 @@ struct WebWorkspaceView: View {
     @State private var editingBrowserID: UUID?
     @State private var addressFocusRequest = 0
     @State private var inlineAddressFocusRequest = 0
+    @State private var tabSearchRequest = 0
 
     private var commandPanelPresented: Bool { launcherPresented || editingBrowserID != nil }
 
@@ -41,6 +42,13 @@ struct WebWorkspaceView: View {
             editingBrowserID = id
             addressFocusRequest &+= 1
         }
+    }
+
+    private func openBrowserTabSearch() {
+        guard launcherAllowed, !state.mixesBrowserTabsInSidebar, !windowTabs.showsPrimaryBrowser else { return }
+        launcherPresented = false
+        editingBrowserID = nil
+        tabSearchRequest &+= 1
     }
 
     private func closeBrowserAddress() {
@@ -148,6 +156,7 @@ struct WebWorkspaceView: View {
             workspace: (state, windowTabs),
             openTitlebarAddress: edit,
             externalAddressFocusRequest: inlineAddressFocusRequest,
+            externalTabSearchRequest: tabSearchRequest,
             reservesWindowTitlebar: windowAddress,
             showsNewTabButton: state.workspaceLayout.allowsBrowserSidePane,
             titlebarLeadingInset: titlebarAddress ? max(0, trafficLightClearance - sidebarWidth) : 0,
@@ -200,6 +209,7 @@ struct WebWorkspaceView: View {
                     setSidebarPeeked: { sidebarPeeked = $0 },
                     openTabLauncher: openLauncher,
                     openBrowserAddress: openBrowserAddress,
+                    openBrowserTabSearch: openBrowserTabSearch,
                     consumeLauncherChat: { id, request in
                         guard windowTabs.launcherChat?.taskID == id, windowTabs.launcherChat?.id == request else { return false }
                         windowTabs.launcherChat = nil
@@ -357,6 +367,7 @@ private struct CodexWebView: NSViewRepresentable {
     let setSidebarPeeked: (Bool) -> Void
     let openTabLauncher: () -> Void
     let openBrowserAddress: () -> Void
+    let openBrowserTabSearch: () -> Void
     let consumeLauncherChat: (String, UUID) -> Bool
     let showAccessModeSettings: () -> Void
 
@@ -389,6 +400,7 @@ private struct CodexWebView: NSViewRepresentable {
         let webView = WindowConfiguredWebView(frame: .zero, configuration: configuration)
         webView.openTabLauncher = openTabLauncher
         webView.openBrowserAddress = openBrowserAddress
+        webView.openBrowserTabSearch = openBrowserTabSearch
         webView.windowTabs = windowTabs
         webView.browserCommandsAllowed = sidebarControlsEnabled
         context.coordinator.onComposerReady = { [weak webView] request in
@@ -456,6 +468,7 @@ private final class WindowConfiguredWebView: WKWebView {
     var browserCommandsAllowed = true
     var openTabLauncher: (() -> Void)?
     var openBrowserAddress: (() -> Void)?
+    var openBrowserTabSearch: (() -> Void)?
     let rail = SidebarRail()
     var onTrafficLightClearance: ((CGFloat) -> Void)?
     private var lastTrafficLightClearance: CGFloat?
@@ -626,6 +639,8 @@ private final class WindowConfiguredWebView: WKWebView {
 
     @objc private func handleBrowserAddressRequest(_ notification: Notification) { openBrowserAddress?() }
 
+    @objc private func handleBrowserTabSearchRequest(_ notification: Notification) { openBrowserTabSearch?() }
+
     @objc private func handleTabLauncherRequest(_ notification: Notification) {
         openTabLauncher?()
     }
@@ -640,6 +655,7 @@ private final class WindowConfiguredWebView: WKWebView {
             NotificationCenter.default.removeObserver(self, name: NSWindow.didResignKeyNotification, object: window)
             NotificationCenter.default.removeObserver(self, name: WorkspaceTabLauncher.requestNotification, object: window)
             NotificationCenter.default.removeObserver(self, name: BrowserAddressPalette.requestNotification, object: window)
+            NotificationCenter.default.removeObserver(self, name: WorkspaceWindowHosting.browserTabSearchRequestNotification, object: window)
         }
         if let window, window !== newWindow, window.styleMask.contains(.titled) {
             for control in titlebarControls {
@@ -657,6 +673,8 @@ private final class WindowConfiguredWebView: WKWebView {
         NotificationCenter.default.addObserver(self, selector: #selector(windowResignedKey(_:)), name: NSWindow.didResignKeyNotification, object: window)
         NotificationCenter.default.addObserver(self, selector: #selector(handleBrowserAddressRequest(_:)),
                                                name: BrowserAddressPalette.requestNotification, object: window)
+        NotificationCenter.default.addObserver(self, selector: #selector(handleBrowserTabSearchRequest(_:)),
+                                               name: WorkspaceWindowHosting.browserTabSearchRequestNotification, object: window)
         NotificationCenter.default.addObserver(self, selector: #selector(handleTabLauncherRequest(_:)),
                                                name: WorkspaceTabLauncher.requestNotification, object: window)
         NotificationCenter.default.addObserver(self, selector: #selector(titlebarDidChange(_:)),

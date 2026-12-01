@@ -148,32 +148,45 @@ final class WorkspaceWindowHosting: NSObject {
 
     func bringForward(_ tabs: WorkspaceTabs) { hosts[tabs.id]?.window?.makeKeyAndOrderFront(nil) }
 
+    static let browserTabSearchRequestNotification = Notification.Name("Computa.BrowserTabSearch.Request")
+
     enum ReservedBrowserShortcut: Equatable {
         case previousTab
         case nextTab
+        case moveTabPrevious
+        case moveTabNext
+        case navigateBack
+        case navigateForward
         case selectTab(Int)
         case closeTab
         case reopenClosedTab
         case reloadPage
         case zoom(BrowserPageZoomCommand)
         case focusAddress
+        case searchTabs
 
         static func match(_ event: NSEvent) -> Self? {
             guard event.type == .keyDown else { return nil }
             let mods = event.modifierFlags
                 .intersection(.deviceIndependentFlagsMask)
                 .subtracting([.capsLock, .numericPad, .function])
-            guard mods.contains(.command),
-                  !mods.contains(.option),
-                  !mods.contains(.control)
-            else { return nil }
+            guard mods.contains(.command), !mods.contains(.option) else { return nil }
 
             let chars = event.charactersIgnoringModifiers ?? ""
+            if mods == [.command, .control, .shift] {
+                switch chars {
+                case "[", "{": return .moveTabPrevious
+                case "]", "}": return .moveTabNext
+                default: return nil
+                }
+            }
+            guard !mods.contains(.control) else { return nil }
             if mods == [.command, .shift] {
                 switch chars.lowercased() {
                 case "[", "{": return .previousTab
                 case "]", "}": return .nextTab
                 case "t": return .reopenClosedTab
+                case "l": return .searchTabs
                 case "+", "=": return .zoom(.zoomIn)
                 default: return nil
                 }
@@ -184,6 +197,8 @@ final class WorkspaceWindowHosting: NSObject {
                 return .selectTab(Int(scalar.value - UnicodeScalar("0").value))
             }
             switch chars.lowercased() {
+            case "[": return .navigateBack
+            case "]": return .navigateForward
             case "w": return .closeTab
             case "r": return .reloadPage
             case "+", "=": return .zoom(.zoomIn)
@@ -233,6 +248,20 @@ final class WorkspaceWindowHosting: NSObject {
             case .nextTab:
                 state.selectAdjacentWorkspaceTab(.next, inBrowserPane: true)
                 return true
+            case .moveTabPrevious:
+                state.moveSelectedWorkspaceTab(.previous, inBrowserPane: true)
+                return true
+            case .moveTabNext:
+                state.moveSelectedWorkspaceTab(.next, inBrowserPane: true)
+                return true
+            case .navigateBack:
+                guard state.shouldPresentBrowserPane, let tab = state.displayedBrowserTab else { return false }
+                if tab.canGoBack { state.browserSession.goBack(tabID: tab.id) }
+                return true
+            case .navigateForward:
+                guard state.shouldPresentBrowserPane, let tab = state.displayedBrowserTab else { return false }
+                if tab.canGoForward { state.browserSession.goForward(tabID: tab.id) }
+                return true
             case .selectTab(let number):
                 state.selectNumberedWorkspaceTab(number, inBrowserPane: true)
                 return true
@@ -255,8 +284,29 @@ final class WorkspaceWindowHosting: NSObject {
             case .focusAddress:
                 _ = focusBrowserAddress(in: window)
                 return true
+            case .searchTabs:
+                _ = openBrowserTabSearch(in: window)
+                return true
             }
         }
+    }
+
+    @discardableResult
+    func openBrowserTabSearch(in window: NSWindow?) -> Bool {
+        guard let state, let window, let host = host(for: window),
+              window.attachedSheet == nil, window.sheetParent == nil,
+              !state.approvalGateBlocksInteraction,
+              host.tabs.presentedSheet == nil, !host.tabs.isAPIProvidersPresented,
+              host.browserCommandsAllowed()
+        else { return false }
+        let hasTabs = state.workspaceWindows.withWindow(host.tabs) { () -> Bool in
+            guard !state.windowBrowserTabs.isEmpty else { return false }
+            if !state.isBrowserPresented { state.isBrowserPresented = true }
+            return true
+        }
+        guard hasTabs else { return false }
+        NotificationCenter.default.post(name: Self.browserTabSearchRequestNotification, object: window)
+        return true
     }
 
     @discardableResult

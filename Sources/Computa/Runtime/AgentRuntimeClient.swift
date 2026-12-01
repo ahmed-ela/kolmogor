@@ -35,6 +35,7 @@ protocol AgentRuntimeClient: Sendable {
     func steer(prompt: String, toTaskID taskID: AgentTask.ID) async throws
     func compact(taskID: AgentTask.ID) async throws
     func interrupt(taskID: AgentTask.ID) async throws
+    func deleteTask(id: AgentTask.ID, preserveInFlightTurn: Bool) async
     func retryWebsiteSessionCleanup(taskID: AgentTask.ID) async -> WebsiteSessionCleanupReceipt
     func resolveApproval(requestID: String, approved: Bool) async throws
     func configureEmbeddedWebModelTransport(_ transport: any WebModelTransport) async
@@ -90,6 +91,8 @@ extension AgentRuntimeClient {
     func compact(taskID: AgentTask.ID) async throws {
         throw AgentRuntimeCapabilityError.compactionUnsupported
     }
+
+    func deleteTask(id _: AgentTask.ID, preserveInFlightTurn _: Bool) async {}
 
     func configureEmbeddedWebModelTransport(_ transport: any WebModelTransport) async {}
     func configureEmbeddedBrowserTools(_ controller: EmbeddedBrowserToolController) async {}
