@@ -9,6 +9,7 @@ enum ImportedCodexReply {
         try FileManager.default.createDirectory(
             at: work, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         defer { try? FileManager.default.removeItem(at: work) }
+        try FileManager.default.createDirectory(at: profile, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let binary = try await InstalledCodexCLI.executable()
         var env = ProcessInfo.processInfo.environment.filter {
             ["HOME", "TMPDIR", "PATH", "LANG", "USER", "LOGNAME"].contains($0.key)

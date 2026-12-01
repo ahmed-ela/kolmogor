@@ -44,10 +44,16 @@ enum ProviderCLISetup {
 
     @MainActor static func run(route: String, intent: Intent) async throws {
         let arguments = try await command(route: route, intent: intent)
-        try await runInTerminal(arguments: arguments)
+        let profile = route == InstalledCodexCLI.route
+            ? InstalledCodexCLI.privateProfile(appHome: CodexAppServerRuntime.Configuration.localQwen.codexHomePath)
+            : InstalledCodexCLI.userProfile
+        if route == InstalledCodexCLI.route {
+            try FileManager.default.createDirectory(at: profile, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        }
+        try await runInTerminal(arguments: arguments, profile: profile)
     }
 
-    @MainActor static func runInTerminal(arguments: [String]) async throws {
+    @MainActor static func runInTerminal(arguments: [String], profile: URL) async throws {
         try Task.checkCancellation()
         guard let terminal = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.Terminal") else { throw Failure.terminal }
         let manager = FileManager.default
@@ -57,14 +63,12 @@ enum ProviderCLISetup {
         let script = directory.appendingPathComponent("Kolmogor Provider Setup.command")
         let result = directory.appendingPathComponent("result")
         let home = manager.homeDirectoryForCurrentUser
-        let configured = ProcessInfo.processInfo.environment["CODEX_HOME"]
-        let codexHome = configured.flatMap { $0.hasPrefix("/") ? $0 : nil } ?? home.appendingPathComponent(".codex").path
         let body = """
         #!/bin/sh
         umask 077
         export HOME=\(shellWord(home.path))
         export PATH=\(shellWord(ProviderCLI.directories(home: home).joined(separator: ":")))
-        export CODEX_HOME=\(shellWord(codexHome))
+        export CODEX_HOME=\(shellWord(profile.path))
         cd "$HOME" || exit 1
         \(arguments.map(shellWord).joined(separator: " "))
         status=$?

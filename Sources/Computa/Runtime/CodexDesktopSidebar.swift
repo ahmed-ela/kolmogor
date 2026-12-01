@@ -119,6 +119,37 @@ actor CodexDesktopSidebarClient {
         return conn
     }
 
+    /// A copied paginated rollout has no derived turn index on its first read.
+    /// Resume only the staged private path in this disposable client to rebuild
+    /// the index. Closing it releases the writer before the chat runtime starts.
+    func indexPrivateRollout(_ file: URL, id: String) async throws {
+        struct Reply: Decodable {
+            struct Thread: Decodable { let id: String; let path: String? }
+            let thread: Thread
+        }
+        // A compressed rollout has no plain file until resume expands it. Resolve
+        // the parent so /var and /private/var compare equally before expansion.
+        func canonicalPath(_ url: URL) -> URL {
+            url.deletingLastPathComponent().resolvingSymlinksInPath()
+                .appendingPathComponent(url.lastPathComponent).standardizedFileURL
+        }
+        let expected = canonicalPath(file)
+        func verify(_ reply: Reply) throws {
+            guard reply.thread.id == id, let path = reply.thread.path,
+                  canonicalPath(URL(fileURLWithPath: path)) == expected else { throw Failure.inconsistent }
+        }
+        try verify(await read(Reply.self, "thread/read", ["threadId": id, "includeTurns": false]))
+        try verify(await read(Reply.self, "thread/resume", [
+            "threadId": id, "excludeTurns": true,
+            "approvalPolicy": "never", "sandbox": "read-only",
+        ]))
+        // An older CLI may not support unsubscribe. Batch shutdown releases
+        // all leases before the restored tasks are returned to the workspace.
+        struct Unsubscribe: Decodable { let status: String }
+        do { _ = try await read(Unsubscribe.self, "thread/unsubscribe", ["threadId": id]) }
+        catch let error as AgentCLIInvalidRequest where error.code == -32601 { await close() }
+    }
+
     func usage() async throws -> [CodexCLIUsage.Bucket] {
         let connection = try await session()
         let data = try await connection.request("account/rateLimits/read", params: Data("{}".utf8), timeout: .seconds(10))

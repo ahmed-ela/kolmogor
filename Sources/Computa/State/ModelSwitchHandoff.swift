@@ -213,8 +213,24 @@ struct ModelSwitchTranscriptStore: Sendable {
         var priorEntries: [TimelineEntry]
         var firstUserDisplayBody: String
         var firstUserWireDigest: String
+        var pendingSourceThreadID: String?
+        var previousRecordID: String?
         var workspace: String
         var title: String
+
+        // Providers assign message IDs within their own thread. Give completed
+        // segments stable display IDs before another provider can reuse them.
+        mutating func scopePriorEntries() {
+            func scoped(_ id: String) -> String {
+                id.hasPrefix("kolmogor-history/") ? id : "kolmogor-history/" + localID + "/" + id
+            }
+            for index in priorEntries.indices {
+                let id = scoped(priorEntries[index].id)
+                let group = priorEntries[index].activityGroupID.map(scoped)
+                priorEntries[index].id = id
+                priorEntries[index].activityGroupID = group
+            }
+        }
     }
 
     static let defaultDirectory: URL = {
