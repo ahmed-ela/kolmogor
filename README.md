@@ -10,8 +10,6 @@ Drag **Kolmogor** from the disk image into **Applications**. Open the app and us
 
 In a regular agent chat, choose another connected model to continue the same conversation across providers. Kolmogor keeps its Codex CLI chats in a private profile. After upgrading, use the model picker to sign in to Codex CLI if prompted.
 
-To copy a chat from the Codex desktop app, choose **Imports → Import from Codex…** and select the chat. Choose a model from a signed-in website or a connected CLI to continue the copy in Kolmogor. Each app keeps its own future replies.
-
 You can keep an agent tab for each project. Choose **Agent menu → Start fresh** to begin a new conversation with the same model, folder, and saved instructions. Earlier conversations are available in **History**.
 
 Chat replies can show small, self-contained PNG previews using Markdown image syntax with a base64 PNG data URL. Up to four still previews per reply can display (256 KiB and 2 megapixels each). Links to remote images and local files show their descriptions instead; reading a reply never fetches those images.

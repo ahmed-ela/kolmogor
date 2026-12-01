@@ -391,6 +391,11 @@ final class AgentManagementAndAvatarTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(40))
         }
         XCTAssertTrue(rendered, "WebUI sidebar row should render")
+        let handlers = try await eval("""
+            [typeof window.webkit.messageHandlers.codexConversation,
+             typeof window.webkit.messageHandlers.agentCLIUsage?.postMessage]
+        """) as? [String]
+        XCTAssertEqual(handlers, ["undefined", "function"])
         let pinCount = try await eval("document.querySelectorAll('.workspace-pin').length") as? Int
         let closeCount = try await eval("document.querySelectorAll('.workspace-close').length") as? Int
         let defaultCount = try await eval("document.querySelectorAll('.task-row-chat.selected .agent-avatar-default').length") as? Int

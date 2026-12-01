@@ -30,8 +30,6 @@ struct SavedWorkspace: Codable, Equatable {
         let model: String
         let effort: String
     }
-    var importedChatID: String? = nil
-    var showsImportedChats: Bool? = nil
     var thinkingSelections: [String: ThinkingSelection]? = nil
 
     struct ProviderSignIn: Codable, Equatable {
@@ -138,15 +136,6 @@ final class WorkspaceTabs {
     var selectedPage: UUID?
     // Transient so a new tab can receive address focus after its window attaches.
     var requestedBrowserAddress: UUID?
-    var showsDesktopChats = false {
-        didSet { if oldValue != showsDesktopChats { onChange?() } }
-    }
-    var importedChatID: String? {
-        didSet { if oldValue != importedChatID { onChange?() } }
-    }
-    var codexImportRequest: UUID?
-    var codexImportError: String?
-    var desktopReader: CodexSidebarSync.Reader?
     var savedChatSelection: AppState.SavedChatSelection?
     var isSidebarCollapsed = false
     var presentedSheet: SheetDestination?
@@ -218,8 +207,6 @@ final class WorkspaceTabs {
         var snapshot = original
         snapshot?.reconcileDeletedAgents(bindings: firstMessages)
         saved = original
-        importedChatID = snapshot?.importedChatID
-        showsDesktopChats = snapshot?.showsImportedChats ?? false
         profiles = AgentProfiles(snapshot?.agents ?? [:], deletedIDs: Set((snapshot?.deletedAgentIDs ?? []).map { $0.lowercased() }))
         let legacy = defaults.stringArray(forKey: Self.legacyKey)
         hasSavedAgents = snapshot != nil || legacy != nil

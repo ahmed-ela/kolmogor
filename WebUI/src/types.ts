@@ -179,14 +179,6 @@ export interface CodexCLIUsageBucket {
   secondary?: CodexCLIUsageWindow;
 }
 
-export interface DesktopSection {
-  isCollapsed?: boolean;
-  id: string; name: string; chats: { id: string; title: string; updatedAt: number }[];
-}
-export interface DesktopReader {
-  id: string; title: string; request: string;
-}
-
 export interface AppSnapshot {
   selectedAgentProfile?: AgentProfile;
   agentNames?: Record<string, string>;
@@ -202,13 +194,6 @@ export interface AppSnapshot {
   sidebarDropTarget?: boolean;
   workspaceOrder?: WorkspaceTab[];
   workspacePinnedCount?: number;
-  desktopSections?: DesktopSection[];
-  codexImportRequest?: string;
-  codexImportSections?: DesktopSection[];
-  codexImportError?: string;
-  showsDesktopChats?: boolean;
-  desktopSidebarError?: string;
-  desktopReader?: DesktopReader;
   savedChats?: { id: string; title: string; workspace: string; updatedAt: number }[];
   savedChatSelection?: { id: string; error?: string };
   workspaceBrowsers?: WorkspaceBrowser[];
@@ -246,9 +231,6 @@ export interface AppSnapshot {
   isSettingsPresented: boolean;
   chromeProfileImportStatus?: string;
   importingChromeProfile?: boolean;
-  codexImportAndSyncEnabled?: boolean;
-  workspaceCodexImportStatus?: string;
-  importingWorkspaceCodexChats?: boolean;
   isReviewPresented?: boolean;
   review?: ReviewState;
 }
@@ -259,10 +241,6 @@ export type NativeAction =
   | {action: 'pickAgentAvatar' | 'deleteAgentAvatar' | 'deleteAgent'; taskID: string}
   | {action: 'openAgentHistory'; taskID: string; conversationID: string}
   | { action: 'ready' }
-  | { action: 'browseCodexImports' | 'closeCodexImports' }
-  | { action: 'showDesktopChats'; enabled: boolean }
-  | { action: 'setDesktopSectionCollapsed'; id: string; collapsed: boolean }
-  | { action: 'openDesktopChat'; id: string }
   | { action: 'selectTask'; id: string }
   | { action: 'acknowledgeTaskCompletion'; taskID: string; completionID: string }
   | { action: 'selectEntry'; id: string }
@@ -303,7 +281,6 @@ export type NativeAction =
   | { action: 'openReviewFile'; taskID: string; snapshotID: string; fileID: string }
   | { action: 'showSettings' }
   | { action: 'openWorkspaceAccount' }
-  | { action: 'importCodexToWorkspace' | 'cancelCodexWorkspaceImport' }
   | { action: 'importChromeProfile' }
   | { action: 'dismissSettings' }
   | { action: 'setAppearance'; value: 'system' | 'light' | 'dark' }
@@ -325,7 +302,7 @@ declare global {
   interface Window {
     webkit?: {
       messageHandlers?: {
-        codexConversation?: { postMessage(message: Record<string, string>): Promise<unknown> };
+        agentCLIUsage?: { postMessage(message: Record<string, string>): Promise<unknown> };
         localCodex?: {
           postMessage(message: NativeAction): void;
         };

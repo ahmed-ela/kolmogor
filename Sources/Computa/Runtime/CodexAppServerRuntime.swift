@@ -1170,10 +1170,6 @@ final class CodexAppServerRuntime: AgentRuntimeClient, @unchecked Sendable {
         try await core.resolveApproval(requestID: requestID, approved: approved)
     }
 
-    func conversationReply(_ prompt: String, model: String, chat: String, submission: UUID) async throws -> RoutedConversationReply {
-        try await core.websiteConversationReply(prompt, model: model, chat: chat, submission: submission)
-    }
-
     func configureEmbeddedWebModelTransport(_ transport: any WebModelTransport) async {
         await core.configureEmbeddedWebModelTransport(transport)
     }
@@ -1843,14 +1839,6 @@ private extension CodexAppServerRuntime {
             await webModelServer.setGroqSubmissionIntervalForTesting(interval)
         }
         #endif
-
-        func websiteConversationReply(_ prompt: String, model: String, chat: String, submission: UUID) async throws -> RoutedConversationReply {
-            guard !isShuttingDown, !isPreparingCommandShutdown, embeddedWebModelConfigured else {
-                throw WebModelServer.Failure.embeddedRequired
-            }
-            return try await webModelServer.importedReply(prompt, model: model, chat: chat, submission: submission,
-                generation: websiteSessionRuntimeGeneration)
-        }
 
         func configureEmbeddedWebModelTransport(_ transport: any WebModelTransport) async {
             guard !isShuttingDown, !isPreparingCommandShutdown else { return }
@@ -3700,13 +3688,13 @@ private extension CodexAppServerRuntime {
             return (record, history)
         }
 
-        private func migrationClient(candidates: [URL]) -> CodexDesktopSidebarClient {
-            CodexDesktopSidebarClient(candidates: candidates,
+        private func migrationClient(candidates: [URL]) -> PrivateCodexCLIClient {
+            PrivateCodexCLIClient(candidates: candidates,
                 home: AgentRuntimeIsolation.processHomeURL(codexHomePath: configuration.codexHomePath),
                 codexHome: configuration.cliProfile)
         }
 
-        private func readOwnedCLIThread(_ id: String, using client: CodexDesktopSidebarClient) async throws -> (record: [String: Any], history: Data) {
+        private func readOwnedCLIThread(_ id: String, using client: PrivateCodexCLIClient) async throws -> (record: [String: Any], history: Data) {
             guard let entry = try cliThreads.entry(threadID: id) else { throw CocoaError(.fileNoSuchFile) }
             if !entry.isPrivate {
                 let file = try InstalledCLIHistoryMigration.copyIfNeeded(id: id, from: configuration.legacyCLIProfile, to: configuration.cliProfile)

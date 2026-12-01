@@ -14,7 +14,6 @@ import { Icon } from './Icon';
 import { agentAvatarURL } from './AgentAvatar';
 import { AgentMenu } from './AgentMenu';
 import { useConversationDrafts } from './conversationDrafts';
-import { DesktopConversation } from './CodexConversation';
 import { WorkspaceSidebar, sidebarIsCompact } from './WorkspaceSidebar';
 import { copyText } from './clipboard';
 import { ReviewPanel } from './ReviewPanel';
@@ -864,15 +863,6 @@ function SettingsModal({ snapshot, nativeHost }: { snapshot: AppSnapshot; native
             <div className="setting-row"><span><strong>Remote workspace</strong><small>Sign in with Google to connect Codex, Claude Code, and Chrome.</small></span>
               <Button variant="outline" onClick={() => post({ action: 'openWorkspaceAccount' })}>Manage account</Button>
             </div>
-            {snapshot.codexImportAndSyncEnabled && <>
-              <div className="setting-row"><span><strong>Import all Codex chats</strong><small>Permanently copy local Codex chats to your remote workspace so you can continue them from iOS, web, or Mac.</small></span>
-                <Button variant="outline"
-                  onClick={() => post({ action: snapshot.importingWorkspaceCodexChats ? 'cancelCodexWorkspaceImport' : 'importCodexToWorkspace' })}>
-                  {snapshot.importingWorkspaceCodexChats ? 'Cancel import' : 'Import all to workspace'}
-                </Button>
-              </div>
-              {snapshot.workspaceCodexImportStatus && <p className="model-note" role="status">{snapshot.workspaceCodexImportStatus}</p>}
-            </>}
           </section>}
           <section>
             <h2>Appearance</h2>
@@ -1131,7 +1121,6 @@ export function App() {
           onClick={() => post({ action: 'toggleBrowser' })}>
           <Icon name="browser" size={18} />
         </Button>}
-        {snapshot.showsDesktopChats ? <DesktopConversation snapshot={snapshot} onConnect={route=>post({action:'connectModelProvider',route})} reader={snapshot.desktopReader} browsing={!!snapshot.codexImportRequest} /> : <>
         <TaskToolbar task={task} snapshot={snapshot} allowFresh={Boolean(task && !draftState.drafts[task.id] && !draftState.pendingSubmissions[task.id])} rowHeight={snapshot.titlebarHeight} />
         {snapshot.savedChatSelection ? (
           <div className="no-task-view" role={snapshot.savedChatSelection.error ? 'alert' : 'status'}>
@@ -1148,9 +1137,8 @@ export function App() {
             <DefaultModelSelector snapshot={snapshot} />
           </div>
         )}
-        </>}
       </main>
-      {!snapshot.showsDesktopChats && task && snapshot.isInspectorPresented && !snapshot.isReviewPresented ? <Inspector snapshot={snapshot} task={task} /> : null}
+      {task && snapshot.isInspectorPresented && !snapshot.isReviewPresented ? <Inspector snapshot={snapshot} task={task} /> : null}
       </div>
       <SettingsModal snapshot={snapshot} nativeHost={nativeHost} />
     </div>
