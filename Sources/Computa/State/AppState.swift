@@ -297,7 +297,7 @@ final class AppState {
     var pausedQueueTaskIDs: Set<AgentTask.ID> = []
     var promptReceipts: [PromptReceipt] = []
     @ObservationIgnored private var promptReceiptRevision: UInt64 = 0
-    @ObservationIgnored private var acceptedPromptRequests: [String: (taskID: String, digest: Data)] = [:]
+    @ObservationIgnored private var acceptedPromptRequests: [String: (taskID: String, digest: Data, steeringInto: String?)] = [:]
     // Diagnostic metadata belongs to an exact FIFO item, never to whichever
     // request happens to schedule its drain. Missing/evicted metadata simply
     // yields a separately labelled runtime-origin trace. It grants no authority.
@@ -3393,18 +3393,19 @@ final class AppState {
     /// The web composer waits for this receipt before clearing its draft. A
     /// retransmitted request ID can acknowledge the same prompt, never send twice.
     @discardableResult
-    func acceptPrompt(prompt: String, taskID: String, requestID: String) -> Bool {
+    func acceptPrompt(prompt: String, taskID: String, requestID: String, steeringInto group: String? = nil) -> Bool {
         let profile = WebsiteDispatchProfile.matching(taskID: taskID, requestID: requestID)
         guard !requestID.isEmpty, requestID.utf8.count <= 128 else { return false }
         let digest = Data(SHA256.hash(data: Data(prompt.utf8)))
         let accepted: Bool
         if let prior = acceptedPromptRequests[requestID] {
-            accepted = prior.taskID == taskID && prior.digest == digest
+            accepted = prior.taskID == taskID && prior.digest == digest && prior.steeringInto == group
         } else {
             accepted = WebsiteDispatchProfile.$current.withValue(profile) {
-                enqueuePrompt(prompt: prompt, taskID: taskID)
+                if let group { return requestDraftSteer(prompt, taskID: taskID, group: group) }
+                return enqueuePrompt(prompt: prompt, taskID: taskID)
             }
-            if accepted { acceptedPromptRequests[requestID] = (taskID, digest) }
+            if accepted { acceptedPromptRequests[requestID] = (taskID, digest, group) }
         }
         promptReceipts.removeAll { $0.id == requestID }
         promptReceiptRevision &+= 1
@@ -3415,7 +3416,7 @@ final class AppState {
             if composerDrafts[taskID]?.trimmingCharacters(in: .whitespacesAndNewlines) == prompt.trimmingCharacters(in: .whitespacesAndNewlines) {
                 composerDrafts.removeValue(forKey: taskID)
             }
-            scheduleQueueDrain(taskID: taskID, profile: profile)
+            if group == nil { scheduleQueueDrain(taskID: taskID, profile: profile) }
         }
         return accepted
     }
@@ -3574,7 +3575,23 @@ final class AppState {
     @discardableResult
     func requestSteerQueuedPrompt(taskID: String, id: String) -> Bool {
         guard let submission = claimSteer(taskID: taskID, id: id) else { return false }
+        scheduleSteer(submission)
+        return true
+    }
+
+    private func scheduleSteer(_ submission: SteerSubmission) {
         Task { @MainActor [weak self] in await self?.deliverSteer(submission) }
+    }
+
+    /// Bind the shortcut to the turn shown in the composer. Persist the new row
+    /// as sending, never as a FIFO message eligible to run after that turn.
+    private func requestDraftSteer(_ raw: String, taskID: String, group: String) -> Bool {
+        guard canSteer(taskID: taskID), activeActivityGroupID(for: taskID) == group,
+              let text = validatedPrompt(raw) else { return false }
+        let item = QueuedPrompt(text: text)
+        let index = queuedPrompts[taskID]?.count ?? 0
+        queuedPrompts[taskID, default: []].append(item)
+        scheduleSteer(reserveSteer(taskID: taskID, item: item, index: index))
         return true
     }
 
@@ -3607,7 +3624,11 @@ final class AppState {
         guard canSteer(taskID: taskID),
               let index = editableQueueIndex(taskID: taskID, id: id),
               let item = queuedPrompts[taskID]?[index], item.status == .queued else { return nil }
-        queuedDispatchProfiles.removeValue(forKey: id)
+        return reserveSteer(taskID: taskID, item: item, index: index)
+    }
+
+    private func reserveSteer(taskID: String, item: QueuedPrompt, index: Int) -> SteerSubmission {
+        queuedDispatchProfiles.removeValue(forKey: item.id)
         steeringTaskIDs.insert(taskID)
         queuedPrompts[taskID]?[index].status = .sending
         persistQueuedPrompts(for: taskID)

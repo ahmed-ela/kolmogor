@@ -30,6 +30,7 @@ import { formatWorkedFor } from './duration';
 import { displayedConversationID, observeDisplayedCompletion } from './completionAcknowledgment';
 import { previewSnapshot, installPreviewBridge } from './preview';
 import {
+  composerKeyAction,
   composerPrimaryAction,
   dropQueuedPrompt,
   isValidPrompt,
@@ -503,7 +504,7 @@ function Composer({
   setValue: (value: string) => void;
   pending: boolean;
   submissionError?: string;
-  onSubmit: () => void;
+  onSubmit: (mode: 'submit' | 'steer') => void;
 }) {
   const textarea = useRef<HTMLTextAreaElement | null>(null);
   const websitePrepareDemand = useRef<{ taskID: string; model: string; at: number | null }>({ taskID: task.id, model: task.model, at: null });
@@ -532,7 +533,7 @@ function Composer({
 
   const submit = () => {
     if (!canSubmit) return;
-    onSubmit();
+    onSubmit('submit');
   };
 
   return (
@@ -545,7 +546,7 @@ function Composer({
           id="task-prompt"
           value={value}
           rows={2}
-          placeholder={task.isBusy ? 'Type your next message to queue it…' : 'Ask a question or describe a task…'}
+          placeholder={task.canSteer && task.activeActivityGroupID ? 'Enter to queue · ⌘Enter to steer this turn' : task.isBusy ? 'Type your next message to queue it…' : 'Ask a question or describe a task…'}
           aria-label="Task prompt"
           maxLength={200000}
           onFocus={prepareWebsiteModel}
@@ -554,9 +555,10 @@ function Composer({
             prepareWebsiteModel();
           }}
           onKeyDown={(event) => {
-            if (shouldSubmitPromptKey(event)) {
+            const action = composerKeyAction(event, willQueue);
+            if (action) {
               event.preventDefault();
-              submit();
+              if (canSubmit) onSubmit(action);
             }
           }}
         />
@@ -665,23 +667,33 @@ function Conversation({ snapshot, task, draftState }: { snapshot: AppSnapshot; t
     });
   };
 
-  const submitDraft = () => {
+  const submitDraft = (mode: 'submit' | 'steer') => {
     if (pendingSubmissions[task.id]) return;
     const draft = drafts[task.id] ?? '';
     const prompt = draft.trim();
     const canSubmit = task.modelSelectable && availableForNewPrompt(task.model, snapshot) || task.isBusy || task.queuePaused || task.queuedPrompts.length > 0;
     if (!canSubmit || !isValidPrompt(draft)) return;
 
-    followingOutput.current = true;
     const requestID = crypto.randomUUID();
-    setPendingSubmissions((current) => ({ ...current, [task.id]: { requestID, draft } }));
+    let action: NativeAction;
+    if (mode === 'steer') {
+      if (!task.canSteer || !task.activeActivityGroupID) {
+        setSubmissionErrors(current => ({ ...current, [task.id]: 'This turn cannot take a message right now. Press Enter to queue it instead.' }));
+        return;
+      }
+      action = { action: 'steerPrompt', requestID, taskID: task.id, prompt, activityGroupID: task.activeActivityGroupID };
+    } else {
+      action = { action: 'submitPrompt', requestID, taskID: task.id, prompt };
+    }
+    followingOutput.current = true;
+    setPendingSubmissions((current) => ({ ...current, [task.id]: { requestID, draft, steering: mode === 'steer' } }));
     setSubmissionErrors((current) => {
       if (!(task.id in current)) return current;
       const next = { ...current };
       delete next[task.id];
       return next;
     });
-    post({ action: 'submitPrompt', requestID, taskID: task.id, prompt });
+    post(action);
   };
   const handledLaunch = useRef<string>();
   useEffect(() => {

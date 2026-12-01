@@ -595,6 +595,56 @@ final class AppStateQueueTests: XCTestCase {
         XCTAssertTrue(userText(state).isEmpty)
     }
 
+    func testComposerSteerClaimsOnlyItsDraftAndDoesNotReplayOrFallBackToQueue() async throws {
+        let (state, runtime) = fixture()
+        _ = await state.submitOrQueue(prompt: "Original turn", toTaskID: taskID)
+        state.apply(.taskStatusChanged(taskID: taskID, status: .running))
+        let group = try XCTUnwrap(state.activeActivityGroupID(for: taskID))
+        _ = await state.submitOrQueue(prompt: "Keep queued", toTaskID: taskID)
+        state.composerDrafts[taskID] = "Do this now"
+        let bridge = WebBridge(state: state)
+        let action: [String: Any] = ["action": "steerPrompt", "requestID": "direct", "taskID": taskID,
+                                     "prompt": "Do this now", "activityGroupID": group]
+        await runtime.holdNextSteer()
+        bridge.receiveForTesting(action)
+        XCTAssertEqual(state.queuedPrompts[taskID]?.map(\.status), [.queued, .sending])
+        XCTAssertNil(state.composerDrafts[taskID])
+        bridge.receiveForTesting(action)
+        XCTAssertEqual(state.promptReceipts.last?.accepted, true)
+        XCTAssertFalse(state.acceptPrompt(prompt: "Do this now", taskID: taskID, requestID: "direct"))
+        try await waitForSteerCount(1, runtime: runtime)
+        await runtime.finishSteer()
+        try await waitUntil { self.queueText(state) == ["Keep queued"] }
+        XCTAssertEqual(userText(state), ["Original turn", "Do this now"])
+        let steers = await runtime.steers, starts = await runtime.submissions, stops = await runtime.interruptions
+        XCTAssertEqual(steers.map(\.prompt), ["Do this now"])
+        XCTAssertEqual(starts.map(\.prompt), ["Original turn"])
+        XCTAssertTrue(stops.isEmpty)
+    }
+
+    func testComposerSteerRejectsStaleOrUnsupportedTurnsWithoutLosingDraft() async throws {
+        let (state, runtime) = fixture()
+        _ = await state.submitOrQueue(prompt: "Original turn", toTaskID: taskID)
+        state.apply(.taskStatusChanged(taskID: taskID, status: .running))
+        let group = try XCTUnwrap(state.activeActivityGroupID(for: taskID))
+        state.composerDrafts[taskID] = "Still editing"
+        func reject(_ target: String) {
+            XCTAssertFalse(state.acceptPrompt(prompt: "Still editing", taskID: taskID, requestID: UUID().uuidString, steeringInto: target))
+            XCTAssertEqual(state.promptReceipts.last?.accepted, false)
+            XCTAssertTrue(queueText(state).isEmpty)
+            XCTAssertEqual(state.composerDrafts[taskID], "Still editing")
+        }
+        reject("different-turn")
+        state.tasks[0].model = "cli/antigravity/default"
+        reject(group)
+        state.apply(.taskStatusChanged(taskID: taskID, status: .completed))
+        reject(group)
+        await settleScheduledWork()
+        let steers = await runtime.steers, starts = await runtime.submissions
+        XCTAssertTrue(steers.isEmpty)
+        XCTAssertEqual(starts.map(\.prompt), ["Original turn"])
+    }
+
     func testSameWebRequestIDAndPayloadAcknowledgesWithoutDuplicateQueueItem() {
         let (state, _) = fixture(running: true)
         for _ in 0..<3 {
