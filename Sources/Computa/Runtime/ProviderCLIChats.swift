@@ -107,7 +107,7 @@ actor ProviderCLIChats {
     }
 
     private func rpc(_ conn: AgentCLIConnection, _ method: String, _ params: [String: Any],
-                     timeout: Duration = .seconds(40)) async throws -> [String: Any] {
+                     timeout: Duration? = .seconds(40)) async throws -> [String: Any] {
         let result = try await conn.request(method, params: JSONSerialization.data(withJSONObject: params), timeout: timeout)
         guard let object = try JSONSerialization.jsonObject(with: result) as? [String: Any] else {
             throw AgentCLIError.protocolError("Invalid CLI response to " + method)
@@ -403,7 +403,9 @@ actor ProviderCLIChats {
 
     private func run(_ prompt: String, id: String, turn: String, session: String, conn: AgentCLIConnection) async {
         do {
-            let response = try await rpc(conn, "session/prompt", ["sessionId": session, "prompt": [["type": "text", "text": prompt]]], timeout: .seconds(1800))
+            // Unlike setup RPCs, this reply spans the entire interactive turn, including
+            // quiet builds and human approvals. Stop, shutdown, and EOF still end the wait.
+            let response = try await rpc(conn, "session/prompt", ["sessionId": session, "prompt": [["type": "text", "text": prompt]]], timeout: nil)
             guard let owner = active[id], owner.id == turn, !owner.ending else { throw AgentCLIError.cancelled }
             if response["stopReason"] as? String == "cancelled", owner.restartCancellation != nil, canResume(owner, task: id) {
                 await finish(id, turn: turn, entry: .init(kind: .system, title: "Paused for restart",
