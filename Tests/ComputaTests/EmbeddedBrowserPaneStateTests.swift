@@ -284,6 +284,50 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
     }
 
     @MainActor
+    func testComposerCommandEnterSteersDraftWhileEnterQueues() async throws {
+        let runtime = QueueControlledRuntime()
+        let task = AgentTask(title: "Shortcut fixture", summary: "", status: .draft, workspace: "/tmp", model: "local")
+        let session = EmbeddedBrowserSession(persistent: false)
+        defer { session.shutdown() }
+        let state = AppState(tasks: [task], runtime: runtime, preferences: isolatedTestPreferences(), browserSession: session)
+        state.connectionState = .connected(provider: runtime.providerName)
+        _ = await state.submitOrQueue(prompt: "Original", toTaskID: task.id)
+        state.apply(.taskStatusChanged(taskID: task.id, status: .running))
+        let host = NSHostingView(rootView: WebWorkspaceView(state: state))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1000, height: 680), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer { window.close() }
+        await settleLayout(host)
+        let chat = try XCTUnwrap(nativeViews(in: host).compactMap { $0 as? WKWebView }.first {
+            $0.configuration.urlSchemeHandler(forURLScheme: WebUIResourceLocator.scheme) != nil
+        })
+        let ready = await waitForScriptBool(on: chat, script: "document.querySelector('#task-prompt')?.placeholder.includes('⌘Enter')")
+        XCTAssertTrue(ready)
+        guard ready else { return }
+        for (text, modifier) in [("Later", false), ("Right now", true)] {
+            _ = try await chat.evaluateJavaScript("""
+                (() => { const t = document.querySelector('#task-prompt'); t.value = '\(text)';
+                    t.dispatchEvent(new Event('input', {bubbles:true})); })(); true
+                """)
+            let editable = await waitForScriptBool(on: chat, script: "document.querySelector('.composer-action')?.disabled === false && document.querySelector('.composer-action')?.getAttribute('aria-label') === 'Queue prompt'")
+            XCTAssertTrue(editable)
+            _ = try await chat.evaluateJavaScript("""
+                document.querySelector('#task-prompt').dispatchEvent(new KeyboardEvent('keydown',
+                    {key:'Enter', metaKey:\(modifier), bubbles:true, cancelable:true})); true
+                """)
+            let cleared = await waitForScriptBool(on: chat, script: "document.querySelector('#task-prompt')?.value === ''")
+            XCTAssertTrue(cleared)
+        }
+        let settled = await waitForScriptBool(on: chat, script: "Array.from(document.querySelectorAll('.queue-item-text'), row => row.textContent).join(',') === 'Later' && document.querySelector('.conversation-content')?.textContent.includes('Right now')")
+        XCTAssertTrue(settled)
+        let steers = await runtime.steers, starts = await runtime.submissions, stops = await runtime.interruptions
+        XCTAssertEqual(steers.map(\.prompt), ["Right now"])
+        XCTAssertEqual(starts.map(\.prompt), ["Original"])
+        XCTAssertTrue(stops.isEmpty)
+    }
+
+    @MainActor
     func testSendNowInSecondQueueRowSteersOnlyThatPrompt() async throws {
         try await verifySecondQueueRow(afterFailure: false)
     }

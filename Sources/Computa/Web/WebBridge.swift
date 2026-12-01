@@ -389,6 +389,13 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKScriptMessageHandlerW
             guard Set(body.keys) == ["action", "taskID"], let taskID = body["taskID"] as? String else { return }
             Task { await state.refreshCodexCLIUsage(taskID: taskID) }
 
+        case "steerPrompt":
+            guard Set(body.keys) == ["action", "taskID", "prompt", "requestID", "activityGroupID"],
+                  let taskID = body["taskID"] as? String, let prompt = body["prompt"] as? String,
+                  let requestID = body["requestID"] as? String,
+                  let group = body["activityGroupID"] as? String else { return }
+            _ = state.acceptPrompt(prompt: prompt, taskID: taskID, requestID: requestID, steeringInto: group)
+
         case "submitPrompt":
             guard let prompt = body["prompt"] as? String,
                   let taskID = body["taskID"] as? String,
