@@ -234,7 +234,8 @@ def main(state, tag):
                 raise RuntimeError(f"Draft asset differs from the staged release: {name}")
         else:
             run("gh", "release", "upload", tag, file, "--repo", REPO)
-    run("bun", "Scripts/publish-alpha.ts", "--tag", tag, "--repo", REPO, "--publish")
+    subprocess.run(["bun", "Scripts/publish-alpha.ts", "--tag", tag, "--repo", REPO, "--publish"],
+                   check=True, env={**os.environ, "COMPUTA_RELEASE_DOWNLOAD_DIR": str(job)})
 
 
 if __name__ == "__main__":
