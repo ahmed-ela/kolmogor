@@ -18,10 +18,30 @@ extension AppState {
             ?? backendID
     }
 
-    func loadModelSwitchRecords() {
+    func loadModelSwitchRecords(history: [AgentTask] = []) {
         modelSwitchRecordsByKey.removeAll()
-        for record in modelSwitchTranscriptStore.loadAll() {
+        let saved = modelSwitchTranscriptStore.loadAll().map { stored in
+            var record = stored
+            record.scopePriorEntries()
+            return record
+        }
+        let committed = saved.filter { $0.pendingSourceThreadID == nil }
+        let retired = Set(committed.flatMap(\.supersededThreadIDs).map { $0.lowercased() })
+        for record in committed where !retired.contains(record.activeThreadID.lowercased()) {
             indexModelSwitchRecord(record)
+        }
+        // A crash before thread binding must leave the last committed chat visible.
+        // If the target did persist, its native ID or first wire message identifies it.
+        for record in saved where record.pendingSourceThreadID != nil {
+            let matches = history.filter { task in
+                guard let thread = task.runtimeThreadID, !retired.contains(thread.lowercased()),
+                      !record.supersededThreadIDs.contains(where: { $0.lowercased() == thread.lowercased() }) else { return false }
+                return thread == record.activeThreadID || task.entries.first(where: { $0.kind == .user })
+                    .map { ModelSwitchHandoff.digest($0.body) == record.firstUserWireDigest } == true
+            }
+            guard matches.count == 1, let threadID = matches.first?.runtimeThreadID else { continue }
+            rebindPersistedQueue(draftID: record.localID, threadID: threadID, from: record.pendingSourceThreadID)
+            commitModelSwitchBinding(record, threadID: threadID)
         }
     }
 
@@ -69,16 +89,29 @@ extension AppState {
 
     func rebindModelSwitchRecord(taskID: AgentTask.ID, threadID: String) {
         let backendID = backendTaskID(for: taskID)
-        guard var record = modelSwitchRecord(forKeys: [threadID, backendID, taskID]) else { return }
-        guard record.activeThreadID.lowercased() != threadID.lowercased() else { return }
-        unindexModelSwitchRecord(record)
-        record.activeThreadID = threadID
-        indexModelSwitchRecord(record)
+        guard let record = modelSwitchRecord(forKeys: [threadID, backendID, taskID]),
+              record.pendingSourceThreadID != nil || record.activeThreadID.lowercased() != threadID.lowercased() else { return }
+        commitModelSwitchBinding(record, threadID: threadID)
+    }
+
+    private func commitModelSwitchBinding(_ pending: ModelSwitchTranscriptStore.Record, threadID: String) {
+        var committed = pending
+        committed.activeThreadID = threadID
+        committed.pendingSourceThreadID = nil
+        committed.previousRecordID = nil
+        // Keep the on-disk preparation recoverable if its queue did not persist.
         do {
-            try modelSwitchTranscriptStore.save(record)
+            guard !queuedPromptPersistenceFailed else { throw QueuedPromptStore.Failure.filesystem }
+            try modelSwitchTranscriptStore.save(committed)
+            if let previous = pending.previousRecordID {
+                if let record = modelSwitchRecordsByKey[previous.lowercased()] { unindexModelSwitchRecord(record) }
+                modelSwitchTranscriptStore.remove(localID: previous)
+            }
         } catch {
             ModelSwitchTranscriptStore.log.error("Could not update model-switch record binding.")
         }
+        unindexModelSwitchRecord(pending)
+        indexModelSwitchRecord(committed)
     }
 
     func removeModelSwitchRecords(forKeys keys: [String]) -> [String] {
@@ -99,6 +132,15 @@ extension AppState {
                 superseded.append(backendID)
             }
             boundModelByTask.removeValue(forKey: key)
+        }
+        // Include any disk-only preparation left by an interrupted provider switch.
+        let removed = Set((keys + superseded).map { $0.lowercased() })
+        for record in modelSwitchTranscriptStore.loadAll() {
+            let ids = [record.localID, record.activeThreadID] + record.supersededThreadIDs
+            guard ids.contains(where: { removed.contains($0.lowercased()) }) else { continue }
+            unindexModelSwitchRecord(record)
+            modelSwitchTranscriptStore.remove(localID: record.localID)
+            superseded.append(contentsOf: ids)
         }
         return superseded
     }
@@ -131,7 +173,7 @@ extension AppState {
     func prepareCrossProviderModelSwitch(
         taskIndex index: Int,
         userText: String
-    ) -> PreparedCrossProviderHandoff {
+    ) throws -> PreparedCrossProviderHandoff {
         let task = tasks[index]
         let taskID = task.id
         let previousModelID = boundModelByTask[taskID] ?? task.model
@@ -160,6 +202,7 @@ extension AppState {
         )
 
         let switchBody = "Switched from \(previousLabel) to \(targetLabel). Earlier conversation context was carried over."
+        var priorEntries = task.entries
         if previousModelID != task.model,
            tasks[index].entries.last(where: { $0.kind == .system && $0.title == ModelSwitchHandoff.switchSystemTitle })?.body != switchBody {
             let switchEntry = TimelineEntry(
@@ -167,9 +210,8 @@ extension AppState {
                 title: ModelSwitchHandoff.switchSystemTitle,
                 body: switchBody
             )
-            tasks[index].entries.append(switchEntry)
+            priorEntries.append(switchEntry)
         }
-        let priorEntries = tasks[index].entries
 
         let newBackendID = UUID().uuidString.lowercased()
         let existingRecord = modelSwitchRecord(for: task)
@@ -180,11 +222,6 @@ extension AppState {
                 superseded.append(candidate)
             }
         }
-        if let existingRecord {
-            unindexModelSwitchRecord(existingRecord)
-            modelSwitchTranscriptStore.remove(localID: existingRecord.localID)
-        }
-
         let preservedTitle: String
         if let existingTitle = existingRecord?.title, !existingTitle.isEmpty, existingTitle != "Untitled task" {
             preservedTitle = existingTitle
@@ -194,22 +231,31 @@ extension AppState {
             preservedTitle = String(userText.prefix(72))
         }
 
-        let record = ModelSwitchTranscriptStore.Record(
+        var record = ModelSwitchTranscriptStore.Record(
             activeThreadID: newBackendID,
             localID: newBackendID,
             supersededThreadIDs: superseded,
             priorEntries: priorEntries,
             firstUserDisplayBody: userText,
             firstUserWireDigest: ModelSwitchHandoff.digest(wirePrompt),
+            pendingSourceThreadID: existingRecord?.pendingSourceThreadID ?? previousThreadID ?? taskID,
+            previousRecordID: existingRecord?.pendingSourceThreadID == nil ? existingRecord?.localID : existingRecord?.previousRecordID,
             workspace: task.workspace,
             title: preservedTitle
         )
-        indexModelSwitchRecord(record)
-        do {
-            try modelSwitchTranscriptStore.save(record)
-        } catch {
-            ModelSwitchTranscriptStore.log.error("Could not persist model-switch transcript record.")
+        record.scopePriorEntries()
+        try modelSwitchTranscriptStore.save(record)
+        if let existingRecord {
+            unindexModelSwitchRecord(existingRecord)
+            if existingRecord.pendingSourceThreadID != nil {
+                modelSwitchTranscriptStore.remove(localID: existingRecord.localID)
+            }
         }
+        indexModelSwitchRecord(record)
+        if selectedTaskID == taskID, let selected = priorEntries.firstIndex(where: { $0.id == selectedEntryID }) {
+            selectedEntryID = record.priorEntries[selected].id
+        }
+        tasks[index].entries = record.priorEntries
 
         backendTaskIDByTask[taskID] = newBackendID
         taskIDByBackendTaskID[newBackendID] = taskID

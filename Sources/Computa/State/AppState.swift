@@ -828,7 +828,8 @@ final class AppState {
             if InstalledCodexCLI.slug(model) != nil {
                 // A passive meter must never restart the agent runtime or interrupt a turn.
                 let client = CodexDesktopSidebarClient(candidates: InstalledCodexCLI.candidateURLs,
-                    home: FileManager.default.homeDirectoryForCurrentUser, codexHome: InstalledCodexCLI.userProfile)
+                    home: FileManager.default.homeDirectoryForCurrentUser,
+                    codexHome: InstalledCodexCLI.privateProfile(appHome: CodexAppServerRuntime.Configuration.localQwen.codexHomePath))
                 do {
                     let buckets = try await client.usage()
                     await client.close()
@@ -1533,10 +1534,11 @@ final class AppState {
         workspaceTabs.bindAgent(draft: taskID, thread: stable)
         tasks[index].runtimeThreadID = stable
         if boundModelByTask[taskID] == nil { boundModelByTask[taskID] = tasks[index].model }
+        let previousQueueThread = modelSwitchRecord(for: tasks[index])?.pendingSourceThreadID
+        rebindPersistedQueue(draftID: taskID, threadID: stable, from: previousQueueThread)
         rebindModelSwitchRecord(taskID: taskID, threadID: stable)
         rememberThreadThinkingSelection(tasks[index])
         bindFirstMessage(taskID: taskID, threadID: stable)
-        rebindPersistedQueue(draftID: taskID, threadID: stable)
         saveWorkspace()
         return true
     }
@@ -2416,10 +2418,11 @@ final class AppState {
                 restartReceipts = []
             }
             let history = try await runtime.loadWorkspaceHistory(including:
-                Set(openThreads).union(unreadThreads).union(queuedThreads).union(restartReceipts.map(\.threadID)))
+                Set(openThreads).union(unreadThreads).union(queuedThreads).union(restartReceipts.map(\.threadID)),
+                excluding: workspaceWindows.primary.deletedAgentIDs)
             guard !Task.isCancelled, !isShuttingDown else { return }
             if taskSnapshotRevision == snapshotRevisionBeforeLoading {
-                loadModelSwitchRecords()
+                loadModelSwitchRecords(history: history.tasks)
                 let hidden = workspaceWindows.primary.deletedAgentIDs.union(modelSwitchSupersededIDs())
                 savedChats = history.savedChats.filter { !hidden.contains($0.id.lowercased()) }
                 let filteredTasks = history.tasks.compactMap { rawTask -> AgentTask? in
@@ -2822,7 +2825,8 @@ final class AppState {
                 if tasks[index].runtimeThreadID == nil, let thread = replacement.runtimeThreadID {
                     workspaceTabs.bindAgent(draft: task.id, thread: thread)
                     bindFirstMessage(taskID: task.id, threadID: thread)
-                    rebindPersistedQueue(draftID: task.id, threadID: thread)
+                    rebindPersistedQueue(draftID: task.id, threadID: thread,
+                                         from: modelSwitchRecord(for: tasks[index])?.pendingSourceThreadID)
                     rebindModelSwitchRecord(taskID: task.id, threadID: thread)
                 }
                 stitchModelSwitchHistory(onto: &replacement)
@@ -3184,13 +3188,34 @@ final class AppState {
         guard !Task.isCancelled else { return .notDelivered("Submission was cancelled before delivery.") }
         retireWebsiteModelSelections()
         guard let userText = validatedPrompt(rawPrompt), !isShuttingDown, !isBusy(taskID: taskID),
-              registerSubmittedTask(taskID), let index = tasks.firstIndex(where: { $0.id == taskID })
+              registerSubmittedTask(taskID), let initial = tasks.firstIndex(where: { $0.id == taskID })
         else {
             return .notDelivered("Submission was rejected before delivery.")
         }
 
         guard !missingRuntimeThreads.contains(taskID) else {
             return .notDelivered("This chat’s runtime history must load before sending another message.")
+        }
+        if tasks[initial].historyLoadError != nil, let runtime {
+            let threadID = tasks[initial].runtimeThreadID ?? taskID
+            do {
+                let loaded = try await runtime.readSavedChat(threadID)
+                guard !isShuttingDown, !Task.isCancelled, !isBusy(taskID: taskID),
+                      let current = tasks.firstIndex(where: { $0.id == taskID }),
+                      tasks[current].runtimeThreadID == threadID,
+                      tasks[current].historyLoadError != nil, loaded.historyLoadError == nil else {
+                    return .notDelivered("The chat changed while its history was loading. Try again.")
+                }
+                var restored = loaded.withID(taskID)
+                boundModelByTask[taskID] = loaded.model
+                restored.model = tasks[current].model
+                restored.thinkingEffort = tasks[current].thinkingEffort
+                stitchModelSwitchHistory(onto: &restored)
+                tasks[current] = restored
+            } catch { return .notDelivered(error.localizedDescription) }
+        }
+        guard let index = tasks.firstIndex(where: { $0.id == taskID }), tasks[index].historyLoadError == nil else {
+            return .notDelivered("Load this conversation’s history before sending.")
         }
         let task = tasks[index]
         let isHandoff = needsCrossProviderHandoff(for: task)
@@ -3199,7 +3224,9 @@ final class AppState {
         let wirePrompt: String
         let newThread: Bool
         if isHandoff {
-            let prepared = prepareCrossProviderModelSwitch(taskIndex: index, userText: userText)
+            let prepared: PreparedCrossProviderHandoff
+            do { prepared = try prepareCrossProviderModelSwitch(taskIndex: index, userText: userText) }
+            catch { return .notDelivered("Could not save this conversation before switching models. " + error.localizedDescription) }
             submitTaskID = prepared.backendTaskID
             displayPrompt = prepared.displayPrompt
             wirePrompt = prepared.wirePrompt
@@ -3774,7 +3801,9 @@ final class AppState {
     }
 
     private func canonicalQueueKey(for taskID: AgentTask.ID) -> String? {
-        let resolved = tasks.first(where: { $0.id == taskID })?.runtimeThreadID ?? taskID
+        let task = tasks.first { $0.id == taskID }
+        let previous = task.flatMap { modelSwitchRecord(for: $0)?.pendingSourceThreadID }
+        let resolved = task?.runtimeThreadID ?? previous ?? taskID
         return QueuedPromptStore.canonicalKey(resolved)
     }
 
@@ -3802,10 +3831,14 @@ final class AppState {
         scheduleServerQueueSync(canonicalKey: key)
     }
 
-    private func rebindPersistedQueue(draftID: AgentTask.ID, threadID: String) {
-        guard let oldKey = QueuedPromptStore.canonicalKey(draftID),
+    func rebindPersistedQueue(draftID: AgentTask.ID, threadID: String, from previousThread: String? = nil) {
+        guard let oldKey = QueuedPromptStore.canonicalKey(previousThread ?? draftID),
               let newKey = QueuedPromptStore.canonicalKey(threadID),
               oldKey != newKey else { return }
+        // A prior bind may already have written the destination and retired
+        // the old queue before the handoff record was committed.
+        if previousThread != nil, persistedQueueRecords[newKey] != nil,
+           persistedQueueRecords[oldKey]?.prompts.isEmpty != false { return }
         let oldRecord = persistedQueueRecords.removeValue(forKey: oldKey)
         if restoredUnpausedQueueKeys.remove(oldKey) != nil {
             restoredUnpausedQueueKeys.insert(newKey)
@@ -3820,8 +3853,14 @@ final class AppState {
             paused: paused,
             updatedAtMs: max(nowMs, previousMs + 1)
         )
+        if previousThread != nil, let oldRecord {
+            // Superseded provider threads are still visible to workspace sync.
+            // Retire their old queue before it can be downloaded a second time.
+            persistedQueueRecords[oldKey] = .init(prompts: [], paused: false, updatedAtMs: max(nowMs, oldRecord.updatedAtMs + 1))
+        }
         persistedQueueRecords = QueuedPromptStore.pruned(persistedQueueRecords)
         writePersistedQueueStore()
+        if previousThread != nil { scheduleServerQueueSync(canonicalKey: oldKey) }
         scheduleServerQueueSync(canonicalKey: newKey)
     }
 

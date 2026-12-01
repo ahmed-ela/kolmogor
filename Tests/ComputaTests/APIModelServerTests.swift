@@ -65,7 +65,7 @@ private final class APIFailureDiagnosticRecorder: @unchecked Sendable {
     func record(_ value: String) { lock.lock(); defer { lock.unlock() }; records.append(value) }
     func snapshot() -> [String] { lock.lock(); defer { lock.unlock() }; return records }
 }
-private final class APILoopbackFixture: @unchecked Sendable {
+final class APILoopbackFixture: @unchecked Sendable {
     struct Response: Sendable {
         let status: String; let headers: [String: String]; let body: Data
         var tail: [Data] = []
