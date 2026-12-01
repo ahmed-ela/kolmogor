@@ -11,7 +11,7 @@ import {
   DropdownMenuTrigger,
 } from '@octanejs/shadcn/DropdownMenu';
 import { Icon } from './Icon';
-import { AgentAvatar, agentAvatarURL } from './AgentAvatar';
+import { agentAvatarURL } from './AgentAvatar';
 import { AgentMenu } from './AgentMenu';
 import { useConversationDrafts } from './conversationDrafts';
 import { DesktopConversation } from './CodexConversation';
@@ -113,10 +113,7 @@ function TaskToolbar({ task, snapshot, allowFresh, rowHeight }: { snapshot: AppS
   return (
     <header className="task-toolbar" style={rowHeight ? { height: `${rowHeight}px` } : undefined}>
       <div className="toolbar-title-block">
-        {task ? <>
-          <AgentAvatar src={avatar} size={22} />
-          <strong>{snapshot.agentNames?.[task.id] || (task.title === 'Untitled task' ? 'New agent' : task.title)}</strong>
-        </> : null}
+        {task && <strong>{snapshot.agentNames?.[task.id] || (task.title === 'Untitled task' ? 'New agent' : task.title)}</strong>}
       </div>
       <div className="toolbar-actions">
         {showProjectFolderPicker && task?.status === 'Draft' && task.entries.length === 0 && !task.isBusy ? <Button variant="ghost" size="sm" onClick={() => post({ action: 'chooseTaskWorkspace', taskID: task.id })}>Choose folder</Button> : null}
