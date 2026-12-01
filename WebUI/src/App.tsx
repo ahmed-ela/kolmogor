@@ -742,10 +742,11 @@ function Conversation({ snapshot, task, draftState }: { snapshot: AppSnapshot; t
                 manualOpen={activityOpenOverrides[key]}
                 onOpenChange={(open) => setActivityOpenOverrides((current) => ({ ...current, [key]: open }))}>
                 {group.entries.map((entry) => <div key={entry.id}
-                  className={`activity-step ${entry.kind === 'tool' ? 'activity-tool' : 'activity-reasoning'} ${snapshot.selectedEntryID === entry.id ? 'selected' : ''}`}
+                  className={`activity-step activity-${entry.kind} ${snapshot.selectedEntryID === entry.id ? 'selected' : ''}`}
                   onClick={() => post({ action: 'selectEntry', id: entry.id })}>
                   {entry.kind === 'tool'
                     ? <ToolDetails entry={entry} showPayload={snapshot.showToolPayloads} />
+                    : entry.kind === 'system' ? <div className="system-message"><div><strong>{entry.title}</strong><p>{entry.body}</p></div></div>
                     : <ResponseMarkdown text={entry.body} />}
                 </div>)}
               </ActivityDisclosure>;

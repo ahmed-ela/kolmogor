@@ -251,6 +251,33 @@ describe('activity timeline', () => {
     expect(group.entries.map(({ id }) => id)).toEqual(['failed']);
   });
 
+  test('a confirmed close stays inspectable once in the original collapsed Worked group', () => {
+    const close = tool('close', 'Succeeded', { activityGroupID: 'one' });
+    const receipt = entry('embedded-browser-cleanup:t1', 'system', {
+      title: 'Browser cleanup', body: 'Existing user tabs were preserved.', turnID: 't1', activityGroupID: 'one',
+    });
+    const rows = activityTimeline(task([
+      entry('one', 'user'), close, entry('answer', 'assistant', { activityGroupID: 'one', assistantPhase: 'final_answer' }),
+      entry('two', 'user'), receipt,
+    ], { status: 'Completed', isBusy: false }));
+    expect(outside(rows).map(r => r.entry.id)).toEqual(['one', 'answer', 'two']);
+    const [group] = activity(rows);
+    expect(group.id).toBe('one');
+    expect(group.entries).toEqual([close, receipt]);
+    expect(activityDisclosureOpen(group.isRunning, group.hasFinalAnswer)).toBe(false);
+  });
+
+  test('close failures, unsaved receipts and unrelated notices remain visible outside Worked', () => {
+    for (const body of ['A browser tab could not be closed.', 'Cleanup receipt could not be saved.']) {
+      const warning = entry('embedded-browser-cleanup:t1', 'system', { title: 'Browser cleanup unconfirmed', turnID: 't1', body });
+      const other = entry('other', 'system', { title: 'Browser cleanup', turnID: 't1' });
+      const rows = activityTimeline(task([entry('one', 'user'), tool('close'), warning, other], { status: 'Waiting', isBusy: false }));
+      expect(outside(rows).map(r => r.entry)).toContain(warning);
+      expect(outside(rows).map(r => r.entry)).toContain(other);
+      expect(activity(rows)[0].entries.map(e => e.id)).toEqual(['close']);
+    }
+  });
+
   test('a completed text-only turn has no empty activity group and keeps its metadata', () => {
     const rows = activityTimeline(task([
       entry('prompt', 'user'),
