@@ -25,8 +25,14 @@ final class WorkspaceWindows {
 
     /// Bind snapshots, actions and their async continuations to the originating
     /// window. A key-window change must never retarget a pending UI operation.
+    @discardableResult
     func withWindow<T>(_ window: WorkspaceTabs, _ body: () throws -> T) rethrows -> T {
         try Self.$scope.withValue(window, operation: body)
+    }
+
+    @discardableResult
+    func withWindow<T>(_ window: WorkspaceTabs, _ body: @MainActor () async throws -> T) async rethrows -> T {
+        try await Self.$scope.withValue(window, operation: body)
     }
 
     func focus(_ window: WorkspaceTabs) {

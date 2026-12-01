@@ -141,10 +141,11 @@ struct WebUISnapshot: Codable, Equatable, Sendable {
                 }
             }
         }
-        if let draft = state.workspaceTabs.newAgentDraft,
-           let file = draft.profile?.avatarFile,
-           let url = AgentAvatarStore.webURL(forFilename: file) {
-            avatars[draft.task.id] = url
+        if let draft = state.workspaceTabs.newAgentDraft, let profile = draft.profile {
+            names[draft.task.id] = profile.name
+            if let file = profile.avatarFile, let url = AgentAvatarStore.webURL(forFilename: file) {
+                avatars[draft.task.id] = url
+            }
         }
         let prior = Set(state.workspaceTabs.agents.values.flatMap { $0.history.map { $0.id.lowercased() } })
         let priorLocalIDs = state.tasks.compactMap { task in

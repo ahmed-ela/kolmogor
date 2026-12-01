@@ -27,6 +27,7 @@ extension AppState {
         case notFound(String)
         case invalidName
         case instructionsTooLong
+        case cannotStartFresh(String)
         case unavailable
 
         var errorDescription: String? {
@@ -34,6 +35,7 @@ extension AppState {
             case .notFound(let id): "Agent not found: \(id)."
             case .invalidName: "Agent name must be a non-empty single line up to 256 bytes."
             case .instructionsTooLong: "Agent instructions must be 4096 bytes or fewer."
+            case .cannotStartFresh(let detail): detail
             case .unavailable: "Agent management is unavailable while shutting down or awaiting approval."
             }
         }
@@ -200,6 +202,125 @@ extension AppState {
     }
 
     @discardableResult
+    func selectAgent(id: String) async throws -> AgentManagementSummary {
+        guard !isShuttingDown else { throw AgentManagementError.unavailable }
+        if let task = resolveAgentTask(id: id) {
+            let targetWindow = workspaceWindows.owner(of: .agent(task.id)) ?? workspaceTabs
+            if targetWindow !== workspaceTabs {
+                windowHosting.bringForward(targetWindow)
+            }
+            workspaceWindows.withWindow(targetWindow) {
+                selectTask(task.id)
+            }
+            saveWorkspace()
+            let profile = targetWindow.agent(for: task)
+            let name = profile?.name ?? (task.title == "Untitled task" ? "New agent" : task.title)
+            let avatarFile = profile?.avatarFile
+            return AgentManagementSummary(
+                id: task.id,
+                name: name,
+                title: task.title,
+                instructions: profile?.instructions ?? "",
+                status: task.status.rawValue,
+                hasCustomAvatar: avatarFile != nil,
+                avatarPath: avatarFile.flatMap { agentAvatarStore.fileURL(forFilename: $0)?.path },
+                isCurrent: targetWindow.presentedTaskID == task.id,
+                updatedAt: task.updatedAt.timeIntervalSince1970
+            )
+        }
+        let needle = id.lowercased()
+        guard let saved = savedChats.first(where: { $0.id.lowercased() == needle }) else {
+            throw AgentManagementError.notFound(id)
+        }
+        guard let runtime = conversationRuntime else {
+            throw AgentManagementError.unavailable
+        }
+        var chat = try await runtime.readSavedChat(saved.id)
+        guard !isShuttingDown else { throw AgentManagementError.unavailable }
+        stitchModelSwitchHistory(onto: &chat)
+        if chat.runtimeThreadID != nil { boundModelByTask[chat.id] = chat.model }
+        if !tasks.contains(where: { $0.id == chat.id }) { tasks.append(chat) }
+        removeSavedChats(matching: [saved.id.lowercased(), chat.id.lowercased()])
+        selectTask(chat.id)
+        saveWorkspace()
+        let profile = workspaceTabs.agent(for: chat)
+        let name = profile?.name ?? (chat.title == "Untitled task" ? "New agent" : chat.title)
+        let avatarFile = profile?.avatarFile
+        return AgentManagementSummary(
+            id: chat.id,
+            name: name,
+            title: chat.title,
+            instructions: profile?.instructions ?? "",
+            status: chat.status.rawValue,
+            hasCustomAvatar: avatarFile != nil,
+            avatarPath: avatarFile.flatMap { agentAvatarStore.fileURL(forFilename: $0)?.path },
+            isCurrent: selectedTaskID == chat.id,
+            updatedAt: chat.updatedAt.timeIntervalSince1970
+        )
+    }
+
+    @discardableResult
+    func startFreshAgent(
+        id: String,
+        select: Bool? = nil,
+        preserveInFlightTurn: Bool = false
+    ) throws -> (previousID: String, agent: AgentManagementSummary) {
+        guard !isShuttingDown else { throw AgentManagementError.unavailable }
+        guard let old = resolveAgentTask(id: id) else {
+            throw AgentManagementError.notFound(id)
+        }
+        if !preserveInFlightTurn, isBusy(taskID: old.id) {
+            throw AgentManagementError.cannotStartFresh("Cannot start a fresh conversation while that agent is currently running.")
+        }
+        guard old.runtimeThreadID != nil || !old.entries.isEmpty else {
+            throw AgentManagementError.cannotStartFresh("That agent already has a fresh empty conversation.")
+        }
+        let owner = workspaceWindows.owner(of: .agent(old.id)) ?? workspaceTabs
+        let wasSelected = owner.selectedTaskID == old.id
+        let fresh = AgentTask(
+            title: "Untitled task",
+            summary: "",
+            status: .draft,
+            workspace: old.workspace,
+            model: old.model,
+            thinkingEffort: old.thinkingEffort
+        )
+        if owner !== workspaceWindows.primary {
+            owner.temporaryDraftIDs.insert(fresh.id)
+        }
+        tasks.insert(fresh, at: 0)
+        if !owner.order.contains(.agent(old.id)) {
+            owner.open(.agent(old.id))
+        }
+        owner.startConversation(after: old, newID: fresh.id)
+        let shouldSelect = select ?? wasSelected
+        if shouldSelect {
+            workspaceWindows.withWindow(owner) {
+                owner.browserIsPrimary = false
+                updateSelectedConversation(fresh.id, acknowledging: false)
+            }
+        }
+        saveWorkspace()
+        let profile = owner.agent(for: fresh)
+        let name = profile?.name ?? "New agent"
+        let avatarFile = profile?.avatarFile
+        return (
+            old.id,
+            AgentManagementSummary(
+                id: fresh.id,
+                name: name,
+                title: fresh.title,
+                instructions: profile?.instructions ?? "",
+                status: fresh.status.rawValue,
+                hasCustomAvatar: avatarFile != nil,
+                avatarPath: avatarFile.flatMap { agentAvatarStore.fileURL(forFilename: $0)?.path },
+                isCurrent: owner.presentedTaskID == fresh.id,
+                updatedAt: fresh.updatedAt.timeIntervalSince1970
+            )
+        )
+    }
+
+    @discardableResult
     func renameAgent(id: String, name: String, instructions: String? = nil) throws -> AgentManagementSummary {
         guard !isShuttingDown else { throw AgentManagementError.unavailable }
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -322,9 +443,21 @@ extension AppState {
         }
         agentAvatarStore.delete(filename: profile?.avatarFile)
 
-        if !preserveInFlightTurn, let task = target.task, isBusy(taskID: task.id), let runtime = conversationRuntime {
-            let runtimeTaskID = backendTaskID(for: task.id)
-            Task { try? await runtime.interrupt(taskID: runtimeTaskID) }
+        if let runtime = conversationRuntime {
+            if !preserveInFlightTurn, let task = target.task, isBusy(taskID: task.id) {
+                let runtimeTaskID = backendTaskID(for: task.id)
+                Task { try? await runtime.interrupt(taskID: runtimeTaskID) }
+            }
+            var runtimeIDs = Set(allIDs)
+            if let task = target.task {
+                runtimeIDs.insert(backendTaskID(for: task.id))
+            }
+            let idsToDelete = Array(runtimeIDs)
+            Task {
+                for runtimeID in idsToDelete {
+                    await runtime.deleteTask(id: runtimeID, preserveInFlightTurn: preserveInFlightTurn)
+                }
+            }
         }
 
         allIDs.append(contentsOf: removeModelSwitchRecords(forKeys: allIDs))
@@ -396,120 +529,150 @@ extension AppState {
         argumentsData: Data,
         callingTaskID: AgentTask.ID?
     ) async throws -> String {
-        guard let arguments = try JSONSerialization.jsonObject(with: argumentsData) as? [String: Any] else {
-            throw AgentManagementTools.ValidationError.invalidArguments("Arguments must be a JSON object.")
-        }
-        try AgentManagementTools.validate(tool: tool, arguments: arguments)
-
-        func encodeResponse(_ value: some Encodable) throws -> String {
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.sortedKeys]
-            let data = try encoder.encode(value)
-            return String(decoding: data, as: UTF8.self)
-        }
-
-        func optionalString(_ key: String) -> String? {
-            guard let raw = arguments[key] as? String else { return nil }
-            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            return trimmed.isEmpty ? nil : trimmed
-        }
-
-        func targetID() throws -> String {
-            if let explicit = optionalString("agent_id") { return explicit }
-            if let active = callingTaskID ?? selectedTaskID { return active }
-            throw AgentManagementError.notFound("current")
-        }
-
-        switch tool {
-        case "agent_list":
-            struct Response: Encodable {
-                let current_agent_id: String?
-                let agents: [AgentManagementSummary]
+        let targetWindow = toolTargetWindow(for: callingTaskID)
+        return try await workspaceWindows.withWindow(targetWindow) {
+            guard let arguments = try JSONSerialization.jsonObject(with: argumentsData) as? [String: Any] else {
+                throw AgentManagementTools.ValidationError.invalidArguments("Arguments must be a JSON object.")
             }
-            return try encodeResponse(Response(
-                current_agent_id: callingTaskID ?? selectedTaskID,
-                agents: listAgents(callingTaskID: callingTaskID)
-            ))
+            try AgentManagementTools.validate(tool: tool, arguments: arguments)
 
-        case "agent_create":
-            let avatarFilename: String?
-            if let path = optionalString("avatar_path") {
-                avatarFilename = try await agentAvatarStore.saveImage(fromFilePath: path)
-            } else if let base64 = optionalString("avatar_base64") {
-                avatarFilename = try await agentAvatarStore.saveImage(fromBase64: base64)
-            } else if let svg = optionalString("avatar_svg") {
-                avatarFilename = try await agentAvatarStore.saveSVG(svg)
-            } else {
-                avatarFilename = nil
+            func encodeResponse(_ value: some Encodable) throws -> String {
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.sortedKeys]
+                let data = try encoder.encode(value)
+                return String(decoding: data, as: UTF8.self)
             }
-            let select = (arguments["select"] as? Bool) ?? false
-            do {
-                let agent = try createAgent(
-                    name: optionalString("name"),
-                    instructions: arguments["instructions"] as? String,
-                    avatarFilename: avatarFilename,
-                    select: select
-                )
+
+            func optionalString(_ key: String) -> String? {
+                guard let raw = arguments[key] as? String else { return nil }
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? nil : trimmed
+            }
+
+            @MainActor
+            func targetID() throws -> String {
+                if let explicit = optionalString("agent_id") { return explicit }
+                if let callingTaskID { return callingTaskID }
+                if let selected = selectedTaskID { return selected }
+                throw AgentManagementError.notFound("current")
+            }
+
+            switch tool {
+            case "agent_list":
+                struct Response: Encodable {
+                    let current_agent_id: String?
+                    let agents: [AgentManagementSummary]
+                }
+                return try encodeResponse(Response(
+                    current_agent_id: callingTaskID ?? selectedTaskID,
+                    agents: listAgents(callingTaskID: callingTaskID)
+                ))
+
+            case "agent_create":
+                let avatarFilename: String?
+                if let path = optionalString("avatar_path") {
+                    avatarFilename = try await agentAvatarStore.saveImage(fromFilePath: path)
+                } else if let base64 = optionalString("avatar_base64") {
+                    avatarFilename = try await agentAvatarStore.saveImage(fromBase64: base64)
+                } else if let svg = optionalString("avatar_svg") {
+                    avatarFilename = try await agentAvatarStore.saveSVG(svg)
+                } else {
+                    avatarFilename = nil
+                }
+                let select = (arguments["select"] as? Bool) ?? false
+                do {
+                    let agent = try createAgent(
+                        name: optionalString("name"),
+                        instructions: arguments["instructions"] as? String,
+                        avatarFilename: avatarFilename,
+                        select: select
+                    )
+                    struct Response: Encodable {
+                        let success: Bool
+                        let agent: AgentManagementSummary
+                    }
+                    return try encodeResponse(Response(success: true, agent: agent))
+                } catch {
+                    agentAvatarStore.delete(filename: avatarFilename)
+                    throw error
+                }
+
+            case "agent_select":
+                let id = optionalString("agent_id") ?? ""
+                let agent = try await selectAgent(id: id)
                 struct Response: Encodable {
                     let success: Bool
                     let agent: AgentManagementSummary
                 }
                 return try encodeResponse(Response(success: true, agent: agent))
-            } catch {
-                agentAvatarStore.delete(filename: avatarFilename)
-                throw error
-            }
 
-        case "agent_rename":
-            let id = try targetID()
-            let name = optionalString("name") ?? ""
-            let agent = try renameAgent(id: id, name: name, instructions: arguments["instructions"] as? String)
-            struct Response: Encodable {
-                let success: Bool
-                let agent: AgentManagementSummary
-            }
-            return try encodeResponse(Response(success: true, agent: agent))
+            case "agent_start_fresh":
+                let id = try targetID()
+                let isSelf = callingTaskID.map { $0.lowercased() == id.lowercased() } == true
+                let select = arguments["select"] as? Bool
+                let result = try startFreshAgent(id: id, select: select, preserveInFlightTurn: isSelf)
+                struct Response: Encodable {
+                    let success: Bool
+                    let previous_agent_id: String
+                    let agent: AgentManagementSummary
+                }
+                return try encodeResponse(Response(
+                    success: true,
+                    previous_agent_id: result.previousID,
+                    agent: result.agent
+                ))
 
-        case "agent_delete":
-            let id = optionalString("agent_id") ?? ""
-            let isSelf = callingTaskID.map { $0.lowercased() == id.lowercased() } == true
-            let deletedID = try deleteAgent(id: id, preserveInFlightTurn: isSelf)
-            struct Response: Encodable {
-                let success: Bool
-                let deleted_agent_id: String
-            }
-            return try encodeResponse(Response(success: true, deleted_agent_id: deletedID))
+            case "agent_rename":
+                let id = try targetID()
+                let name = optionalString("name") ?? ""
+                let agent = try renameAgent(id: id, name: name, instructions: arguments["instructions"] as? String)
+                struct Response: Encodable {
+                    let success: Bool
+                    let agent: AgentManagementSummary
+                }
+                return try encodeResponse(Response(success: true, agent: agent))
 
-        case "agent_set_avatar":
-            let id = try targetID()
-            let filename: String
-            if let path = optionalString("image_path") {
-                filename = try await agentAvatarStore.saveImage(fromFilePath: path)
-            } else if let base64 = optionalString("image_base64") {
-                filename = try await agentAvatarStore.saveImage(fromBase64: base64)
-            } else if let svg = optionalString("svg") {
-                filename = try await agentAvatarStore.saveSVG(svg)
-            } else {
-                throw AgentManagementTools.ValidationError.invalidArguments("Provide exactly one of image_path, image_base64, or svg.")
-            }
-            let agent = try setAgentAvatar(id: id, filename: filename)
-            struct Response: Encodable {
-                let success: Bool
-                let agent: AgentManagementSummary
-            }
-            return try encodeResponse(Response(success: true, agent: agent))
+            case "agent_delete":
+                let id = optionalString("agent_id") ?? ""
+                let isSelf = callingTaskID.map { $0.lowercased() == id.lowercased() } == true
+                let deletedID = try deleteAgent(id: id, preserveInFlightTurn: isSelf)
+                struct Response: Encodable {
+                    let success: Bool
+                    let deleted_agent_id: String
+                }
+                return try encodeResponse(Response(success: true, deleted_agent_id: deletedID))
 
-        case "agent_delete_avatar":
-            let id = try targetID()
-            let agent = try deleteAgentAvatar(id: id)
-            struct Response: Encodable {
-                let success: Bool
-                let agent: AgentManagementSummary
-            }
-            return try encodeResponse(Response(success: true, agent: agent))
+            case "agent_set_avatar":
+                let id = try targetID()
+                let filename: String
+                if let path = optionalString("image_path") {
+                    filename = try await agentAvatarStore.saveImage(fromFilePath: path)
+                } else if let base64 = optionalString("image_base64") {
+                    filename = try await agentAvatarStore.saveImage(fromBase64: base64)
+                } else if let svg = optionalString("svg") {
+                    filename = try await agentAvatarStore.saveSVG(svg)
+                } else {
+                    throw AgentManagementTools.ValidationError.invalidArguments("Provide exactly one of image_path, image_base64, or svg.")
+                }
+                let agent = try setAgentAvatar(id: id, filename: filename)
+                struct Response: Encodable {
+                    let success: Bool
+                    let agent: AgentManagementSummary
+                }
+                return try encodeResponse(Response(success: true, agent: agent))
 
-        default:
-            throw AgentManagementTools.ValidationError.unknownTool(tool)
+            case "agent_delete_avatar":
+                let id = try targetID()
+                let agent = try deleteAgentAvatar(id: id)
+                struct Response: Encodable {
+                    let success: Bool
+                    let agent: AgentManagementSummary
+                }
+                return try encodeResponse(Response(success: true, agent: agent))
+
+            default:
+                throw AgentManagementTools.ValidationError.unknownTool(tool)
+            }
         }
     }
 }

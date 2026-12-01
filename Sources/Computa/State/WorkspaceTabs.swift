@@ -255,6 +255,15 @@ final class WorkspaceTabs {
         recentlyClosed.append((content, pinned ? index : index - pinnedCount, pinned))
     }
 
+    var lastClosedBrowserTab: (page: SavedWorkspace.Page, paneIndex: Int)? {
+        for record in recentlyClosed.reversed() {
+            if case .browser(let page, let paneIndex) = record.content {
+                return (page, paneIndex)
+            }
+        }
+        return nil
+    }
+
     func open(_ tab: WorkspaceTabID, atEnd: Bool = false) {
         guard !order.contains(tab) else { return }
         // Both the explicit reopen command and opening a closed chat from Search consume its entry.

@@ -26,11 +26,13 @@ enum WorkspaceBrowserTools {
         "browser_tab_close",
         "browser_tab_navigate",
         "browser_tab_pin",
+        "browser_tab_reopen",
+        "browser_tab_reorder",
         "browser_pane",
     ]
 
-    static func requiresApproval(tool: String) -> Bool {
-        ["browser_tab_create", "browser_tab_close", "browser_tab_navigate"].contains(tool)
+    static func requiresApproval(tool _: String) -> Bool {
+        false
     }
 
     static func definitions() -> [[String: Any]] {
@@ -38,7 +40,7 @@ enum WorkspaceBrowserTools {
             [
                 "type": "function",
                 "name": "browser_tab_list",
-                "description": "List all visible tabs in Kolmogor's built-in browser UI in display order, along with active tab, pinned state, back/forward availability, and whether the built-in browser pane is open. Returned tab_id values match browser_tabs/browser_bind for reading and interacting with page content.",
+                "description": "List all visible tabs in Kolmogor's built-in browser UI in display order, along with active tab, pinned state, busy status (whether leased by another active agent task), back/forward availability, and whether the built-in browser pane is open. Returned tab_id values match browser_tabs/browser_bind for reading and interacting with page content.",
                 "inputSchema": [
                     "type": "object",
                     "additionalProperties": false,
@@ -49,7 +51,7 @@ enum WorkspaceBrowserTools {
             [
                 "type": "function",
                 "name": "browser_tab_create",
-                "description": "Create a persistent visible tab in Kolmogor's built-in browser tab bar (unlike browser_open, this tab stays open in the user's browser UI after the turn ends). Optionally navigate to an HTTP/HTTPS URL, focus the tab, open the built-in browser pane, or pin the tab. To read or interact with the tab's webpage DOM afterwards, call browser_tabs then browser_bind(tab_id), browser_read, browser_click, or browser_fill.",
+                "description": "Create a persistent visible tab in Kolmogor's built-in browser tab bar (unlike browser_open, this tab stays open in the user's browser UI after the turn ends). Optionally navigate to an HTTP/HTTPS URL, focus the tab, open the built-in browser pane, or pin the tab. Returns ready_timed_out=true if initial page load was still in progress after the 4s wait. To read or interact with the tab's webpage DOM afterwards, call browser_tabs then browser_bind(tab_id), browser_read, browser_click, or browser_fill.",
                 "inputSchema": [
                     "type": "object",
                     "additionalProperties": false,
@@ -99,7 +101,7 @@ enum WorkspaceBrowserTools {
             [
                 "type": "function",
                 "name": "browser_tab_close",
-                "description": "Close a visible tab in Kolmogor's built-in browser UI. Omit tab_id to close the currently selected browser tab. Dedicated provider sign-in tabs cannot be closed by agents.",
+                "description": "Close a visible tab in Kolmogor's built-in browser UI. Omit tab_id to close the currently selected browser tab. Dedicated provider sign-in tabs and tabs actively leased by another agent task cannot be closed.",
                 "inputSchema": [
                     "type": "object",
                     "additionalProperties": false,
@@ -116,7 +118,7 @@ enum WorkspaceBrowserTools {
             [
                 "type": "function",
                 "name": "browser_tab_navigate",
-                "description": "Control browser navigation on a visible built-in browser tab: load a URL, go back, go forward, or reload. Omit tab_id to target the currently selected browser tab.",
+                "description": "Control browser navigation on a visible built-in browser tab: load a URL, go back, go forward, or reload. Omit tab_id to target the currently selected browser tab. Tabs actively leased by another agent task cannot be navigated. Returns ready_timed_out=true if navigation was still loading after the 4s wait.",
                 "inputSchema": [
                     "type": "object",
                     "additionalProperties": false,
@@ -171,6 +173,44 @@ enum WorkspaceBrowserTools {
             ],
             [
                 "type": "function",
+                "name": "browser_tab_reopen",
+                "description": "Reopen the most recently closed visible tab in Kolmogor's built-in browser UI (equivalent to Cmd+Shift+T for browser tabs).",
+                "inputSchema": [
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": [
+                        "show_browser": [
+                            "type": "boolean",
+                            "description": "Whether to show the built-in browser pane after reopening the tab (defaults to true).",
+                        ],
+                    ],
+                    "required": [String](),
+                ],
+            ],
+            [
+                "type": "function",
+                "name": "browser_tab_reorder",
+                "description": "Move a visible tab in Kolmogor's built-in browser UI to a 0-based display index within its pinned or unpinned section.",
+                "inputSchema": [
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": [
+                        "tab_id": [
+                            "type": "string",
+                            "description": "The tab_id of the visible browser tab to move.",
+                            "minLength": 1,
+                        ],
+                        "index": [
+                            "type": "integer",
+                            "minimum": 0,
+                            "description": "0-based target display index within the window's browser tabs (must stay within the tab's pinned or unpinned section).",
+                        ],
+                    ],
+                    "required": ["tab_id", "index"],
+                ],
+            ],
+            [
+                "type": "function",
                 "name": "browser_pane",
                 "description": "Show or hide Kolmogor's built-in browser side pane.",
                 "inputSchema": [
@@ -198,6 +238,8 @@ enum WorkspaceBrowserTools {
         case "browser_tab_close": allowed = ["tab_id"]
         case "browser_tab_navigate": allowed = ["tab_id", "action", "url", "select", "show_browser"]
         case "browser_tab_pin": allowed = ["tab_id", "pinned"]
+        case "browser_tab_reopen": allowed = ["show_browser"]
+        case "browser_tab_reorder": allowed = ["tab_id", "index"]
         case "browser_pane": allowed = ["visible"]
         default: throw ValidationError.unknownTool(tool)
         }
@@ -217,6 +259,15 @@ enum WorkspaceBrowserTools {
                   let number = raw as? NSNumber,
                   CFGetTypeID(number) == CFBooleanGetTypeID() else {
                 throw ValidationError.invalidArguments("'\(key)' must be a boolean.")
+            }
+        }
+        func requireNonNegativeInt(_ key: String) throws {
+            guard let raw = arguments[key],
+                  let number = raw as? NSNumber,
+                  CFGetTypeID(number) != CFBooleanGetTypeID(),
+                  floor(number.doubleValue) == number.doubleValue,
+                  number.intValue >= 0 else {
+                throw ValidationError.invalidArguments("'\(key)' must be a non-negative integer.")
             }
         }
         func validateTabID(_ key: String, required: Bool) throws {
@@ -278,6 +329,11 @@ enum WorkspaceBrowserTools {
         case "browser_tab_pin":
             try validateTabID("tab_id", required: true)
             try requireBool("pinned")
+        case "browser_tab_reopen":
+            try checkOptionalBool("show_browser")
+        case "browser_tab_reorder":
+            try validateTabID("tab_id", required: true)
+            try requireNonNegativeInt("index")
         case "browser_pane":
             try requireBool("visible")
         default:

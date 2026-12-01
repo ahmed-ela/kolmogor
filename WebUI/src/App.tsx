@@ -92,12 +92,19 @@ const toolNames: Record<string, string> = {
   computer_v2_click: 'Click target', computer_v2_pointer: 'Move pointer',
   computer_v2_keypress: 'Press keys', computer_v2_type: 'Type text',
   agent_list: 'List agents', agent_create: 'Create agent',
+  agent_select: 'Switch agent', agent_start_fresh: 'Start fresh conversation',
   agent_rename: 'Rename agent', agent_delete: 'Delete agent',
   agent_set_avatar: 'Update agent avatar', agent_delete_avatar: 'Remove agent avatar',
   browser_tab_list: 'List browser tabs', browser_tab_create: 'Open browser tab',
   browser_tab_select: 'Switch browser tab', browser_tab_close: 'Close browser tab',
   browser_tab_navigate: 'Navigate browser tab', browser_tab_pin: 'Pin browser tab',
+  browser_tab_reopen: 'Reopen closed tab', browser_tab_reorder: 'Reorder browser tab',
   browser_pane: 'Toggle browser pane',
+  browser_tabs: 'Inspect browser tabs', browser_open: 'Open background tab',
+  browser_bind: 'Bind browser tab', browser_navigate: 'Navigate page',
+  browser_read: 'Read webpage', browser_continue: 'Continue reading webpage',
+  browser_click: 'Click webpage control', browser_fill: 'Fill webpage field',
+  browser_wait: 'Wait for webpage', browser_close: 'Release browser tab',
 };
 
 function TaskToolbar({ task, snapshot, allowFresh, rowHeight }: { snapshot: AppSnapshot; allowFresh: boolean; task?: TaskSnapshot; rowHeight?: number }) {

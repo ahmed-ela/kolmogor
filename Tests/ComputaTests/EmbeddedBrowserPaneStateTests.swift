@@ -4492,6 +4492,137 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
     }
 
     @MainActor
+    func testBrowserTabSearchShowsCloseButtonAndClosesTabsInVerticalAndHorizontalModes() async throws {
+        // Search results keep showing the close button on highlighted, active, or hovered rows.
+        XCTAssertTrue(BrowserChromeMetrics.showsTabSearchCloseButton(highlighted: true, selected: false, hovered: false))
+        XCTAssertTrue(BrowserChromeMetrics.showsTabSearchCloseButton(highlighted: false, selected: true, hovered: false))
+        XCTAssertTrue(BrowserChromeMetrics.showsTabSearchCloseButton(highlighted: false, selected: false, hovered: true))
+        XCTAssertFalse(BrowserChromeMetrics.showsTabSearchCloseButton(highlighted: false, selected: false, hovered: false))
+
+        let prefs = isolatedTestPreferences()
+        let session = EmbeddedBrowserSession(persistent: false, defaults: prefs)
+        defer { session.shutdown() }
+        let state = AppState(tasks: [], preferences: prefs, browserSession: session)
+        state.usesVerticalBrowserTabs = true
+        state.keepsVerticalBrowserTabsExpanded = false
+
+        let pythonURL = try XCTUnwrap(URL(string: "https://docs.python.org/3/"))
+        let githubRepoURL = try XCTUnwrap(URL(string: "https://github.com/openai/codex"))
+        let monkeyURL = try XCTUnwrap(URL(string: "https://monkeytype.com/"))
+        let githubIssuesURL = try XCTUnwrap(URL(string: "https://github.com/openai/codex/issues"))
+        let pythonTab = try session.createTab(url: pythonURL)
+        let githubRepoTab = try session.createTab(url: githubRepoURL)
+        let monkeyTab = try session.createTab(url: monkeyURL)
+        let githubIssuesTab = try session.createTab(url: githubIssuesURL)
+        session.selectTab(monkeyTab)
+        state.isBrowserPresented = true
+
+        let host = NSHostingView(rootView: WebWorkspaceView(state: state))
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1_200, height: 740),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            backing: .buffered, defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+        await settleLayout(host)
+
+        func pressCmdShiftL() throws {
+            let cmdShiftL = try XCTUnwrap(NSEvent.keyEvent(
+                with: .keyDown,
+                location: .zero,
+                modifierFlags: [.command, .shift],
+                timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: window.windowNumber,
+                context: nil,
+                characters: "L",
+                charactersIgnoringModifiers: "L",
+                isARepeat: false,
+                keyCode: 37
+            ))
+            XCTAssertTrue(state.windowHosting.handleReservedBrowserShortcut(cmdShiftL))
+        }
+
+        func clickSearchControl(_ identifier: String) async throws {
+            var target: NSView?
+            for _ in 0..<40 {
+                host.layoutSubtreeIfNeeded()
+                target = nativeViews(in: host).first {
+                    $0.identifier?.rawValue == identifier && $0.bounds.width > 1 && $0.bounds.height > 1
+                }
+                if target != nil { break }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            let view = try XCTUnwrap(target, "Expected search control \(identifier) to be rendered")
+            let rect = view.convert(view.bounds, to: nil)
+            try await clickInWindow(at: NSPoint(x: rect.midX, y: rect.midY), window: window, throughApplication: true)
+            await settleLayout(host)
+        }
+
+        // 1. Vertical tab search: filter "github", click "x" on the first match, verify it closes
+        // while keeping search active and focused so remaining matches stay actionable.
+        try pressCmdShiftL()
+        let verticalEditor = try await commandEditor("browser-tab-search", in: host, window: window)
+        verticalEditor.insertText("github", replacementRange: verticalEditor.selectedRange())
+        await settleLayout(host)
+
+        try await clickSearchControl("browser-tab-search-close-0")
+        XCTAssertFalse(session.workspaceBrowserTabs.contains { $0.id == githubRepoTab })
+        XCTAssertTrue(session.workspaceBrowserTabs.contains { $0.id == githubIssuesTab })
+        XCTAssertEqual(session.selectedTabID, monkeyTab)
+        XCTAssertTrue(state.canReopenClosedTab)
+        let stillFocusedVertical = try await commandEditor("browser-tab-search", in: host, window: window)
+        XCTAssertEqual(stillFocusedVertical.string, "github")
+
+        // Clicking the remaining matching row itself selects that tab and dismisses search.
+        try await clickSearchControl("browser-tab-search-result-0")
+        XCTAssertEqual(session.selectedTabID, githubIssuesTab)
+        XCTAssertFalse(nativeViews(in: host).contains { $0.identifier?.rawValue == "browser-tab-search" })
+
+        // 2. Closing the currently selected tab from vertical search keeps search active as long as other tabs remain.
+        session.selectTab(monkeyTab)
+        await settleLayout(host)
+        try pressCmdShiftL()
+        let verticalEditor2 = try await commandEditor("browser-tab-search", in: host, window: window)
+        verticalEditor2.insertText("monkey", replacementRange: verticalEditor2.selectedRange())
+        await settleLayout(host)
+
+        try await clickSearchControl("browser-tab-search-close-0")
+        XCTAssertFalse(session.workspaceBrowserTabs.contains { $0.id == monkeyTab })
+        XCTAssertNotEqual(session.selectedTabID, monkeyTab)
+        let stillFocusedAfterActiveClose = try await commandEditor("browser-tab-search", in: host, window: window)
+        XCTAssertEqual(stillFocusedAfterActiveClose.string, "monkey")
+
+        // Dismiss vertical search before testing horizontal mode.
+        stillFocusedAfterActiveClose.doCommand(by: #selector(NSResponder.cancelOperation(_:)))
+        await settleLayout(host)
+
+        // 3. Horizontal tab search overlay: filter "github", click "x" to close the match while keeping search open.
+        state.usesVerticalBrowserTabs = false
+        await settleLayout(host)
+        try pressCmdShiftL()
+        let horizontalEditor = try await commandEditor("browser-tab-search", in: host, window: window)
+        horizontalEditor.insertText("github", replacementRange: horizontalEditor.selectedRange())
+        await settleLayout(host)
+
+        try await clickSearchControl("browser-tab-search-close-0")
+        XCTAssertFalse(session.workspaceBrowserTabs.contains { $0.id == githubIssuesTab })
+        XCTAssertEqual(session.workspaceBrowserTabs.map(\.id), [pythonTab])
+        let stillFocusedHorizontal = try await commandEditor("browser-tab-search", in: host, window: window)
+        XCTAssertEqual(stillFocusedHorizontal.string, "github")
+
+        // 4. Closing the very last remaining tab from search closes tab search cleanly.
+        stillFocusedHorizontal.selectAll(nil)
+        stillFocusedHorizontal.insertText("python", replacementRange: stillFocusedHorizontal.selectedRange())
+        await settleLayout(host)
+        try await clickSearchControl("browser-tab-search-close-0")
+        XCTAssertTrue(session.workspaceBrowserTabs.isEmpty)
+        XCTAssertFalse(nativeViews(in: host).contains { $0.identifier?.rawValue == "browser-tab-search" })
+    }
+
+    @MainActor
     func testBrowserTabTitleUsesTrailingFadeMaskWithoutEllipsis() async throws {
         XCTAssertEqual(BrowserChromeMetrics.tabTitleFadeWidth, 20)
 

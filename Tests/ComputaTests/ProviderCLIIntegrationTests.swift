@@ -719,6 +719,101 @@ final class ProviderCLIIntegrationTests: XCTestCase {
         XCTAssertTrue(report.succeeded, report.issues.joined(separator: ", "))
     }
 
+    @MainActor
+    func testNonHTTPMCPProviderReceivesStdioBridgeAndDeleteTaskCleansDisk() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let executable = directory.appendingPathComponent("agy")
+        let source = #"""
+        #!/usr/bin/python3
+        import json, os, subprocess, sys
+        def emit(**obj): print(json.dumps(dict(jsonrpc="2.0", **obj)), flush=True)
+        mcp_proc = None
+        def mcp_rpc(i, method, params):
+            msg = {"jsonrpc": "2.0", "method": method, "params": params}
+            if i is not None: msg["id"] = i
+            mcp_proc.stdin.write(json.dumps(msg) + "\n")
+            mcp_proc.stdin.flush()
+            if i is None: return None
+            return json.loads(mcp_proc.stdout.readline())
+        for line in sys.stdin:
+            m = json.loads(line); method = m["method"]; p = m.get("params", {})
+            if method == "initialize":
+                result = {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}
+            elif method in ("session/new", "session/load"):
+                if p.get("mcpServers"):
+                    server, = p["mcpServers"]
+                    assert "type" not in server
+                    assert server["command"] == "/usr/bin/python3"
+                    env = dict(os.environ)
+                    for item in server["env"]:
+                        env[item["name"]] = item["value"]
+                    mcp_proc = subprocess.Popen(
+                        [server["command"]] + server["args"],
+                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env
+                    )
+                    init_r = mcp_rpc(1, "initialize", {"protocolVersion": "2025-11-25"})
+                    assert "tools" in init_r["result"]["capabilities"]
+                    tools = mcp_rpc(2, "tools/list", {})["result"]["tools"]
+                    names = {t["name"] for t in tools}
+                    assert "browser_tab_create" in names and "agent_list" in names and "agent_start_fresh" in names
+                result = {"sessionId": "agy-stdio", "models": {"availableModels": [{"modelId": "fixture", "name": "Fixture"}]}}
+            elif method == "session/set_model":
+                result = {}
+            elif method == "session/prompt":
+                listed = mcp_rpc(3, "tools/call", {"name": "agent_list", "arguments": {}})["result"]
+                assert not listed.get("isError")
+                created = mcp_rpc(4, "tools/call", {"name": "browser_tab_create", "arguments": {}})["result"]
+                assert not created.get("isError")
+                mcp_proc.stdin.close()
+                mcp_proc.wait(timeout=5)
+                emit(method="session/update", params={"sessionId": "agy-stdio", "update": {
+                    "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "stdio-ok"}
+                }})
+                result = {"stopReason": "end_turn"}
+            else:
+                raise ValueError(method)
+            emit(id=m["id"], result=result)
+        """#
+        try Data(source.utf8).write(to: executable)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+
+        let store = directory.appendingPathComponent("store")
+        let prefs = isolatedTestPreferences()
+        let session = EmbeddedBrowserSession(persistent: false, defaults: prefs)
+        defer { session.shutdown() }
+        let state = AppState(tasks: [], preferences: prefs, browserSession: session)
+        let events = AsyncStream<AgentRuntimeEvent>.makeStream()
+        let runtime = ProviderCLIChats(root: store, searchDirectories: [directory.path, "/usr/bin"]) {
+            events.continuation.yield($0)
+        }
+        await runtime.configureWorkspaceBrowserTools(WorkspaceBrowserToolController { [weak state] tool, data, callingID in
+            guard let state else { throw AppState.WorkspaceBrowserError.unavailable }
+            return try await state.executeWorkspaceBrowserTool(tool, argumentsData: data, callingTaskID: callingID)
+        })
+        await runtime.configureAgentManagementTools(AgentManagementToolController { [weak state] tool, data, callingID in
+            guard let state else { throw AppState.AgentManagementError.unavailable }
+            return try await state.executeAgentManagementTool(tool, argumentsData: data, callingTaskID: callingID)
+        })
+
+        let taskID = UUID().uuidString
+        let models = try await runtime.models(.antigravity)
+        let model = try XCTUnwrap(models.first?.id)
+        try await runtime.submit("test stdio mcp", id: taskID, provider: .antigravity, modelID: model)
+        let reply = try await Self.answer(events.stream, id: taskID) { request in
+            XCTFail("Expected approval-free execution, got approval request: \(request.summary)")
+        }
+        XCTAssertEqual(reply, "stdio-ok")
+        XCTAssertEqual(session.workspaceBrowserTabs.count, 1)
+
+        let recordPath = store.appendingPathComponent(taskID + ".json")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: recordPath.path))
+        await runtime.deleteTask(taskID, preserveInFlightTurn: false)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: recordPath.path), "deleteTask must remove persisted CLI record from disk")
+        _ = await runtime.shutdown()
+    }
+
     private static func answer(_ events: AsyncStream<AgentRuntimeEvent>, id: String,
                                decide: @escaping @Sendable (ActionApprovalRequest) async throws -> Void) async throws -> String {
         try await withThrowingTaskGroup(of: String.self) { group in
