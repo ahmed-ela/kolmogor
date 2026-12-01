@@ -241,7 +241,7 @@ export function WorkspaceSidebar({ snapshot, search, setSearch, nativeHost, post
             }}>
             {item.browser ? <SiteIcon tab={item.browser} /> : <AgentAvatar src={agentAvatarURL(snapshot, item.ref.id)} size={20} />}
             {!collapsed && <span className="task-row-title">{item.title}</span>}
-            {item.task && <TaskActivityIndicator task={item.task} status={status} />}
+            {item.task && <TaskActivityIndicator task={item.task} status={status} overAvatar={collapsed && !item.browser} />}
           </Button>
           {showTabButtons && <Button variant="ghost" size="icon-xs" className="workspace-pin"
             aria-label={pinLabel + ': ' + item.title} title={pinLabel}

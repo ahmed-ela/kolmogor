@@ -2650,9 +2650,16 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
                     && spinners.length === 2
                     && !document.querySelector('.task-row:not([data-agent-status=working]) .task-row-spinner')
                     && spinners.every(spinner => {
-                        const rect = spinner.getBoundingClientRect();
+                        const badge = spinner.closest('.task-row-spinner-badge');
+                        const avatar = spinner.closest('.task-row')?.querySelector('.agent-avatar');
+                        if (!badge || !avatar) return false;
+                        const rect = badge.getBoundingClientRect(), picture = avatar.getBoundingClientRect();
+                        const x = rect.left + rect.width / 2, y = rect.top + rect.height / 2;
+                        const backing = getComputedStyle(badge);
                         const style = getComputedStyle(spinner);
-                        return Math.abs(rect.left + rect.width / 2 - 22) <= 0.5
+                        return x > picture.left + picture.width / 2 && rect.left < picture.right
+                            && y > picture.top + picture.height / 2 && rect.top < picture.bottom
+                            && backing.boxShadow.includes('1.5px') && backing.animationName === 'none'
                             && style.maskImage.includes('/icons/favicon-loading.svg')
                             && style.animationName === expectedAnim;
                     })

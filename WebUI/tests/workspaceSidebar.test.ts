@@ -206,6 +206,7 @@ test('agent and browser rows retain order, selection, icons and activity in both
     expect(rows.match(/task-row-chat/g)).toHaveLength(2);
     expect(rows.match(/data-agent-status="working"/g)).toHaveLength(1);
     expect(rows.match(/class="task-row-spinner"/g)).toHaveLength(1);
+    expect(rows.match(/class="task-row-spinner-badge"/g) ?? []).toHaveLength(compact ? 1 : 0);
     expect(rows).not.toContain('Ready to read');
     expect(rows).not.toContain('task-row-unread');
     expect(rows.match(/aria-current="page"/g)).toHaveLength(1);
