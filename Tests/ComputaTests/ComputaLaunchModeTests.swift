@@ -77,39 +77,32 @@ final class ComputaLaunchModeTests: XCTestCase {
         _ = await state.shutdownRuntime()
     }
 
-    func testCodexImportAndSyncAreFlaggedOffByDefaultInApplicationMode() async {
-        XCTAssertFalse(ComputaFeatureFlags.codexImportAndSyncEnabled)
-        let preferences = isolatedTestPreferences()
-        WorkspaceTabs(defaults: preferences).save(SavedWorkspace(
-            showsImportedChats: true,
-            order: [],
-            selectedAgent: nil,
-            drafts: [:],
-            pages: [],
-            browserIsPrimary: false,
-            showsBrowserPane: false
-        ))
+    func testOldImportSelectionReopensTheAgentWorkspace() async throws {
+        let prefs = isolatedTestPreferences()
+        let agent = UUID().uuidString
+        let snapshotKey = "Computa.Workspace.OpenTabs.v2"
+        let previous: [String: Any] = [
+            "showsImportedChats": true, "importedChatID": "retired-reader",
+            "order": [["kind": "agent", "id": agent]], "selectedAgent": agent,
+            "drafts": [agent: ["title": "Existing agent", "summary": "", "workspace": "", "model": "example"]],
+            "pages": [], "browserIsPrimary": false, "showsBrowserPane": false,
+        ]
+        prefs.set(try JSONSerialization.data(withJSONObject: previous), forKey: snapshotKey)
         let state = ComputaLaunchMode.application.makeState(
-            runtimeFactory: { LaunchModeRuntimeSpy() },
-            preferencesFactory: { preferences },
-            unreadCompletionStoreFactory: { nil },
-            queuedPromptStoreFactory: { nil },
+            runtimeFactory: { LaunchModeRuntimeSpy() }, preferencesFactory: { prefs },
+            unreadCompletionStoreFactory: { nil }, queuedPromptStoreFactory: { nil },
             queueSyncTransportFactory: { nil }
         )
-        XCTAssertFalse(state.codexImportAndSyncEnabled)
-        XCTAssertNil(state.desktopSidebar)
-        XCTAssertFalse(state.workspaceTabs.showsDesktopChats, "Persisted Imports tab state should reset when Codex import/sync is flagged off")
-
-        let snapshot = WebUISnapshot(state: state)
-        XCTAssertFalse(snapshot.codexImportAndSyncEnabled)
-        XCTAssertNil(snapshot.desktopSections)
-        XCTAssertFalse(snapshot.showsDesktopChats)
-        XCTAssertFalse(snapshot.importingWorkspaceCodexChats)
-        XCTAssertNil(snapshot.workspaceCodexImportStatus)
-
-        state.startWorkspaceCodexImport()
-        XCTAssertFalse(state.importingWorkspaceCodexChats)
-        XCTAssertNil(state.workspaceCodexImportStatus)
+        XCTAssertEqual(state.selectedTask?.id, agent)
+        XCTAssertEqual(state.selectedTask?.title, "Existing agent")
+        state.saveAgentSettings(taskID: agent, name: "Renamed agent", instructions: "")
+        state.saveWorkspace()
+        let saved = try XCTUnwrap(prefs.data(forKey: snapshotKey))
+        let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: saved) as? [String: Any])
+        let agents = try XCTUnwrap(fields["agents"] as? [String: [String: Any]])
+        XCTAssertEqual(agents[agent.lowercased()]?["name"] as? String, "Renamed agent")
+        XCTAssertNil(fields["showsImportedChats"])
+        XCTAssertNil(fields["importedChatID"])
         _ = await state.shutdownRuntime()
     }
 }

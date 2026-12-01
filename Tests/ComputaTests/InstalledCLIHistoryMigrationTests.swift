@@ -83,7 +83,7 @@ final class InstalledCLIHistoryMigrationTests: XCTestCase {
         let original = try Data(contentsOf: compressed)
         let privatePath = try InstalledCLIHistoryMigration.copyIfNeeded(id: id, from: desktop, to: profile)
         XCTAssertEqual(privatePath.pathExtension, "jsonl")
-        let client = CodexDesktopSidebarClient(candidates: InstalledCodexCLI.candidateURLs, home: root, codexHome: profile)
+        let client = PrivateCodexCLIClient(candidates: InstalledCodexCLI.candidateURLs, home: root, codexHome: profile)
         do { try await client.indexPrivateRollout(privatePath, id: id) }
         catch { await client.close(); throw error }
         await client.close()

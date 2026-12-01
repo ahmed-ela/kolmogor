@@ -150,7 +150,7 @@ export function codexModelBuckets(model: string, buckets?: CodexCLIUsageBucket[]
   return dedicated ? [dedicated] : buckets.filter(bucket => bucket.id === 'codex');
 }
 
-type Selection = {taskID?: string; thread?: string; selection?: string};
+type Selection = {taskID?: string};
 
 export function SelectedCLIUsage({model, selection, blocked, busy = false}: {
   model: string; selection: Selection; blocked: boolean; busy?: boolean;
@@ -160,7 +160,7 @@ export function SelectedCLIUsage({model, selection, blocked, busy = false}: {
   const name = providerNames[provider];
   if (provider === 'qwen') return <CodexCLIUsage name={name} buckets={[]} supported={false} refreshing={false}
     blocked={blocked} onRefresh={() => {}} unavailable="Qwen Code reports token usage without a remaining plan percentage." />;
-  return <LiveUsage key={JSON.stringify([model, selection.taskID, selection.thread, selection.selection])}
+  return <LiveUsage key={JSON.stringify([model, selection.taskID])}
     model={model} selection={selection} name={name} blocked={blocked} busy={busy} />;
 }
 
@@ -175,7 +175,7 @@ function LiveUsage({model, selection, name, blocked, busy}: {
   const wasBusy = useRef(busy);
   async function refresh(force = false) {
     if (blocked || pending.current || (!force && Date.now() - lastRead.current < 15000)) return;
-    const bridge = window.webkit?.messageHandlers?.codexConversation;
+    const bridge = window.webkit?.messageHandlers?.agentCLIUsage;
     if (!bridge) return;
     pending.current = true;
     lastRead.current = Date.now();

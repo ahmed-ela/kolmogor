@@ -108,35 +108,26 @@ final class LifecycleStateMachineTests: XCTestCase {
         }
     }
 
-    /// High-contention create/use/deallocate stress test on both remote workspace transports
+    /// High-contention create/use/deallocate stress test on the remote queue transport
     /// to shake out data races (TSan), delegate UAF (ASan), or retain cycles.
     func testRemoteWorkspaceTransportsHighContentionCreateUseDeinit() async throws {
         let origin = try XCTUnwrap(URL(string: "http://127.0.0.1:1"))
         for round in 0..<12 {
-            weak var weakImport: RemoteWorkspaceImportTransport?
             weak var weakQueue: RemoteWorkspaceQueueTransport?
             do {
                 let signedIn = round.isMultiple(of: 2)
-                let importTransport = RemoteWorkspaceImportTransport(origin: origin) {
-                    signedIn ? "session=stress-\(round)" : nil
-                }
                 let queueTransport = RemoteWorkspaceQueueTransport(origin: origin) {
                     signedIn ? "session=stress-\(round)" : nil
                 }
-                weakImport = importTransport
                 weakQueue = queueTransport
                 await withTaskGroup(of: Void.self) { group in
                     for _ in 0..<4 {
-                        group.addTask {
-                            _ = try? await importTransport.importedThreads(sourceOwner: "owner-\(round)")
-                        }
                         group.addTask {
                             _ = try? await queueTransport.fetchQueues()
                         }
                     }
                 }
             }
-            XCTAssertNil(weakImport, "RemoteWorkspaceImportTransport retained after scope exit (round \(round))")
             XCTAssertNil(weakQueue, "RemoteWorkspaceQueueTransport retained after scope exit (round \(round))")
         }
         // Let CFNetwork background invalidation queue drain completely before tearing down test.

@@ -20,7 +20,6 @@ protocol AgentRuntimeClient: Sendable {
     var firstMessageStore: FirstMessageStore? { get }
     var restartStore: AgentRestartStore? { get }
 
-    func conversationReply(_ prompt: String, model: String, chat: String, submission: UUID) async throws -> RoutedConversationReply
     func providerCLIModels(_ provider: ProviderCLI) async throws -> [LocalModelOption]
     func installedCLIModels() async throws -> [LocalModelOption]
     func readCodexCLIUsage() async -> CodexCLIUsage.Report
@@ -55,7 +54,6 @@ struct RuntimeShutdownReport: Equatable, Sendable {
 }
 
 extension AgentRuntimeClient {
-    func conversationReply(_ prompt: String, model: String, chat: String, submission: UUID) async throws -> RoutedConversationReply { throw AgentCLIError.unavailable("This runtime cannot route provider replies.") }
     var firstMessageStore: FirstMessageStore? { nil }
     var restartStore: AgentRestartStore? { nil }
     func loadWorkspaceHistory(including threadIDs: Set<String>, excluding deletedIDs: Set<String>) async throws -> WorkspaceHistory {

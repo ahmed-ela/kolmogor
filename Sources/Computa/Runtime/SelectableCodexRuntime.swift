@@ -9,8 +9,6 @@ actor SelectableCodexRuntime: AgentRuntimeClient {
     private let cli: CodexAppServerRuntime
     private let providerChats: ProviderCLIChats
     private var providerOwners: [String: ProviderCLI] = [:]
-    private let importWorkRoot: URL
-    private let importProfile: URL
     private let cliThreads: InstalledCodexCLI.Threads
     private var owners: [String: Bool] = [:]
     private var submitting = Set<String>()
@@ -20,8 +18,6 @@ actor SelectableCodexRuntime: AgentRuntimeClient {
 
     init(configuration: CodexAppServerRuntime.Configuration = .localQwen,
          providerCLISearchDirectories: [String] = ProviderCLI.directories()) {
-        importWorkRoot = URL(fileURLWithPath: configuration.codexHomePath)
-        importProfile = configuration.installedCLIProfile ?? InstalledCodexCLI.privateProfile(appHome: configuration.codexHomePath)
         firstMessageStore = FirstMessageStore(directory: URL(fileURLWithPath: configuration.codexHomePath)
             .appendingPathComponent("FirstMessages-v1", isDirectory: true))
         restartStore = AgentRestartStore(directory: URL(fileURLWithPath: configuration.codexHomePath)
@@ -42,7 +38,7 @@ actor SelectableCodexRuntime: AgentRuntimeClient {
         native.protocolTracePath = configuration.protocolTracePath.map { $0 + ".installed-cli" }
         #endif
         native.executable = .installedCLI()
-        native.installedCLIProfile = importProfile
+        native.installedCLIProfile = configuration.installedCLIProfile ?? InstalledCodexCLI.privateProfile(appHome: configuration.codexHomePath)
         native.backend = .external
         native.modelProvider = "openai"
         native.model = ""
@@ -108,16 +104,6 @@ actor SelectableCodexRuntime: AgentRuntimeClient {
         let task = try await bundled.readSavedChat(id)
         owners[task.id] = false
         return task
-    }
-
-    func conversationReply(_ prompt: String, model: String, chat: String, submission: UUID) async throws -> RoutedConversationReply {
-        if model.hasPrefix("browser/") {
-            return try await bundled.conversationReply(prompt, model: model, chat: chat, submission: submission)
-        }
-        if InstalledCodexCLI.slug(model) != nil {
-            return try await ImportedCodexReply.run(prompt, model: model, directory: importWorkRoot, profile: importProfile)
-        }
-        return try await providerChats.routedReply(prompt, model: model)
     }
 
     func providerCLIModels(_ provider: ProviderCLI) async throws -> [LocalModelOption] { try await providerChats.models(provider) }

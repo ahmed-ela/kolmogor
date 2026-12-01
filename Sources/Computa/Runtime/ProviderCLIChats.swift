@@ -269,33 +269,6 @@ actor ProviderCLIChats {
 
     /// A fresh ACP session gets only the messages from the selected thread.
     /// Client capabilities and approval scope belong to this connection.
-    func routedReply(_ prompt: String, model: String) async throws -> RoutedConversationReply {
-        guard let provider = ProviderCLI.conversationProvider(for: model), let slug = ProviderCLI.slug(model), !shuttingDown else { throw CodexDesktopSidebarClient.Failure.unavailableModel }
-        let directory = root.appendingPathComponent("RoutedSessions/" + UUID().uuidString, isDirectory: true)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let collector = RoutedACPResponse()
-        let conn = try connection(provider, directory: directory) { [weak collector] frame in await collector?.receive(frame) }
-        let key = UUID()
-        discoveries[key] = conn
-        defer { discoveries.removeValue(forKey: key) }
-        do {
-            await collector.attach(conn)
-            _ = try await initialize(conn)
-            let config = try await rpc(conn, "session/new", ["cwd": directory.path, "mcpServers": [Any]()])
-            guard let session = config["sessionId"] as? String, !session.isEmpty else { throw AgentCLIError.protocolError("The CLI omitted its session ID.") }
-            try await selectModel(model, session: session, config: config, connection: conn)
-            await collector.expect(session, model: slug, configID: AgentCLIModels(session: config).configID)
-            let result: [String: Any]
-            do { result = try await rpc(conn, "session/prompt", ["sessionId": session, "prompt": [["type": "text", "text": prompt]]], timeout: .seconds(600)) }
-            catch { throw CodexDesktopSidebarClient.Failure.deliveryUnconfirmed }
-            guard result["stopReason"] as? String == "end_turn" else { throw AgentCLIError.protocolError("The provider did not complete this reply.") }
-            let answer = try await collector.result()
-            await conn.close()
-            return RoutedConversationReply(session: session, model: model, text: answer)
-        } catch { await conn.close(); throw error }
-    }
-
     func submit(_ prompt: String, id: String, provider: ProviderCLI, modelID: String, thinkingEffort: String? = nil) async throws {
         guard UUID(uuidString: id) != nil, !shuttingDown else { throw AgentCLIError.cancelled }
         guard active[id] == nil else { throw InstalledCodexCLI.Failure.busy }

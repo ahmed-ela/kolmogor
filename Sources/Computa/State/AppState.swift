@@ -23,12 +23,6 @@ private struct ActiveTurnTiming {
     let startedAt: Date
 }
 
-enum ComputaFeatureFlags {
-    /// Gates Codex Desktop chat import/sync and the Agents/Imports sidebar switcher
-    /// while Kolmogor transitions toward persistent bots/agents (see issue #205).
-    static let codexImportAndSyncEnabled = false
-}
-
 @MainActor
 @Observable
 final class AppState {
@@ -110,7 +104,6 @@ final class AppState {
     @ObservationIgnored private var didStartWebsiteModelDiscovery = false
     @ObservationIgnored private var startupWebsiteModelProviders: [String] = []
     @ObservationIgnored private var startupWebsiteModelAttemptedProviders: Set<String> = []
-    @ObservationIgnored private var rejectedWebsiteModelRefreshes: Set<String> = []
     @ObservationIgnored private var startupWebsiteModelInterruptedProviders: Set<String> = []
     @ObservationIgnored private var startupWebsiteModelRefreshTask: Task<Void, Never>?
     @ObservationIgnored private var startupWebsiteModelIdleObservation: UUID?
@@ -166,25 +159,6 @@ final class AppState {
     var chromeProfileImportStatus: String?
     var importingChromeProfile = false
     @ObservationIgnored var chromeImportSourceRoot = ChromeProfileLibrary.chromeRoot
-    var workspaceCodexImportStatus: String?
-    var importingWorkspaceCodexChats = false
-    @ObservationIgnored private var workspaceCodexImportTask: Task<Void, Never>?
-    @ObservationIgnored private var lastWorkspaceCodexImportProgress: WorkspaceCodexImportProgress?
-    @ObservationIgnored private var lastWorkspaceCodexImportPublish: ContinuousClock.Instant?
-    @ObservationIgnored var makeWorkspaceCodexImportClient: @MainActor () -> CodexDesktopSidebarClient = {
-        CodexDesktopSidebarClient(
-            candidates: InstalledCodexCLI.candidateURLs,
-            home: FileManager.default.homeDirectoryForCurrentUser,
-            codexHome: InstalledCodexCLI.userProfile
-        )
-    }
-    @ObservationIgnored var makeWorkspaceCodexImportTransport: @MainActor () -> any WorkspaceCodexImportTransport = {
-        RemoteWorkspaceImportTransport(origin: WorkspaceAccountWindow.defaultOrigin) {
-            await WorkspaceAccountWindow.sessionCookieHeader()
-        }
-    }
-    let codexImportAndSyncEnabled: Bool
-    let desktopSidebar: CodexSidebarSync?
     let workspaceLayout: WorkspaceLayout
     var mixesBrowserTabsInSidebar: Bool { workspaceLayout.mixesBrowserTabs }
     let workspaceWindows: WorkspaceWindows
@@ -323,8 +297,6 @@ final class AppState {
         browserSession: EmbeddedBrowserSession? = nil,
         agentAvatarStore: AgentAvatarStore = .shared,
         modelSwitchTranscriptStore: ModelSwitchTranscriptStore = .shared,
-        desktopSidebar: CodexSidebarSync? = nil,
-        codexImportAndSyncEnabled: Bool? = nil,
         workspaceLayout: WorkspaceLayout = .chatListWithSidePane,
         websiteModelDiscovery: (@MainActor (String) async throws -> [WebsiteModelChoice])? = nil,
         websiteModeDiscovery: (@MainActor (String) async throws -> [WebsiteModeChoice])? = nil,
@@ -342,17 +314,11 @@ final class AppState {
         keepsVerticalBrowserTabsExpanded = preferences.bool(forKey: Self.verticalBrowserTabsExpandedKey)
         browserAddressPlacement = preferences.string(forKey: Self.addressPlacementKey)
             .flatMap(BrowserAddressPlacement.init(rawValue:)) ?? .titleBar
-        let codexImportsEnabled = codexImportAndSyncEnabled ?? (desktopSidebar != nil)
-        self.codexImportAndSyncEnabled = codexImportsEnabled
-        self.desktopSidebar = codexImportsEnabled ? desktopSidebar : nil
         self.workspaceLayout = workspaceLayout
         var localRecords: [FirstMessageStore.Record] = []
         do { localRecords = try runtime?.firstMessageStore?.load() ?? [] }
         catch { FirstMessageStore.log.error("Local first-message history could not be loaded.") }
         workspaceWindows = WorkspaceWindows(defaults: preferences, firstMessages: localRecords)
-        if !codexImportsEnabled {
-            workspaceWindows.primary.showsDesktopChats = false
-        }
         workspaceWindows.primary.isSidebarCollapsed = preferences.bool(forKey: Self.sidebarCollapsedKey)
         self.unreadCompletionStore = unreadCompletionStore
         do { unreadCompletions = try unreadCompletionStore?.load() ?? [:] }
@@ -562,7 +528,7 @@ final class AppState {
         let temporaryKeys = Set(temporaryDrafts.map { $0.lowercased() })
         let profiles = workspaceTabs.agents.filter { !temporaryKeys.contains($0.key) }
         let deletedIDs = workspaceTabs.deletedAgentIDs.sorted()
-        workspaceTabs.save(SavedWorkspace(importedChatID: selectionWindow.importedChatID, showsImportedChats: selectionWindow.showsDesktopChats ? true : nil, thinkingSelections: threadThinkingSelections.isEmpty ? nil : threadThinkingSelections, agents: profiles.isEmpty ? nil : profiles, deletedAgentIDs: deletedIDs.isEmpty ? nil : deletedIDs, order: order,
+        workspaceTabs.save(SavedWorkspace(thinkingSelections: threadThinkingSelections.isEmpty ? nil : threadThinkingSelections, agents: profiles.isEmpty ? nil : profiles, deletedAgentIDs: deletedIDs.isEmpty ? nil : deletedIDs, order: order,
             pinnedCount: pins.isEmpty ? nil : pins.count, selectedAgent: selected, drafts: drafts,
             browserProfile: pages.isEmpty ? nil : browserSession.workspaceProfileID,
             pages: pages, selectedPage: selectedPage, browserIsPrimary: selectedPage != nil && (selectionWindow.browserIsPrimary || returningPin?.kind == .browser),
@@ -827,7 +793,7 @@ final class AppState {
         let read = Task { () throws -> [CodexCLIUsage.Bucket] in
             if InstalledCodexCLI.slug(model) != nil {
                 // A passive meter must never restart the agent runtime or interrupt a turn.
-                let client = CodexDesktopSidebarClient(candidates: InstalledCodexCLI.candidateURLs,
+                let client = PrivateCodexCLIClient(candidates: InstalledCodexCLI.candidateURLs,
                     home: FileManager.default.homeDirectoryForCurrentUser,
                     codexHome: InstalledCodexCLI.privateProfile(appHome: CodexAppServerRuntime.Configuration.localQwen.codexHomePath))
                 do {
@@ -1061,17 +1027,6 @@ final class AppState {
     func refreshWebsiteModels(provider: String) async {
         guard WebsiteModelCatalog.discoveryProviders.contains(provider), canRefreshWebsiteModels else { return }
         await refreshWebsiteModels(providers: [provider], retryBlocked: true)
-    }
-
-    func refreshAfterUnavailableImportedModel(_ modelID: String, error: Error) async {
-        guard error as? EmbeddedWebModelTransport.Failure == .modelUnavailable,
-              let selection = WebsiteModelCatalog.importedSelection(for: modelID),
-              WebsiteModelCatalog.discoveryProviders.contains(selection.provider),
-              canRefreshWebsiteModels, rejectedWebsiteModelRefreshes.insert(selection.provider).inserted
-        else { return }
-        // Refresh only the account's menu. The original submission remains failed and
-        // its model remains selected until the user explicitly chooses another.
-        await refreshWebsiteModels(providers: [selection.provider], retryBlocked: false)
     }
 
     private var humanWebsiteRecoveryIsIdle: Bool {
@@ -1464,7 +1419,6 @@ final class AppState {
     }
 
     func updateSelectedConversation(_ id: AgentTask.ID?, acknowledging: Bool) {
-        workspaceTabs.showsDesktopChats = false
         workspaceTabs.showsNewAgent = false
         savedChatSelection = nil
         taskSelectionRevision &+= 1
@@ -1627,7 +1581,6 @@ final class AppState {
         ))
         workspaceTabs.newAgentDraft = draft
         workspaceTabs.launcherChat = .init(taskID: draft.task.id, unsentDraft: nil)
-        workspaceTabs.showsDesktopChats = false
         workspaceTabs.showsNewAgent = true
         savedChatSelection = nil
         taskSelectionRevision &+= 1
@@ -2507,56 +2460,7 @@ final class AppState {
         guard !isShuttingDown else { return }
         saveWorkspace(includingOpenWindows: true)
         isShuttingDown = true
-        workspaceCodexImportTask?.cancel()
         startupQueueSyncTask?.cancel()
-    }
-
-    func startWorkspaceCodexImport() {
-        guard codexImportAndSyncEnabled, !isShuttingDown, !importingWorkspaceCodexChats else { return }
-        importingWorkspaceCodexChats = true
-        workspaceCodexImportStatus = "Checking Codex chats…"
-        lastWorkspaceCodexImportProgress = nil
-        lastWorkspaceCodexImportPublish = nil
-        let client = makeWorkspaceCodexImportClient()
-        let transport = makeWorkspaceCodexImportTransport()
-        let clock = ContinuousClock()
-        let publishProgress: @Sendable (WorkspaceCodexImportProgress) async -> Void = { @MainActor [weak self] progress in
-            guard let self, !self.isShuttingDown else { return }
-            self.lastWorkspaceCodexImportProgress = progress
-            let now = clock.now
-            if self.lastWorkspaceCodexImportPublish == nil || now - self.lastWorkspaceCodexImportPublish! >= .milliseconds(250) || progress.completed == progress.total {
-                self.lastWorkspaceCodexImportPublish = now
-                self.workspaceCodexImportStatus = progress.statusText(inProgress: true)
-            }
-        }
-        workspaceCodexImportTask = Task { @MainActor [weak self] in
-            defer {
-                self?.importingWorkspaceCodexChats = false
-                self?.workspaceCodexImportTask = nil
-                self?.lastWorkspaceCodexImportProgress = nil
-                self?.lastWorkspaceCodexImportPublish = nil
-            }
-            do {
-                let result = try await WorkspaceCodexImporter.importAll(client: client, transport: transport, onProgress: publishProgress)
-                guard let self, !self.isShuttingDown else { return }
-                self.workspaceCodexImportStatus = result.statusText(inProgress: false)
-            } catch is CancellationError {
-                guard let self, !self.isShuttingDown else { return }
-                if let saved = self.lastWorkspaceCodexImportProgress?.imported, saved > 0 {
-                    let noun = saved == 1 ? "chat" : "chats"
-                    self.workspaceCodexImportStatus = "Import canceled after saving \(saved) Codex \(noun) to your workspace."
-                } else {
-                    self.workspaceCodexImportStatus = "Codex workspace import canceled."
-                }
-            } catch {
-                guard let self, !self.isShuttingDown else { return }
-                self.workspaceCodexImportStatus = error.localizedDescription
-            }
-        }
-    }
-
-    func cancelWorkspaceCodexImport() {
-        workspaceCodexImportTask?.cancel()
     }
 
     func shutdownRuntime() async -> RuntimeShutdownReport {
