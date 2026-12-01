@@ -346,7 +346,10 @@ final class AppState {
         self.codexImportAndSyncEnabled = codexImportsEnabled
         self.desktopSidebar = codexImportsEnabled ? desktopSidebar : nil
         self.workspaceLayout = workspaceLayout
-        workspaceWindows = WorkspaceWindows(defaults: preferences)
+        var localRecords: [FirstMessageStore.Record] = []
+        do { localRecords = try runtime?.firstMessageStore?.load() ?? [] }
+        catch { FirstMessageStore.log.error("Local first-message history could not be loaded.") }
+        workspaceWindows = WorkspaceWindows(defaults: preferences, firstMessages: localRecords)
         if !codexImportsEnabled {
             workspaceWindows.primary.showsDesktopChats = false
         }
@@ -393,9 +396,9 @@ final class AppState {
         websiteModelChoices = WebsiteModelCatalog.load(from: preferences)
         websiteModeChoices = WebsiteModeCatalog.load(from: preferences)
         automationPermissions = permissionClient.current()
-        var localRecords: [FirstMessageStore.Record] = []
-        do { localRecords = try runtime?.firstMessageStore?.load() ?? [] }
-        catch { FirstMessageStore.log.error("Local first-message history could not be loaded.") }
+        let deleted = workspaceWindows.primary.deletedAgentIDs
+        localRecords.removeAll { deleted.contains($0.id.lowercased()) }
+        let tasks = tasks.filter { !$0.matchesAnyAgentID(in: deleted) }
         for record in localRecords {
             if let thread = record.threadID {
                 workspaceWindows.primary.restoreBinding(draft: record.localID.uuidString, thread: thread)
@@ -2420,10 +2423,7 @@ final class AppState {
                 let hidden = workspaceWindows.primary.deletedAgentIDs.union(modelSwitchSupersededIDs())
                 savedChats = history.savedChats.filter { !hidden.contains($0.id.lowercased()) }
                 let filteredTasks = history.tasks.compactMap { rawTask -> AgentTask? in
-                    guard !hidden.contains(rawTask.id.lowercased()),
-                          rawTask.runtimeThreadID.map({ !hidden.contains($0.lowercased()) }) != false else {
-                        return nil
-                    }
+                    guard !rawTask.matchesAnyAgentID(in: hidden) else { return nil }
                     var stitched = rawTask
                     stitchModelSwitchHistory(onto: &stitched)
                     return stitched
@@ -2643,6 +2643,21 @@ final class AppState {
         saveFirstMessage(record, taskID: taskID)
     }
 
+    /// A restored task may be known to the UI only by its thread ID. Tombstone its
+    /// original draft ID as well, before retiring the on-disk handoff.
+    func markDeletedAgentsAndRetireHandoffs(_ ids: [String]) {
+        let deleted = Set(ids.map { $0.lowercased() })
+        let matches = firstMessages.filter {
+            deleted.contains($0.value.localID.uuidString.lowercased()) || deleted.contains($0.value.id.lowercased())
+        }
+        workspaceTabs.markAgentsDeleted(ids + matches.values.flatMap { [$0.localID.uuidString, $0.id] })
+        for key in matches.keys { firstMessages.removeValue(forKey: key) }
+        for localID in Set(matches.values.map(\.localID)) {
+            do { try runtime?.firstMessageStore?.remove(localID) }
+            catch { FirstMessageStore.log.error("A deleted agent's first-message record could not be retired.") }
+        }
+    }
+
     @discardableResult
     private func saveFirstMessage(_ record: FirstMessageStore.Record, taskID: String) -> Bool {
         do {
@@ -2713,6 +2728,8 @@ final class AppState {
         let priorThreads = Dictionary(uniqueKeysWithValues: tasks.compactMap { task in
             task.runtimeThreadID.map { (task.id, $0) }
         })
+        let deleted = workspaceWindows.primary.deletedAgentIDs
+        let newTasks = newTasks.filter { !$0.matchesAnyAgentID(in: deleted) }
         tasks = newTasks.map { task in
             var restored = task
             if restored.runtimeThreadID == nil { restored.runtimeThreadID = priorThreads[task.id] }
@@ -2796,6 +2813,7 @@ final class AppState {
             unreadCompletions = next
 
         case .taskUpserted(let task):
+            guard !task.matchesAnyAgentID(in: workspaceWindows.primary.deletedAgentIDs) else { return }
             discardAssistantDrafts(taskID: task.id)
             discardReasoningDrafts(taskID: task.id)
             if let index = tasks.firstIndex(where: { $0.id == task.id }) {
@@ -2814,9 +2832,7 @@ final class AppState {
                 }
                 tasks[index] = replacement
             } else {
-                let hidden = workspaceWindows.primary.deletedAgentIDs.union(modelSwitchSupersededIDs())
-                guard !hidden.contains(task.id.lowercased()),
-                      task.runtimeThreadID.map({ !hidden.contains($0.lowercased()) }) != false else { return }
+                guard !task.matchesAnyAgentID(in: modelSwitchSupersededIDs()) else { return }
                 var inserted = task
                 stitchModelSwitchHistory(onto: &inserted)
                 if inserted.runtimeThreadID != nil, boundModelByTask[inserted.id] == nil {

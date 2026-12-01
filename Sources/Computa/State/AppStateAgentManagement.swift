@@ -491,7 +491,7 @@ extension AppState {
             queuedPrompts.removeValue(forKey: key)
         }
         workspaceTabs.removeAgentProfiles(forKeys: allIDs)
-        workspaceTabs.markAgentsDeleted(allIDs)
+        markDeletedAgentsAndRetireHandoffs(allIDs)
 
         if selectedTaskID == nil && !workspaceTabs.showsNewAgent {
             let nextID = openWorkspaceTabs.first(where: { $0.kind == .agent })?.id ?? tasks.first?.id

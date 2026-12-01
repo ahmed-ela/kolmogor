@@ -91,6 +91,27 @@ struct SavedWorkspace: Codable, Equatable {
     var selectedPage: UUID?
     var browserIsPrimary: Bool
     var showsBrowserPane: Bool
+
+    /// Older snapshots can contain a deletion alongside the very tab it deleted.
+    /// Filter the two sections separately so a deleted pin never promotes a regular tab.
+    mutating func reconcileDeletedAgents(bindings: [FirstMessageStore.Record] = []) {
+        guard let ids = deletedAgentIDs, !ids.isEmpty else { return }
+        var deleted = Set(ids.map { $0.lowercased() })
+        for record in bindings where deleted.contains(record.localID.uuidString.lowercased()) || deleted.contains(record.id.lowercased()) {
+            deleted.insert(record.localID.uuidString.lowercased())
+            deleted.insert(record.id.lowercased())
+        }
+        deletedAgentIDs = deleted.sorted()
+        let boundary = min(max(0, pinnedCount ?? 0), order.count)
+        func keep(_ tab: WorkspaceTabID) -> Bool { tab.kind != .agent || !deleted.contains(tab.id.lowercased()) }
+        let pins = order.prefix(boundary).filter(keep)
+        order = pins + order.dropFirst(boundary).filter(keep)
+        pinnedCount = pins.isEmpty ? nil : pins.count
+        if let selectedAgent, deleted.contains(selectedAgent.lowercased()) { self.selectedAgent = nil }
+        drafts = drafts.filter { !deleted.contains($0.key.lowercased()) }
+        agents = agents?.filter { !deleted.contains($0.key.lowercased()) }
+        thinkingSelections = thinkingSelections?.filter { !deleted.contains($0.key.lowercased()) }
+    }
 }
 
 @MainActor @Observable
@@ -190,11 +211,13 @@ final class WorkspaceTabs {
         didSet { if oldValue != browserIsPrimary { onChange?() } }
     }
 
-    init(defaults: UserDefaults) {
+    init(defaults: UserDefaults, firstMessages: [FirstMessageStore.Record] = []) {
         family = UUID()
         self.defaults = defaults
-        let snapshot = defaults.data(forKey: Self.snapshotKey).flatMap { try? JSONDecoder().decode(SavedWorkspace.self, from: $0) }
-        saved = snapshot
+        let original = defaults.data(forKey: Self.snapshotKey).flatMap { try? JSONDecoder().decode(SavedWorkspace.self, from: $0) }
+        var snapshot = original
+        snapshot?.reconcileDeletedAgents(bindings: firstMessages)
+        saved = original
         importedChatID = snapshot?.importedChatID
         showsDesktopChats = snapshot?.showsImportedChats ?? false
         profiles = AgentProfiles(snapshot?.agents ?? [:], deletedIDs: Set((snapshot?.deletedAgentIDs ?? []).map { $0.lowercased() }))
@@ -206,6 +229,7 @@ final class WorkspaceTabs {
         let pins = tabs.prefix(boundary).filter { seen.insert($0).inserted }
         pinnedCount = pins.count
         order = pins + tabs.dropFirst(boundary).filter { seen.insert($0).inserted }
+        if let snapshot, snapshot != original { save(snapshot) }
     }
 
     init(temporaryFor primary: WorkspaceTabs) {
@@ -241,7 +265,10 @@ final class WorkspaceTabs {
     }
 
     func save(_ snapshot: SavedWorkspace) {
-        guard let defaults, saved != snapshot, let data = try? JSONEncoder().encode(snapshot) else { return }
+        guard let defaults else { return }
+        var snapshot = snapshot
+        snapshot.reconcileDeletedAgents()
+        guard saved != snapshot, let data = try? JSONEncoder().encode(snapshot) else { return }
         defaults.set(data, forKey: Self.snapshotKey)
         saved = snapshot
         hasSavedAgents = true
@@ -265,7 +292,7 @@ final class WorkspaceTabs {
     }
 
     func open(_ tab: WorkspaceTabID, atEnd: Bool = false) {
-        guard !order.contains(tab) else { return }
+        guard !order.contains(tab), tab.kind != .agent || !deletedAgentIDs.contains(tab.id.lowercased()) else { return }
         // Both the explicit reopen command and opening a closed chat from Search consume its entry.
         let record = recentlyClosed.last { $0.content.tab == tab }
         recentlyClosed.removeAll { $0.content.tab == tab }
