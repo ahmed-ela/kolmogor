@@ -10,8 +10,8 @@ final class WorkspaceWindows {
     private(set) var focused: WorkspaceTabs
     @TaskLocal private static var scope: WorkspaceTabs?
 
-    init(defaults: UserDefaults) {
-        let primary = WorkspaceTabs(defaults: defaults)
+    init(defaults: UserDefaults, firstMessages: [FirstMessageStore.Record] = []) {
+        let primary = WorkspaceTabs(defaults: defaults, firstMessages: firstMessages)
         self.primary = primary
         focused = primary
     }
