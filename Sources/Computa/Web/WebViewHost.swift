@@ -266,7 +266,7 @@ struct WebWorkspaceView: View {
                 }, launch: launch, openPage: { url in
                     guard launcherPresented, launcherAllowed else { return }
                     launcherPresented = false
-                    state.workspaceWindows.withWindow(windowTabs) { state.newWorkspaceBrowserTab(url: url) }
+                    state.workspaceWindows.withWindow(windowTabs) { _ = state.newWorkspaceBrowserTab(url: url) }
                 }, cancel: { launcherPresented = false })
             }
 

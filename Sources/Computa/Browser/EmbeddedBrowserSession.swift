@@ -3483,7 +3483,7 @@ final class EmbeddedBrowserSession {
         let validation = ChatGPTInferenceCookieValidation(source: reader)
         warm.resumeValidation = validation
         inferenceCookieValidations[reservation] = validation
-        warm.resumeTask = Task { @MainActor [weak self, weak warm] in
+        warm.resumeTask = Task { @MainActor [weak self, weak warm, validation] in
             guard let self, let warm else { validation.cancel(); return }
             defer {
                 if warm.resumeValidation === validation {
@@ -3493,14 +3493,14 @@ final class EmbeddedBrowserSession {
                     if self.inferenceCookieValidations[reservation] !== validation { warm.resumeValidation = nil }
                 }
             }
-            let isCurrent: @MainActor @Sendable () -> Bool = { [weak self, weak warm, weak validation] in
+            let isCurrent: @MainActor @Sendable () -> Bool = { [weak self, weak warm, weak validation = validation] in
                 guard let self, let warm, let validation else { return false }
                 return !warm.claimed && warm.resumeValidation === validation && self.inferencePrewarmIsCurrent(warm)
             }
             let matches: Bool
             do {
                 matches = try await validation.run(expected: cookies, until: min(warm.deadline, .now + .seconds(2)),
-                    isCurrent: isCurrent, onDrained: { [weak self, weak warm, weak validation] in
+                    isCurrent: isCurrent, onDrained: { [weak self, weak warm, weak validation = validation] in
                         guard let self, let validation, self.inferenceCookieValidations[reservation] === validation else { return }
                         self.inferenceCookieValidations.removeValue(forKey: reservation)
                         if let warm, warm.resumeValidation === validation, warm.resumeTask == nil { warm.resumeValidation = nil }

@@ -2025,9 +2025,14 @@ private extension CodexAppServerRuntime {
                 await self.prepareCommandShutdown()
                 self.isShuttingDown = true
                 self.serverFailed(RuntimeError.serverStopped)
-                var report = await self.finishShutdown()
-                if report.succeeded { report.interruptedTurns = candidates }
-                return report
+                let report = await self.finishShutdown()
+                // Construct a fresh value instead of conditionally mutating an indirect
+                // @out struct field; Swift 6.4 LLVM DSEPass can drop the initial field store
+                // before coro.end.async + unreachable under -O/-wmo.
+                return RuntimeShutdownReport(
+                    issues: report.issues,
+                    interruptedTurns: report.succeeded ? candidates : report.interruptedTurns
+                )
             }
             shutdownTask = task
             return await task.value

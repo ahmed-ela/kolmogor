@@ -252,24 +252,26 @@ actor CodexDesktopSidebarClient {
         else { throw AgentCLIError.unavailable("Your managed Codex profile restricts provider transfers.") }
     }
 
+    private struct ImportStamp: Decodable, Equatable {
+        struct Status: Decodable, Equatable { let type: String }
+        let id: String
+        let updatedAt: Double
+        let model: String?
+        let status: Status
+    }
+    private struct ImportStampReply: Decodable { let thread: ImportStamp }
+
+    private func readImportStamp(_ id: String, owner: Account) async throws -> ImportStamp {
+        try await verifyVisible(id, owner: owner)
+        let value = try await read(ImportStampReply.self, "thread/read", ["threadId": id]).thread
+        guard value.id == id, value.status.type != "active" else { throw Failure.busyThread }
+        return value
+    }
+
     /// Capture complete items, including normally deferred tool output. Check the
     /// source on both sides of pagination before publishing anything locally.
     func importSnapshot(_ id: String, owner: Account, title: String) async throws -> CodexImportStore.Snapshot {
-        struct Stamp: Decodable, Equatable {
-            struct Status: Decodable, Equatable { let type: String }
-            let id: String
-            let updatedAt: Double
-            let model: String?
-            let status: Status
-        }
-        struct Reply: Decodable { let thread: Stamp }
-        func stamp() async throws -> Stamp {
-            try await verifyVisible(id, owner: owner)
-            let value = try await read(Reply.self, "thread/read", ["threadId": id]).thread
-            guard value.id == id, value.status.type != "active" else { throw Failure.busyThread }
-            return value
-        }
-        let first = try await stamp()
+        let first = try await readImportStamp(id, owner: owner)
         try await checkImportPolicy()
         let routed: CodexRoutedHistory?
         do {
@@ -303,7 +305,7 @@ actor CodexDesktopSidebarClient {
             guard !next.isEmpty, seen.insert(next).inserted else { throw Failure.inconsistent }
             params["cursor"] = next
         }
-        guard try await stamp() == first, currentAuthFile() == authFile, try await account() == owner else { throw Failure.inconsistent }
+        guard try await readImportStamp(id, owner: owner) == first, currentAuthFile() == authFile, try await account() == owner else { throw Failure.inconsistent }
         return .init(title: title, model: first.model.map { InstalledCodexCLI.prefix + $0 } ?? "", pages: pages, updatedAt: first.updatedAt)
     }
 }

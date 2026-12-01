@@ -277,37 +277,47 @@ protocol WorkspaceCodexImportTransport: Sendable {
     func importChat(_ payload: WorkspaceCodexImportPayload) async throws -> Bool
 }
 
-final class RemoteWorkspaceImportTransport: NSObject, WorkspaceCodexImportTransport, URLSessionTaskDelegate, @unchecked Sendable {
+final class RemoteWorkspaceImportTransport: WorkspaceCodexImportTransport, @unchecked Sendable {
+    private final class NoRedirects: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            // Never forward a workspace session cookie across HTTP redirects.
+            completionHandler(nil)
+        }
+    }
+
     private let origin: URL
     private let cookieProvider: @Sendable () async -> String?
-    private lazy var session: URLSession = {
-        let config = URLSessionConfiguration.ephemeral
-        config.httpCookieAcceptPolicy = .never
-        config.httpShouldSetCookies = false
-        config.timeoutIntervalForRequest = 30
-        config.timeoutIntervalForResource = 60
-        return URLSession(configuration: config, delegate: self, delegateQueue: nil)
-    }()
+    private let sessionLock = NSLock()
+    private var _session: URLSession?
 
     init(origin: URL = WorkspaceAccountWindow.defaultOrigin, cookieProvider: @escaping @Sendable () async -> String?) {
         self.origin = origin
         self.cookieProvider = cookieProvider
-        super.init()
     }
 
     deinit {
-        session.invalidateAndCancel()
+        // Never lazily create a URLSession in deinit; only invalidate one that was used.
+        sessionLock.withLock { _session }?.invalidateAndCancel()
     }
 
-    func urlSession(
-        _ session: URLSession,
-        task: URLSessionTask,
-        willPerformHTTPRedirection response: HTTPURLResponse,
-        newRequest request: URLRequest,
-        completionHandler: @escaping (URLRequest?) -> Void
-    ) {
-        // Never forward a workspace session cookie across HTTP redirects.
-        completionHandler(nil)
+    private func activeSession() -> URLSession {
+        sessionLock.withLock {
+            if let _session { return _session }
+            let config = URLSessionConfiguration.ephemeral
+            config.httpCookieAcceptPolicy = .never
+            config.httpShouldSetCookies = false
+            config.timeoutIntervalForRequest = 30
+            config.timeoutIntervalForResource = 60
+            let created = URLSession(configuration: config, delegate: NoRedirects(), delegateQueue: nil)
+            _session = created
+            return created
+        }
     }
 
     private func originHeader() -> String {
@@ -346,7 +356,7 @@ final class RemoteWorkspaceImportTransport: NSObject, WorkspaceCodexImportTransp
 
         let (data, response): (Data, URLResponse)
         do {
-            (data, response) = try await session.data(for: request)
+            (data, response) = try await activeSession().data(for: request)
         } catch is CancellationError {
             throw CancellationError()
         } catch let error as URLError where error.code == .cancelled {
@@ -377,7 +387,7 @@ final class RemoteWorkspaceImportTransport: NSObject, WorkspaceCodexImportTransp
 
         let (data, response): (Data, URLResponse)
         do {
-            (data, response) = try await session.data(for: request)
+            (data, response) = try await activeSession().data(for: request)
         } catch is CancellationError {
             throw CancellationError()
         } catch let error as URLError where error.code == .cancelled {
