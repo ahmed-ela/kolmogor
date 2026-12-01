@@ -207,8 +207,14 @@ final class RuntimeAutomaticCompactionPathsLiveTests: XCTestCase {
         func add(_ parent: Int?, _ role: String, title: String? = nil, value: String? = nil,
                  subrole: String? = nil, frame: [String: Double]? = nil) -> Int {
             let index = nodes.count
+            let depth: Int
+            if let parent, let parentDepth = nodes[parent]["depth"] as? Int {
+                depth = parentDepth + 1
+            } else {
+                depth = 0
+            }
             var node: [String: Any] = ["index": index, "childIndices": [Int](),
-                "depth": parent.map { (nodes[$0]["depth"] as! Int) + 1 } ?? 0,
+                "depth": depth,
                 "role": role, "supportedActions": ["AXButton", "AXLink"].contains(role) ? ["AXPress"] : [], "isValueSettable": false]
             if let parent {
                 node["parentIndex"] = parent

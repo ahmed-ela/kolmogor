@@ -119,6 +119,9 @@ def package(state, tag, job):
     run("cargo", "test", "--locked", "--target-dir", state / "contracts-target",
         "-p", "computa-contracts", "--bin", "browser-tool-catalog")
     run(sys.executable, "Scripts/merge-release-worker.test.py")
+    run(sys.executable, "Scripts/verify-swift-safety.test.py")
+    run(sys.executable, "Scripts/verify-lifecycle-models.py")
+    run(sys.executable, "Scripts/verify-swift-safety.py", "--static")
     run("bun", "test", "Scripts/version.test.ts", "Scripts/release-policy.test.ts", "Scripts/sign-release.test.ts",
         "Scripts/package-release.test.ts", "Scripts/sparkle-appcast.test.ts", "Scripts/publish-alpha.test.ts",
         "Website/download-worker.test.ts")

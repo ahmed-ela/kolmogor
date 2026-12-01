@@ -132,14 +132,14 @@ actor APIModelServer {
     init(credentials: any APIProviderCredentials = APIProviderCredentialStore(),
          client: APIProviderHTTPClient = APIProviderHTTPClient(), capsules: APIReasoningCapsules? = nil,
          rejectionDiagnosticsDirectory: URL? = nil, toolNamingDirectory: URL? = nil,
-         correctionAccountingDirectory: URL? = nil, inferenceTimeout: Duration = .seconds(300),
+         correctionAccountingDirectory: URL? = nil, inferenceTimeout: Duration = APIInferenceDeadline.defaultInterval,
          userInputUpdateTimeout: Duration = .seconds(30)) {
         self.userInputUpdateTimeout = userInputUpdateTimeout
         self.credentials = credentials; self.client = client; suppliedCapsules = capsules
         self.rejectionDiagnosticsDirectory = rejectionDiagnosticsDirectory
         self.toolNamingDirectory = toolNamingDirectory
         self.correctionAccountingDirectory = correctionAccountingDirectory
-        self.inferenceTimeout = min(max(inferenceTimeout, .milliseconds(1)), .seconds(300))
+        self.inferenceTimeout = min(max(inferenceTimeout, .milliseconds(1)), APIInferenceDeadline.defaultInterval)
     }
     /// Installed only by native Core. Request bodies cannot supply binding or reference state.
     func setBrowserToolStateProvider(_ provider: EmbeddedBrowserAPIToolStateProvider?) {
@@ -658,7 +658,7 @@ actor APIModelServer {
             else { onRejection = nil }
             failureStage = .requestTransport
             let laneID = UUID()
-            let inferenceDeadline = ContinuousClock.now.advanced(by: inferenceTimeout)
+            let inferenceDeadline = APIInferenceDeadline(interval: inferenceTimeout)
             let crashWindow = nativeRequest.requestKind == nil || nativeRequest.requestKind == "turn"
                 ? try await crashAdmission?(taskID, context.identity.threadID, context.identity.turnID, context.preparationID) : nil
             guard !Task.isCancelled, !stopped, !retiring.contains(taskID), contexts[taskID] == context,
@@ -673,7 +673,7 @@ actor APIModelServer {
                         deadline: inferenceDeadline, onRejection: onRejection,
                         projectionExpectation: projectionExpectation, requestCapture: capture, userProjection: userProjection) }
                     group.addTask {
-                        try await ContinuousClock().sleep(until: inferenceDeadline)
+                        try await inferenceDeadline.waitForExpiry()
                         throw StagedFailure(stage: .requestTransport, cause: APIProviderHTTPClient.Failure.timeout)
                     }
                     defer { group.cancelAll() }
@@ -698,9 +698,9 @@ actor APIModelServer {
                     // Standard Responses failure events preserve it without replay,
                     // while non-streaming callers retain the HTTP status below.
                     failureStage = .eventSerialization
-                    guard ContinuousClock.now < inferenceDeadline else { throw APIProviderHTTPClient.Failure.timeout }
+                    guard !inferenceDeadline.expired else { throw APIProviderHTTPClient.Failure.timeout }
                     let failed = try APIModelResponseCodec.encodeRateLimitFailure(request: prepared, failure: failure)
-                    guard ContinuousClock.now < inferenceDeadline else { throw APIProviderHTTPClient.Failure.timeout }
+                    guard !inferenceDeadline.expired else { throw APIProviderHTTPClient.Failure.timeout }
                     try await Self.send(connection, status: "200 OK", type: "text/event-stream", body: failed)
                     return
                 }
@@ -709,9 +709,9 @@ actor APIModelServer {
             failureStage = .eventSerialization
             try Task.checkCancellation()
             guard !stopped, contexts[taskID] == context, lanes[taskID]?.id == lane.id else { throw Failure.cancelled }
-            guard ContinuousClock.now < inferenceDeadline else { throw APIProviderHTTPClient.Failure.timeout }
+            guard !inferenceDeadline.expired else { throw APIProviderHTTPClient.Failure.timeout }
             let encoded = try APIModelResponseCodec.encode(reply, stream: prepared.stream)
-            guard ContinuousClock.now < inferenceDeadline else { throw APIProviderHTTPClient.Failure.timeout }
+            guard !inferenceDeadline.expired else { throw APIProviderHTTPClient.Failure.timeout }
             // Only finite final-message metadata, correlated by the response ID
             // already retained in native usage records. Never capture the text.
             if let diagnostic = APIModelResponseCodec.finalTextDiagnostic(reply, encoded: encoded, stream: prepared.stream),
@@ -737,15 +737,15 @@ actor APIModelServer {
             try? await Self.send(connection, status: Self.errorStatus(cause), type: "application/json", body: Self.errorBody(cause, stage: stage))
         }
     }
-    private func requireInference(taskID: String, context: Context, laneID: UUID, deadline: ContinuousClock.Instant) throws {
+    private func requireInference(taskID: String, context: Context, laneID: UUID, deadline: APIInferenceDeadline) throws {
         try Task.checkCancellation()
-        guard ContinuousClock.now < deadline else { throw APIProviderHTTPClient.Failure.timeout }
+        guard !deadline.expired else { throw APIProviderHTTPClient.Failure.timeout }
         guard !stopped, !retiring.contains(taskID), contexts[taskID] == context,
               prepared[taskID]?.preparationID == context.preparationID, lanes[taskID]?.id == laneID else { throw Failure.cancelled }
     }
 
     private func performInference(_ original: APIModelResponseCodec.Request, key: String, taskID: String,
-                                  context: Context, userInputRevision: Int?, laneID: UUID, deadline: ContinuousClock.Instant,
+                                  context: Context, userInputRevision: Int?, laneID: UUID, deadline: APIInferenceDeadline,
                                   onRejection: (@Sendable (APIProviderHTTPClient.RejectionDiagnostic) -> Void)?,
                                   projectionExpectation: APIProviderHTTPClient.RequestProjectionExpectation?,
                                   requestCapture: APIRejectedRequestCapture.Ticket?,
@@ -765,7 +765,8 @@ actor APIModelServer {
         let first: APIProviderHTTPClient.Result
         do { first = try await client.request(provider: original.provider, key: key, path: original.path,
             body: original.body, modelID: original.model.id, onRejection: onRejection,
-            projectionExpectation: projectionExpectation) }
+            projectionExpectation: projectionExpectation,
+            streamDeadline: original.stream && original.provider.wireAPI == .chatCompletions ? deadline : nil) }
         catch { throw StagedFailure(stage: .requestTransport, cause: error) }
         func captureProjection(_ outcome: APIRejectedRequestCapture.ProjectionDecodeOutcome) {
             guard requestCapture?.mode == .projection else { return }
@@ -842,7 +843,8 @@ actor APIModelServer {
                 try requireUserInputSnapshot(taskID: taskID, context: context, revision: userInputRevision)
                 secondStage = .requestTransport; terminal = .transportFailed
                 let second = try await client.request(provider: correction.provider, key: key, path: correction.path,
-                    body: correction.body, modelID: correction.model.id, onRejection: onRejection)
+                    body: correction.body, modelID: correction.model.id, onRejection: onRejection,
+                    streamDeadline: correction.stream && correction.provider.wireAPI == .chatCompletions ? deadline : nil)
                 secondStage = .decode; terminal = .decodeFailed
                 switch try APIModelResponseCodec.decodeForCorrection(second, request: correction,
                     onArgumentRejection: { secondDiagnostic = $0 }, onInvalidResponse: { secondResponseDiagnostic = $0 },
@@ -861,7 +863,7 @@ actor APIModelServer {
                 }
             } catch {
                 if error is CancellationError || error as? Failure == .cancelled || error as? APIProviderHTTPClient.Failure == .cancelled { terminal = .cancelled }
-                if error as? APIProviderHTTPClient.Failure == .timeout || ContinuousClock.now >= deadline { terminal = .timedOut }
+                if error as? APIProviderHTTPClient.Failure == .timeout || deadline.expired { terminal = .timedOut }
                 if !finished {
                     let finiteSecondValidation = secondDiagnostic.flatMap {
                         Self.finiteArgumentValidation($0) ? APIModelCorrectionAccounting.FirstValidation($0) : nil

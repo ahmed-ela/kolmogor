@@ -34,6 +34,13 @@ export interface ActivityGroup {
 
 export type ConversationEntry = EntrySnapshot & { kind: 'user' | 'assistant' | 'system' };
 
+// The runtime uses the same ID for settled and unconfirmed reports. Fold
+// only its successful receipt; warnings and other system messages stay visible.
+function isSettledBrowserCleanup(entry: EntrySnapshot): boolean {
+  return entry.kind === 'system' && entry.title === 'Browser cleanup' &&
+    !!entry.turnID && entry.id === `embedded-browser-cleanup:${entry.turnID}`;
+}
+
 // A tool receipt belongs to its turn for its entire lifetime. Approval prompts
 // are presented by the native approval queue, independently of this transcript.
 function isConversationEntry(entry: EntrySnapshot): entry is ConversationEntry {
@@ -75,7 +82,9 @@ export function activityTimeline(task: TaskSnapshot): ActivityRow[] {
     const owner = entry.activityGroupID ?? legacyOwner;
     owners.set(entry.id, owner);
     if (entry.kind === 'user' && owner === activeID) ensure(owner, entry.timestamp);
-    if (hasReasoningText(entry) || entry.kind === 'tool') ensure(owner, entry.timestamp).entries.push(entry);
+    if (hasReasoningText(entry) || entry.kind === 'tool' || isSettledBrowserCleanup(entry)) {
+      ensure(owner, entry.timestamp).entries.push(entry);
+    }
   }
 
   for (const entry of task.entries) {
@@ -105,7 +114,7 @@ export function activityTimeline(task: TaskSnapshot): ActivityRow[] {
   };
   for (const entry of task.entries) {
     const owner = owners.get(entry.id)!;
-    if (!isConversationEntry(entry)) {
+    if (!isConversationEntry(entry) || isSettledBrowserCleanup(entry)) {
       if (groups.get(owner)?.entries[0]?.id === entry.id) insertGroup(owner);
       continue;
     }

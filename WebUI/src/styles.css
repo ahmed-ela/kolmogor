@@ -137,9 +137,9 @@ pre, code, .mono { font-family: ui-monospace, "SFMono-Regular", Menlo, monospace
 .agent-avatar-default { display: inline-grid; place-items: center; background: var(--surface-selected); color: var(--text-secondary); }
 .agent-avatar-settings { display: flex; align-items: center; gap: 12px; }
 .agent-avatar-actions { display: flex; align-items: center; gap: 6px; }
-.task-row:hover { background: var(--surface-hover); }
+.task-row:hover { --task-row-fill: var(--surface-hover); background: var(--task-row-fill); }
 .task-row:active, .window-drag-strip button:active, .sidebar-controls-row button:active { translate: none; }
-.task-row.selected { background: var(--surface-selected); }
+.task-row.selected { --task-row-fill: var(--surface-selected); background: var(--task-row-fill); }
 .task-row-title {
   display: block; width: 100%; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: clip; white-space: nowrap; font-size: var(--ui-text-size); line-height: 1.35;
   -webkit-mask-image: linear-gradient(to right, #000 max(0px, calc(100% - 20px)), transparent);
@@ -162,6 +162,13 @@ pre, code, .mono { font-family: ui-monospace, "SFMono-Regular", Menlo, monospace
 .agent-rail-button { position: relative; color: var(--text-secondary); grid-template-columns: var(--sidebar-icon-track); justify-items: center; padding: 0; }
 .agent-rail-button > .task-row-unread { position: absolute; top: 3px; right: 5px; box-shadow: 0 0 0 1.5px var(--sidebar); }
 .agent-rail-button > .task-row-spinner { position: absolute; right: 3px; bottom: 2px; width: 11px; height: 11px; background: var(--blue); }
+/* The glyph is masked and rotates. Its tab-colored backing must do neither. */
+.agent-rail-button > .task-row-spinner-badge {
+  position: absolute; right: 3px; bottom: 2px; width: 11px; height: 11px; border-radius: 50%;
+  background: var(--task-row-fill, var(--sidebar)); box-shadow: 0 0 0 1.5px var(--task-row-fill, var(--sidebar));
+  pointer-events: none;
+}
+.task-row-spinner-badge > .task-row-spinner { display: block; width: 100%; height: 100%; background: var(--blue); }
 
 /* Keep the work itself visually primary. */
 .workspace {
@@ -210,6 +217,7 @@ pre, code, .mono { font-family: ui-monospace, "SFMono-Regular", Menlo, monospace
 .assistant-copy :where(p, ul, ol, blockquote, pre, .response-table, hr) { margin: 0 0 12px; }
 .assistant-copy > :first-child { margin-top: 0; }
 .assistant-copy > :last-child { margin-bottom: 0; }
+.assistant-copy .chat-image-preview { max-width: 100%; max-height: 480px; width: auto; height: auto; object-fit: contain; vertical-align: middle; }
 .assistant-copy :where(h1, h2, h3, h4, h5, h6) { margin: 22px 0 8px; color: var(--text); font-weight: 600; line-height: 1.4; letter-spacing: -.2px; }
 .assistant-copy h1 { font-size: 20px; }
 .assistant-copy h2 { font-size: 17px; }

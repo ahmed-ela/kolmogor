@@ -91,7 +91,6 @@ struct ChromeDatabaseSnapshot: Sendable {
 
     /// Copies `source` and retries when the copy caught Chrome mid-write.
     static func make(of source: URL, maxBytes: Int = maxLoginDatabaseBytes, attempts: Int = 3) throws -> ChromeDatabaseSnapshot {
-        let fm = FileManager.default
         let staging = try privateStagingDirectory()
         purgeStaleSnapshots(in: staging)
         for attempt in 0..<max(1, attempts) {
