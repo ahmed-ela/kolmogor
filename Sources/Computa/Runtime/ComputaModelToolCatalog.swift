@@ -170,6 +170,18 @@ enum ComputaModelToolCatalog {
         }
         if matches(schema, legacy) { return ([schema, current], current) }
         if matches(schema, current) { return ([schema], current) }
+        // The first snapshot-capable wait still used the frozen text schema in
+        // both places. Recognize that exact version, not arbitrary patterns.
+        if var fields = current["properties"] as? [String: [String: Any]],
+           let oldFields = legacy["properties"] as? [String: [String: Any]],
+           var branches = current["oneOf"] as? [[String: Any]], !branches.isEmpty {
+            var previous = current
+            fields["text"] = oldFields["text"]
+            branches[0] = legacy
+            previous["properties"] = fields
+            previous["oneOf"] = branches
+            if matches(schema, previous) { return ([schema], current) }
+        }
         return nil
     }
 

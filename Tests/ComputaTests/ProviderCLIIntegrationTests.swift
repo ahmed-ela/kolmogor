@@ -727,7 +727,7 @@ final class ProviderCLIIntegrationTests: XCTestCase {
         let executable = directory.appendingPathComponent("agy")
         let source = #"""
         #!/usr/bin/python3
-        import json, os, subprocess, sys
+        import json, os, re, subprocess, sys
         def emit(**obj): print(json.dumps(dict(jsonrpc="2.0", **obj)), flush=True)
         mcp_proc = None
         def mcp_rpc(i, method, params):
@@ -756,6 +756,12 @@ final class ProviderCLIIntegrationTests: XCTestCase {
                     init_r = mcp_rpc(1, "initialize", {"protocolVersion": "2025-11-25"})
                     assert "tools" in init_r["result"]["capabilities"]
                     tools = mcp_rpc(2, "tools/list", {})["result"]["tools"]
+                    wait = next(t["inputSchema"] for t in tools if t["name"] == "browser_wait")
+                    for schema in (wait, wait["oneOf"][0]):
+                        pattern = schema["properties"]["text"]["pattern"]
+                        assert r"\u" not in pattern, "Go regexp rejects regex-level Unicode escapes at toolbox startup"
+                        assert not re.search(pattern, "\t\r \u0085\u00a0\u200b\u3000")
+                        assert re.search(pattern, "\u200bReady")
                     names = {t["name"] for t in tools}
                     assert "browser_tab_create" in names and "agent_list" in names and "agent_start_fresh" in names
                 result = {"sessionId": "agy-stdio", "models": {"availableModels": [{"modelId": "fixture", "name": "Fixture"}]}}
@@ -788,6 +794,7 @@ final class ProviderCLIIntegrationTests: XCTestCase {
         let runtime = ProviderCLIChats(root: store, searchDirectories: [directory.path, "/usr/bin"]) {
             events.continuation.yield($0)
         }
+        await runtime.configureEmbeddedBrowserTools(.init(transport: EmbeddedBrowserTabTransport(session: session)))
         await runtime.configureWorkspaceBrowserTools(WorkspaceBrowserToolController { [weak state] tool, data, callingID in
             guard let state else { throw AppState.WorkspaceBrowserError.unavailable }
             return try await state.executeWorkspaceBrowserTool(tool, argumentsData: data, callingTaskID: callingID)
