@@ -69,16 +69,11 @@ extension CLIQuotaReaderTests {
         let reference = try JSONDecoder().decode([String:Int].self, from: Data(text.utf8))
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
-        let db = try CodexImportStore(directory: root)
-        let importedModel = try XCTUnwrap(reference.keys.first { InstalledCodexCLI.slug($0) != nil })
-        let imported = try db.accepted(owner: "fixture", source: "fixture", snapshot: .init(title: "Usage fixture",
-            model: importedModel, pages: [Data(#"{"data":[]}"#.utf8)]))
         let prefs = isolatedTestPreferences()
-        let sidebar = try XCTUnwrap(CodexSidebarSync.installed(preferences: prefs, directory: root))
         let tasks = reference.keys.sorted().map { AgentTask(title: $0, summary: "", status: .completed, workspace: root.path, model: $0) }
         let browser = EmbeddedBrowserSession(persistent: false, defaults: prefs)
         defer { browser.shutdown() }
-        let app = AppState(tasks: tasks, preferences: prefs, browserSession: browser, desktopSidebar: sidebar)
+        let app = AppState(tasks: tasks, preferences: prefs, browserSession: browser)
         let host = NSHostingView(rootView: WebWorkspaceView(state: app))
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1000, height: 720),
                               styleMask: [.titled, .closable], backing: .buffered, defer: false)
@@ -114,7 +109,7 @@ extension CLIQuotaReaderTests {
             }
             XCTFail("Expected \(model) \(hint), saw \(seen)")
         }
-        for task in tasks where InstalledCodexCLI.slug(task.model) == nil {
+        for task in tasks {
             // A successful empty native read distinguishes a real missing allowance from a failed probe.
             if ProviderCLI(modelID:task.model) != .qwen, reference[task.model] == -1 {
                 let buckets = try await app.readSelectedCLIQuota(task.model, directory: root.path)
@@ -123,9 +118,5 @@ extension CLIQuotaReaderTests {
             app.selectTask(task.id)
             try await check(task.model, ".composer-left")
         }
-        app.workspaceTabs.showsDesktopChats = true
-        sidebar.attach(app.workspaceTabs)
-        sidebar.open(imported, in: app.workspaceTabs)
-        try await check(importedModel, ".desktop-send")
     }
 }

@@ -95,7 +95,7 @@ struct ActionApprovalRequest: Identifiable, Hashable, Sendable {
 }
 
 struct TimelineEntry: Identifiable, Hashable, Codable, Sendable {
-    let id: String
+    var id: String
     var kind: TimelineEntryKind
     var title: String
     var body: String
@@ -161,6 +161,7 @@ struct AgentTask: Identifiable, Hashable, Codable, Sendable {
     /// Latest turn for which the runtime can verify an interruption and settled tool state.
     var restartInterruptedTurnID: String?
     var restartModelFromReceipt: Bool?
+    var historyLoadError: String?
     var title: String
     var summary: String
     var status: TaskStatus
@@ -218,6 +219,7 @@ struct AgentTask: Identifiable, Hashable, Codable, Sendable {
         )
         copy.restartInterruptedTurnID = restartInterruptedTurnID
         copy.restartModelFromReceipt = restartModelFromReceipt
+        copy.historyLoadError = historyLoadError
         return copy
     }
 }

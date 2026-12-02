@@ -6,7 +6,7 @@ import XCTest
 /// Regression tests for the three crash classes found in Kolmogor crash logs:
 /// 1. Swift 6.4 LLVM DSEPass coroutine miscompilation in CodexAppServerRuntime.Core.shutdown()
 ///    when finishShutdown() returns non-empty issues under -O/-wmo.
-/// 2. RemoteWorkspaceImportTransport / RemoteWorkspaceQueueTransport deinit resurrecting a
+/// 2. RemoteWorkspaceQueueTransport deinit resurrecting a
 ///    refcount-0 `self` via `lazy var session = URLSession(..., delegate: self)` (UAF in
 ///    `-[__NSCFURLSessionDelegateWrapper didBecomeInvalidWithError:]`) and leaking via retain cycle.
 /// 3. macOS 27 ViewBridge NSRemoteView crash in NSCorrectionPanel triggered by WKWebView
@@ -78,7 +78,7 @@ final class CrashRegressionTests: XCTestCase {
     }
 
     /// Reproduces the CFNetwork `didBecomeInvalidWithError:` use-after-free when
-    /// RemoteWorkspaceImportTransport or RemoteWorkspaceQueueTransport is deallocated
+    /// RemoteWorkspaceQueueTransport is deallocated
     /// before its URLSession is ever accessed, plus verifies no retain cycle after use.
     func testRemoteWorkspaceTransportsDeallocateWithoutResurrectionOrRetainCycle() async throws {
         let origin = try XCTUnwrap(URL(string: "http://127.0.0.1:1"))
@@ -86,34 +86,23 @@ final class CrashRegressionTests: XCTestCase {
         // 1. Unused deallocation burst: previously triggered `lazy var session` inside `deinit`,
         //    passing refcount-0 `self` as URLSession delegate and crashing on CFNetwork's queue.
         for _ in 0..<32 {
-            weak var weakImport: RemoteWorkspaceImportTransport?
             weak var weakQueue: RemoteWorkspaceQueueTransport?
             do {
-                let importTransport = RemoteWorkspaceImportTransport(origin: origin) { nil }
                 let queueTransport = RemoteWorkspaceQueueTransport(origin: origin) { nil }
-                weakImport = importTransport
                 weakQueue = queueTransport
                 // Trigger signedOut path (exits before touching session)
-                do { _ = try await importTransport.importedThreads(sourceOwner: "owner") } catch {}
                 do { _ = try await queueTransport.fetchQueues() } catch {}
             }
-            XCTAssertNil(weakImport, "RemoteWorkspaceImportTransport leaked before session use")
             XCTAssertNil(weakQueue, "RemoteWorkspaceQueueTransport leaked before session use")
         }
 
         // 2. Used deallocation + concurrent access: verifies no delegate retain cycle and TSan safety.
-        weak var weakUsedImport: RemoteWorkspaceImportTransport?
         weak var weakUsedQueue: RemoteWorkspaceQueueTransport?
         do {
-            let importTransport = RemoteWorkspaceImportTransport(origin: origin) { "session=test" }
             let queueTransport = RemoteWorkspaceQueueTransport(origin: origin) { "session=test" }
-            weakUsedImport = importTransport
             weakUsedQueue = queueTransport
             await withTaskGroup(of: Void.self) { group in
                 for _ in 0..<4 {
-                    group.addTask {
-                        _ = try? await importTransport.importedThreads(sourceOwner: "owner")
-                    }
                     group.addTask {
                         _ = try? await queueTransport.fetchQueues()
                     }
@@ -122,7 +111,6 @@ final class CrashRegressionTests: XCTestCase {
         }
         // Allow CFNetwork invalidation queue to drain and verify no UAF or retain cycle.
         try await Task.sleep(for: .milliseconds(150))
-        XCTAssertNil(weakUsedImport, "RemoteWorkspaceImportTransport leaked due to URLSession delegate cycle")
         XCTAssertNil(weakUsedQueue, "RemoteWorkspaceQueueTransport leaked due to URLSession delegate cycle")
     }
 

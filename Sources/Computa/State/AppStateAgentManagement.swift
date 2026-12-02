@@ -183,7 +183,6 @@ extension AppState {
         if select {
             workspaceTabs.showsNewAgent = false
             workspaceTabs.browserIsPrimary = false
-            workspaceTabs.showsDesktopChats = false
             savedChatSelection = nil
             updateSelectedConversation(task.id, acknowledging: false)
         }

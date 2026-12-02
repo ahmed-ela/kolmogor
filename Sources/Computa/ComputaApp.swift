@@ -54,16 +54,11 @@ enum ComputaLaunchMode: Equatable {
             // Human tabs and owned ChatGPT inference tabs share this profile;
             // the privileged app UI remains in its separate WebView.
             let browser = EmbeddedBrowserSession(defaults: preferences)
-            let desktopSidebar = ComputaFeatureFlags.codexImportAndSyncEnabled
-                ? CodexSidebarSync.installed(preferences: preferences)
-                : nil
             return AppState(tasks: [], runtime: runtimeFactory(), preferences: preferences,
                             unreadCompletionStore: unreadCompletionStoreFactory(),
                             queuedPromptStore: queuedPromptStoreFactory(),
                             queueSyncTransport: queueSyncTransportFactory(),
-                            browserSession: browser,
-                            desktopSidebar: desktopSidebar,
-                            codexImportAndSyncEnabled: ComputaFeatureFlags.codexImportAndSyncEnabled)
+                            browserSession: browser)
         case .testHost:
             // A unique suite prevents even incidental test-host state changes
             // from reading or writing the application's saved access choice.
@@ -165,7 +160,6 @@ struct WorkspaceCommands: Commands {
                         || tabWorkspace.workspaceTabs.order.isEmpty
                 } else {
                     tabWorkspace.workspaceTabs.order.isEmpty
-                        || tabWorkspace.workspaceTabs.showsDesktopChats
                         || tabWorkspace.workspaceTabs.showsNewAgent
                         || tabWorkspace.commandTab(inBrowserPane: false) != nil
                 }

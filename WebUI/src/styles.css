@@ -599,29 +599,3 @@ pre { max-height: 240px; margin: 0; padding: 12px; overflow: auto; border: 1px s
 .agent-history-list button { justify-content: start; text-align: left; }
 
 .sidebar.workspace-drop-target { box-shadow: inset 0 0 0 2px var(--ring, #737373); }
-
-.codex-import-toggle { flex: none; align-self: stretch; margin: 3px var(--sidebar-end-inset) 3px var(--sidebar-inset); }
-.desktop-chat-scope { display: flex; gap: 2px; margin: 4px var(--sidebar-end-inset) 4px var(--sidebar-inset); }
-.desktop-chat-scope button { flex: 1; min-width: 0; height: 25px; font-size: 12px; }
-.desktop-chat-scope button[aria-pressed=true] { background: var(--secondary); }
-.desktop-chat-scope.compact { flex-direction: column; align-items: center; }
-.desktop-section-toggle { grid-column: 1 / -1; display: grid; grid-template-columns: var(--sidebar-icon-track) minmax(0, 1fr); align-items: center; height: 100%; width: 100%; padding: 0; border: 0; border-radius: 6px; background: transparent; text-align: start; font: inherit; color: inherit; }
-.desktop-section-toggle:hover { background: var(--surface-hover); }
-.desktop-section-toggle:active { translate: none; }
-.desktop-section-toggle .icon { justify-self: center; }
-.desktop-section-toggle[aria-expanded="true"] .icon { transform: rotate(90deg); }
-.desktop-section-toggle span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.desktop-reader-title { height: 32px; flex: none; padding-inline: max(22px, calc((100% - 720px) / 2)); border-bottom: 1px solid var(--border); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--ui-text-size); line-height: 32px; }
-.desktop-reader { flex: 1; min-height: 0; overflow: auto; padding: 20px max(22px, calc((100% - 720px) / 2)); font-size: var(--ui-text-size); user-select: text; }
-.desktop-reader article { margin-block: 18px; overflow-wrap: anywhere; }
-.desktop-reader details { margin-block: 8px; color: var(--text-secondary); }
-.desktop-reader summary { cursor: pointer; overflow-wrap: anywhere; }
-.desktop-reader article { content-visibility: auto; contain-intrinsic-size: auto 60px; }
-.desktop-attachment { max-width: 100%; max-height: 360px; }
-.desktop-history-navigation { display: flex; justify-content: flex-end; padding-inline: 12px; }
-.desktop-history-navigation button { color: var(--text-secondary); font-size: 11px; height: 24px; }
-.desktop-send, .desktop-queue { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
-.desktop-queue { justify-content: space-between; }
-.desktop-send select { margin-right: auto; max-width: 70%; color: inherit; font: inherit; background: transparent; border: 0; }
-.desktop-model-notice { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-.desktop-reader-user { white-space: pre-wrap; }

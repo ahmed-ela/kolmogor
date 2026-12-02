@@ -23,12 +23,6 @@ private struct ActiveTurnTiming {
     let startedAt: Date
 }
 
-enum ComputaFeatureFlags {
-    /// Gates Codex Desktop chat import/sync and the Agents/Imports sidebar switcher
-    /// while Kolmogor transitions toward persistent bots/agents (see issue #205).
-    static let codexImportAndSyncEnabled = false
-}
-
 @MainActor
 @Observable
 final class AppState {
@@ -110,7 +104,6 @@ final class AppState {
     @ObservationIgnored private var didStartWebsiteModelDiscovery = false
     @ObservationIgnored private var startupWebsiteModelProviders: [String] = []
     @ObservationIgnored private var startupWebsiteModelAttemptedProviders: Set<String> = []
-    @ObservationIgnored private var rejectedWebsiteModelRefreshes: Set<String> = []
     @ObservationIgnored private var startupWebsiteModelInterruptedProviders: Set<String> = []
     @ObservationIgnored private var startupWebsiteModelRefreshTask: Task<Void, Never>?
     @ObservationIgnored private var startupWebsiteModelIdleObservation: UUID?
@@ -170,25 +163,6 @@ final class AppState {
     var chromeProfileImportStatus: String?
     var importingChromeProfile = false
     @ObservationIgnored var chromeImportSourceRoot = ChromeProfileLibrary.chromeRoot
-    var workspaceCodexImportStatus: String?
-    var importingWorkspaceCodexChats = false
-    @ObservationIgnored private var workspaceCodexImportTask: Task<Void, Never>?
-    @ObservationIgnored private var lastWorkspaceCodexImportProgress: WorkspaceCodexImportProgress?
-    @ObservationIgnored private var lastWorkspaceCodexImportPublish: ContinuousClock.Instant?
-    @ObservationIgnored var makeWorkspaceCodexImportClient: @MainActor () -> CodexDesktopSidebarClient = {
-        CodexDesktopSidebarClient(
-            candidates: InstalledCodexCLI.candidateURLs,
-            home: FileManager.default.homeDirectoryForCurrentUser,
-            codexHome: InstalledCodexCLI.userProfile
-        )
-    }
-    @ObservationIgnored var makeWorkspaceCodexImportTransport: @MainActor () -> any WorkspaceCodexImportTransport = {
-        RemoteWorkspaceImportTransport(origin: WorkspaceAccountWindow.defaultOrigin) {
-            await WorkspaceAccountWindow.sessionCookieHeader()
-        }
-    }
-    let codexImportAndSyncEnabled: Bool
-    let desktopSidebar: CodexSidebarSync?
     let workspaceLayout: WorkspaceLayout
     var mixesBrowserTabsInSidebar: Bool { workspaceLayout.mixesBrowserTabs }
     let workspaceWindows: WorkspaceWindows
@@ -329,8 +303,6 @@ final class AppState {
         browserSession: EmbeddedBrowserSession? = nil,
         agentAvatarStore: AgentAvatarStore = .shared,
         modelSwitchTranscriptStore: ModelSwitchTranscriptStore = .shared,
-        desktopSidebar: CodexSidebarSync? = nil,
-        codexImportAndSyncEnabled: Bool? = nil,
         workspaceLayout: WorkspaceLayout = .chatListWithSidePane,
         websiteModelDiscovery: (@MainActor (String) async throws -> [WebsiteModelChoice])? = nil,
         websiteModeDiscovery: (@MainActor (String) async throws -> [WebsiteModeChoice])? = nil,
@@ -348,17 +320,11 @@ final class AppState {
         keepsVerticalBrowserTabsExpanded = preferences.bool(forKey: Self.verticalBrowserTabsExpandedKey)
         browserAddressPlacement = preferences.string(forKey: Self.addressPlacementKey)
             .flatMap(BrowserAddressPlacement.init(rawValue:)) ?? .titleBar
-        let codexImportsEnabled = codexImportAndSyncEnabled ?? (desktopSidebar != nil)
-        self.codexImportAndSyncEnabled = codexImportsEnabled
-        self.desktopSidebar = codexImportsEnabled ? desktopSidebar : nil
         self.workspaceLayout = workspaceLayout
         var localRecords: [FirstMessageStore.Record] = []
         do { localRecords = try runtime?.firstMessageStore?.load() ?? [] }
         catch { FirstMessageStore.log.error("Local first-message history could not be loaded.") }
         workspaceWindows = WorkspaceWindows(defaults: preferences, firstMessages: localRecords)
-        if !codexImportsEnabled {
-            workspaceWindows.primary.showsDesktopChats = false
-        }
         workspaceWindows.primary.isSidebarCollapsed = preferences.bool(forKey: Self.sidebarCollapsedKey)
         self.unreadCompletionStore = unreadCompletionStore
         do { unreadCompletions = try unreadCompletionStore?.load() ?? [:] }
@@ -568,7 +534,7 @@ final class AppState {
         let temporaryKeys = Set(temporaryDrafts.map { $0.lowercased() })
         let profiles = workspaceTabs.agents.filter { !temporaryKeys.contains($0.key) }
         let deletedIDs = workspaceTabs.deletedAgentIDs.sorted()
-        workspaceTabs.save(SavedWorkspace(importedChatID: selectionWindow.importedChatID, showsImportedChats: selectionWindow.showsDesktopChats ? true : nil, thinkingSelections: threadThinkingSelections.isEmpty ? nil : threadThinkingSelections, agents: profiles.isEmpty ? nil : profiles, deletedAgentIDs: deletedIDs.isEmpty ? nil : deletedIDs, order: order,
+        workspaceTabs.save(SavedWorkspace(thinkingSelections: threadThinkingSelections.isEmpty ? nil : threadThinkingSelections, agents: profiles.isEmpty ? nil : profiles, deletedAgentIDs: deletedIDs.isEmpty ? nil : deletedIDs, order: order,
             pinnedCount: pins.isEmpty ? nil : pins.count, selectedAgent: selected, drafts: drafts,
             browserProfile: pages.isEmpty ? nil : browserSession.workspaceProfileID,
             pages: pages, selectedPage: selectedPage, browserIsPrimary: selectedPage != nil && (selectionWindow.browserIsPrimary || returningPin?.kind == .browser),
@@ -833,8 +799,9 @@ final class AppState {
         let read = Task { () throws -> [CodexCLIUsage.Bucket] in
             if InstalledCodexCLI.slug(model) != nil {
                 // A passive meter must never restart the agent runtime or interrupt a turn.
-                let client = CodexDesktopSidebarClient(candidates: InstalledCodexCLI.candidateURLs,
-                    home: FileManager.default.homeDirectoryForCurrentUser, codexHome: InstalledCodexCLI.userProfile)
+                let client = PrivateCodexCLIClient(candidates: InstalledCodexCLI.candidateURLs,
+                    home: FileManager.default.homeDirectoryForCurrentUser,
+                    codexHome: InstalledCodexCLI.privateProfile(appHome: CodexAppServerRuntime.Configuration.localQwen.codexHomePath))
                 do {
                     let buckets = try await client.usage()
                     await client.close()
@@ -1066,17 +1033,6 @@ final class AppState {
     func refreshWebsiteModels(provider: String) async {
         guard WebsiteModelCatalog.discoveryProviders.contains(provider), canRefreshWebsiteModels else { return }
         await refreshWebsiteModels(providers: [provider], retryBlocked: true)
-    }
-
-    func refreshAfterUnavailableImportedModel(_ modelID: String, error: Error) async {
-        guard error as? EmbeddedWebModelTransport.Failure == .modelUnavailable,
-              let selection = WebsiteModelCatalog.importedSelection(for: modelID),
-              WebsiteModelCatalog.discoveryProviders.contains(selection.provider),
-              canRefreshWebsiteModels, rejectedWebsiteModelRefreshes.insert(selection.provider).inserted
-        else { return }
-        // Refresh only the account's menu. The original submission remains failed and
-        // its model remains selected until the user explicitly chooses another.
-        await refreshWebsiteModels(providers: [selection.provider], retryBlocked: false)
     }
 
     private var humanWebsiteRecoveryIsIdle: Bool {
@@ -1470,7 +1426,6 @@ final class AppState {
 
     func updateSelectedConversation(_ id: AgentTask.ID?, acknowledging: Bool) {
         workspaceTabs.expandedBrowserRailCollapsed = nil
-        workspaceTabs.showsDesktopChats = false
         workspaceTabs.showsNewAgent = false
         savedChatSelection = nil
         taskSelectionRevision &+= 1
@@ -1540,10 +1495,11 @@ final class AppState {
         workspaceTabs.bindAgent(draft: taskID, thread: stable)
         tasks[index].runtimeThreadID = stable
         if boundModelByTask[taskID] == nil { boundModelByTask[taskID] = tasks[index].model }
+        let previousQueueThread = modelSwitchRecord(for: tasks[index])?.pendingSourceThreadID
+        rebindPersistedQueue(draftID: taskID, threadID: stable, from: previousQueueThread)
         rebindModelSwitchRecord(taskID: taskID, threadID: stable)
         rememberThreadThinkingSelection(tasks[index])
         bindFirstMessage(taskID: taskID, threadID: stable)
-        rebindPersistedQueue(draftID: taskID, threadID: stable)
         saveWorkspace()
         return true
     }
@@ -1633,7 +1589,6 @@ final class AppState {
         ))
         workspaceTabs.newAgentDraft = draft
         workspaceTabs.launcherChat = .init(taskID: draft.task.id, unsentDraft: nil)
-        workspaceTabs.showsDesktopChats = false
         workspaceTabs.showsNewAgent = true
         savedChatSelection = nil
         taskSelectionRevision &+= 1
@@ -2424,10 +2379,11 @@ final class AppState {
                 restartReceipts = []
             }
             let history = try await runtime.loadWorkspaceHistory(including:
-                Set(openThreads).union(unreadThreads).union(queuedThreads).union(restartReceipts.map(\.threadID)))
+                Set(openThreads).union(unreadThreads).union(queuedThreads).union(restartReceipts.map(\.threadID)),
+                excluding: workspaceWindows.primary.deletedAgentIDs)
             guard !Task.isCancelled, !isShuttingDown else { return }
             if taskSnapshotRevision == snapshotRevisionBeforeLoading {
-                loadModelSwitchRecords()
+                loadModelSwitchRecords(history: history.tasks)
                 let hidden = workspaceWindows.primary.deletedAgentIDs.union(modelSwitchSupersededIDs())
                 savedChats = history.savedChats.filter { !hidden.contains($0.id.lowercased()) }
                 let filteredTasks = history.tasks.compactMap { rawTask -> AgentTask? in
@@ -2512,56 +2468,7 @@ final class AppState {
         guard !isShuttingDown else { return }
         saveWorkspace(includingOpenWindows: true)
         isShuttingDown = true
-        workspaceCodexImportTask?.cancel()
         startupQueueSyncTask?.cancel()
-    }
-
-    func startWorkspaceCodexImport() {
-        guard codexImportAndSyncEnabled, !isShuttingDown, !importingWorkspaceCodexChats else { return }
-        importingWorkspaceCodexChats = true
-        workspaceCodexImportStatus = "Checking Codex chats…"
-        lastWorkspaceCodexImportProgress = nil
-        lastWorkspaceCodexImportPublish = nil
-        let client = makeWorkspaceCodexImportClient()
-        let transport = makeWorkspaceCodexImportTransport()
-        let clock = ContinuousClock()
-        let publishProgress: @Sendable (WorkspaceCodexImportProgress) async -> Void = { @MainActor [weak self] progress in
-            guard let self, !self.isShuttingDown else { return }
-            self.lastWorkspaceCodexImportProgress = progress
-            let now = clock.now
-            if self.lastWorkspaceCodexImportPublish == nil || now - self.lastWorkspaceCodexImportPublish! >= .milliseconds(250) || progress.completed == progress.total {
-                self.lastWorkspaceCodexImportPublish = now
-                self.workspaceCodexImportStatus = progress.statusText(inProgress: true)
-            }
-        }
-        workspaceCodexImportTask = Task { @MainActor [weak self] in
-            defer {
-                self?.importingWorkspaceCodexChats = false
-                self?.workspaceCodexImportTask = nil
-                self?.lastWorkspaceCodexImportProgress = nil
-                self?.lastWorkspaceCodexImportPublish = nil
-            }
-            do {
-                let result = try await WorkspaceCodexImporter.importAll(client: client, transport: transport, onProgress: publishProgress)
-                guard let self, !self.isShuttingDown else { return }
-                self.workspaceCodexImportStatus = result.statusText(inProgress: false)
-            } catch is CancellationError {
-                guard let self, !self.isShuttingDown else { return }
-                if let saved = self.lastWorkspaceCodexImportProgress?.imported, saved > 0 {
-                    let noun = saved == 1 ? "chat" : "chats"
-                    self.workspaceCodexImportStatus = "Import canceled after saving \(saved) Codex \(noun) to your workspace."
-                } else {
-                    self.workspaceCodexImportStatus = "Codex workspace import canceled."
-                }
-            } catch {
-                guard let self, !self.isShuttingDown else { return }
-                self.workspaceCodexImportStatus = error.localizedDescription
-            }
-        }
-    }
-
-    func cancelWorkspaceCodexImport() {
-        workspaceCodexImportTask?.cancel()
     }
 
     func shutdownRuntime() async -> RuntimeShutdownReport {
@@ -2830,7 +2737,8 @@ final class AppState {
                 if tasks[index].runtimeThreadID == nil, let thread = replacement.runtimeThreadID {
                     workspaceTabs.bindAgent(draft: task.id, thread: thread)
                     bindFirstMessage(taskID: task.id, threadID: thread)
-                    rebindPersistedQueue(draftID: task.id, threadID: thread)
+                    rebindPersistedQueue(draftID: task.id, threadID: thread,
+                                         from: modelSwitchRecord(for: tasks[index])?.pendingSourceThreadID)
                     rebindModelSwitchRecord(taskID: task.id, threadID: thread)
                 }
                 stitchModelSwitchHistory(onto: &replacement)
@@ -3192,13 +3100,34 @@ final class AppState {
         guard !Task.isCancelled else { return .notDelivered("Submission was cancelled before delivery.") }
         retireWebsiteModelSelections()
         guard let userText = validatedPrompt(rawPrompt), !isShuttingDown, !isBusy(taskID: taskID),
-              registerSubmittedTask(taskID), let index = tasks.firstIndex(where: { $0.id == taskID })
+              registerSubmittedTask(taskID), let initial = tasks.firstIndex(where: { $0.id == taskID })
         else {
             return .notDelivered("Submission was rejected before delivery.")
         }
 
         guard !missingRuntimeThreads.contains(taskID) else {
             return .notDelivered("This chat’s runtime history must load before sending another message.")
+        }
+        if tasks[initial].historyLoadError != nil, let runtime {
+            let threadID = tasks[initial].runtimeThreadID ?? taskID
+            do {
+                let loaded = try await runtime.readSavedChat(threadID)
+                guard !isShuttingDown, !Task.isCancelled, !isBusy(taskID: taskID),
+                      let current = tasks.firstIndex(where: { $0.id == taskID }),
+                      tasks[current].runtimeThreadID == threadID,
+                      tasks[current].historyLoadError != nil, loaded.historyLoadError == nil else {
+                    return .notDelivered("The chat changed while its history was loading. Try again.")
+                }
+                var restored = loaded.withID(taskID)
+                boundModelByTask[taskID] = loaded.model
+                restored.model = tasks[current].model
+                restored.thinkingEffort = tasks[current].thinkingEffort
+                stitchModelSwitchHistory(onto: &restored)
+                tasks[current] = restored
+            } catch { return .notDelivered(error.localizedDescription) }
+        }
+        guard let index = tasks.firstIndex(where: { $0.id == taskID }), tasks[index].historyLoadError == nil else {
+            return .notDelivered("Load this conversation’s history before sending.")
         }
         let task = tasks[index]
         let isHandoff = needsCrossProviderHandoff(for: task)
@@ -3207,7 +3136,9 @@ final class AppState {
         let wirePrompt: String
         let newThread: Bool
         if isHandoff {
-            let prepared = prepareCrossProviderModelSwitch(taskIndex: index, userText: userText)
+            let prepared: PreparedCrossProviderHandoff
+            do { prepared = try prepareCrossProviderModelSwitch(taskIndex: index, userText: userText) }
+            catch { return .notDelivered("Could not save this conversation before switching models. " + error.localizedDescription) }
             submitTaskID = prepared.backendTaskID
             displayPrompt = prepared.displayPrompt
             wirePrompt = prepared.wirePrompt
@@ -3782,7 +3713,9 @@ final class AppState {
     }
 
     private func canonicalQueueKey(for taskID: AgentTask.ID) -> String? {
-        let resolved = tasks.first(where: { $0.id == taskID })?.runtimeThreadID ?? taskID
+        let task = tasks.first { $0.id == taskID }
+        let previous = task.flatMap { modelSwitchRecord(for: $0)?.pendingSourceThreadID }
+        let resolved = task?.runtimeThreadID ?? previous ?? taskID
         return QueuedPromptStore.canonicalKey(resolved)
     }
 
@@ -3810,10 +3743,14 @@ final class AppState {
         scheduleServerQueueSync(canonicalKey: key)
     }
 
-    private func rebindPersistedQueue(draftID: AgentTask.ID, threadID: String) {
-        guard let oldKey = QueuedPromptStore.canonicalKey(draftID),
+    func rebindPersistedQueue(draftID: AgentTask.ID, threadID: String, from previousThread: String? = nil) {
+        guard let oldKey = QueuedPromptStore.canonicalKey(previousThread ?? draftID),
               let newKey = QueuedPromptStore.canonicalKey(threadID),
               oldKey != newKey else { return }
+        // A prior bind may already have written the destination and retired
+        // the old queue before the handoff record was committed.
+        if previousThread != nil, persistedQueueRecords[newKey] != nil,
+           persistedQueueRecords[oldKey]?.prompts.isEmpty != false { return }
         let oldRecord = persistedQueueRecords.removeValue(forKey: oldKey)
         if restoredUnpausedQueueKeys.remove(oldKey) != nil {
             restoredUnpausedQueueKeys.insert(newKey)
@@ -3828,8 +3765,14 @@ final class AppState {
             paused: paused,
             updatedAtMs: max(nowMs, previousMs + 1)
         )
+        if previousThread != nil, let oldRecord {
+            // Superseded provider threads are still visible to workspace sync.
+            // Retire their old queue before it can be downloaded a second time.
+            persistedQueueRecords[oldKey] = .init(prompts: [], paused: false, updatedAtMs: max(nowMs, oldRecord.updatedAtMs + 1))
+        }
         persistedQueueRecords = QueuedPromptStore.pruned(persistedQueueRecords)
         writePersistedQueueStore()
+        if previousThread != nil { scheduleServerQueueSync(canonicalKey: oldKey) }
         scheduleServerQueueSync(canonicalKey: newKey)
     }
 

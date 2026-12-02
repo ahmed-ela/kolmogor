@@ -5052,7 +5052,7 @@ private actor TabLauncherRuntime: AgentRuntimeClient {
     let history: WorkspaceHistory
     init(history: WorkspaceHistory = WorkspaceHistory(tasks: [])) { self.history = history }
     func loadTasks() async throws -> [AgentTask] { history.tasks }
-    func loadWorkspaceHistory(including threadIDs: Set<String>) async throws -> WorkspaceHistory { history }
+    func loadWorkspaceHistory(including threadIDs: Set<String>, excluding deletedIDs: Set<String>) async throws -> WorkspaceHistory { history }
     nonisolated func events() -> AsyncStream<AgentRuntimeEvent> { AsyncStream { $0.finish() } }
     func submit(prompt: String, toTaskID taskID: String, modelID: String) async throws {
         submissions.append((taskID, prompt, modelID))

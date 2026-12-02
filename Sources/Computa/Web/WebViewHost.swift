@@ -96,12 +96,6 @@ struct WebWorkspaceView: View {
         GeometryReader { geometry in
             state.workspaceWindows.withWindow(windowTabs) { workspace(topInset: geometry.safeAreaInsets.top) }
         }
-        .onAppear { if windowTabs.showsDesktopChats { state.desktopSidebar?.attach(windowTabs) } }
-        .onChange(of: windowTabs.showsDesktopChats) { _, visible in
-            if visible { state.desktopSidebar?.attach(windowTabs) }
-            else { state.desktopSidebar?.detach(windowTabs) }
-        }
-        .onDisappear { state.desktopSidebar?.detach(windowTabs) }
         .focusedSceneValue(\.tabWorkspace, state)
         .focusedSceneValue(\.workspaceSidebarCollapsed, launcherAllowed && !commandPanelPresented ? sidebarCollapseBinding : nil)
         .focusedSceneValue(\.browserPageCommandsAllowed, launcherAllowed && !commandPanelPresented)
@@ -200,7 +194,7 @@ struct WebWorkspaceView: View {
         var snapshot = WebUISnapshot(state: state, titlebarHeight: rowHeight)
         snapshot.trafficLightClearance = trafficLightClearance
         snapshot.isTaskSidebarPeeked = sidebarPeeked
-        snapshot.canViewConversation = !sidebarOnly && !windowTabs.showsDesktopChats && controlActiveState == .key && launcherAllowed && !commandPanelPresented
+        snapshot.canViewConversation = !sidebarOnly && controlActiveState == .key && launcherAllowed && !commandPanelPresented
         return ZStack(alignment: .center) {
             workspacePanes {
                 CodexWebView(
@@ -380,7 +374,7 @@ private struct CodexWebView: NSViewRepresentable {
     func makeNSView(context: Context) -> WKWebView {
         let controller = WKUserContentController()
         controller.add(context.coordinator, name: WebBridge.handlerName)
-        controller.addScriptMessageHandler(context.coordinator, contentWorld: .page, name: WebBridge.conversationHandler)
+        controller.addScriptMessageHandler(context.coordinator, contentWorld: .page, name: WebBridge.quotaHandler)
         if WebBridge.diagnosticsEnabled {
             controller.addUserScript(WKUserScript(
                 source: WebBridge.diagnosticBootstrapScript,
@@ -446,7 +440,7 @@ private struct CodexWebView: NSViewRepresentable {
         webView.configuration.userContentController.removeScriptMessageHandler(
             forName: WebBridge.handlerName
         )
-        webView.configuration.userContentController.removeScriptMessageHandler(forName: WebBridge.conversationHandler, contentWorld: .page)
+        webView.configuration.userContentController.removeScriptMessageHandler(forName: WebBridge.quotaHandler, contentWorld: .page)
         webView.navigationDelegate = nil
     }
 
@@ -482,7 +476,7 @@ private final class WindowConfiguredWebView: WKWebView {
 
     private var composerFocusRequest: UUID? {
         guard let tabs = windowTabs, !tabs.isClosed, !tabs.isBrowserExpanded, tabs.showsNewAgent,
-              !tabs.showsDesktopChats, let request = tabs.launcherChat, request.taskID == tabs.presentedTaskID,
+              let request = tabs.launcherChat, request.taskID == tabs.presentedTaskID,
               tabs.presentedSheet == nil, !tabs.isAPIProvidersPresented, state?.approvalGateBlocksInteraction == false
         else { return nil }
         return request.id

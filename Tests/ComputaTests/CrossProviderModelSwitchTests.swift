@@ -137,10 +137,12 @@ final class CrossProviderModelSwitchTests: XCTestCase {
             entries: [initialTurnUser, initialTurnAssistant]
         )
 
+        let queueStore = QueuedPromptStore(fileURL: dir.appendingPathComponent("Queues/queue-state"))
         let state = AppState(
             tasks: [initialTask],
             runtime: runtime,
             preferences: prefs,
+            queuedPromptStore: queueStore,
             browserSession: session,
             modelSwitchTranscriptStore: store
         )
@@ -181,7 +183,10 @@ final class CrossProviderModelSwitchTests: XCTestCase {
 
         // Timeline keeps original logical task.id, prior turns, switch marker, and CLEAN user text (no sentinel)!
         let liveAfterCodexSubmit = try XCTUnwrap(state.tasks.first { $0.id == initialTaskID })
-        XCTAssertEqual(liveAfterCodexSubmit.entries.first?.id, "u1")
+        let oldUserID = try XCTUnwrap(liveAfterCodexSubmit.entries.first { $0.body == initialTurnUser.body }?.id)
+        let oldReplyID = try XCTUnwrap(liveAfterCodexSubmit.entries.first { $0.body == initialTurnAssistant.body }?.id)
+        XCTAssertNotEqual(oldUserID, "u1")
+        XCTAssertNotEqual(oldReplyID, "a1")
         XCTAssertTrue(liveAfterCodexSubmit.entries.contains { $0.kind == .system && $0.title == ModelSwitchHandoff.switchSystemTitle })
         XCTAssertEqual(liveAfterCodexSubmit.entries.last?.body, "Write a regression test for bug #42")
 
@@ -191,8 +196,8 @@ final class CrossProviderModelSwitchTests: XCTestCase {
         XCTAssertEqual(state.tasks.first?.runtimeThreadID, codexThreadID)
         XCTAssertEqual(state.workspaceTabs.agent(for: try XCTUnwrap(state.tasks.first))?.name, "Debugger Bot")
 
-        let codexUserEntry = TimelineEntry(id: "u2", kind: .user, title: "You", body: codexSubmission.prompt)
-        let codexAssistantEntry = TimelineEntry(id: "a2", kind: .assistant, title: "Kolmogor", body: "Added ParserRegressionTests.swift.")
+        let codexUserEntry = TimelineEntry(id: "u1", kind: .user, title: "You", body: codexSubmission.prompt)
+        let codexAssistantEntry = TimelineEntry(id: "a1", kind: .assistant, title: "Kolmogor", body: "Added ParserRegressionTests.swift.")
         let codexBackendTask = AgentTask(
             id: codexSubmission.taskID,
             runtimeThreadID: codexThreadID,
@@ -208,14 +213,19 @@ final class CrossProviderModelSwitchTests: XCTestCase {
 
         let afterCodexUpsert = try XCTUnwrap(state.tasks.first { $0.id == initialTaskID })
         XCTAssertEqual(afterCodexUpsert.title, "Bug #42 investigation", "Preserved title must survive handoff")
-        XCTAssertTrue(afterCodexUpsert.entries.contains { $0.id == "u1" })
+        XCTAssertTrue(afterCodexUpsert.entries.contains { $0.id == oldUserID })
+        XCTAssertTrue(afterCodexUpsert.entries.contains { $0.id == oldReplyID })
+        XCTAssertEqual(afterCodexUpsert.entries.first(where: { $0.id == "u1" })?.body, "Write a regression test for bug #42")
         XCTAssertTrue(afterCodexUpsert.entries.contains { $0.id == "a1" })
-        XCTAssertEqual(afterCodexUpsert.entries.first(where: { $0.id == "u2" })?.body, "Write a regression test for bug #42")
-        XCTAssertTrue(afterCodexUpsert.entries.contains { $0.id == "a2" })
         XCTAssertFalse(afterCodexUpsert.entries.contains { $0.body.contains(ModelSwitchHandoff.startMarker) })
 
         // 3. Chain a SECOND cross-provider switch: Codex CLI -> ChatGPT website model!
         XCTAssertTrue(state.setTaskModel(chatGPTModel, taskID: initialTaskID))
+        state.apply(.taskStatusChanged(taskID: codexSubmission.taskID, status: .running))
+        let acceptedQueue = await state.submitOrQueue(prompt: "Keep this follow-up paused", toTaskID: initialTaskID)
+        XCTAssertTrue(acceptedQueue)
+        state.pauseQueue(taskID: initialTaskID)
+        state.apply(.taskStatusChanged(taskID: codexSubmission.taskID, status: .completed))
         let deliveredChatGPT = await state.submit(prompt: "Summarize our findings for the PR", toTaskID: initialTaskID)
         XCTAssertTrue(deliveredChatGPT)
         let rawChatGPTSubmission = await runtime.lastSubmission()
@@ -225,7 +235,6 @@ final class CrossProviderModelSwitchTests: XCTestCase {
         XCTAssertTrue(chatGPTSubmission.prompt.contains("Added ParserRegressionTests.swift."))
 
         let chatGPTThreadID = UUID().uuidString.lowercased()
-        state.apply(.taskThreadBound(taskID: chatGPTSubmission.taskID, threadID: chatGPTThreadID))
         let chatGPTUser = TimelineEntry(id: "u3", kind: .user, title: "You", body: chatGPTSubmission.prompt)
         let chatGPTAssistant = TimelineEntry(id: "a3", kind: .assistant, title: "Kolmogor", body: "PR summary ready.")
         let chatGPTBackendTask = AgentTask(
@@ -238,6 +247,31 @@ final class CrossProviderModelSwitchTests: XCTestCase {
             model: chatGPTModel,
             entries: [chatGPTUser, chatGPTAssistant]
         )
+        // Simulate interruption after dispatch, before the binding event. Use
+        // separate stores so neither recovery path can depend on live state.
+        let (recoveryStore, recoveryDir) = try temporaryHandoffStore()
+        defer { try? FileManager.default.removeItem(at: recoveryDir) }
+        for record in store.loadAll() { try recoveryStore.save(record) }
+        let recoveryQueue = QueuedPromptStore(fileURL: recoveryDir.appendingPathComponent("Queues/queue-state"))
+        try recoveryQueue.save(queueStore.load())
+        let recoveryPrefs = isolatedTestPreferences()
+        let recoverySession = EmbeddedBrowserSession(persistent: false, defaults: recoveryPrefs)
+        defer { recoverySession.shutdown() }
+        let recovering = AppState(tasks: [], runtime: runtime, preferences: recoveryPrefs,
+                                  queuedPromptStore: recoveryQueue, browserSession: recoverySession,
+                                  modelSwitchTranscriptStore: recoveryStore)
+        recovering.loadModelSwitchRecords(history: [initialTask, codexBackendTask])
+        XCTAssertNotNil(recovering.modelSwitchRecord(for: codexBackendTask))
+        XCTAssertEqual(try recoveryQueue.load()[codexThreadID]?.prompts.count, 1)
+        recovering.loadModelSwitchRecords(history: [initialTask, codexBackendTask, chatGPTBackendTask])
+        recovering.loadModelSwitchRecords(history: [initialTask, codexBackendTask, chatGPTBackendTask])
+        XCTAssertNotNil(recovering.modelSwitchRecord(for: chatGPTBackendTask))
+        let queues = try recoveryQueue.load()
+        XCTAssertEqual(queues[codexThreadID]?.prompts.count, 0)
+        XCTAssertEqual(queues[chatGPTThreadID]?.prompts.count, 1)
+        XCTAssertEqual(queues[chatGPTThreadID]?.paused, true)
+
+        state.apply(.taskThreadBound(taskID: chatGPTSubmission.taskID, threadID: chatGPTThreadID))
         state.apply(.taskUpserted(AgentTask(
             id: chatGPTSubmission.taskID,
             runtimeThreadID: chatGPTThreadID,
@@ -252,6 +286,7 @@ final class CrossProviderModelSwitchTests: XCTestCase {
 
         // 4. Simulate full app restart where the runtime returns ALL 3 backend threads!
         let restartRuntime = SwitchRecordingRuntime(
+            providerModels: [.claude: [LocalModelOption(id: claudeModel, label: "Claude Code", detail: "", highMemory: false)]],
             history: WorkspaceHistory(
                 tasks: [initialTask, codexBackendTask, chatGPTBackendTask],
                 savedChats: [
@@ -266,6 +301,7 @@ final class CrossProviderModelSwitchTests: XCTestCase {
             tasks: [],
             runtime: restartRuntime,
             preferences: prefs,
+            queuedPromptStore: queueStore,
             browserSession: restartedSession,
             modelSwitchTranscriptStore: store
         )
@@ -281,12 +317,35 @@ final class CrossProviderModelSwitchTests: XCTestCase {
         XCTAssertEqual(restored.id, chatGPTThreadID)
         XCTAssertEqual(restored.title, "Bug #42 investigation")
         XCTAssertEqual(restarted.workspaceTabs.agent(for: restored)?.name, "Debugger Bot")
-        XCTAssertTrue(restored.entries.contains { $0.id == "u1" })
-        XCTAssertTrue(restored.entries.contains { $0.id == "a1" })
-        XCTAssertTrue(restored.entries.contains { $0.id == "a2" })
+        XCTAssertTrue(restored.entries.contains { $0.id == oldUserID })
+        XCTAssertTrue(restored.entries.contains { $0.id == oldReplyID })
+        XCTAssertTrue(restored.entries.contains { $0.body == codexAssistantEntry.body })
         XCTAssertEqual(restored.entries.first(where: { $0.id == "u3" })?.body, "Summarize our findings for the PR")
         XCTAssertTrue(restored.entries.contains { $0.id == "a3" })
         XCTAssertFalse(restored.entries.contains { $0.body.contains(ModelSwitchHandoff.startMarker) })
+
+        let queued = try XCTUnwrap(restarted.queuedPrompts[restored.id]?.first)
+        XCTAssertEqual(queued.text, "Keep this follow-up paused")
+        XCTAssertTrue(restarted.pausedQueueTaskIDs.contains(restored.id))
+        XCTAssertTrue(try queueStore.load()[codexThreadID]?.prompts.isEmpty == true)
+        XCTAssertTrue(restarted.deleteQueuedPrompt(taskID: restored.id, id: queued.id))
+
+        restarted.connectModelProvider(route: ProviderCLI.claude.route)
+        let refreshDeadline = ContinuousClock.now + .seconds(5)
+        while !restarted.modelOptions.contains(where: { $0.id == claudeModel }), ContinuousClock.now < refreshDeadline {
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        XCTAssertTrue(restarted.setTaskModel(claudeModel, taskID: restored.id))
+        let returned = await restarted.submit(prompt: "Continue on the original provider", toTaskID: restored.id)
+        XCTAssertTrue(returned)
+        let last = await restartRuntime.lastSubmission()
+        let back = try XCTUnwrap(last)
+        for text in ["Start investigating bug #42", "Added ParserRegressionTests.swift.", "PR summary ready."] {
+            XCTAssertTrue(back.prompt.contains(text))
+        }
+        restarted.apply(.taskThreadBound(taskID: back.taskID, threadID: back.taskID))
+        restarted.apply(.taskStatusChanged(taskID: back.taskID, status: .completed))
+        XCTAssertEqual(restarted.tasks.count, 1)
 
         // 5. Deleting the stitched agent cleans up the handoff record and tombstones ALL superseded threads!
         _ = try restarted.deleteAgent(id: restored.id)
@@ -328,7 +387,7 @@ private actor SwitchRecordingRuntime: AgentRuntimeClient {
 
     nonisolated func events() -> AsyncStream<AgentRuntimeEvent> { stream.stream }
     func loadTasks() async throws -> [AgentTask] { history.tasks }
-    func loadWorkspaceHistory(including _: Set<String>) async throws -> WorkspaceHistory { history }
+    func loadWorkspaceHistory(including _: Set<String>, excluding deletedIDs: Set<String>) async throws -> WorkspaceHistory { history }
     func providerCLIModels(_ provider: ProviderCLI) async throws -> [LocalModelOption] { providerModels[provider] ?? [] }
     func installedCLIModels() async throws -> [LocalModelOption] { installedCodexModels }
     func configureWorkspace(path: String, forTaskID taskID: AgentTask.ID) async throws {

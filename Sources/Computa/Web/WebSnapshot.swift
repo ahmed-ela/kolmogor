@@ -63,13 +63,6 @@ struct WebUISnapshot: Codable, Equatable, Sendable {
     let agentNames: [String: String]
     let agentAvatars: [String: String]
     let canStartFresh: Bool
-    let desktopSections: [CodexDesktopSidebarClient.Section]?
-    let desktopSidebarError: String?
-    let codexImportSections: [CodexDesktopSidebarClient.Section]?
-    let codexImportError: String?
-    let codexImportRequest: UUID?
-    let showsDesktopChats: Bool
-    let desktopReader: CodexSidebarSync.Reader?
     let savedChats: [SavedChatSummary]
     let savedChatSelection: AppState.SavedChatSelection?
     let newAgentDraft: WebTaskSnapshot?
@@ -98,9 +91,6 @@ struct WebUISnapshot: Codable, Equatable, Sendable {
     let review: AppReviewState?
     let chromeProfileImportStatus: String?
     let importingChromeProfile: Bool
-    let codexImportAndSyncEnabled: Bool
-    let workspaceCodexImportStatus: String?
-    let importingWorkspaceCodexChats: Bool
     let isSettingsPresented: Bool
     let promptReceipts: [PromptReceipt]
 
@@ -156,15 +146,6 @@ struct WebUISnapshot: Codable, Equatable, Sendable {
         priorAgentConversationIDs = prior.union(priorLocalIDs).sorted()
         agentNames = names
         agentAvatars = avatars
-        let codexImportsEnabled = state.codexImportAndSyncEnabled && state.desktopSidebar != nil
-        let viewingCodex = codexImportsEnabled && state.workspaceTabs.showsDesktopChats
-        showsDesktopChats = viewingCodex
-        codexImportRequest = codexImportsEnabled ? state.workspaceTabs.codexImportRequest : nil
-        desktopSections = codexImportsEnabled ? state.desktopSidebar.map { viewingCodex ? [$0.importedSection(in: state.workspaceTabs)] : [] } : nil
-        desktopSidebarError = viewingCodex ? state.desktopSidebar?.error : nil
-        codexImportSections = codexImportRequest == nil ? nil : state.desktopSidebar?.sourceSections(in: state.workspaceTabs)
-        codexImportError = codexImportsEnabled ? state.workspaceTabs.codexImportError : nil
-        desktopReader = viewingCodex ? state.workspaceTabs.desktopReader : nil
         savedChats = state.savedChats
         savedChatSelection = state.savedChatSelection
         tasks = state.tasks.map { task in
@@ -231,9 +212,6 @@ struct WebUISnapshot: Codable, Equatable, Sendable {
         review = state.review
         chromeProfileImportStatus = state.chromeProfileImportStatus
         importingChromeProfile = state.importingChromeProfile
-        codexImportAndSyncEnabled = state.codexImportAndSyncEnabled
-        workspaceCodexImportStatus = state.codexImportAndSyncEnabled ? state.workspaceCodexImportStatus : nil
-        importingWorkspaceCodexChats = state.codexImportAndSyncEnabled && state.importingWorkspaceCodexChats
         isSettingsPresented = state.presentedSheet == .settings
         promptReceipts = state.promptReceipts
     }

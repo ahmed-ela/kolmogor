@@ -970,7 +970,11 @@ final class CodexAppServerRuntime: AgentRuntimeClient, @unchecked Sendable {
         }
 
         var executable: Executable = .bundled
-        var installedCLIProfile = InstalledCodexCLI.userProfile
+        var installedCLIProfile: URL?
+        var legacyCLIProfile = InstalledCodexCLI.userProfile
+        var cliProfile: URL {
+            installedCLIProfile ?? URL(fileURLWithPath: codexHomePath).appendingPathComponent("Profile", isDirectory: true)
+        }
         var backend: LocalInferenceBackend = .external
         var modelProvider: String
         var model: String
@@ -1109,14 +1113,17 @@ final class CodexAppServerRuntime: AgentRuntimeClient, @unchecked Sendable {
 
     func hasBoundThread(taskID: String) async -> Bool { await core.hasBoundThread(taskID: taskID) }
 
-    func loadTasks() async throws -> [AgentTask] { try await loadWorkspaceHistory(including: []).tasks }
+    func loadTasks() async throws -> [AgentTask] { try await loadWorkspaceHistory(including: [], excluding: []).tasks }
 
-    func loadWorkspaceHistory(including threadIDs: Set<String>) async throws -> WorkspaceHistory {
+    func loadWorkspaceHistory(including threadIDs: Set<String>, excluding deletedIDs: Set<String>) async throws -> WorkspaceHistory {
         try await core.start()
-        return try await core.loadWorkspaceHistory(including: threadIDs)
+        return try await core.loadWorkspaceHistory(including: threadIDs, excluding: deletedIDs)
     }
 
-    func readSavedChat(_ id: String) async throws -> AgentTask { try await core.readSavedChat(id) }
+    func readSavedChat(_ id: String) async throws -> AgentTask {
+        try await core.start()
+        return try await core.readSavedChat(id)
+    }
 
     func events() -> AsyncStream<AgentRuntimeEvent> {
         eventStream
@@ -1161,10 +1168,6 @@ final class CodexAppServerRuntime: AgentRuntimeClient, @unchecked Sendable {
 
     func resolveApproval(requestID: String, approved: Bool) async throws {
         try await core.resolveApproval(requestID: requestID, approved: approved)
-    }
-
-    func conversationReply(_ prompt: String, model: String, chat: String, submission: UUID) async throws -> RoutedConversationReply {
-        try await core.websiteConversationReply(prompt, model: model, chat: chat, submission: submission)
     }
 
     func configureEmbeddedWebModelTransport(_ transport: any WebModelTransport) async {
@@ -1676,7 +1679,9 @@ private extension CodexAppServerRuntime {
                 codexHomePath: configuration.codexHomePath
             )
             if configuration.usesInstalledCLI {
-                environment["CODEX_HOME"] = configuration.installedCLIProfile.path
+                try FileManager.default.createDirectory(at: configuration.cliProfile, withIntermediateDirectories: true,
+                                                        attributes: [.posixPermissions: 0o700])
+                environment["CODEX_HOME"] = configuration.cliProfile.path
             }
             // The explicitly opted-in external test/backend retains only its
             // endpoint controls, never ambient credentials or other Codex state.
@@ -1834,14 +1839,6 @@ private extension CodexAppServerRuntime {
             await webModelServer.setGroqSubmissionIntervalForTesting(interval)
         }
         #endif
-
-        func websiteConversationReply(_ prompt: String, model: String, chat: String, submission: UUID) async throws -> RoutedConversationReply {
-            guard !isShuttingDown, !isPreparingCommandShutdown, embeddedWebModelConfigured else {
-                throw WebModelServer.Failure.embeddedRequired
-            }
-            return try await webModelServer.importedReply(prompt, model: model, chat: chat, submission: submission,
-                generation: websiteSessionRuntimeGeneration)
-        }
 
         func configureEmbeddedWebModelTransport(_ transport: any WebModelTransport) async {
             guard !isShuttingDown, !isPreparingCommandShutdown else { return }
@@ -2378,7 +2375,7 @@ private extension CodexAppServerRuntime {
                     let resume = ResumingContext()
                     resumingContext[taskID] = resume
                     defer { clearResumingContext(taskID: taskID, operationID: resume.id) }
-                    let resumed = try await request(
+                    let resumed = try await requestBeforeUserTurn(
                         method: "thread/resume",
                         params: [
                             "threadId": threadID,
@@ -3668,6 +3665,19 @@ private extension CodexAppServerRuntime {
             return (records, summaries)
         }
 
+        /// A failed resume RPC happens before the user turn can be sent.
+        private func requestBeforeUserTurn(method: String, params: [String: Any]) async throws -> Data {
+            do { return try await request(method: method, params: params) }
+            catch is CancellationError { throw CancellationError() }
+            catch {
+                if error.localizedDescription.contains("already has an active writer") {
+                    throw PromptNotDispatched(preparationError: AgentCLIError.unavailable(
+                        "Another client has this chat open for writing. Release it there, then retry your message."))
+                }
+                throw PromptNotDispatched(preparationError: error)
+            }
+        }
+
         private func readThread(_ threadID: String) async throws -> (record: [String: Any], history: Data) {
             let history = try await request(method: "thread/read", params: ["threadId": threadID, "includeTurns": true])
             let object = try JSONSerialization.jsonObject(with: history) as? [String: Any]
@@ -3678,29 +3688,53 @@ private extension CodexAppServerRuntime {
             return (record, history)
         }
 
+        private func migrationClient(candidates: [URL]) -> PrivateCodexCLIClient {
+            PrivateCodexCLIClient(candidates: candidates,
+                home: AgentRuntimeIsolation.processHomeURL(codexHomePath: configuration.codexHomePath),
+                codexHome: configuration.cliProfile)
+        }
+
+        private func readOwnedCLIThread(_ id: String, using client: PrivateCodexCLIClient) async throws -> (record: [String: Any], history: Data) {
+            guard let entry = try cliThreads.entry(threadID: id) else { throw CocoaError(.fileNoSuchFile) }
+            if !entry.isPrivate {
+                let file = try InstalledCLIHistoryMigration.copyIfNeeded(id: id, from: configuration.legacyCLIProfile, to: configuration.cliProfile)
+                try await client.indexPrivateRollout(file, id: id)
+            }
+            var result = try await readThread(id)
+            result.record["model"] = entry.model
+            if !entry.isPrivate { try cliThreads.save(threadID: id, modelID: entry.model) }
+            return result
+        }
+
         func readSavedChat(_ id: String) async throws -> AgentTask {
             let threadID = threadForTask[id] ?? id
-            let (record, history) = try await readThread(threadID)
+            let record: [String: Any], history: Data
+            if case .installedCLI(let candidates) = configuration.executable {
+                let client = migrationClient(candidates: candidates)
+                do { (record, history) = try await readOwnedCLIThread(threadID, using: client) }
+                catch { await client.close(); throw error }
+                await client.close()
+            } else { (record, history) = try await readThread(threadID) }
             let tasks = try await restoreTasks([record], histories: [threadID: history], requireHistory: true)
             guard let task = tasks.first, task.id == id else { throw CocoaError(.coderReadCorrupt) }
             return task
         }
 
-        func loadWorkspaceHistory(including openThreadIDs: Set<String>) async throws -> WorkspaceHistory {
+        func loadWorkspaceHistory(including openThreadIDs: Set<String>, excluding deletedIDs: Set<String>) async throws -> WorkspaceHistory {
             var records: [[String: Any]] = []
             var histories: [String: Data] = [:]
             var unavailable: [AgentTask] = []
             var savedChats: [SavedChatSummary] = []
-            if configuration.usesInstalledCLI {
-                for (id, model) in try cliThreads.entries() {
+            if case .installedCLI(let candidates) = configuration.executable {
+                let client = migrationClient(candidates: candidates)
+                for (id, model) in try cliThreads.entries() where !deletedIDs.contains(id.lowercased()) {
                     do {
-                        let thread = try await readThread(id)
-                        var record = thread.record
-                        record["model"] = model
-                        records.append(record)
+                        let thread = try await readOwnedCLIThread(id, using: client)
+                        records.append(thread.record)
                         histories[id] = thread.history
                     } catch { unavailable.append(InstalledCodexCLI.unavailableTask(threadID: id, modelID: model, error: error)) }
                 }
+                await client.close()
             } else { (records, savedChats) = try await bundledThreadRecords(including: openThreadIDs) }
             var tasks = try await restoreTasks(records, histories: histories)
             for receipt in await webModelServer.latestCleanupReceipts() {
@@ -3815,6 +3849,7 @@ private extension CodexAppServerRuntime {
                     }
                 } catch {
                     if requireHistory { throw error }
+                    if configuration.usesInstalledCLI { tasks[index].historyLoadError = error.localizedDescription }
                     tasks[index].entries.append(TimelineEntry(kind: .system, title: "Saved chat history unavailable",
                         body: "The local transcript could not be loaded. It has not been erased. " + error.localizedDescription))
                 }

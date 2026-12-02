@@ -4,7 +4,7 @@ import WebKit
 
 @MainActor
 final class WebBridge: NSObject, WKScriptMessageHandler, WKScriptMessageHandlerWithReply, WKNavigationDelegate {
-    static let conversationHandler = "codexConversation"
+    static let quotaHandler = "agentCLIUsage"
     static let handlerName = "localCodex"
     static var diagnosticsEnabled: Bool {
         ProcessInfo.processInfo.environment["COMPUTA_WEBUI_DIAGNOSTICS"] == "1"
@@ -150,61 +150,39 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKScriptMessageHandlerW
 
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage,
                                replyHandler: @escaping @MainActor (Any?, String?) -> Void) {
-        guard message.name == Self.conversationHandler, message.frameInfo.isMainFrame,
+        guard message.name == Self.quotaHandler, message.frameInfo.isMainFrame,
               message.webView === webView, WebUIResourceLocator.contains(webView?.url),
               let state, let body = message.body as? [String: Any],
-              let action = body["action"] as? String else { replyHandler(nil, "Unavailable conversation."); return }
-        if action == "readCLIUsage" {
-            guard !windowTabs.isClosed, !state.approvalGateBlocksInteraction, let expected = body["model"] as? String
-            else { replyHandler(nil, "Usage unavailable."); return }
-            let selected: String?
-            var directory: String?
-            if windowTabs.showsDesktopChats {
-                selected = try? state.desktopSidebar?.quotaModel(thread: body["thread"] as? String,
-                    selection: body["selection"] as? String, in: windowTabs)
-            } else if let id = body["taskID"] as? String {
-                let task = state.workspaceWindows.withWindow(windowTabs) { state.selectedTask }
-                selected = task?.id == id ? task?.model : nil
-                if let path = task?.workspace, path.hasPrefix("/") { directory = path }
-                else if UUID(uuidString: id) != nil {
-                    // ProviderCLIChats uses this app-owned workspace when no project was picked.
-                    directory = URL(fileURLWithPath: CodexAppServerRuntime.Configuration.localQwen.codexHomePath)
-                        .appendingPathComponent("ProviderCLIChats/Workspaces/" + id).path
-                }
-            } else {
-                selected = state.defaultModel
+              let action = body["action"] as? String else { replyHandler(nil, "Unavailable quota request."); return }
+        guard action == "readCLIUsage", Set(body.keys).isSubset(of: ["action", "model", "taskID"]) else {
+            replyHandler(nil, "Unsupported quota request.")
+            return
+        }
+        guard !windowTabs.isClosed, !state.approvalGateBlocksInteraction, let expected = body["model"] as? String
+        else { replyHandler(nil, "Usage unavailable."); return }
+        let selected: String?
+        var directory: String?
+        if let id = body["taskID"] as? String {
+            let task = state.workspaceWindows.withWindow(windowTabs) { state.selectedTask }
+            selected = task?.id == id ? task?.model : nil
+            if let path = task?.workspace, path.hasPrefix("/") { directory = path }
+            else if UUID(uuidString: id) != nil {
+                // ProviderCLIChats uses this app-owned workspace when no project was picked.
                 directory = URL(fileURLWithPath: CodexAppServerRuntime.Configuration.localQwen.codexHomePath)
-                    .appendingPathComponent("ProviderCLIChats/Discovery").path
+                    .appendingPathComponent("ProviderCLIChats/Workspaces/" + id).path
             }
-            guard expected == selected, InstalledCodexCLI.slug(expected) != nil || ProviderCLI(modelID: expected) != nil
-            else { replyHandler(nil, "Model selection changed."); return }
-            Task {
-                do {
-                    let buckets = try await state.readSelectedCLIQuota(expected, directory: directory)
-                    replyHandler(try JSONSerialization.jsonObject(with: JSONEncoder().encode(buckets)), nil)
-                } catch { replyHandler(nil, "Usage unavailable.") }
-            }
-            return
+        } else {
+            selected = state.defaultModel
+            directory = URL(fileURLWithPath: CodexAppServerRuntime.Configuration.localQwen.codexHomePath)
+                .appendingPathComponent("ProviderCLIChats/Discovery").path
         }
-        guard let source = state.desktopSidebar else { replyHandler(nil, "Unavailable conversation."); return }
-        if ["send", "import", "changeModel"].contains(action), state.approvalGateBlocksInteraction || state.presentedSheet != nil || windowTabs.isAPIProvidersPresented {
-            replyHandler(nil, "Finish the open dialog first.")
-            return
-        }
+        guard expected == selected, InstalledCodexCLI.slug(expected) != nil || ProviderCLI(modelID: expected) != nil
+        else { replyHandler(nil, "Model selection changed."); return }
         Task {
             do {
-                let result = try await source.conversation(action, body: body, in: windowTabs,
-                                                           runtime: state.conversationRuntime, websiteOptions: state.modelOptions)
-                if (action == "currentModel" || action == "changeModel"), let model = result as? String {
-                    state.requestAutomaticWebsiteModelRefresh(for: model)
-                }
-                replyHandler(result, nil)
-            } catch {
-                replyHandler(nil, error.localizedDescription)
-                if action == "send", let model = body["expected"] as? String {
-                    await state.refreshAfterUnavailableImportedModel(model, error: error)
-                }
-            }
+                let buckets = try await state.readSelectedCLIQuota(expected, directory: directory)
+                replyHandler(try JSONSerialization.jsonObject(with: JSONEncoder().encode(buckets)), nil)
+            } catch { replyHandler(nil, "Usage unavailable.") }
         }
     }
 
@@ -310,23 +288,6 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKScriptMessageHandlerW
                 state.workspaceTabs.move(tab, to: target)
             }
 
-        case "showDesktopChats", "browseCodexImports", "closeCodexImports", "openDesktopChat", "setDesktopSectionCollapsed":
-            guard state.codexImportAndSyncEnabled, let source = state.desktopSidebar, !windowTabs.isClosed, !windowTabs.isAPIProvidersPresented,
-                  !state.approvalGateBlocksInteraction, state.presentedSheet == nil else { return }
-            if action == "showDesktopChats", let enabled = body["enabled"] as? Bool {
-                windowTabs.expandedBrowserRailCollapsed = nil
-                windowTabs.showsDesktopChats = enabled
-            } else if action == "browseCodexImports" {
-                Task { await source.browse(in: windowTabs) }
-            } else if action == "closeCodexImports" {
-                source.cancelBrowse(in: windowTabs)
-            } else if action == "setDesktopSectionCollapsed", windowTabs.showsDesktopChats,
-                      let id = body["id"] as? String, let collapsed = body["collapsed"] as? Bool {
-                source.setCollapsed(collapsed, sectionID: id, in: windowTabs)
-            } else if action == "openDesktopChat", let id = body["id"] as? String {
-                windowTabs.expandedBrowserRailCollapsed = nil
-                source.open(id, in: windowTabs)
-            }
         case "selectTask":
             guard let id = body["id"] as? String else { return }
             state.selectSidebarChat(id)
@@ -545,14 +506,6 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKScriptMessageHandlerW
             guard Set(body.keys) == ["action"], state.presentedSheet == .settings,
                   !state.approvalGateBlocksInteraction else { return }
             WorkspaceAccountWindow.shared.open()
-
-        case "importCodexToWorkspace", "cancelCodexWorkspaceImport":
-            guard state.codexImportAndSyncEnabled, Set(body.keys) == ["action"], !windowTabs.isClosed, !state.approvalGateBlocksInteraction,
-                  !windowTabs.isAPIProvidersPresented,
-                  (state.presentedSheet == .settings || (state.presentedSheet == nil && windowTabs.showsDesktopChats))
-            else { return }
-            if action == "importCodexToWorkspace" { state.startWorkspaceCodexImport() }
-            else { state.cancelWorkspaceCodexImport() }
 
         case "importChromeProfile":
             guard Set(body.keys) == ["action"], state.presentedSheet == .settings, !state.approvalGateBlocksInteraction else { return }
