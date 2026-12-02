@@ -60,8 +60,10 @@ struct SidebarTitlebarToggle: View {
         Button {
             state.workspaceWindows.withWindow(tabs) { state.isTaskSidebarCollapsed.toggle() }
         } label: {
-            Image(systemName: "sidebar.left")
-                .font(.system(size: 16.5, weight: .medium))
+            NewTabDestination.agent.icon
+                .resizable()
+                .scaledToFit()
+                .frame(width: 18, height: 18)
                 .foregroundStyle(.secondary)
                 .frame(width: 31, height: 24)
                 .contentShape(Rectangle())
