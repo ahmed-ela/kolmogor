@@ -19,6 +19,11 @@ retain their [separate qualification gates](../TODO.md#embedded-browser-agent-co
 
 ## Using browser tabs
 
+In a window with a browser side pane, click **Expand browser**, immediately left of the globe.
+The chat is hidden and the agent list shrinks to its icon rail. Hover over the rail to see
+the chat names; move away to collapse it again, or choose a chat to return to it. Click
+**Restore previous layout** to leave this mode without changing tabs or entering macOS full screen.
+
 Press **⌘T** to open a browser tab with its address selected. Type a URL or a
 Google search and press **Return**. **⇧⌘N** opens an agent composer in the current
 window. **⌘N** opens a new window with the cursor in its agent composer. An agent

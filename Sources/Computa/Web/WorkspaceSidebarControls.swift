@@ -41,7 +41,7 @@ struct SidebarTitlebarToggle: View {
     let tabs: WorkspaceTabs
 
     var body: some View {
-        let label = tabs.isSidebarCollapsed ? "Expand agent sidebar" : "Collapse agent sidebar"
+        let label = tabs.effectiveSidebarCollapsed ? "Expand agent sidebar" : "Collapse agent sidebar"
         Button {
             state.workspaceWindows.withWindow(tabs) { state.isTaskSidebarCollapsed.toggle() }
         } label: {

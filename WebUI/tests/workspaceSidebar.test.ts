@@ -135,6 +135,7 @@ test('a browser in the main pane does not acknowledge the previously selected ag
   const snapshot = fixture(), task = snapshot.tasks[0];
   Object.assign(task,{status:'Completed',hasUnreadCompletion:true,isBusy:false,unreadCompletionID:'completion'});
   expect(displayedCompletionAcknowledgment(snapshot,true,true)).toBeUndefined();
+  expect(displayedCompletionAcknowledgment({...snapshot,primaryBrowserID:undefined,isBrowserExpanded:true},true,true)).toBeUndefined();
   expect(displayedCompletionAcknowledgment({...snapshot,primaryBrowserID:undefined},true,true)?.taskID).toBe(task.id);
 });
 

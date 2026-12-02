@@ -189,9 +189,10 @@ pre, code, .mono { font-family: ui-monospace, "SFMono-Regular", Menlo, monospace
 .app-shell[data-native-host]:not([data-allows-side-pane]) .task-toolbar {
   --toolbar-min-start: calc(var(--window-controls-width) + 8px - (100vw - 100%));
 }
-/* The native compose button sits beside the sidebar toggle on the left; only the globe takes the trailing corner when the browser is closed. */
+/* The native expand and globe buttons share the trailing corner when the browser is closed. */
 .app-shell[data-allows-side-pane][data-native-sidebar-controls] .task-toolbar { padding-right: 24px; }
-.app-shell[data-allows-side-pane][data-native-sidebar-controls]:not([data-browser-pane]) .task-toolbar { padding-right: 46px; }
+.app-shell[data-native-host][data-allows-side-pane]:not([data-browser-pane]) .task-toolbar { padding-right: 112px; }
+.app-shell[data-allows-side-pane][data-native-sidebar-controls]:not([data-browser-pane]) .task-toolbar { padding-right: 79px; }
 .toolbar-title-block { display: flex; min-width: 0; align-items: center; gap: 8px; }
 .toolbar-title-block strong { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--ui-text-size); font-weight: 500; }
 .review-toolbar-button { gap: 6px; }

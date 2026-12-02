@@ -55,6 +55,7 @@ struct WebUISnapshot: Codable, Equatable, Sendable {
     let workspacePinnedCount: Int
     let workspaceBrowsers: [WorkspaceBrowserSnapshot]
     let primaryBrowserID: String?
+    let isBrowserExpanded: Bool
     let selectedTaskID: String?
     let selectedEntryID: String?
     let selectedAgentProfile: SavedWorkspace.Agent?
@@ -111,6 +112,7 @@ struct WebUISnapshot: Codable, Equatable, Sendable {
                                      canReload: $0.url != nil, isLoading: $0.isLoading)
         } : []
         primaryBrowserID = state.primaryBrowserID?.uuidString
+        isBrowserExpanded = state.workspaceTabs.isBrowserExpanded
         selectedTaskID = state.selectedTaskID
         newAgentDraft = state.workspaceTabs.showsNewAgent ? state.workspaceTabs.newAgentDraft.map { WebTaskSnapshot($0.task, modelSelectable: state.canChangeModel(for: $0.task.id)) } : nil
         selectedEntryID = newAgentDraft == nil ? state.selectedEntryID : nil

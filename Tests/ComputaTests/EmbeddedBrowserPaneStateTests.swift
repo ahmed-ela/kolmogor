@@ -6,6 +6,112 @@ import XCTest
 
 final class EmbeddedBrowserPaneStateTests: XCTestCase {
     @MainActor
+    func testBrowserExpansionRestoresEachWindowsLayoutAndHonorsGates() throws {
+        let session = EmbeddedBrowserSession(persistent: false)
+        defer { session.shutdown() }
+        let task = AgentTask(title: "Keep my chat", summary: "", status: .draft, workspace: "", model: "local")
+        let state = AppState(tasks: [task], preferences: isolatedTestPreferences(), browserSession: session)
+        state.selectTask(task.id)
+        let window = state.workspaceTabs
+        let other = state.workspaceWindows.createTemporary()
+        for open in [false, true] {
+            for collapsed in [false, true] {
+                state.isBrowserPresented = open
+                state.isTaskSidebarCollapsed = collapsed
+                state.toggleBrowserExpansion()
+                XCTAssertTrue(state.shouldPresentBrowserPane)
+                XCTAssertTrue(WebUISnapshot(state: state).isBrowserExpanded)
+                XCTAssertTrue(state.isTaskSidebarCollapsed)
+                XCTAssertFalse(other.isBrowserExpanded)
+                state.isTaskSidebarCollapsed = false
+                XCTAssertEqual(window.isSidebarCollapsed, collapsed, "Pinning the expanded rail must not overwrite the ordinary layout")
+                state.toggleBrowserExpansion()
+                XCTAssertEqual(state.isBrowserPresented, open)
+                XCTAssertEqual(state.isTaskSidebarCollapsed, collapsed)
+                XCTAssertEqual(state.selectedTaskID, task.id)
+            }
+        }
+        state.toggleBrowserExpansion()
+        state.selectSidebarChat(task.id)
+        XCTAssertFalse(window.isBrowserExpanded)
+        XCTAssertTrue(state.isBrowserPresented)
+        state.toggleBrowserExpansion()
+        state.toggleWorkspaceBrowser()
+        XCTAssertFalse(state.shouldPresentBrowserPane)
+        XCTAssertFalse(window.isBrowserExpanded)
+        state.presentedSheet = .settings
+        state.toggleBrowserExpansion()
+        XCTAssertFalse(window.isBrowserExpanded)
+        state.presentedSheet = nil
+        state.pendingApprovals = [.init(id: "gate", taskID: nil, kind: .computerUse, title: "Approve", summary: "", details: "")]
+        state.toggleBrowserExpansion()
+        XCTAssertFalse(window.isBrowserExpanded)
+    }
+
+    @MainActor
+    func testBrowserExpansionSwitchesPagesWithoutReplacingTheChatSelection() throws {
+        let session = EmbeddedBrowserSession(persistent: false)
+        defer { session.shutdown() }
+        let task = AgentTask(title: "Draft", summary: "", status: .draft, workspace: "", model: "local")
+        let state = AppState(tasks: [task], preferences: isolatedTestPreferences(), browserSession: session, workspaceLayout: .mixedTabsWithSidePane)
+        let first = try session.createTab(), second = try session.createTab()
+        let firstPage = try XCTUnwrap(session.humanTab(id: first)).workspaceID
+        state.selectTask(task.id)
+        state.toggleBrowserExpansion()
+        state.selectWorkspaceTab(.browser(firstPage))
+        XCTAssertTrue(state.tabNavigationTargetsBrowserPane)
+        XCTAssertEqual(state.addressableBrowserPage(in: state.workspaceTabs), firstPage)
+        XCTAssertTrue(state.displayedBrowserTab === session.humanTab(id: first))
+        state.toggleBrowserExpansion()
+        XCTAssertFalse(state.tabNavigationTargetsBrowserPane)
+        XCTAssertEqual(state.selectedWorkspaceTab, .agent(task.id))
+        XCTAssertFalse(state.isBrowserPresented)
+        XCTAssertEqual(session.workspaceBrowserTabs.count, 2)
+        XCTAssertNotNil(session.humanTab(id: second))
+    }
+
+    @MainActor
+    func testBrowserExpansionKeepsHoverAndChatWebViewAlive() async throws {
+        let session = EmbeddedBrowserSession(persistent: false)
+        defer { session.shutdown() }
+        let state = AppState(tasks: [], preferences: isolatedTestPreferences(), browserSession: session)
+        let host = NSHostingView(rootView: WebWorkspaceView(state: state))
+        let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 1220, height: 720),
+                              styleMask: [.titled, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer { window.close() }
+        await settleLayout(host)
+        let chat = try XCTUnwrap(nativeViews(in: host).compactMap { $0 as? WKWebView }.first {
+            $0.configuration.urlSchemeHandler(forURLScheme: WebUIResourceLocator.scheme) != nil
+        })
+        func waitForWidth(_ width: CGFloat, line: UInt = #line) async {
+            for _ in 0..<50 {
+                host.layoutSubtreeIfNeeded()
+                if abs(chat.bounds.width - width) <= 1 { return }
+                try? await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertEqual(chat.bounds.width, width, accuracy: 1, line: line)
+        }
+        state.toggleBrowserExpansion()
+        await waitForWidth(SidebarRailGeometry.compact.width)
+        let hidesChat = await waitForScriptBool(on: chat, script:
+            "document.querySelector('.workspace')?.getBoundingClientRect().width === 0 && !!document.querySelector('.app-shell[data-browser-primary]')")
+        XCTAssertTrue(hidesChat)
+        let rail = try XCTUnwrap(chat.trackingAreas.compactMap { $0.owner as? SidebarRail }.first)
+        rail.onHover(true)
+        await waitForWidth(SidebarRail.expandedWidth)
+        rail.onHover(false)
+        await waitForWidth(SidebarRailGeometry.compact.width)
+        state.toggleBrowserExpansion()
+        await settleLayout(host)
+        XCTAssertTrue(chat.window === window)
+        XCTAssertGreaterThan(chat.bounds.width, SidebarRail.expandedWidth)
+        let restoresChat = await waitForScriptBool(on: chat, script: "document.querySelector('.workspace')?.getBoundingClientRect().width > 0")
+        XCTAssertTrue(restoresChat)
+    }
+
+    @MainActor
     func testFaviconSpinnerHasATransparentCenterAndVisibleRim() throws {
         let index = try XCTUnwrap(WebUIResourceLocator.indexURL)
         let url = index.deletingLastPathComponent().appendingPathComponent("icons/favicon-loading.svg")
@@ -1787,7 +1893,8 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
         state.isBrowserPresented = false
         await settleLayout(hosting)
         let toggle = try XCTUnwrap(window.titlebarAccessoryViewControllers.first { $0.layoutAttribute == .right }?.view)
-        let toggleCenter = toggle.convert(NSPoint(x: toggle.bounds.midX, y: toggle.bounds.midY), to: nil)
+        // Expand sits first in the trailing accessory; the globe is the second button.
+        let toggleCenter = toggle.convert(NSPoint(x: toggle.bounds.width * 0.70, y: toggle.bounds.midY), to: nil)
         for expected in [true, false] {
             try await clickInWindow(at: toggleCenter, window: window)
             XCTAssertEqual(state.isBrowserPresented, expected)

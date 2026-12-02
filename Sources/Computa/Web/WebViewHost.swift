@@ -27,7 +27,7 @@ struct WebWorkspaceView: View {
     private var commandPanelPresented: Bool { launcherPresented || editingBrowserID != nil }
 
     var sidebarCollapseBinding: Binding<Bool> {
-        Binding(get: { windowTabs.isSidebarCollapsed }, set: { collapsed in
+        Binding(get: { windowTabs.effectiveSidebarCollapsed }, set: { collapsed in
             state.workspaceWindows.withWindow(windowTabs) { state.isTaskSidebarCollapsed = collapsed }
         })
     }
@@ -35,7 +35,7 @@ struct WebWorkspaceView: View {
     private func openBrowserAddress() {
         guard launcherAllowed, let id = state.addressableBrowserPage(in: windowTabs) else { return }
         launcherPresented = false
-        if !state.mixesBrowserTabsInSidebar && !windowTabs.showsPrimaryBrowser {
+        if (!state.mixesBrowserTabsInSidebar || windowTabs.isBrowserExpanded) && !windowTabs.showsPrimaryBrowser {
             editingBrowserID = nil
             inlineAddressFocusRequest &+= 1
         } else {
@@ -45,7 +45,7 @@ struct WebWorkspaceView: View {
     }
 
     private func openBrowserTabSearch() {
-        guard launcherAllowed, !state.mixesBrowserTabsInSidebar, !windowTabs.showsPrimaryBrowser else { return }
+        guard launcherAllowed, !state.mixesBrowserTabsInSidebar || windowTabs.isBrowserExpanded, !windowTabs.showsPrimaryBrowser else { return }
         launcherPresented = false
         editingBrowserID = nil
         tabSearchRequest &+= 1
@@ -99,7 +99,8 @@ struct WebWorkspaceView: View {
         .focusedSceneValue(\.tabWorkspace, state)
         .focusedSceneValue(\.workspaceSidebarCollapsed, launcherAllowed && !commandPanelPresented ? sidebarCollapseBinding : nil)
         .focusedSceneValue(\.browserPageCommandsAllowed, launcherAllowed && !commandPanelPresented)
-        .onChange(of: windowTabs.isSidebarCollapsed) { _, _ in sidebarPeeked = false }
+        .onChange(of: windowTabs.effectiveSidebarCollapsed) { _, _ in sidebarPeeked = false }
+        .onChange(of: windowTabs.isBrowserExpanded) { _, _ in sidebarPeeked = false }
         .onChange(of: windowTabs.requestedBrowserAddress, initial: true) { _, requested in
             guard let requested else { return }
             windowTabs.requestedBrowserAddress = nil
@@ -153,7 +154,7 @@ struct WebWorkspaceView: View {
             externalTabSearchRequest: tabSearchRequest,
             reservesWindowTitlebar: windowAddress,
             showsNewTabButton: state.workspaceLayout.allowsBrowserSidePane,
-            titlebarLeadingInset: titlebarAddress ? max(0, trafficLightClearance - sidebarWidth) : 0,
+            titlebarLeadingInset: titlebarAddress || windowTabs.isBrowserExpanded ? max(0, trafficLightClearance - sidebarWidth) : 0,
             titlebarTrailingInset: topInset > 0 && state.workspaceLayout.allowsBrowserSidePane ? BrowserTitlebarToggle.width : 0,
             isInteractionBlocked: state.approvalGateBlocksInteraction || commandPanelPresented,
             canLoadModels: state.canRefreshWebsiteModels,
@@ -184,6 +185,7 @@ struct WebWorkspaceView: View {
         // Align the sidebar and any visible pane controls with the native title bar.
         let rowHeight = BrowserChromeMetrics.headerHeight(nativeInset: topInset, scaled: state.workspaceLayout.allowsBrowserSidePane)
         let browserPrimary = state.primaryBrowserID != nil && state.shouldPresentBrowserPane
+        let sidebarOnly = browserPrimary || (windowTabs.isBrowserExpanded && state.shouldPresentBrowserPane)
         let titlebarAddress = browserPrimary && state.browserAddressPlacement == .titleBar
         let windowAddress = titlebarAddress && !state.workspaceLayout.allowsBrowserSidePane
         let compact = state.isTaskSidebarCollapsed && !sidebarPeeked
@@ -192,7 +194,7 @@ struct WebWorkspaceView: View {
         var snapshot = WebUISnapshot(state: state, titlebarHeight: rowHeight)
         snapshot.trafficLightClearance = trafficLightClearance
         snapshot.isTaskSidebarPeeked = sidebarPeeked
-        snapshot.canViewConversation = controlActiveState == .key && launcherAllowed && !commandPanelPresented
+        snapshot.canViewConversation = !sidebarOnly && controlActiveState == .key && launcherAllowed && !commandPanelPresented
         return ZStack(alignment: .center) {
             workspacePanes {
                 CodexWebView(
@@ -207,13 +209,13 @@ struct WebWorkspaceView: View {
                     consumeLauncherChat: { id, request in
                         guard windowTabs.launcherChat?.taskID == id, windowTabs.launcherChat?.id == request else { return false }
                         windowTabs.launcherChat = nil
-                        return windowTabs.presentedTaskID == id && !windowTabs.showsPrimaryBrowser && launcherAllowed && !commandPanelPresented
+                        return windowTabs.presentedTaskID == id && !windowTabs.showsPrimaryBrowser && !windowTabs.isBrowserExpanded && launcherAllowed && !commandPanelPresented
                     },
                     showAccessModeSettings: { showsAccessModeSettings = true }
                 )
-                .modifier(WorkspaceShellWidth(browserPrimary: browserPrimary, sidebarWidth: sidebarWidth))
+                .modifier(WorkspaceShellWidth(browserPrimary: sidebarOnly, sidebarWidth: sidebarWidth))
                 .animation(
-                    browserPrimary && !reduceMotion ? .timingCurve(SidebarRail.transitionCurve, duration: SidebarRail.transitionDuration) : nil,
+                    sidebarOnly && !reduceMotion ? .timingCurve(SidebarRail.transitionCurve, duration: SidebarRail.transitionDuration) : nil,
                     value: compact
                 )
                 // Each split item has its own safe area. Let the web sidebar
@@ -473,7 +475,7 @@ private final class WindowConfiguredWebView: WKWebView {
     private var pendingComposerInput: [NSEvent] = []
 
     private var composerFocusRequest: UUID? {
-        guard let tabs = windowTabs, !tabs.isClosed, tabs.showsNewAgent,
+        guard let tabs = windowTabs, !tabs.isClosed, !tabs.isBrowserExpanded, tabs.showsNewAgent,
               let request = tabs.launcherChat, request.taskID == tabs.presentedTaskID,
               tabs.presentedSheet == nil, !tabs.isAPIProvidersPresented, state?.approvalGateBlocksInteraction == false
         else { return nil }
@@ -524,7 +526,10 @@ private final class WindowConfiguredWebView: WKWebView {
             return button.convert(button.bounds, to: nil)
         }
         // Reserve the window controls and their outer margin only in the browser toolbar.
-        let clearance = (frames.map(\.maxX).max() ?? 0) + (frames.map(\.minX).min() ?? 0)
+        let lights = (frames.map(\.maxX).max() ?? 0) + (frames.map(\.minX).min() ?? 0)
+        let leadingEdge = titlebarControls.filter { $0.layoutAttribute == .left && $0.view.window === window }
+            .map { $0.view.convert($0.view.bounds, to: nil).maxX }.max() ?? 0
+        let clearance = max(lights, leadingEdge)
         guard clearance != lastTrafficLightClearance else { return }
         lastTrafficLightClearance = clearance
         // AppKit can lay out the title bar during a SwiftUI update.
@@ -593,7 +598,7 @@ private final class WindowConfiguredWebView: WKWebView {
         super.layout()
         updateTrafficLightClearance()
         guard let window, let state, let windowTabs, compose.superview != nil else { return }
-        compose.isHidden = !window.styleMask.contains(.titled) || windowTabs.presentedSheet != nil || windowTabs.showsPrimaryBrowser
+        compose.isHidden = !window.styleMask.contains(.titled) || windowTabs.presentedSheet != nil || windowTabs.showsPrimaryBrowser || windowTabs.isBrowserExpanded
         compose.isEnabled = !state.approvalGateBlocksInteraction
         guard !compose.isHidden else { return }
         let height = window.frame.height - window.contentLayoutRect.maxY
@@ -709,7 +714,7 @@ private final class WindowConfiguredWebView: WKWebView {
 }
 
 private struct BrowserTitlebarToggle: View {
-    static let width: CGFloat = 38
+    static let width: CGFloat = 71
     #if SWIFT_PACKAGE
     // Command-line SwiftPM copies the SVG without compiling the asset catalog.
     private static let globe: Image = {
@@ -724,8 +729,29 @@ private struct BrowserTitlebarToggle: View {
     let tabs: WorkspaceTabs
 
     var body: some View {
-        let showing = tabs.browserSidePaneOpen && !tabs.showsPrimaryBrowser
-        Toggle(isOn: Binding(get: { showing }, set: { _ in
+        HStack(spacing: 2) {
+            Button {
+                state.workspaceWindows.withWindow(tabs) { state.toggleBrowserExpansion() }
+            } label: {
+                Image(systemName: tabs.isBrowserExpanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(tabs.isBrowserExpanded ? Color.accentColor : .secondary)
+                    .frame(width: 31, height: 24)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.borderless)
+            .accessibilityIdentifier("browser-expand-toggle")
+            .accessibilityLabel(tabs.isBrowserExpanded ? "Restore previous layout" : "Expand browser")
+            .help(tabs.isBrowserExpanded ? "Restore previous layout" : "Expand browser to fill the window")
+            browserToggle
+        }
+        .disabled(tabs.presentedSheet != nil || tabs.isAPIProvidersPresented || state.approvalGateBlocksInteraction)
+        .frame(width: Self.width, alignment: .leading)
+    }
+
+    private var browserToggle: some View {
+        let showing = tabs.isBrowserExpanded || (tabs.browserSidePaneOpen && !tabs.showsPrimaryBrowser)
+        return Toggle(isOn: Binding(get: { showing }, set: { _ in
             state.workspaceWindows.withWindow(tabs) { state.toggleWorkspaceBrowser() }
         })) {
             Self.globe
@@ -741,8 +767,6 @@ private struct BrowserTitlebarToggle: View {
         .accessibilityLabel("Browser")
         .accessibilityIdentifier("browser-toggle")
         .help(showing ? "Hide browser" : "Show browser")
-        .disabled(tabs.presentedSheet != nil || state.approvalGateBlocksInteraction)
-        .frame(width: Self.width, alignment: .leading)
     }
 }
 
