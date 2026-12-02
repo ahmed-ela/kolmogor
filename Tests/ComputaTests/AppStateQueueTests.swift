@@ -799,6 +799,7 @@ actor QueueControlledRuntime: AgentRuntimeClient {
     }
     nonisolated let providerName = "Queue test runtime"
     private(set) var submissions = [Call]()
+    private(set) var images = [ChatInputImage]()
     private(set) var modelValidationAttempts = [Call]()
     private(set) var steers = [Call]()
     private(set) var interruptions = [String]()
@@ -816,6 +817,11 @@ actor QueueControlledRuntime: AgentRuntimeClient {
     nonisolated func events() -> AsyncStream<AgentRuntimeEvent> { AsyncStream { $0.finish() } }
 
     func holdNextSubmission() { shouldHoldSubmission = true }
+    func submit(prompt: String, image: ChatInputImage?, toTaskID taskID: AgentTask.ID, modelID: String,
+                accessMode: AccessMode, thinkingEffort: String?) async throws {
+        if let image { images.append(image) }
+        try await submit(prompt: prompt, toTaskID: taskID, modelID: modelID)
+    }
     func rejectNextSubmission() { shouldRejectSubmission = true }
     func rejectNextSubmissionBeforeDispatch() { shouldRejectBeforeDispatch = true }
     func rejectNextSubmissionWithUnprovenPersistenceFailure(asRPC: Bool) {

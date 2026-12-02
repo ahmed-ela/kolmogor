@@ -359,6 +359,12 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKScriptMessageHandlerW
                   let group = body["activityGroupID"] as? String else { return }
             _ = state.acceptPrompt(prompt: prompt, taskID: taskID, requestID: requestID, steeringInto: group)
 
+        case "submitImagePrompt":
+            guard let prompt = body["prompt"] as? String, let taskID = body["taskID"] as? String,
+                  let modelID = body["modelID"] as? String, let requestID = body["requestID"] as? String,
+                  let image = body["image"] as? String else { return }
+            Task { await state.acceptImagePrompt(prompt: prompt, dataURL: image, taskID: taskID, modelID: modelID, requestID: requestID) }
+
         case "submitPrompt":
             guard let prompt = body["prompt"] as? String,
                   let taskID = body["taskID"] as? String,

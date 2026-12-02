@@ -104,6 +104,7 @@ export interface PromptReceiptSnapshot {
   id: string;
   taskID: string;
   accepted: boolean;
+  error?: string;
 }
 
 export interface TaskSnapshot {
@@ -260,6 +261,7 @@ export type NativeAction =
   | { action: 'refreshCodexCLIUsage'; taskID: string }
   | { action: 'launcherChatReady'; taskID: string; requestID: string }
   | { action: 'submitPrompt'; requestID: string; taskID: string; prompt: string }
+  | { action: 'submitImagePrompt'; requestID: string; taskID: string; modelID: string; prompt: string; image: string }
   | { action: 'steerPrompt'; requestID: string; taskID: string; prompt: string; activityGroupID: string }
   | { action: 'interruptTask'; taskID: string }
   | { action: 'retryWebsiteSessionCleanup'; taskID: string }

@@ -13,7 +13,7 @@ import {
 import { Icon } from './Icon';
 import { agentAvatarURL } from './AgentAvatar';
 import { AgentMenu } from './AgentMenu';
-import { useConversationDrafts } from './conversationDrafts';
+import { type DraftImage, useConversationDrafts } from './conversationDrafts';
 import { WorkspaceSidebar, sidebarIsCompact } from './WorkspaceSidebar';
 import { copyText } from './clipboard';
 import { ReviewPanel } from './ReviewPanel';
@@ -492,6 +492,8 @@ function Composer({
   value,
   setValue,
   pending,
+  imageDraft,
+  removeImage,
   submissionError,
   onSubmit,
 }: {
@@ -500,6 +502,8 @@ function Composer({
   value: string;
   setValue: (value: string) => void;
   pending: boolean;
+  imageDraft?: DraftImage;
+  removeImage: () => void;
   submissionError?: string;
   onSubmit: (mode: 'submit' | 'steer') => void;
 }) {
@@ -517,10 +521,12 @@ function Composer({
     post({ action: 'prepareWebsiteModel', taskID: task.id });
   };
   const queueActive = task.queuedPrompts.length > 0;
-  const willQueue = task.isBusy || task.queuePaused || queueActive;
+  const willQueue = task.isBusy || queueActive || (!imageDraft && task.queuePaused);
   const selectedModel = snapshot.modelOptions.find((option) => option.id === task.model);
-  const canSubmit = !pending && isValidPrompt(value) && (willQueue || task.modelSelectable && availableForNewPrompt(task.model, snapshot));
-  const primaryAction = composerPrimaryAction(task.status === 'Running', value, willQueue);
+  const canSubmit = !pending && (imageDraft ? !!imageDraft.url && !willQueue && (!value.trim() || isValidPrompt(value)) : isValidPrompt(value))
+    && (willQueue || task.modelSelectable && availableForNewPrompt(task.model, snapshot));
+  const primaryAction = imageDraft && task.status === 'Running' ? 'stop'
+    : composerPrimaryAction(task.status === 'Running', imageDraft ? 'Image' : value, willQueue);
   const stopsTask = primaryAction === 'stop';
   useEffect(() => {
     if (!textarea.current) return;
@@ -538,12 +544,17 @@ function Composer({
       <WebsiteSessionCleanupControl task={task} blocked={snapshot.pendingApprovalCount > 0} post={post} />
       <PromptQueue key={task.id} task={task} />
       <div className="composer-shell">
+        {imageDraft && <div className="composer-image">
+          {imageDraft.url && <img src={imageDraft.url} alt="Attached image" />}
+          <span>{imageDraft.error ?? (!imageDraft.url ? 'Reading image…' : willQueue ? 'Image ready · send when this turn finishes' : 'Image attached')}</span>
+          <button type="button" aria-label="Remove image" disabled={pending} onClick={removeImage}>×</button>
+        </div>}
         <Textarea
           ref={textarea}
           id="task-prompt"
           value={value}
           rows={2}
-          placeholder={task.canSteer && task.activeActivityGroupID ? 'Enter to queue · ⌘Enter to steer this turn' : task.isBusy ? 'Type your next message to queue it…' : 'Ask a question or describe a task…'}
+          placeholder={task.canSteer && task.activeActivityGroupID ? 'Enter to queue · ⌘Enter to steer this turn' : task.isBusy ? 'Type your next message to queue it…' : 'Ask a question, paste an image, or drop it in chat…'}
           aria-label="Task prompt"
           maxLength={200000}
           onFocus={prepareWebsiteModel}
@@ -627,6 +638,67 @@ function Conversation({ snapshot, task, draftState }: { snapshot: AppSnapshot; t
   const contentRef = useRef<HTMLDivElement | null>(null);
   const followingOutput = useRef(true);
   const { drafts, setDrafts, pendingSubmissions, setPendingSubmissions, submissionErrors, setSubmissionErrors } = draftState;
+  const { images, setImages } = draftState;
+  const imageDraft = images[task.id];
+  const chatRef = useRef<HTMLDivElement | null>(null);
+  const removeImage = () => setImages(current => {
+    const next = { ...current }; delete next[task.id]; return next;
+  });
+  useEffect(() => {
+    const space = chatRef.current?.closest<HTMLElement>('main.workspace');
+    if (!space || snapshot.isSettingsPresented || snapshot.isReviewPresented || snapshot.primaryBrowserID ||
+        snapshot.isBrowserExpanded || snapshot.pendingApprovalCount) return;
+    const fail = (message: string) => setSubmissionErrors(current => ({ ...current, [task.id]: message }));
+    const attach = (file: File | string | null, id: string = crypto.randomUUID()) => {
+      if (pendingSubmissions[task.id]) return;
+      if (!images[task.id] && Object.keys(images).length >= 4) { fail('Remove an image from another draft first.'); return; }
+      if (file && typeof file !== 'string' && (!['image/png','image/jpeg'].includes(file.type) || file.size > 8 * 1024 * 1024)) {
+        fail('Choose a PNG or JPEG image up to 8 MB.'); return;
+      }
+      setImages(current => ({ ...current, [task.id]: { id, url: typeof file === 'string' ? file : undefined } }));
+      setSubmissionErrors(current => { const next = { ...current }; delete next[task.id]; return next; });
+      if (!file || typeof file === 'string') return;
+      const reader = new FileReader();
+      reader.onload = () => setImages(current => current[task.id]?.id === id
+        ? { ...current, [task.id]: { id, url: String(reader.result) } } : current);
+      reader.onerror = () => {
+        setImages(current => { if (current[task.id]?.id !== id) return current; const next = { ...current }; delete next[task.id]; return next; });
+        fail('Could not read that image.');
+      };
+      reader.readAsDataURL(file);
+    };
+    const takeFiles = (event: Event, files?: FileList) => {
+      const list = Array.from(files ?? []);
+      if (!list.some(f => f.type.startsWith('image/'))) return;
+      event.preventDefault(); event.stopPropagation();
+      if (list.length !== 1) { fail('Attach one image at a time.'); return; }
+      attach(list[0]);
+    };
+    const paste = (e: ClipboardEvent) => {
+      if (space.contains(e.target as Node) || e.target === document.body) takeFiles(e, e.clipboardData?.files);
+    };
+    const over = (e: DragEvent) => {
+      if (e.dataTransfer?.types.includes('Files')) { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; }
+    };
+    const drop = (e: DragEvent) => takeFiles(e, e.dataTransfer?.files);
+    const nativePaste = (e: Event) => {
+      const detail = (e as CustomEvent).detail;
+      if (detail?.taskID !== task.id) return;
+      if (detail.reading && detail.id) attach(null, detail.id);
+      else if (!detail.id && typeof detail.url === 'string' && detail.url) attach(detail.url);
+    };
+    document.addEventListener('paste', paste, true);
+    space.addEventListener('dragover', over, true);
+    space.addEventListener('drop', drop, true);
+    window.addEventListener('chat-image-paste', nativePaste);
+    return () => {
+      document.removeEventListener('paste', paste, true);
+      space.removeEventListener('dragover', over, true);
+      space.removeEventListener('drop', drop, true);
+      window.removeEventListener('chat-image-paste', nativePaste);
+    };
+  }, [task.id, images, pendingSubmissions, snapshot.isSettingsPresented, snapshot.isReviewPresented,
+      snapshot.primaryBrowserID, snapshot.isBrowserExpanded, snapshot.pendingApprovalCount]);
   const [activityOpenOverrides, setActivityOpenOverrides] = useState<Record<string, boolean>>({});
 
   useEffect(() => {
@@ -667,13 +739,16 @@ function Conversation({ snapshot, task, draftState }: { snapshot: AppSnapshot; t
   const submitDraft = (mode: 'submit' | 'steer') => {
     if (pendingSubmissions[task.id]) return;
     const draft = drafts[task.id] ?? '';
-    const prompt = draft.trim();
+    const prompt = draft.trim() || (imageDraft ? 'Please inspect the attached image.' : '');
     const canSubmit = task.modelSelectable && availableForNewPrompt(task.model, snapshot) || task.isBusy || task.queuePaused || task.queuedPrompts.length > 0;
-    if (!canSubmit || !isValidPrompt(draft)) return;
+    if (!canSubmit || !isValidPrompt(prompt)) return;
 
     const requestID = crypto.randomUUID();
     let action: NativeAction;
-    if (mode === 'steer') {
+    if (imageDraft) {
+      if (!imageDraft.url || task.isBusy || task.queuedPrompts.length || mode === 'steer') return;
+      action = { action: 'submitImagePrompt', taskID: task.id, modelID: task.model, requestID, prompt, image: imageDraft.url };
+    } else if (mode === 'steer') {
       if (!task.canSteer || !task.activeActivityGroupID) {
         setSubmissionErrors(current => ({ ...current, [task.id]: 'This turn cannot take a message right now. Press Enter to queue it instead.' }));
         return;
@@ -683,7 +758,7 @@ function Conversation({ snapshot, task, draftState }: { snapshot: AppSnapshot; t
       action = { action: 'submitPrompt', requestID, taskID: task.id, prompt };
     }
     followingOutput.current = true;
-    setPendingSubmissions((current) => ({ ...current, [task.id]: { requestID, draft, steering: mode === 'steer' } }));
+    setPendingSubmissions((current) => ({ ...current, [task.id]: { requestID, draft, steering: mode === 'steer', imageID: imageDraft?.id } }));
     setSubmissionErrors((current) => {
       if (!(task.id in current)) return current;
       const next = { ...current };
@@ -708,7 +783,7 @@ function Conversation({ snapshot, task, draftState }: { snapshot: AppSnapshot; t
   }, [snapshot.launcherChat?.id, snapshot.launcherChat?.taskID, task.id, snapshot.pendingApprovalCount, snapshot.isSettingsPresented, snapshot.primaryBrowserID, snapshot.isBrowserExpanded]);
   const rows = activityTimeline(task);
   return (
-    <div className={`conversation-column ${rows.length === 0 && !snapshot.isReviewPresented ? 'is-empty' : ''} ${snapshot.isReviewPresented ? 'is-reviewing' : ''}`}>
+    <div ref={chatRef} className={`conversation-column ${rows.length === 0 && !snapshot.isReviewPresented ? 'is-empty' : ''} ${snapshot.isReviewPresented ? 'is-reviewing' : ''}`}>
       <div className="review-host" hidden={!snapshot.isReviewPresented}><ReviewPanel taskID={task.id} review={snapshot.review} busy={task.isBusy} post={post} onFeedback={(text) => {
         setDraft((drafts[task.id] ?? '').trim() ? `${drafts[task.id]}\n\n${text}` : text);
         post({ action: 'toggleReview' });
@@ -756,6 +831,8 @@ function Conversation({ snapshot, task, draftState }: { snapshot: AppSnapshot; t
         snapshot={snapshot}
         value={drafts[task.id] ?? ''}
         setValue={setDraft}
+        imageDraft={imageDraft}
+        removeImage={removeImage}
         pending={Boolean(pendingSubmissions[task.id])}
         submissionError={submissionErrors[task.id]}
         onSubmit={submitDraft}
@@ -1122,7 +1199,7 @@ export function App() {
           onClick={() => post({ action: 'toggleBrowser' })}>
           <Icon name="browser" size={18} />
         </Button>}
-        <TaskToolbar task={task} snapshot={snapshot} allowFresh={Boolean(task && !draftState.drafts[task.id] && !draftState.pendingSubmissions[task.id])} rowHeight={snapshot.titlebarHeight} />
+        <TaskToolbar task={task} snapshot={snapshot} allowFresh={Boolean(task && !draftState.drafts[task.id] && !draftState.images[task.id] && !draftState.pendingSubmissions[task.id])} rowHeight={snapshot.titlebarHeight} />
         {snapshot.savedChatSelection ? (
           <div className="no-task-view" role={snapshot.savedChatSelection.error ? 'alert' : 'status'}>
             {snapshot.savedChatSelection.error ? <>

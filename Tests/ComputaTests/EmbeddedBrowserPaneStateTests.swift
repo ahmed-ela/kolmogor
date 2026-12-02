@@ -532,6 +532,91 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
     }
 
     @MainActor
+    func testImageInputPasteAndTranscriptDrop() async throws {
+        let prefs = isolatedTestPreferences()
+        let session = EmbeddedBrowserSession(persistent: false, defaults: prefs)
+        let task = AgentTask(title: "Image chat", summary: "", status: .draft, workspace: "", model: "local")
+        let runtime = QueueControlledRuntime()
+        let state = AppState(tasks: [task], runtime: runtime, preferences: prefs, browserSession: session)
+        state.connectionState = .connected(provider: runtime.providerName)
+        let host = NSHostingView(rootView: WebWorkspaceView(state: state))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1000, height: 680),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer { window.close(); session.shutdown() }
+        await settleLayout(host)
+        let web = try XCTUnwrap(nativeViews(in: host).compactMap { $0 as? WKWebView }.first {
+            $0.configuration.urlSchemeHandler(forURLScheme: WebUIResourceLocator.scheme) != nil
+        })
+        let ready = await waitForScriptBool(on: web, script: "!!document.querySelector('#task-prompt')")
+        XCTAssertTrue(ready)
+        for (kind, selector) in [("paste", "#task-prompt"), ("drop", ".conversation-scroll")] {
+            let handled = try await web.callAsyncJavaScript("""
+                const canvas = document.createElement('canvas'); canvas.width = canvas.height = 2;
+                const blob = await new Promise(resolve => canvas.toBlob(resolve));
+                const data = new DataTransfer(); data.items.add(new File([blob], 'sample.png', {type:'image/png'}));
+                const event = new Event(kind, {bubbles:true, cancelable:true});
+                Object.defineProperty(event, kind === 'drop' ? 'dataTransfer' : 'clipboardData', {value:data});
+                document.querySelector(selector).dispatchEvent(event);
+                return event.defaultPrevented;
+                """, arguments: ["kind": kind, "selector": selector], in: nil, contentWorld: .page)
+            XCTAssertEqual(handled as? Bool, true, kind)
+            let preview = await waitForScriptBool(on: web, script: "document.querySelector('img[alt=\"Attached image\"]')?.naturalWidth === 2")
+            XCTAssertTrue(preview, kind + " must attach without sending")
+            if preview { _ = try await web.evaluateJavaScript("document.querySelector('[aria-label=\"Remove image\"]').click(); true") }
+        }
+        XCTAssertTrue(state.tasks[0].entries.isEmpty)
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let canvasURL = try await web.evaluateJavaScript("""
+            (() => { const c = document.createElement('canvas'); c.width = 3; c.height = 2; return c.toDataURL(); })()
+            """)
+        let pixels = try XCTUnwrap(ChatInputImage(dataURL: try XCTUnwrap(canvasURL as? String)))
+        XCTAssertTrue(board.setData(pixels.data, forType: .png))
+        let source = try XCTUnwrap(web as? ChatPasteboardSource)
+        source.pasteboardForImagePaste = { board }
+        // Never activate or order this test window, or send events through NSApp.
+        XCTAssertTrue(window.makeFirstResponder(web))
+        let key = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
+            timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "v",
+            charactersIgnoringModifiers: "v", isARepeat: false, keyCode: 9))
+        let tiff = try XCTUnwrap(NSBitmapImageRep(data: pixels.data)?.tiffRepresentation)
+        board.clearContents()
+        XCTAssertTrue(board.setData(tiff, forType: .tiff))
+        XCTAssertTrue(web.performKeyEquivalent(with: key))
+        let tiffAttached = await waitForScriptBool(on: web, script: "document.querySelector('.composer-image img')?.naturalWidth === 3")
+        XCTAssertTrue(tiffAttached, "AppKit TIFF clipboard images must be normalized for the chat")
+        if tiffAttached { _ = try await web.evaluateJavaScript("document.querySelector('[aria-label=\"Remove image\"]').click(); true") }
+        let copied = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".png")
+        try pixels.data.write(to: copied)
+        defer { try? FileManager.default.removeItem(at: copied) }
+        board.clearContents()
+        XCTAssertTrue(board.writeObjects([copied as NSURL]))
+        XCTAssertTrue(web.performKeyEquivalent(with: key))
+        let fileAttached = await waitForScriptBool(on: web, script: "document.querySelector('.composer-image img')?.naturalWidth === 3")
+        XCTAssertTrue(fileAttached, "Command-V should also accept a Finder-copied image file")
+        if fileAttached { _ = try await web.evaluateJavaScript("document.querySelector('[aria-label=\"Remove image\"]').click(); true") }
+        board.clearContents()
+        XCTAssertTrue(board.setData(pixels.data, forType: .png))
+        XCTAssertTrue(web.performKeyEquivalent(with: key))
+        let attached = await waitForScriptBool(on: web, script: "document.querySelector('.composer-image img')?.naturalWidth === 3 && document.querySelector('.composer-action')?.disabled === false")
+        XCTAssertTrue(attached, "Command-V must attach the clipboard image and enable image-only Send")
+        guard attached else { return }
+        let beforeSend = await runtime.submissions
+        XCTAssertTrue(beforeSend.isEmpty)
+        _ = try await web.evaluateJavaScript("document.querySelector('.composer-action').click(); true")
+        let cleared = await waitForScriptBool(on: web, script: "!document.querySelector('.composer-image')")
+        XCTAssertTrue(cleared)
+        let images = await runtime.images
+        let starts = await runtime.submissions
+        XCTAssertEqual(images.map(\.data), [pixels.data])
+        XCTAssertEqual(starts.map(\.taskID), [task.id])
+        XCTAssertEqual(starts.map(\.prompt), ["Please inspect the attached image."])
+        XCTAssertFalse(window.isVisible)
+    }
+
+    @MainActor
     func testColdStartRendersLastAgentWithoutShowingChooserInWebKit() async throws {
         let prefs = isolatedTestPreferences()
         let order: [WorkspaceTabID] = [.agent("first"), .agent("last")]

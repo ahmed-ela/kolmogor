@@ -1,4 +1,36 @@
 import Foundation
+import ImageIO
+
+/// Pixels supplied by the human, never a path or a remote URL supplied by a web page.
+struct ChatInputImage: Sendable {
+    static let maximumBytes = 8 * 1024 * 1024
+    let mimeType: String
+    let data: Data
+    var dataURL: String { "data:" + mimeType + ";base64," + data.base64EncodedString() }
+    var codexInput: [String: String] { ["type": "image", "url": dataURL] }
+    var acpInput: [String: String] { ["type": "image", "mimeType": mimeType, "data": data.base64EncodedString()] }
+
+    init?(dataURL: String) {
+        guard dataURL.utf8.count <= Self.maximumBytes * 4 / 3 + 32,
+              let mime = ["image/png", "image/jpeg"].first(where: { dataURL.hasPrefix("data:" + $0 + ";base64,") }),
+              let comma = dataURL.firstIndex(of: ","),
+              let bytes = Data(base64Encoded: String(dataURL[dataURL.index(after: comma)...])) else { return nil }
+        self.init(mime: mime, bytes: bytes)
+    }
+
+    init?(mime: String, bytes: Data) {
+        guard ["image/png", "image/jpeg"].contains(mime), !bytes.isEmpty, bytes.count <= Self.maximumBytes,
+              let source = CGImageSourceCreateWithData(bytes as CFData, nil),
+              CGImageSourceGetType(source) as String? == (mime == "image/png" ? "public.png" : "public.jpeg"),
+              CGImageSourceGetStatus(source) == .statusComplete,
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = properties[kCGImagePropertyPixelWidth] as? Int,
+              let height = properties[kCGImagePropertyPixelHeight] as? Int,
+              (1...16384).contains(width), (1...16384).contains(height), width * height <= 32_000_000 else { return nil }
+        mimeType = mime
+        data = bytes
+    }
+}
 
 struct SavedChatSummary: Codable, Equatable, Sendable {
     var id: String
@@ -31,6 +63,7 @@ protocol AgentRuntimeClient: Sendable {
     func submit(prompt: String, toTaskID taskID: AgentTask.ID, modelID: String) async throws
     func submit(prompt: String, toTaskID taskID: AgentTask.ID, modelID: String, accessMode: AccessMode) async throws
     func submit(prompt: String, toTaskID taskID: AgentTask.ID, modelID: String, accessMode: AccessMode, thinkingEffort: String?) async throws
+    func submit(prompt: String, image: ChatInputImage?, toTaskID taskID: AgentTask.ID, modelID: String, accessMode: AccessMode, thinkingEffort: String?) async throws
     func configureWorkspace(path: String, forTaskID taskID: AgentTask.ID) async throws
     func steer(prompt: String, toTaskID taskID: AgentTask.ID) async throws
     func compact(taskID: AgentTask.ID) async throws
@@ -55,6 +88,10 @@ struct RuntimeShutdownReport: Equatable, Sendable {
 }
 
 extension AgentRuntimeClient {
+    func submit(prompt: String, image: ChatInputImage?, toTaskID taskID: AgentTask.ID, modelID: String, accessMode: AccessMode, thinkingEffort: String?) async throws {
+        guard image == nil else { throw AgentRuntimeCapabilityError.imageUnsupported }
+        try await submit(prompt: prompt, toTaskID: taskID, modelID: modelID, accessMode: accessMode, thinkingEffort: thinkingEffort)
+    }
     var firstMessageStore: FirstMessageStore? { nil }
     var restartStore: AgentRestartStore? { nil }
     func loadWorkspaceHistory(including threadIDs: Set<String>, excluding deletedIDs: Set<String>) async throws -> WorkspaceHistory {
@@ -119,6 +156,7 @@ extension AgentRuntimeClient {
 }
 
 enum AgentRuntimeCapabilityError: LocalizedError, Equatable {
+    case imageUnsupported
     case steeringUnsupported
     case compactionUnsupported
     case workspaceSelectionUnsupported
@@ -130,6 +168,8 @@ enum AgentRuntimeCapabilityError: LocalizedError, Equatable {
         switch self {
         case .steeringUnsupported:
             "This runtime does not support steering an active turn. Your message was not sent."
+        case .imageUnsupported:
+            "This model connection does not accept image attachments. Choose an image-capable model. Nothing was sent."
         case .compactionUnsupported:
             "This runtime does not support context compaction."
         case .workspaceSelectionUnsupported:

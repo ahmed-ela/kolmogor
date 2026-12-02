@@ -23,6 +23,37 @@ final class APIProviderRuntimeContractTests: XCTestCase {
         XCTAssertEqual(configuration.effectiveBackend, .headlessMLX)
     }
 
+    func testImageInputWireContractAndTextOnlyRefusal() async throws {
+        let url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jH1sAAAAASUVORK5CYII="
+        let image = try XCTUnwrap(ChatInputImage(dataURL: url))
+        XCTAssertNil(ChatInputImage(dataURL: "https://example.invalid/pixel.png"))
+        XCTAssertNil(ChatInputImage(dataURL: "data:image/png;base64,AAAA"))
+        XCTAssertNil(ChatInputImage(dataURL: url.replacingOccurrences(of: "image/png", with: "image/jpeg")))
+        for supported in [false, true] {
+            let model = APIModelDefinition(id: "fixture", name: "Fixture", supportsImages: supported)
+            let modelID = apiID(model)
+            let (runtime, root) = try makeRuntime(modelID: modelID)
+            do {
+                try await runtime.configureAPIProviders([.cerebras.withModels([model])])
+                try await runtime.submit(prompt: "describe", image: image, toTaskID: UUID().uuidString,
+                                         modelID: modelID, accessMode: .askEveryTime, thinkingEffort: nil)
+                XCTAssertTrue(supported)
+                let input = try XCTUnwrap(try requestParameters("turn-start", root: root)["input"] as? [[String: String]])
+                XCTAssertEqual(input.first?["text"], "describe")
+                XCTAssertEqual(input.filter { $0["type"] == "image" }, [["type": "image", "url": url]])
+            } catch AgentRuntimeCapabilityError.imageUnsupported {
+                XCTAssertFalse(supported)
+                XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("request-turn-start.json").path))
+            } catch {
+                _ = await runtime.shutdown()
+                XCTFail("Image fixture supported=\(supported): \(type(of: error)): \(error.localizedDescription)")
+                throw error
+            }
+            let report = await runtime.shutdown()
+            XCTAssertTrue(report.succeeded, report.issues.description)
+        }
+    }
+
     func testMalformedAPIIDsAreRejectedBeforeTheyCanUseLegacyInference() {
         let id = apiID(APIModelDefinition(id: "fixture/model", name: "Fixture"))
         let malformed = [

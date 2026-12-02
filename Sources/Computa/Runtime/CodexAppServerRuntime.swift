@@ -1165,7 +1165,11 @@ final class CodexAppServerRuntime: AgentRuntimeClient, @unchecked Sendable {
     }
 
     func submit(prompt: String, toTaskID taskID: AgentTask.ID, modelID: String, accessMode: AccessMode, thinkingEffort: String?) async throws {
-        try await core.submit(prompt: prompt, taskID: taskID, modelID: modelID, accessMode: accessMode, thinkingEffort: thinkingEffort)
+        try await submit(prompt: prompt, image: nil, toTaskID: taskID, modelID: modelID, accessMode: accessMode, thinkingEffort: thinkingEffort)
+    }
+
+    func submit(prompt: String, image: ChatInputImage?, toTaskID taskID: AgentTask.ID, modelID: String, accessMode: AccessMode, thinkingEffort: String?) async throws {
+        try await core.submit(prompt: prompt, image: image, taskID: taskID, modelID: modelID, accessMode: accessMode, thinkingEffort: thinkingEffort)
     }
 
     func configureWorkspace(path: String, forTaskID taskID: AgentTask.ID) async throws {
@@ -2283,7 +2287,10 @@ private extension CodexAppServerRuntime {
             }
         }
 
-        func submit(prompt: String, taskID: AgentTask.ID, modelID: String, accessMode: AccessMode, thinkingEffort: String?) async throws {
+        func submit(prompt: String, image: ChatInputImage? = nil, taskID: AgentTask.ID, modelID: String, accessMode: AccessMode, thinkingEffort: String?) async throws {
+            if image != nil && (LocalModelCatalog.isWebBrowser(modelID) || apiModel(for: modelID)?.supportsImages == false) {
+                throw AgentRuntimeCapabilityError.imageUnsupported
+            }
             let dispatchProfile = WebsiteDispatchProfile.begin(taskID: taskID, modelID: modelID, origin: .runtime)
             dispatchProfile?.mark(.coreEntered)
             defer { dispatchProfile?.mark(.coreExited) }
@@ -2565,7 +2572,7 @@ private extension CodexAppServerRuntime {
                     method: "turn/start",
                     params: [
                         "threadId": threadID,
-                        "input": try computerTurnInput(prompt: prompt, threadID: threadID, modelID: modelID),
+                        "input": try computerTurnInput(prompt: prompt, threadID: threadID, modelID: modelID) + (image.map { [$0.codexInput] } ?? []),
                         "effort": turnEffort as Any,
                         "model": InstalledCodexCLI.slug(modelID) ?? modelID,
                         "sandboxPolicy": accessMode.sandboxPolicy,

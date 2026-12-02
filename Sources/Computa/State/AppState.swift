@@ -277,6 +277,7 @@ final class AppState {
     var pausedQueueTaskIDs: Set<AgentTask.ID> = []
     var promptReceipts: [PromptReceipt] = []
     @ObservationIgnored private var promptReceiptRevision: UInt64 = 0
+    @ObservationIgnored private var imageRequests = Set<UUID>()
     @ObservationIgnored private var acceptedPromptRequests: [String: (taskID: String, digest: Data, steeringInto: String?)] = [:]
     // Diagnostic metadata belongs to an exact FIFO item, never to whichever
     // request happens to schedule its drain. Missing/evicted metadata simply
@@ -3154,7 +3155,8 @@ final class AppState {
         var wasDelivered: Bool { if case .delivered = self { true } else { false } }
     }
 
-    private func submitDelivery(prompt rawPrompt: String, toTaskID taskID: AgentTask.ID) async -> PromptDelivery {
+    private func submitDelivery(prompt rawPrompt: String, toTaskID taskID: AgentTask.ID, image: ChatInputImage? = nil,
+                                imageModel: String? = nil) async -> PromptDelivery {
         let profile = WebsiteDispatchProfile.matching(taskID: taskID)
         profile?.mark(.deliveryEntered)
         let cleanupStarted = ContinuousClock.now
@@ -3192,6 +3194,7 @@ final class AppState {
             return .notDelivered("Load this conversation’s history before sending.")
         }
         let task = tasks[index]
+        guard image == nil || task.model == imageModel else { return .notDelivered("The selected model changed. Review the image before sending.") }
         let isHandoff = needsCrossProviderHandoff(for: task)
         let submitTaskID: String
         let displayPrompt: String
@@ -3217,7 +3220,7 @@ final class AppState {
         var entry = TimelineEntry(
             kind: .user,
             title: "You",
-            body: displayPrompt
+            body: image == nil ? displayPrompt : displayPrompt + "\n[Image]"
         )
         entry.activityGroupID = entry.id
         if newThread, !isHandoff, runtime?.firstMessageStore != nil, let id = UUID(uuidString: taskID) {
@@ -3258,10 +3261,10 @@ final class AppState {
                 profile?.mark(.runtimeSubmitRequested)
                 if isHandoff {
                     try await AgentRestartStore.$originalRequest.withValue(AgentRestartStore.originalRequest ?? userText) {
-                        try await runtime.submit(prompt: wirePrompt, toTaskID: submitTaskID, modelID: modelID, accessMode: accessMode, thinkingEffort: task.thinkingEffort)
+                        try await runtime.submit(prompt: wirePrompt, image: image, toTaskID: submitTaskID, modelID: modelID, accessMode: accessMode, thinkingEffort: task.thinkingEffort)
                     }
                 } else {
-                    try await runtime.submit(prompt: wirePrompt, toTaskID: submitTaskID, modelID: modelID, accessMode: accessMode, thinkingEffort: task.thinkingEffort)
+                    try await runtime.submit(prompt: wirePrompt, image: image, toTaskID: submitTaskID, modelID: modelID, accessMode: accessMode, thinkingEffort: task.thinkingEffort)
                 }
                 profile?.mark(.runtimeSubmitFinished)
             } catch {
@@ -3295,6 +3298,8 @@ final class AppState {
                 } else if error is InstalledCodexCLI.Failure || error is LocalModelServerPreflight.Failure {
                     rejectedBeforeDispatch = true
                 } else if case .accessModeUnsupported? = error as? AgentRuntimeCapabilityError {
+                    rejectedBeforeDispatch = true
+                } else if case .imageUnsupported? = error as? AgentRuntimeCapabilityError {
                     rejectedBeforeDispatch = true
                 } else { rejectedBeforeDispatch = false }
                 let failure = TimelineEntry(
@@ -3423,10 +3428,7 @@ final class AppState {
             }
             if accepted { acceptedPromptRequests[requestID] = (taskID, digest, group) }
         }
-        promptReceipts.removeAll { $0.id == requestID }
-        promptReceiptRevision &+= 1
-        promptReceipts.append(PromptReceipt(id: requestID, taskID: taskID, accepted: accepted, revision: promptReceiptRevision))
-        if promptReceipts.count > 64 { promptReceipts.removeFirst(promptReceipts.count - 64) }
+        recordPromptReceipt(requestID, taskID: taskID, accepted: accepted)
         profile?.mark(accepted ? .promptAccepted : .promptRejected)
         if accepted {
             if composerDrafts[taskID]?.trimmingCharacters(in: .whitespacesAndNewlines) == prompt.trimmingCharacters(in: .whitespacesAndNewlines) {
@@ -3435,6 +3437,45 @@ final class AppState {
             if group == nil { scheduleQueueDrain(taskID: taskID, profile: profile) }
         }
         return accepted
+    }
+
+    private func recordPromptReceipt(_ id: String, taskID: String, accepted: Bool, error: String? = nil) {
+        promptReceipts.removeAll { $0.id == id }
+        promptReceiptRevision &+= 1
+        promptReceipts.append(.init(id: id, taskID: taskID, accepted: accepted, revision: promptReceiptRevision, error: error))
+        if promptReceipts.count > 64 { promptReceipts.removeFirst(promptReceipts.count - 64) }
+    }
+
+    // Image drafts stay local until explicit Send. Do not put pixels into the
+    // text-only durable/synced follow-up queue or silently send just the caption.
+    func acceptImagePrompt(prompt: String, dataURL: String, taskID: String, modelID: String, requestID: String) async {
+        guard let id = UUID(uuidString: requestID), imageRequests.insert(id).inserted else { return }
+        if LocalModelCatalog.isWebBrowser(modelID) {
+            recordPromptReceipt(requestID, taskID: taskID, accepted: false, error: AgentRuntimeCapabilityError.imageUnsupported.localizedDescription)
+            return
+        }
+        let selectedModel = workspaceTabs.newAgentDraft?.task.id == taskID ? workspaceTabs.newAgentDraft?.task.model : selectedTask?.model
+        guard runtime != nil, selectedTaskID == taskID, selectedModel == modelID,
+              !isShuttingDown, !approvalGateBlocksInteraction, !isReviewPresented, presentedSheet == nil,
+              !isAPIProvidersPresented, primaryBrowserID == nil, !workspaceTabs.isBrowserExpanded,
+              !isBusy(taskID: taskID), queuedPrompts[taskID]?.isEmpty != false,
+              validatedPrompt(prompt) != nil, let image = ChatInputImage(dataURL: dataURL),
+              dispatchingQueueTaskIDs.insert(taskID).inserted else {
+            recordPromptReceipt(requestID, taskID: taskID, accepted: false,
+                error: "Image not sent. Check the selected chat, wait for an idle turn, and use a PNG or JPEG up to 8 MB and 32 megapixels.")
+            return
+        }
+        let result = await submitDelivery(prompt: prompt, toTaskID: taskID, image: image, imageModel: modelID)
+        dispatchingQueueTaskIDs.remove(taskID)
+        switch result {
+        case .delivered:
+            if composerDrafts[taskID]?.trimmingCharacters(in: .whitespacesAndNewlines) == prompt { composerDrafts.removeValue(forKey: taskID) }
+            recordPromptReceipt(requestID, taskID: taskID, accepted: true)
+        case .notDelivered(let reason): recordPromptReceipt(requestID, taskID: taskID, accepted: false, error: reason)
+        case .uncertain: recordPromptReceipt(requestID, taskID: taskID, accepted: false,
+            error: "Image delivery was not confirmed. Check the conversation before resending.")
+        }
+        if result.wasDelivered { scheduleQueueDrain(taskID: taskID) }
     }
 
     private func enqueuePrompt(prompt rawPrompt: String, taskID: String) -> Bool {

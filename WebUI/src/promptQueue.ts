@@ -16,11 +16,13 @@ export interface PendingPromptSubmission {
   requestID: string;
   draft: string;
   steering?: boolean;
+  imageID?: string;
 }
 
 export interface PromptReceiptIdentity {
   id: string;
   accepted: boolean;
+  error?: string;
 }
 
 export const maxPromptBytes = 200_000;
@@ -43,9 +45,9 @@ export function resolvePromptReceipt(
   const receipt = receipts.find((candidate) => candidate.id === pending.requestID);
   if (!receipt) return null;
   if (!receipt.accepted) {
-    return { accepted: false, draft: currentDraft, error: pending.steering
+    return { accepted: false, draft: currentDraft, error: receipt.error ?? (pending.steering
       ? 'The turn could not take this message. Your draft was not queued.'
-      : 'Message was not accepted. Try again.' };
+      : 'Message was not accepted. Try again.') };
   }
   return {
     accepted: true,
