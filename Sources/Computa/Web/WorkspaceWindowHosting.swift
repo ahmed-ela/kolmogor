@@ -228,6 +228,7 @@ final class WorkspaceWindowHosting: NSObject {
         case zoom(BrowserPageZoomCommand)
         case focusAddress
         case searchTabs
+        case toggleAgentPane
 
         static func match(_ event: NSEvent) -> Self? {
             guard event.type == .keyDown else { return nil }
@@ -251,6 +252,7 @@ final class WorkspaceWindowHosting: NSObject {
                 case "]", "}": return .nextTab
                 case "t": return .reopenClosedTab
                 case "l": return .searchTabs
+                case "b": return .toggleAgentPane
                 case "+", "=": return .zoom(.zoomIn)
                 default: return nil
                 }
@@ -275,7 +277,7 @@ final class WorkspaceWindowHosting: NSObject {
     }
 
     private func installShortcutMonitorIfNeeded() {
-        guard shortcutMonitor == nil, state?.tabNavigationTargetsBrowserPane == true else { return }
+        guard shortcutMonitor == nil else { return }
         shortcutMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self else { return event }
             return self.handleReservedBrowserShortcut(event) ? nil : event
@@ -288,24 +290,35 @@ final class WorkspaceWindowHosting: NSObject {
         self.shortcutMonitor = nil
     }
 
-    /// Reserve browser tab/page shortcuts exclusively for the built-in browser in
-    /// the agent-sidebar + browser-pane layout, intercepting before chat/webpage
-    /// WebViews and bypassing SwiftUI's stale dynamic menu-item enabling.
+    private func shortcutHost(in window: NSWindow?) -> Host? {
+        guard let state, !state.isShuttingDown, NSApp.modalWindow == nil,
+              let window, let host = host(for: window), !host.tabs.isClosed,
+              window.attachedSheet == nil, window.sheetParent == nil,
+              !state.approvalGateBlocksInteraction, host.tabs.presentedSheet == nil,
+              !host.tabs.isAPIProvidersPresented, host.browserCommandsAllowed() else { return nil }
+        return host
+    }
+
+    func toggleAgentPane(in window: NSWindow?) {
+        guard let state, let host = shortcutHost(in: window) else { return }
+        state.workspaceWindows.withWindow(host.tabs) { state.toggleAgentPane() }
+    }
+
+    /// Intercept reserved shortcuts before chat/webpage WebViews. Only the
+    /// agent-pane command is layout-independent.
     @discardableResult
     func handleReservedBrowserShortcut(_ event: NSEvent) -> Bool {
-        guard let state, !state.isShuttingDown, state.tabNavigationTargetsBrowserPane,
-              NSApp.modalWindow == nil,
-              let shortcut = ReservedBrowserShortcut.match(event),
+        guard let state, let shortcut = ReservedBrowserShortcut.match(event),
               let window = event.window ?? NSApp.keyWindow,
-              let host = host(for: window),
-              window.attachedSheet == nil, window.sheetParent == nil,
-              !state.approvalGateBlocksInteraction,
-              host.tabs.presentedSheet == nil, !host.tabs.isAPIProvidersPresented,
-              host.browserCommandsAllowed()
+              let host = shortcutHost(in: window)
         else { return false }
 
         return state.workspaceWindows.withWindow(host.tabs) {
+            guard shortcut == .toggleAgentPane || state.tabNavigationTargetsBrowserPane else { return false }
             switch shortcut {
+            case .toggleAgentPane:
+                if !event.isARepeat { state.toggleAgentPane() }
+                return true
             case .previousTab:
                 state.selectAdjacentWorkspaceTab(.previous, inBrowserPane: true)
                 return true

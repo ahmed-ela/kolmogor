@@ -316,6 +316,98 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
     }
 
     @MainActor
+    func testAgentPaneShortcutRoundTripInOffscreenBrowserWindow() async throws {
+        let prefs = isolatedTestPreferences()
+        let session = EmbeddedBrowserSession(persistent: false, defaults: prefs)
+        defer { session.shutdown() }
+        let task = AgentTask(title: "Keep this agent", summary: "", status: .draft, workspace: "", model: "local")
+        let state = AppState(tasks: [task], preferences: prefs, browserSession: session)
+        let page = try session.createTab()
+        state.selectTask(task.id)
+        state.isTaskSidebarCollapsed = true
+        state.toggleBrowserExpansion() // Start where the user starts: the browser fills the window.
+        let host = NSHostingView(rootView: WebWorkspaceView(state: state))
+        let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 1220, height: 720),
+                              styleMask: [.titled, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer { window.close() }
+        await settleLayout(host)
+        let chat = try XCTUnwrap(nativeViews(in: host).compactMap { $0 as? WKWebView }.first {
+            $0.configuration.urlSchemeHandler(forURLScheme: WebUIResourceLocator.scheme) != nil
+        })
+        let browser = try XCTUnwrap(session.webView(for: page))
+        let other = state.workspaceWindows.createTemporary()
+        func key(_ flags: NSEvent.ModifierFlags, repeatKey: Bool = false) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags,
+                timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "B",
+                charactersIgnoringModifiers: "B", isARepeat: repeatKey, keyCode: 11))
+        }
+        let shortcut = try key([.command, .shift])
+        XCTAssertFalse(state.windowHosting.handleReservedBrowserShortcut(try key(.command)))
+        XCTAssertFalse(state.windowHosting.handleReservedBrowserShortcut(try key([.command, .option, .shift])))
+        XCTAssertTrue(state.windowHosting.handleReservedBrowserShortcut(shortcut))
+        let shown = await waitForScriptBool(on: chat, script: "document.querySelector('.workspace')?.getBoundingClientRect().width > 0 && !document.querySelector('.app-shell[data-browser-primary]')")
+        XCTAssertTrue(shown)
+        XCTAssertFalse(state.isTaskSidebarCollapsed)
+        XCTAssertTrue(state.shouldPresentBrowserPane)
+        XCTAssertEqual(state.selectedTaskID, task.id)
+        XCTAssertTrue(state.windowHosting.handleReservedBrowserShortcut(try key([.command, .shift], repeatKey: true)))
+        XCTAssertFalse(state.workspaceTabs.isBrowserExpanded)
+        XCTAssertTrue(state.windowHosting.handleReservedBrowserShortcut(shortcut))
+        let hidden = await waitForScriptBool(on: chat, script: "document.querySelector('.workspace')?.getBoundingClientRect().width === 0 && !!document.querySelector('.app-shell[data-browser-primary]')")
+        XCTAssertTrue(hidden)
+        await settleLayout(host)
+        XCTAssertEqual(chat.bounds.width, SidebarRailGeometry.agents.width, accuracy: 1)
+        XCTAssertTrue(chat.window === window)
+        XCTAssertTrue(session.webView(for: page) === browser)
+        XCTAssertEqual(state.displayedBrowserTab?.id, page)
+        XCTAssertFalse(other.isBrowserExpanded)
+        state.presentedSheet = .settings
+        XCTAssertFalse(state.windowHosting.handleReservedBrowserShortcut(shortcut))
+        XCTAssertTrue(state.workspaceTabs.isBrowserExpanded)
+    }
+
+    @MainActor
+    func testAgentPaneShortcutPreservesDraftAcrossLayoutsAndHonorsGates() throws {
+        for layout: WorkspaceLayout in [.chatListWithSidePane, .mixedTabsWithSidePane, .mixedTabs] {
+            let prefs = isolatedTestPreferences()
+            let session = EmbeddedBrowserSession(persistent: false, defaults: prefs)
+            defer { session.shutdown() }
+            let state = AppState(tasks: [], preferences: prefs, browserSession: session, workspaceLayout: layout)
+            let page = try session.createTab()
+            let tab = try XCTUnwrap(session.humanTab(id: page))
+            state.selectWorkspaceTab(.browser(tab.workspaceID))
+            if !state.mixesBrowserTabsInSidebar { state.toggleBrowserExpansion() }
+            state.toggleAgentPane()
+            XCTAssertFalse(state.workspaceTabs.isBrowserExpanded)
+            XCTAssertNil(state.primaryBrowserID)
+            let draft = try XCTUnwrap(state.workspaceTabs.presentedTaskID)
+            state.composerText = "Unsent"
+            state.toggleAgentPane()
+            XCTAssertTrue(state.workspaceTabs.isBrowserExpanded)
+            XCTAssertTrue(state.isTaskSidebarCollapsed)
+            XCTAssertTrue(state.shouldPresentBrowserPane)
+            state.workspaceTabs.isAPIProvidersPresented = true
+            state.toggleAgentPane()
+            XCTAssertTrue(state.workspaceTabs.isBrowserExpanded)
+            state.workspaceTabs.isAPIProvidersPresented = false
+            state.pendingApprovals = [.init(id: "gate", taskID: draft, kind: .computerUse, title: "Approve", summary: "", details: "")]
+            state.toggleAgentPane()
+            XCTAssertTrue(state.workspaceTabs.isBrowserExpanded)
+            state.pendingApprovals = []
+            state.toggleAgentPane()
+            XCTAssertFalse(state.workspaceTabs.isBrowserExpanded)
+            XCTAssertFalse(state.isTaskSidebarCollapsed)
+            XCTAssertEqual(state.workspaceTabs.presentedTaskID, draft)
+            XCTAssertEqual(state.composerText, "Unsent")
+            XCTAssertEqual(state.shouldPresentBrowserPane, layout.allowsBrowserSidePane)
+            XCTAssertTrue(state.displayedBrowserTab === tab)
+            XCTAssertEqual(session.workspaceBrowserTabs.count, 1)
+        }
+    }
+
+    @MainActor
     func testBrowserExpansionKeepsHoverAndChatWebViewAlive() async throws {
         let session = EmbeddedBrowserSession(persistent: false)
         defer { session.shutdown() }
