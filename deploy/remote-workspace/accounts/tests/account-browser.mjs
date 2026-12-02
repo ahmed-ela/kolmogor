@@ -50,6 +50,7 @@ const handoffs = [], statusChecks = [], mobileLayouts = [], viewportChanges = []
 const viewerKeyDowns = [];
 const viewerClicks = [];
 let sheetStep = {host:'github.com',step:'github-passkey'};
+let signInTabAvailable = true;
 const finishRedirectedTurn = Promise.withResolvers();
 
 const server = accountServer({
@@ -87,7 +88,7 @@ const server = accountServer({
         assert.equal(slot(workspace)?.provider,'codex');
         assert.deepEqual(data,observedTab);
         handoffs.push(workspace);
-        return {ready:handoffs.length===1,password:'fixture-viewer',inset:90};
+        return {ready:signInTabAvailable,password:'fixture-viewer',inset:90};
       }
       const binding = slot(workspace);
       if (action === 'chat-usage') {
@@ -794,6 +795,22 @@ try {
       await page.getByText('Checked Primary Chrome.',{exact:true}).waitFor();
       await page.reload();
       await page.waitForFunction(() => document.querySelector('#chat-browser')?.value === 'primary');
+      await page.setViewportSize({...priorViewport,width:900});
+      sheetStep = {host:'login.microsoftonline.com',step:'provider'};
+      await handoff.click();
+      await sheet.getByRole('heading',{name:'Workspace browser'}).waitFor();
+      await page.waitForFunction(() => !!document.querySelector('#chat-sign-in canvas'));
+      assert.deepEqual(handoffs,[namespace,namespace],'One click opens the original turn’s browser profile');
+      await sheet.getByRole('button',{name:'Back to chat'}).click();
+      // The provider tab disappears between the status check and the focus request.
+      signInTabAvailable = false;
+      await handoff.click();
+      await sheet.getByText(/That sign-in tab is no longer available/).waitFor();
+      assert.equal(await sheet.locator('canvas').count(),0);
+      assert.equal(await sheet.getByRole('button',{name:'Open workspace browser'}).count(),0);
+      await sheet.getByRole('button',{name:'Back to chat'}).click();
+      assert.equal(await handoff.count(),0);
+      signInTabAvailable = true;
       sheetStep = {host:'github.com',step:'github-sms'};
       // Old versions saved redirected reads as "failed". They can use the same checked handoff.
       const oldAction = new URL(launchURL).pathname.split('/').at(-2);
@@ -802,12 +819,16 @@ try {
       const legacy = page.locator('.action-card[data-sign-in-route]').last();
       await legacy.scrollIntoViewIfNeeded();
       await legacy.getByRole('button',{name:'Check for sign-in tab'}).waitFor();
+      sheetStep = {host:'login.microsoftonline.com',step:'provider'};
+      await legacy.getByRole('button',{name:'Check for sign-in tab'}).click();
+      await sheet.getByRole('button',{name:'Open workspace browser'}).waitFor();
+      assert.equal(await sheet.locator('canvas').count(),0,'A status check does not open a viewer');
       sheetStep = null;
       assert.equal(await page.locator('.sign-in-action').count(),0);
-      await page.getByRole('button',{name:'Check for sign-in tab'}).click();
+      await sheet.getByRole('button',{name:'Check again'}).click();
       await page.getByRole('dialog').getByText(/That sign-in tab is no longer available/).waitFor();
       await page.getByRole('button',{name:'Back to chat'}).click();
-      assert.deepEqual(handoffs,[namespace]);
+      assert.deepEqual(handoffs,[namespace,namespace,namespace]);
       assert.equal(await page.getByRole('button',{name:'Check for sign-in tab'}).count(),0);
       const priorAction = JSON.parse(accounts.db.prepare('SELECT action FROM workspace_actions WHERE id=?').get(oldAction).action);
       accounts.db.prepare("UPDATE workspace_actions SET action=?,state='completed' WHERE id=?").run(
@@ -816,7 +837,8 @@ try {
       await page.locator('.sign-in-action').getByRole('button',{name:'Check sign-in for github.com',exact:true}).click();
       await page.getByRole('dialog').getByText(/That sign-in tab is no longer available/).waitFor();
       await page.getByRole('button',{name:'Back to chat'}).click();
-      assert.deepEqual(handoffs,[namespace]);
+      assert.deepEqual(handoffs,[namespace,namespace,namespace]);
+      await page.setViewportSize(priorViewport);
       // Repeated observations of one tab yield one handoff. Distinct tabs retain their own controls.
       const duplicate = crypto.randomUUID();
       accounts.db.prepare(`INSERT INTO workspace_actions(id,owner,request,action,state)

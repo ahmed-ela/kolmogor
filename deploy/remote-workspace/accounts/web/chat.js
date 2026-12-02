@@ -272,7 +272,7 @@ export function openChats(account) {
     if (signInDialog.open) signInDialog.close();
   }
   signInDialog.addEventListener('close', () => { if (!signInDialog.open) closeSignIn(); });
-  async function openSignIn(chat, request, id) {
+  async function openSignIn(chat, request, id, continueSignIn = false) {
     if (selected !== chat || signInDialog.open) return;
     const attempt = ++signInAttempt;
     const current = () => attempt === signInAttempt && selected === chat && signInDialog.open;
@@ -331,7 +331,17 @@ export function openChats(account) {
       finally { checkingReturn = false; }
       scheduleReturnCheck(version === layoutVersion ? 5000 : 0);
     }
-    async function checkTab() {
+    function showSignInError(error) {
+      signInStatus.textContent = error.message;
+      check.hidden = error.status === 409;
+      if (check.hidden) {
+        browser.hidden = true;
+        unavailableSignIns.add(route);
+        for (const button of $('messages').querySelectorAll('button[data-sign-in-route]'))
+          if (button.dataset.signInRoute === route) button.remove();
+      }
+    }
+    async function checkTab(openProvider = false) {
       signInStatus.textContent = 'Checking the original tab…';
       check.disabled = true;
       browser.hidden = handoff.hidden = true;
@@ -362,25 +372,19 @@ export function openChats(account) {
           if (phone && !opened) await openBrowser(true);
         } else if (host === 'github.com' && step === 'github-passkey') {
           signInStatus.textContent = same ? 'GitHub is still asking for a passkey in this tab.' : 'GitHub is asking for a passkey in this tab.';
+        } else if (openProvider && !phone && step === 'provider') {
+          await openBrowser(false);
         } else {
           signInStatus.textContent = 'The website needs you to continue in its original tab.';
         }
       } catch (error) {
-        if (current()) {
-          signInStatus.textContent = error.message;
-          check.hidden = error.status === 409;
-          if (check.hidden) {
-            unavailableSignIns.add(route);
-            for (const button of $('messages').querySelectorAll('button[data-sign-in-route]'))
-              if (button.dataset.signInRoute === route) button.remove();
-          }
-        }
+        if (current()) showSignInError(error);
       } finally {
         if (current()) check.disabled = false;
       }
     }
     check.hidden = true;
-    check.onclick = checkTab;
+    check.onclick = () => checkTab();
     async function openBrowser(mobile) {
       if (opened) return;
       opened = true;
@@ -424,13 +428,13 @@ export function openChats(account) {
       } catch (error) {
         if (current()) {
           opened = false;
-          signInStatus.textContent = error.message;
-          browser.hidden = check.hidden = false;
+          browser.hidden = false;
+          showSignInError(error);
         }
       }
     }
     browser.onclick = () => openBrowser(phone && priorStep === 'github-sms@github.com');
-    await checkTab();
+    await checkTab(continueSignIn);
   }
 
   function select(id, moveFocus = false) {
@@ -638,14 +642,15 @@ export function openChats(account) {
         const chat = selected, button = document.createElement('button');
         const url = URL.canParse(item.action.url) ? new URL(item.action.url) : null;
         const host = url?.protocol === 'https:' ? url.hostname : '';
-        const label = item.state === 'sign_in_required' || item.action.tool === 'browser_resume_sms' ? 'Continue sign-in' : 'Check sign-in';
+        const needsInput = item.state === 'sign_in_required' || item.action.tool === 'browser_resume_sms';
+        const label = needsInput ? 'Continue sign-in' : 'Check sign-in';
         button.type = 'button';
         button.className = 'btn';
         button.dataset.variant = 'primary';
         button.dataset.signInRoute = signInRoute(chat,turn.request,item.id);
         if (unavailableSignIns.has(button.dataset.signInRoute)) continue;
         button.textContent = host ? label + ' for ' + host : label;
-        button.onclick = () => openSignIn(chat,turn.request,item.id);
+        button.onclick = () => openSignIn(chat,turn.request,item.id,needsInput);
         if (signIns.size === 1) {
           const li = document.createElement('li');
           li.className = 'sign-in-action';
