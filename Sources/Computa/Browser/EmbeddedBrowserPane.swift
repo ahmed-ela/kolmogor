@@ -2,6 +2,26 @@ import AppKit
 import SwiftUI
 import WebKit
 
+@MainActor
+enum BrowserPlainTextPaste {
+    static func matches(_ event: NSEvent) -> Bool {
+        event.type == .keyDown && event.charactersIgnoringModifiers?.lowercased() == "v"
+            && event.modifierFlags.intersection([.command, .control, .option, .shift]) == [.command, .shift]
+    }
+}
+
+/// Only the field currently being edited can consume the browser paste shortcut.
+@MainActor
+class BrowserPasteTextField: NSTextField {
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        guard BrowserPlainTextPaste.matches(event), let window, window.attachedSheet == nil,
+              let editor = currentEditor() as? NSTextView, window.firstResponder === editor,
+              editor.isEditable, !isHiddenOrHasHiddenAncestor else { return super.performKeyEquivalent(with: event) }
+        editor.pasteAsPlainText(self)
+        return true
+    }
+}
+
 /// The address pill and its insets define the top bar chrome (scaled +10% to 44pt).
 /// The right-side vertical browser tab rail retains its original 34pt tab sizing.
 enum BrowserChromeMetrics {
@@ -2087,7 +2107,7 @@ private struct EmbeddedBrowserAddressField: NSViewRepresentable {
     let onSubmit: (String) -> Void
     let onCancel: () -> Void
 
-    final class Field: NSTextField {
+    final class Field: BrowserPasteTextField {
         var fullAddress = ""
         var lastFocusRequest = 0
         var pendingFocusRequest = 0
@@ -2455,7 +2475,7 @@ private struct BrowserTabSearchField: NSViewRepresentable {
     let onBlur: () -> Void
 
     @MainActor
-    final class Field: NSTextField {
+    final class Field: BrowserPasteTextField {
         var lastFocusRequest = 0
         var pendingFocusRequest = 0
         var lastProtectedTabID: UUID?
