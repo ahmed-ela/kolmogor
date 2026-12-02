@@ -1,9 +1,35 @@
 import CryptoKit
+import WebKit
 import XCTest
 @testable import Kolmogor
 
 final class WorkspaceSignInTests: XCTestCase {
+    @MainActor
+    func testOnlyIPhoneRequestsThePhonePresentation() async throws {
+        for idiom: UIUserInterfaceIdiom in [.phone, .pad] {
+            let web = WorkspaceScreen.makeWebView(for: idiom)
+            let value = try await web.evaluateJavaScript("navigator.userAgent")
+            let tokens = try XCTUnwrap(value as? String).split(separator: " ")
+            XCTAssertEqual(tokens.contains("KolmogorPhoneUI/1"), idiom == .phone)
+            XCTAssertTrue(tokens.contains("KolmogorProviderSheet/1"))
+        }
+    }
+
     private let ticket = String(repeating: "A", count: 43)
+
+    func testDeviceCodeHandoffOnlyCopiesForTheOfficialVerificationPage() throws {
+        let url = try XCTUnwrap(URL(string: "https://auth.openai.com/codex/device#kolmogor-copy-code"))
+        XCTAssertEqual(ProviderDeviceCode.destination(url)?.absoluteString, "https://auth.openai.com/codex/device")
+        for url in ["https://another.test/codex/device", "https://auth.openai.com/other",
+                    "https://name@auth.openai.com/codex/device", "https://auth.openai.com/codex/device?redirect=/",
+                    "http://auth.openai.com/codex/device", "https://auth.openai.com:444/codex/device"] {
+            XCTAssertNil(ProviderDeviceCode.destination(try XCTUnwrap(URL(string: url + "#kolmogor-copy-code"))))
+        }
+        XCTAssertTrue(ProviderDeviceCode.valid("AB12-CD34"))
+        for code in ["", "AB12-CD3", "AB12-cd34", "AB12-CD34\n", "http://example.test"] {
+            XCTAssertFalse(ProviderDeviceCode.valid(code))
+        }
+    }
 
     func testAttemptBindsSingleUseTicketToItsOwnVerifier() throws {
         let attempt = try WorkspaceSignIn()
