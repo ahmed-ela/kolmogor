@@ -15,6 +15,11 @@ export interface PublishContext {
   log(message: string): void;
 }
 const help = "Usage: bun Scripts/publish-alpha.ts --tag vVERSION-alpha.N [--repo OWNER/REPO] [--publish]\nWithout --publish, downloads and verifies the draft without changing GitHub.";
+export const releaseListGraphQL =
+  "query($owner: String!, $name: String!, $endCursor: String) { "
+  + "repository(owner: $owner, name: $name) { "
+  + "releases(first: 100, after: $endCursor, orderBy: {field: CREATED_AT, direction: DESC}) { "
+  + "pageInfo { hasNextPage endCursor } nodes { databaseId tagName } } } }";
 export const installerSources: Record<string, string> = {
   "Install Kolmogor.command": "Scripts/distribution/Install Kolmogor.command",
   "Installer/install-release.py": "Scripts/distribution/install-release.py",
@@ -100,13 +105,30 @@ export async function publishAlpha(options: PublishOptions, context: PublishCont
   }
   // The tag endpoint only exposes published releases. Authenticated listing
   // includes drafts; inspect every page before binding this operation to one ID.
+  // If REST omits a recently created draft during a GitHub indexing lag, fall
+  // back to GraphQL ordered by CREATED_AT and still require exactly one match.
   const releasePages = JSON.parse(await context.run(["gh", "api", "--paginate", "--slurp",
     `${apiRoot}/releases?per_page=100`]));
   if (!Array.isArray(releasePages) || releasePages.some(page => !Array.isArray(page)
     || page.some(item => typeof item !== "object" || item === null || typeof item.tag_name !== "string"))) {
     throw new Error("Release listing is malformed");
   }
-  const matches = releasePages.flat().filter(item => item.tag_name === tag);
+  let matches = releasePages.flat().filter(item => item.tag_name === tag);
+  if (matches.length === 0) {
+    const [owner, name] = repo.split("/");
+    const graphqlPages = JSON.parse(await context.run(["gh", "api", "graphql", "--paginate", "--slurp",
+      "-f", `owner=${owner}`, "-f", `name=${name}`, "-f", `query=${releaseListGraphQL}`]));
+    if (!Array.isArray(graphqlPages) || graphqlPages.some(page => typeof page !== "object" || page === null
+      || (page.errors != null && (!Array.isArray(page.errors) || page.errors.length > 0))
+      || !Array.isArray(page.data?.repository?.releases?.nodes)
+      || page.data.repository.releases.nodes.some((item: any) => typeof item !== "object" || item === null
+        || typeof item.tagName !== "string"))) {
+      throw new Error("Release listing is malformed");
+    }
+    matches = graphqlPages.flatMap(page => page.data.repository.releases.nodes)
+      .filter((item: any) => item.tagName === tag)
+      .map((item: any) => ({ id: item.databaseId, tag_name: item.tagName }));
+  }
   if (matches.length !== 1 || !Number.isSafeInteger(matches[0].id) || matches[0].id <= 0) {
     throw new Error("Select exactly one existing release with a positive numeric ID for this tag");
   }

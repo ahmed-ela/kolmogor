@@ -1,5 +1,6 @@
 """Exercise release discovery, recovery and replay against a local Git remote."""
 import importlib.util
+import json
 from pathlib import Path
 import subprocess
 import tempfile
@@ -149,6 +150,78 @@ class ReleaseScriptHelpersTests(unittest.TestCase):
             self.assertEqual(mock_read.call_count, 1)
             self.assertEqual(release_mac.release_info("v0.50.0-alpha.591", has_remote_tag=False), None)
             self.assertEqual(mock_read.call_count, 2)
+
+    def test_release_info_falls_back_to_graphql_when_rest_omits_draft(self):
+        tag = "v0.59.1-alpha.750"
+        draft = {"id": 466607968, "tag_name": tag, "draft": True, "assets": []}
+        for page_size in (2, 30):
+            first_page = [{"id": i + 1, "tag_name": f"v0.59.0-alpha.{i + 1}", "draft": False} for i in range(page_size)]
+            calls = []
+
+            def fake_read(*args):
+                calls.append(args)
+                if args == ("gh", "api", f"repos/{release_mac.REPO}/releases?per_page=30"):
+                    return json.dumps(first_page)
+                if args == ("gh", "api", "--paginate", "--slurp", f"repos/{release_mac.REPO}/releases?per_page=100"):
+                    return json.dumps([first_page])
+                if args[:5] == ("gh", "api", "graphql", "--paginate", "--slurp"):
+                    return json.dumps([
+                        {"data": {"repository": {"releases": {"nodes": [{"databaseId": 1, "tagName": "v0.59.0-alpha.749"}]}}}},
+                        {"data": {"repository": {"releases": {"nodes": [{"databaseId": 466607968, "tagName": tag}]}}}},
+                    ])
+                if args == ("gh", "api", f"repos/{release_mac.REPO}/releases/466607968"):
+                    return json.dumps(draft)
+                raise AssertionError(f"Unexpected read call: {args}")
+
+            not_found = subprocess.CompletedProcess(["gh"], returncode=1, stdout="", stderr="")
+            with patch.object(release_mac, "read", side_effect=fake_read), \
+                 patch.object(release_mac.subprocess, "run", return_value=not_found):
+                self.assertEqual(release_mac.release_info(tag, has_remote_tag=True), draft)
+            self.assertEqual(any(c[:3] == ("gh", "api", "graphql") for c in calls), True)
+            self.assertEqual(any(c == ("gh", "api", f"repos/{release_mac.REPO}/releases/466607968") for c in calls), True)
+            self.assertEqual(any("--paginate" in c and f"repos/{release_mac.REPO}/releases?per_page=100" in c for c in calls), page_size >= 30)
+
+    def test_release_info_graphql_handles_missing_ambiguous_invalid_and_malformed_responses(self):
+        tag = "v0.59.1-alpha.750"
+        page = lambda nodes: {"data": {"repository": {"releases": {"nodes": nodes}}}}
+
+        with patch.object(release_mac, "read", return_value=json.dumps([page([{"databaseId": 1, "tagName": "v0.59.0-alpha.749"}])])):
+            self.assertIsNone(release_mac.release_info_graphql(tag))
+
+        for duplicate in (
+            [page([{"databaseId": 1, "tagName": tag}]), page([{"databaseId": 2, "tagName": tag}])],
+            [page([{"databaseId": 1, "tagName": tag}, {"databaseId": 1, "tagName": tag}])],
+        ):
+            with patch.object(release_mac, "read", return_value=json.dumps(duplicate)):
+                with self.assertRaisesRegex(RuntimeError, "Ambiguous"):
+                    release_mac.release_info_graphql(tag)
+
+        for bad_id in (None, 0, -1, True, "466607968"):
+            with patch.object(release_mac, "read", return_value=json.dumps([page([{"databaseId": bad_id, "tagName": tag}])])):
+                with self.assertRaisesRegex(RuntimeError, "invalid release ID"):
+                    release_mac.release_info_graphql(tag)
+
+        for malformed in (
+            {},
+            [None],
+            [{"errors": [{"message": "outage"}], "data": {"repository": {"releases": {"nodes": []}}}}],
+            [{"data": None}],
+            [{"data": "unexpected"}],
+            [page([None])],
+            [page([{"databaseId": 466607968}])],
+        ):
+            with patch.object(release_mac, "read", return_value=json.dumps(malformed)):
+                with self.assertRaisesRegex(RuntimeError, "malformed"):
+                    release_mac.release_info_graphql(tag)
+
+        def mismatched_lookup(*args):
+            if args[:3] == ("gh", "api", "graphql"):
+                return json.dumps([page([{"databaseId": 466607968, "tagName": tag}])])
+            return json.dumps({"id": 999, "tag_name": tag, "draft": True})
+
+        with patch.object(release_mac, "read", side_effect=mismatched_lookup):
+            with self.assertRaisesRegex(RuntimeError, "did not match"):
+                release_mac.release_info_graphql(tag)
 
 
 if __name__ == "__main__":
