@@ -381,7 +381,8 @@ actor ProviderCLIChats {
         do {
             // Unlike setup RPCs, this reply spans the entire interactive turn, including
             // quiet builds and human approvals. Stop, shutdown, and EOF still end the wait.
-            let blocks = [["type": "text", "text": prompt]] + (image.map { [$0.acpInput] } ?? [])
+            let memory = AgentMemorySnapshot.turnContext.map { [["type": "text", "text": $0]] } ?? []
+            let blocks = [["type": "text", "text": prompt]] + (image.map { [$0.acpInput] } ?? []) + memory
             let response = try await rpc(conn, "session/prompt", ["sessionId": session, "prompt": blocks], timeout: nil)
             guard let owner = active[id], owner.id == turn, !owner.ending else { throw AgentCLIError.cancelled }
             if response["stopReason"] as? String == "cancelled", owner.restartCancellation != nil, canResume(owner, task: id) {

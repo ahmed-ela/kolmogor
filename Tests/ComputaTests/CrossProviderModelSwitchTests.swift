@@ -3,6 +3,32 @@ import XCTest
 @testable import Computa
 
 final class CrossProviderModelSwitchTests: XCTestCase {
+    @MainActor
+    func testBackgroundAgentGetsItsOwnMemoryNotTheSelectedAgents() async throws {
+        let a = AgentTask(title: "Helper", summary: "", status: .draft, workspace: "", model: "local")
+        let b = AgentTask(title: "Helper", summary: "", status: .draft, workspace: "", model: "local")
+        let runtime = SwitchRecordingRuntime()
+        let state = AppState(tasks: [a,b], runtime: runtime, preferences: isolatedTestPreferences())
+        defer { state.browserSession.shutdown() }
+        for (task, note) in [(a, "Profile A only"), (b, "Profile B only")] {
+            state.selectTask(task.id)
+            XCTAssertTrue(state.changeMemory(taskID: task.id, scope: .agent, note: note, forget: false))
+        }
+        XCTAssertTrue(state.changeMemory(taskID: b.id, scope: .shared, note: "Shared preference", forget: false))
+        // B stays on screen while A's next turn starts.
+        for (task, mine, other) in [(a, "Profile A only", "Profile B only"), (b, "Profile B only", "Profile A only")] {
+            let ok = await state.submit(prompt: "Actual request", toTaskID: task.id)
+            XCTAssertTrue(ok)
+            let last = await runtime.lastSubmission()
+            let submission = try XCTUnwrap(last)
+            XCTAssertEqual(submission.prompt, "Actual request")
+            XCTAssertNil(submission.originalRequest)
+            XCTAssertTrue(submission.memory?.contains(mine) == true)
+            XCTAssertTrue(submission.memory?.contains("Shared preference") == true)
+            XCTAssertFalse(submission.memory?.contains(other) == true)
+        }
+    }
+
     private func temporaryHandoffStore() throws -> (ModelSwitchTranscriptStore, URL) {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("ComputaModelSwitchTests-\(UUID().uuidString)", isDirectory: true)
@@ -148,6 +174,8 @@ final class CrossProviderModelSwitchTests: XCTestCase {
         )
         state.selectTask(initialTaskID)
         state.saveAgentSettings(taskID: initialTaskID, name: "Debugger Bot", instructions: "Keep fixes minimal.")
+        XCTAssertTrue(state.changeMemory(taskID: initialTaskID, scope: .agent, note: "Use the red fixture.", forget: false))
+        let memoryOwner = try XCTUnwrap(state.memoryOwner(initialTask)?.id)
 
         // Populate CLI model catalogs so all providers are selectable in AppState.
         await state.refreshInstalledCLIModels()
@@ -174,6 +202,8 @@ final class CrossProviderModelSwitchTests: XCTestCase {
         let codexSubmission = try XCTUnwrap(rawCodexSubmission)
         XCTAssertNotEqual(codexSubmission.taskID, initialTaskID, "Cross-provider switch must use a fresh backend task ID")
         XCTAssertEqual(codexSubmission.modelID, codexModel)
+        XCTAssertTrue(codexSubmission.memory?.contains("Use the red fixture.") == true)
+        XCTAssertFalse(codexSubmission.prompt.contains("Use the red fixture."))
         XCTAssertEqual(codexSubmission.originalRequest, "Write a regression test for bug #42")
         XCTAssertTrue(codexSubmission.prompt.hasPrefix(ModelSwitchHandoff.startMarker))
         XCTAssertTrue(codexSubmission.prompt.contains("Found the root cause in Parser.swift."))
@@ -317,6 +347,8 @@ final class CrossProviderModelSwitchTests: XCTestCase {
         XCTAssertEqual(restored.id, chatGPTThreadID)
         XCTAssertEqual(restored.title, "Bug #42 investigation")
         XCTAssertEqual(restarted.workspaceTabs.agent(for: restored)?.name, "Debugger Bot")
+        XCTAssertEqual(restarted.memoryOwner(restored)?.id, memoryOwner)
+        XCTAssertEqual(restarted.agentMemory.snapshot(memoryOwner).agent, ["Use the red fixture."])
         XCTAssertTrue(restored.entries.contains { $0.id == oldUserID })
         XCTAssertTrue(restored.entries.contains { $0.id == oldReplyID })
         XCTAssertTrue(restored.entries.contains { $0.body == codexAssistantEntry.body })
@@ -340,6 +372,7 @@ final class CrossProviderModelSwitchTests: XCTestCase {
         XCTAssertTrue(returned)
         let last = await restartRuntime.lastSubmission()
         let back = try XCTUnwrap(last)
+        XCTAssertTrue(back.memory?.contains("Use the red fixture.") == true)
         for text in ["Start investigating bug #42", "Added ParserRegressionTests.swift.", "PR summary ready."] {
             XCTAssertTrue(back.prompt.contains(text))
         }
@@ -349,6 +382,7 @@ final class CrossProviderModelSwitchTests: XCTestCase {
 
         // 5. Deleting the stitched agent cleans up the handoff record and tombstones ALL superseded threads!
         _ = try restarted.deleteAgent(id: restored.id)
+        XCTAssertEqual(AgentMemoryStore(prefs).snapshot(memoryOwner).agent, [])
         XCTAssertTrue(store.loadAll().isEmpty)
         XCTAssertTrue(restarted.workspaceTabs.deletedAgentIDs.contains(initialTaskID.lowercased()))
         XCTAssertTrue(restarted.workspaceTabs.deletedAgentIDs.contains(codexThreadID.lowercased()))
@@ -363,6 +397,7 @@ private actor SwitchRecordingRuntime: AgentRuntimeClient {
         let modelID: String
         let prompt: String
         let originalRequest: String?
+        let memory: String?
     }
 
     nonisolated let providerName = "SwitchRecordingRuntime"
@@ -404,7 +439,7 @@ private actor SwitchRecordingRuntime: AgentRuntimeClient {
             taskID: taskID,
             modelID: modelID,
             prompt: prompt,
-            originalRequest: AgentRestartStore.originalRequest
+            originalRequest: AgentRestartStore.originalRequest, memory: AgentMemorySnapshot.turnContext
         ))
     }
     func interrupt(taskID _: AgentTask.ID) async throws {}

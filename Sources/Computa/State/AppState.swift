@@ -206,6 +206,8 @@ final class AppState {
     @ObservationIgnored private var reviewNeedsRefresh: Set<String> = []
     let browserSession: EmbeddedBrowserSession
     let agentAvatarStore: AgentAvatarStore
+    let agentMemory: AgentMemoryStore
+    var memoryNotice: (taskID: String, text: String)?
     let modelSwitchTranscriptStore: ModelSwitchTranscriptStore
     @ObservationIgnored var boundModelByTask: [AgentTask.ID: String] = [:]
     @ObservationIgnored var backendTaskIDByTask: [AgentTask.ID: String] = [:]
@@ -278,6 +280,7 @@ final class AppState {
     var promptReceipts: [PromptReceipt] = []
     @ObservationIgnored private var promptReceiptRevision: UInt64 = 0
     @ObservationIgnored private var imageRequests = Set<UUID>()
+    @ObservationIgnored private var memoryRequests = Set<UUID>()
     @ObservationIgnored private var acceptedPromptRequests: [String: (taskID: String, digest: Data, steeringInto: String?)] = [:]
     // Diagnostic metadata belongs to an exact FIFO item, never to whichever
     // request happens to schedule its drain. Missing/evicted metadata simply
@@ -316,6 +319,7 @@ final class AppState {
         self.permissionClient = permissionClient
         self.preferences = preferences
         self.agentAvatarStore = agentAvatarStore
+        self.agentMemory = AgentMemoryStore(preferences)
         self.modelSwitchTranscriptStore = modelSwitchTranscriptStore
         usesVerticalBrowserTabs = preferences.bool(forKey: Self.verticalBrowserTabsKey)
         keepsVerticalBrowserTabsExpanded = preferences.bool(forKey: Self.verticalBrowserTabsExpandedKey)
@@ -3259,12 +3263,11 @@ final class AppState {
                     boundModelByTask[taskID] = modelID
                 }
                 profile?.mark(.runtimeSubmitRequested)
-                if isHandoff {
-                    try await AgentRestartStore.$originalRequest.withValue(AgentRestartStore.originalRequest ?? userText) {
+                let memory = memories(for: task).context
+                try await AgentMemorySnapshot.$turnContext.withValue(memory) {
+                    try await AgentRestartStore.$originalRequest.withValue(AgentRestartStore.originalRequest ?? (isHandoff ? userText : nil)) {
                         try await runtime.submit(prompt: wirePrompt, image: image, toTaskID: submitTaskID, modelID: modelID, accessMode: accessMode, thinkingEffort: task.thinkingEffort)
                     }
-                } else {
-                    try await runtime.submit(prompt: wirePrompt, image: image, toTaskID: submitTaskID, modelID: modelID, accessMode: accessMode, thinkingEffort: task.thinkingEffort)
                 }
                 profile?.mark(.runtimeSubmitFinished)
             } catch {
@@ -3437,6 +3440,16 @@ final class AppState {
             if group == nil { scheduleQueueDrain(taskID: taskID, profile: profile) }
         }
         return accepted
+    }
+
+    func acceptMemoryChange(taskID: String, requestID: String, scope: AgentMemoryStore.Scope,
+                            note: String, forget: Bool, draft: String?) {
+        guard let id = UUID(uuidString: requestID), memoryRequests.insert(id).inserted else { return }
+        let accepted = changeMemory(taskID: taskID, scope: scope, note: note, forget: forget)
+        let error = "Memory not changed. Use the current chat and a single-line note up to 512 bytes (12 notes and 2 KiB per scope)."
+        if !accepted { memoryNotice = (taskID, error) }
+        if accepted, let draft, composerDrafts[taskID] == draft { composerDrafts.removeValue(forKey: taskID) }
+        recordPromptReceipt(requestID, taskID: taskID, accepted: accepted, error: accepted ? nil : error)
     }
 
     private func recordPromptReceipt(_ id: String, taskID: String, accepted: Bool, error: String? = nil) {

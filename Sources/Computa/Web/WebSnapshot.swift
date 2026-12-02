@@ -59,6 +59,8 @@ struct WebUISnapshot: Codable, Equatable, Sendable {
     let selectedTaskID: String?
     let selectedEntryID: String?
     let selectedAgentProfile: SavedWorkspace.Agent?
+    let selectedMemory: AgentMemorySnapshot?
+    let memoryNotice: String?
     let priorAgentConversationIDs: [String]
     let agentNames: [String: String]
     let agentAvatars: [String: String]
@@ -118,6 +120,8 @@ struct WebUISnapshot: Codable, Equatable, Sendable {
         newAgentDraft = state.workspaceTabs.showsNewAgent ? state.workspaceTabs.newAgentDraft.map { WebTaskSnapshot($0.task, modelSelectable: state.canChangeModel(for: $0.task.id)) } : nil
         selectedEntryID = newAgentDraft == nil ? state.selectedEntryID : nil
         selectedAgentProfile = state.selectedTask.flatMap { state.workspaceTabs.agent(for: $0) }
+        selectedMemory = state.selectedTask.map { state.memories(for: $0) }
+        memoryNotice = state.memoryNotice.flatMap { $0.taskID == state.selectedTask?.id ? $0.text : nil }
         canStartFresh = state.selectedTask.map(state.canStartFresh) ?? false
         var names = state.workspaceTabs.agents.mapValues(\.name)
         var avatars: [String: String] = [:]

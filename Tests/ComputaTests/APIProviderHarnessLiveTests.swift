@@ -59,13 +59,18 @@ final class APIProviderHarnessLiveTests: XCTestCase {
         defer { pump.cancel() }
         do {
             try await runtime.configureAPIProviders([provider])
-            try await runtime.submit(prompt: "Describe the colored rectangle.", image: image, toTaskID: task, modelID: id,
-                                     accessMode: .askEveryTime, thinkingEffort: nil)
+            let memory = try XCTUnwrap(AgentMemorySnapshot(agent: ["Use chart colors"], shared: []).context)
+            try await AgentMemorySnapshot.$turnContext.withValue(memory) {
+                try await runtime.submit(prompt: "Describe the colored rectangle.", image: image, toTaskID: task, modelID: id,
+                                         accessMode: .askEveryTime, thinkingEffort: nil)
+            }
             try await waitForTerminal(audit)
             XCTAssertEqual(audit.status, .completed, audit.errors.joined(separator: "; "))
             XCTAssertEqual(audit.finalTexts, ["Received."])
             let request = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(contentsOf: receipt)) as? [String: Any])
             let messages = try XCTUnwrap(request["messages"] as? [[String: Any]])
+            let recalled = messages.filter { ($0["content"] as? String)?.contains("Use chart colors") == true }
+            XCTAssertEqual(recalled.count, 1); XCTAssertEqual(recalled.first?["role"] as? String, "user")
             let parts = messages.filter { $0["role"] as? String == "user" }.flatMap { $0["content"] as? [[String: Any]] ?? [] }
             let urls = parts.compactMap { ($0["image_url"] as? [String: Any])?["url"] as? String }
             XCTAssertEqual(urls.count, 1)

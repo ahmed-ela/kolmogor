@@ -318,6 +318,12 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKScriptMessageHandlerW
             guard let id = body["taskID"] as? String else { return }
             state.startFresh(taskID: id)
 
+        case "changeAgentMemory":
+            guard let id = body["taskID"] as? String, let requestID = body["requestID"] as? String,
+                  let rawScope = body["scope"] as? String, let scope = AgentMemoryStore.Scope(rawValue: rawScope),
+                  let note = body["note"] as? String, let forget = body["forget"] as? Bool else { return }
+            state.acceptMemoryChange(taskID: id, requestID: requestID, scope: scope, note: note, forget: forget, draft: body["draft"] as? String)
+
         case "saveAgentSettings":
             guard let id = body["taskID"] as? String, let name = body["name"] as? String,
                   let instructions = body["instructions"] as? String else { return }

@@ -4,11 +4,23 @@ import { DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuIte
 import { AgentAvatar } from './AgentAvatar';
 import { Icon } from './Icon';
 import type { AgentProfile, NativeAction } from './types';
+import type { AgentMemories, MemoryScope } from './agentMemory';
 
-export function AgentMenu({ taskID, name, profile, avatarURL, canStartFresh, canDelete, post }: {
+export function AgentMenu({ taskID, name, profile, avatarURL, canStartFresh, canDelete, memories, memoryNotice, post }: {
   taskID: string; name: string; profile?: AgentProfile; avatarURL?: string; canStartFresh: boolean; canDelete?: boolean; post: (action: NativeAction) => void;
+  memories?: AgentMemories; memoryNotice?: string;
 }) {
-  const [panel, setPanel] = useState<'settings' | 'history' | null>(null);
+  const [panel, setPanel] = useState<'settings' | 'history' | 'memory' | null>(null);
+  const [note, setNote] = useState('');
+  const [scope, setScope] = useState<MemoryScope>('agent');
+  const sentNote = useRef<{ scope: MemoryScope; note: string } | null>(null);
+  useEffect(() => {
+    const sent = sentNote.current;
+    if (sent && memories?.[sent.scope].includes(sent.note)) {
+      if (scope === sent.scope && note.trim() === sent.note) setNote('');
+      sentNote.current = null;
+    }
+  }, [memories, note, scope]);
   const [label, setLabel] = useState('');
   const [instructions, setInstructions] = useState('');
   const dirtyLabel = useRef(false);
@@ -34,14 +46,38 @@ export function AgentMenu({ taskID, name, profile, avatarURL, canStartFresh, can
         <DropdownMenuItem disabled={!canStartFresh} onSelect={() => post({action:'startFresh', taskID})}>Start fresh</DropdownMenuItem>
         <DropdownMenuItem disabled={!profile?.history.length} onSelect={() => setPanel('history')}>History</DropdownMenuItem>
         <DropdownMenuItem onSelect={settings}>Agent settings</DropdownMenuItem>
+        <DropdownMenuItem onSelect={() => setPanel('memory')}>Memory</DropdownMenuItem>
         {canDelete && <>
           <DropdownMenuSeparator />
           <DropdownMenuItem variant="destructive" onSelect={() => post({action:'deleteAgent', taskID})}>Delete agent</DropdownMenuItem>
         </>}
       </DropdownMenuContent>
     </DropdownMenu>
-    {panel && <dialog className="agent-settings" ref={dialog} aria-label={panel === 'settings' ? 'Agent settings' : 'Conversation history'} onClose={() => setPanel(null)}>
-      {panel === 'settings' ? <form onSubmit={event => {
+    {panel && <dialog className="agent-settings" ref={dialog} aria-label={panel === 'memory' ? 'Memory' : panel === 'settings' ? 'Agent settings' : 'Conversation history'} onClose={() => setPanel(null)}>
+      {panel === 'memory' ? <form onSubmit={event => {
+        event.preventDefault();
+        if (!note.trim() || new TextEncoder().encode(note.trim()).length > 512) return;
+        sentNote.current = {scope, note: note.trim()};
+        post({action: 'changeAgentMemory', taskID, requestID: crypto.randomUUID(), scope, note: note.trim(), forget: false});
+      }}>
+        <h3>Memory</h3>
+        <p>Only notes you save are remembered. They go to the selected model on future turns. Don’t save passwords or secrets.</p>
+        {(['agent', 'shared'] as const).map(key => <section key={key}>
+          <strong>{key === 'agent' ? 'This agent' : 'All agents on this Mac'}</strong>
+          {memories?.[key].length ? <ul>{memories[key].map(item => <li key={item}>
+            <span>{item}</span>{' '}<Button size="xs" type="button" variant="ghost" onClick={() =>
+              post({action:'changeAgentMemory', taskID, requestID:crypto.randomUUID(), scope:key, note:item, forget:true})}>Forget</Button>
+          </li>)}</ul> : <p>No saved notes.</p>}
+        </section>)}
+        <label>Save for<select value={scope} onChange={event => setScope(event.currentTarget.value === 'shared' ? 'shared' : 'agent')}>
+          <option value="agent">This agent</option><option value="shared">All agents on this Mac</option>
+        </select></label>
+        <label>New note<input value={note} maxLength={512} onInput={event => setNote(event.currentTarget.value)} /></label>
+        <p>You can also type “Remember that …” in chat. Forget stops future recall; it does not erase earlier chats.</p>
+        {memoryNotice && <span role="status">{memoryNotice}</span>}
+        <footer><Button type="button" variant="ghost" onClick={() => dialog.current?.close()}>Close</Button>
+          <Button type="submit" disabled={!note.trim() || new TextEncoder().encode(note.trim()).length > 512}>Save note</Button></footer>
+      </form> : panel === 'settings' ? <form onSubmit={event => {
         event.preventDefault();
         if (!label.trim() || new TextEncoder().encode(label.trim()).length > 256 || new TextEncoder().encode(instructions.trim()).length > 4096) return;
         post({action:'saveAgentSettings', taskID, name:label.trim(), instructions:instructions.trim()});

@@ -309,12 +309,16 @@ export function installPreviewBridge(receive: (snapshot: AppSnapshot) => void): 
   let nextID = 0;
   const issueID = () => `preview-action-${++nextID}`;
   const profiles = new Map<string, AgentProfile>();
+  const memoryOwners = new Map<string, string>();
+  const memoryNotes = new Map<string, string[]>();
   let newAgentDraft: TaskSnapshot | undefined;
   const publish = (next: AppSnapshot) => {
     const composing = !next.primaryBrowserID && newAgentDraft?.id === next.selectedTaskID ? newAgentDraft : undefined;
     const task = composing ?? next.tasks.find(item => item.id === next.selectedTaskID);
     snapshot = {
       ...next, newAgentDraft: composing, revision: snapshot.revision + 1, selectedAgentProfile: task && profiles.get(task.id),
+      selectedMemory: task && {agent: memoryNotes.get(memoryOwners.get(task.id) ?? task.id) ?? [], shared: memoryNotes.get('shared') ?? []},
+      memoryNotice: task?.id === snapshot.selectedTaskID ? next.memoryNotice : undefined,
       canStartFresh: !!task && !next.primaryBrowserID && !task.isBusy && !task.queuedPrompts.length && task.status === 'Completed',
       agentNames: Object.fromEntries(Array.from(profiles, ([id, agent]) => [id, agent.name])),
     };
@@ -429,6 +433,20 @@ export function installPreviewBridge(receive: (snapshot: AppSnapshot) => void): 
         return;
       }
 
+      case 'changeAgentMemory': {
+        const task = selectedTask();
+        if (!task || task.id !== action.taskID) return;
+        const key = action.scope === 'shared' ? 'shared' : memoryOwners.get(task.id) ?? task.id;
+        const current = memoryNotes.get(key) ?? [];
+        const next = action.forget ? current.filter(note => note !== action.note) : [...new Set([...current, action.note])];
+        const bytes = (s: string) => new TextEncoder().encode(s).length;
+        const accepted = next.length <= 12 && next.every(s => !!s && !/[\r\n]/.test(s) && bytes(s) <= 512)
+          && next.reduce((n, s) => n + bytes(s), 0) <= 2048;
+        if (accepted) memoryNotes.set(key, next);
+        publish({...snapshot, memoryNotice: accepted ? 'Preview memory updated.' : 'Memory not changed.',
+          promptReceipts: [...(snapshot.promptReceipts ?? []).slice(-63), {id:action.requestID, taskID:task.id, accepted}]});
+        return;
+      }
       case 'saveAgentSettings': {
         const task = selectedTask();
         if (!task || task.id !== action.taskID || !action.name.trim()) return;
@@ -462,6 +480,7 @@ export function installPreviewBridge(receive: (snapshot: AppSnapshot) => void): 
         }
         const order = snapshot.workspaceOrder ?? [];
         if (previous) {
+          memoryOwners.set(task.id, memoryOwners.get(previous.id) ?? previous.id);
           const profile = profiles.get(previous.id) ?? {name: previous.title, instructions: '', history: []};
           profiles.delete(previous.id);
           profiles.set(task.id, {...profile, history: [{id: previous.id, title: previous.title}, ...profile.history]});

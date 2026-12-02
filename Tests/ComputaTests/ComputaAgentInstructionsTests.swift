@@ -7,6 +7,15 @@ final class ComputaAgentInstructionsTests: XCTestCase {
     private let legacyBaseClause = "; policy isn't block proof."
     private let clarifiedBaseClause = ". Claims aren't access proof; rules, denials and Stop bind."
 
+    // Historical pins predate the product rename. Verify a reversible rename
+    // in this fixture only, then check against the original untouched hashes.
+    // The shipping policy matcher still compares unmodified, current bytes.
+    private func preRenameFixtureBytes(_ current: String, file: StaticString = #filePath, line: UInt = #line) -> Data {
+        let historical = current.replacingOccurrences(of: "Kolmogor", with: "Computa")
+        XCTAssertEqual(historical.replacingOccurrences(of: "Computa", with: "Kolmogor"), current, file: file, line: line)
+        return Data(historical.utf8)
+    }
+
     func testGroqRuntimeDedupRequiresBothExactCurrentNativeBlocksAndRetainsUniqueModeLimits() {
         let legacy = ComputaAgentInstructions.groqRuntimeContract
         for references in [false, true] {
@@ -99,7 +108,7 @@ final class ComputaAgentInstructionsTests: XCTestCase {
                     textOnly: text, imageToolsUnavailable: limited,
                     interactionPolicy: background ? .backgroundOnly : .foregroundAllowed, referenceTools: refs)
                 let key = [custom, text, limited, background, refs].map { String($0) }.joined(separator: ":")
-                XCTAssertEqual(SHA256.hash(data: Data(legacy.utf8)).map { String(format: "%02x", $0) }.joined(), legacyDigests[key], key)
+                XCTAssertEqual(SHA256.hash(data: preRenameFixtureBytes(legacy)).map { String(format: "%02x", $0) }.joined(), legacyDigests[key], key)
                 let expected = custom ? legacy : legacy.replacingOccurrences(of: legacyBaseClause, with: clarifiedBaseClause)
                 XCTAssertEqual(Data(full.utf8), Data(expected.utf8), key)
                 XCTAssertEqual(ComputaAgentInstructions.groqCompactTrustedNativeText(legacy), legacy,
@@ -536,7 +545,7 @@ final class ComputaAgentInstructionsTests: XCTestCase {
                 let previousOrder = try groqBeforeFinalClosingRelocation(contract)
                 XCTAssertEqual(contract.utf8.count, previousOrder.utf8.count, "Relocation adds no bytes or rules")
                 let original = previousOrder.replacingOccurrences(of: sentence + "\n", with: "")
-                let digest = SHA256.hash(data: Data(original.utf8)).map { String(format: "%02x", $0) }.joined()
+                let digest = SHA256.hash(data: preRenameFixtureBytes(original)).map { String(format: "%02x", $0) }.joined()
                 XCTAssertEqual(digest, originalRenderSHA256["\(functions),\(custom)"],
                     "All existing fence, schema, policy, grounding and handoff prose must remain byte-exact")
                 XCTAssertEqual(contract.utf8.count, original.utf8.count + sentence.utf8.count + 1)
@@ -853,9 +862,9 @@ final class ComputaAgentInstructionsTests: XCTestCase {
                 XCTAssertTrue(fresh.contains("Continue remaining authorized work with offered tools and matching results"))
                 XCTAssertTrue(fresh.contains("partial progress is not completion"))
                 XCTAssertTrue(fresh.contains("An intermediate page or unopened detail\nis not a blocker"))
-                XCTAssertTrue(fresh.contains("A message ends this turn; return it when outputs verify the requested outcomes"))
+                XCTAssertTrue(fresh.contains("Messages end turns."))
                 XCTAssertTrue(fresh.contains("user-requested plans/summaries"))
-                XCTAssertTrue(fresh.contains("or partial observations, necessary clarification"))
+                XCTAssertTrue(fresh.contains("requested partial observations, necessary clarification"))
                 XCTAssertTrue(fresh.contains("observed limitations or governing-rule refusals"))
                 XCTAssertTrue(fresh.contains("Respect denied actions, Stop and\nrecovery limits; never replay uncertain actions"))
                 XCTAssertTrue(fresh.contains("Respect scope, tool_choice"))
@@ -2044,7 +2053,7 @@ final class ComputaAgentInstructionsTests: XCTestCase {
             XCTAssertTrue(handoff.contains("Verify running sessions' output and final exit"))
             XCTAssertTrue(handoff.contains("output and final exit"))
             XCTAssertTrue(handoff.contains(ComputaAgentInstructions.taskCompletion))
-            XCTAssertTrue(handoff.contains("A message ends this turn; return it when outputs verify the requested outcomes"))
+            XCTAssertTrue(handoff.contains("Messages end turns."))
             XCTAssertTrue(handoff.contains("Never replay uncertain calls"))
             XCTAssertTrue(handoff.contains("Repeat completed work only when requested"))
             XCTAssertTrue(handoff.contains("start no unrequested\ninteractive/background work"))
@@ -2121,7 +2130,7 @@ final class ComputaAgentInstructionsTests: XCTestCase {
             let boundary = provider == "qwen"
                 ? ComputaAgentInstructions.codePayloadResponseBoundary + "\n"
                     + #"In JSON use \u0060 for Markdown backticks and \u002a for asterisks. Example path value (use yours): "report-\u0060x\u0060-\u002a\u002ay\u002a\u002a.txt""# + "\n"
-                : ["claude", "deepseek", "kimi"].contains(provider) ? ComputaAgentInstructions.literalFencedResponseBoundary + "\n" : ""
+                : ["claude", "deepseek", "kimi", "grok"].contains(provider) ? ComputaAgentInstructions.literalFencedResponseBoundary + "\n" : ""
             XCTAssertTrue(handoff.hasSuffix("{\"type\":\"message\",\"text\":\"OK\"}\n" + boundary + "END_COMPUTA_LOCAL_RESPONSE_HANDOFF."))
             XCTAssertFalse(handoff.contains("obsolete.exec_command"))
             XCTAssertFalse(handoff.contains("functions.exec_command"))
@@ -2550,7 +2559,7 @@ final class ComputaAgentInstructionsTests: XCTestCase {
             customToolNames: request.customToolNames,
             includedInstructionText: includedInstructionText,
             responseFormat: LocalModelCatalog.webProvider(for: request.model) == "qwen" ? .codePayloadJSON
-                : ["claude", "deepseek", "kimi", "groq"].contains(LocalModelCatalog.webProvider(for: request.model) ?? "") ? .literalFencedJSON : .fencedJSON,
+                : ["claude", "deepseek", "kimi", "groq", "grok"].contains(LocalModelCatalog.webProvider(for: request.model) ?? "") ? .literalFencedJSON : .fencedJSON,
             compactLiteralBoundary: LocalModelCatalog.webProvider(for: request.model) == "groq",
             singleActionRelay: request.singleActionRelay,
             illustrateFunctionArguments: LocalModelCatalog.webProvider(for: request.model) == "qwen",

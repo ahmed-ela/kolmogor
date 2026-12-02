@@ -441,6 +441,7 @@ extension AppState {
             allIDs.append(contentsOf: history.map(\.id))
         }
         agentAvatarStore.delete(filename: profile?.avatarFile)
+        if let profile { agentMemory.delete(profile.id) }
 
         if let runtime = conversationRuntime {
             if !preserveInFlightTurn, let task = target.task, isBusy(taskID: task.id) {

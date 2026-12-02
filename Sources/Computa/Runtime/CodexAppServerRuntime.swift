@@ -550,6 +550,7 @@ enum AppServerThreadHistoryContract {
                             // Core appends its continuation/evidence guidance
                             // after the original user text; it is not chat prose.
                             if index > 0, text.hasPrefix("APP_RUNTIME_") { return nil }
+                            if index > 0, text.hasPrefix(AgentMemorySnapshot.header) { return nil }
                             return text
                         }
                         if ["image", "localImage"].contains(value["type"] as? String ?? "") { return "[Image]" }
@@ -2866,7 +2867,7 @@ private extension CodexAppServerRuntime {
                         preparationID: preparationID, isNewThread: isNewThread,
                         executionPolicy: policy + "\n" + ComputaAgentInstructions.freshExecutionGuidance,
                         historicalOutcomeCorrections: historicalOutcomeCorrections(threadID: threadID),
-                        userRequest: userRequest)
+                        userRequest: userRequest, savedMemory: isMaintenance ? nil : AgentMemorySnapshot.turnContext)
                 } else {
                     let historyPreparation: GroqHistoryTool.Preparation? = !isMaintenance
                         && GroqHistoryThreadRegistration.contains(codexHome: configuration.codexHomePath,
@@ -3138,6 +3139,7 @@ private extension CodexAppServerRuntime {
             // genuine human input here: ordinary text parts become durable
             // user messages and otherwise survive every native compaction.
             if APIProviderCatalog.identity(for: modelID) != nil { return input }
+            if let memory = AgentMemorySnapshot.turnContext { input.append(["type": "text", "text": memory]) }
             // Fresh acknowledged history-reader threads retain the exact human
             // part and current per-inference Groq host policy. Do not duplicate
             // that app-owned policy as another durable user part. Older Groq

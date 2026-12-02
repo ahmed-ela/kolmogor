@@ -13,6 +13,7 @@ import {
 import { Icon } from './Icon';
 import { agentAvatarURL } from './AgentAvatar';
 import { AgentMenu } from './AgentMenu';
+import { memoryCommand } from './agentMemory';
 import { type DraftImage, useConversationDrafts } from './conversationDrafts';
 import { WorkspaceSidebar, sidebarIsCompact } from './WorkspaceSidebar';
 import { copyText } from './clipboard';
@@ -133,6 +134,7 @@ function TaskToolbar({ task, snapshot, allowFresh, rowHeight }: { snapshot: AppS
         </Button>
         */}
         {task && <AgentMenu key={task.id} taskID={task.id} name={task.title} profile={snapshot.selectedAgentProfile}
+          memories={snapshot.selectedMemory} memoryNotice={snapshot.memoryNotice}
           avatarURL={avatar} canStartFresh={Boolean(snapshot.canStartFresh && allowFresh)}
           canDelete={!snapshot.mixesBrowserTabsInSidebar} post={post} />}
       </div>
@@ -523,9 +525,10 @@ function Composer({
   const queueActive = task.queuedPrompts.length > 0;
   const willQueue = task.isBusy || queueActive || (!imageDraft && task.queuePaused);
   const selectedModel = snapshot.modelOptions.find((option) => option.id === task.model);
+  const savingMemory = !imageDraft && !!memoryCommand(value);
   const canSubmit = !pending && (imageDraft ? !!imageDraft.url && !willQueue && (!value.trim() || isValidPrompt(value)) : isValidPrompt(value))
-    && (willQueue || task.modelSelectable && availableForNewPrompt(task.model, snapshot));
-  const primaryAction = imageDraft && task.status === 'Running' ? 'stop'
+    && (savingMemory || willQueue || task.modelSelectable && availableForNewPrompt(task.model, snapshot));
+  const primaryAction = savingMemory ? 'send' : imageDraft && task.status === 'Running' ? 'stop'
     : composerPrimaryAction(task.status === 'Running', imageDraft ? 'Image' : value, willQueue);
   const stopsTask = primaryAction === 'stop';
   useEffect(() => {
@@ -600,8 +603,8 @@ function Composer({
           <div className="composer-right">
             <Button variant={stopsTask ? 'outline' : 'default'} size="icon" className="composer-action"
               disabled={!stopsTask && !canSubmit}
-              aria-label={stopsTask ? 'Stop task' : primaryAction === 'queue' ? 'Queue prompt' : 'Send prompt'}
-              title={stopsTask ? 'Stop task' : primaryAction === 'queue' ? 'Queue message · Enter' : 'Send message · Enter'}
+              aria-label={savingMemory ? 'Save memory' : stopsTask ? 'Stop task' : primaryAction === 'queue' ? 'Queue prompt' : 'Send prompt'}
+              title={savingMemory ? 'Save preference without sending a chat message' : stopsTask ? 'Stop task' : primaryAction === 'queue' ? 'Queue message · Enter' : 'Send message · Enter'}
               onClick={stopsTask ? () => post({ action: 'interruptTask', taskID: task.id }) : submit}>
               <Icon name={stopsTask ? 'pause' : 'send'} size={stopsTask ? 18 : 19} />
             </Button>
@@ -618,6 +621,7 @@ function Composer({
         </span>
       ) : null}
       {selectedModel?.highMemory && <span className="composer-memory-warning">35B needs a separate download and may exceed available memory on this Mac.</span>}
+      {!pending && !submissionError && !value && snapshot.memoryNotice && <span className="composer-submit-status" role="status">{snapshot.memoryNotice}</span>}
     </div>
   );
 }
@@ -740,12 +744,15 @@ function Conversation({ snapshot, task, draftState }: { snapshot: AppSnapshot; t
     if (pendingSubmissions[task.id]) return;
     const draft = drafts[task.id] ?? '';
     const prompt = draft.trim() || (imageDraft ? 'Please inspect the attached image.' : '');
-    const canSubmit = task.modelSelectable && availableForNewPrompt(task.model, snapshot) || task.isBusy || task.queuePaused || task.queuedPrompts.length > 0;
+    const memory = imageDraft ? null : memoryCommand(prompt);
+    const canSubmit = !!memory || task.modelSelectable && availableForNewPrompt(task.model, snapshot) || task.isBusy || task.queuePaused || task.queuedPrompts.length > 0;
     if (!canSubmit || !isValidPrompt(prompt)) return;
 
     const requestID = crypto.randomUUID();
     let action: NativeAction;
-    if (imageDraft) {
+    if (memory) {
+      action = { action: 'changeAgentMemory', taskID: task.id, requestID, ...memory, forget: false, draft };
+    } else if (imageDraft) {
       if (!imageDraft.url || task.isBusy || task.queuedPrompts.length || mode === 'steer') return;
       action = { action: 'submitImagePrompt', taskID: task.id, modelID: task.model, requestID, prompt, image: imageDraft.url };
     } else if (mode === 'steer') {

@@ -104,9 +104,9 @@ actor APIModelServer {
     private var connections: [UUID: Connection] = [:]
     private struct Lane { let id: UUID; let request: Task<APIModelResponseCodec.Reply, Error> }
     private var lanes: [String: Lane] = [:]
-    private struct Prepared: Equatable { let threadID: String; let preparationID: UUID; let isNewThread: Bool; let executionPolicy: String?; let historicalOutcomeCorrections: String?; let userRequest: Data? }
+    private struct Prepared: Equatable { let threadID: String; let preparationID: UUID; let isNewThread: Bool; let executionPolicy: String?; let historicalOutcomeCorrections: String?; let userRequest: Data?; let savedMemory: String? }
     private struct Identity: Equatable, Sendable { let threadID: String; let turnID: String }
-    private struct Context: Equatable, Sendable { let identity: Identity; let preparationID: UUID; let isNewThread: Bool; let executionPolicy: String?; let historicalOutcomeCorrections: String?; let userRequest: Data? }
+    private struct Context: Equatable, Sendable { let identity: Identity; let preparationID: UUID; let isNewThread: Bool; let executionPolicy: String?; let historicalOutcomeCorrections: String?; let userRequest: Data?; let savedMemory: String? }
     private struct ExecutionCheckpoint { let context: Context; let revision: Int; let text: String }
     private struct NativeRequestContext { let identity: Identity; let requestKind: String? }
     private struct ActiveUserInputs { let context: Context; var revision: Int; var inputs: [Data] }
@@ -186,7 +186,7 @@ actor APIModelServer {
     }
     func prepareInferenceTurn(taskID: String, threadID: String, preparationID: UUID, isNewThread: Bool = false,
                               executionPolicy: String? = nil, historicalOutcomeCorrections: String? = nil,
-                              userRequest: String? = nil) throws {
+                              userRequest: String? = nil, savedMemory: String? = nil) throws {
         let task = try Self.canonicalID(taskID), thread = try Self.canonicalID(threadID)
         if let executionPolicy { try Self.validateExecutionText(executionPolicy, limit: 8_192) }
         if let historicalOutcomeCorrections { try Self.validateExecutionText(historicalOutcomeCorrections, limit: 8_192) }
@@ -198,7 +198,7 @@ actor APIModelServer {
         let userRequest = try userRequest.map { try Self.validatedUserInput($0) }
         guard !stopped, !retiring.contains(task), lanes[task] == nil, admissions[task] == nil else { throw Failure.busy }
         let value = Prepared(threadID: thread, preparationID: preparationID, isNewThread: isNewThread,
-            executionPolicy: executionPolicy, historicalOutcomeCorrections: historicalOutcomeCorrections, userRequest: userRequest)
+            executionPolicy: executionPolicy, historicalOutcomeCorrections: historicalOutcomeCorrections, userRequest: userRequest, savedMemory: savedMemory)
         if prepared[task] == value { return }
         guard prepared[task] == nil, contexts[task] == nil else { throw Failure.inferenceContextRequired }
         prepared[task] = value
@@ -210,7 +210,7 @@ actor APIModelServer {
               preparation.preparationID == preparationID else { throw Failure.inferenceContextRequired }
         let value = Context(identity: identity, preparationID: preparationID, isNewThread: preparation.isNewThread,
                             executionPolicy: preparation.executionPolicy,
-                            historicalOutcomeCorrections: preparation.historicalOutcomeCorrections, userRequest: preparation.userRequest)
+                            historicalOutcomeCorrections: preparation.historicalOutcomeCorrections, userRequest: preparation.userRequest, savedMemory: preparation.savedMemory)
         if contexts[task] == value { return }
         guard !stopped, !retiring.contains(task), contexts[task] == nil,
               prepared[task] == preparation else { throw Failure.inferenceContextRequired }
@@ -637,7 +637,8 @@ actor APIModelServer {
             } else { userInputs = []; userProjection = .init(reason: .noActiveInput, inputCount: 0, reminderCount: 0) }
             let hostMessage = try executionMessage(taskID: taskID, context: context, remindsUser: !userInputs.isEmpty, purpose: purpose)
             let prepared = try hostMessage.map {
-                try APIModelResponseCodec.appendingHostDeveloperMessage($0, to: translated, userInputs: userInputs, purpose: purpose)
+                try APIModelResponseCodec.appendingHostDeveloperMessage($0, to: translated, userInputs: userInputs, purpose: purpose,
+                    savedMemory: context.savedMemory)
             } ?? translated
             let userInputRevision = activeUserInputs[taskID]?.revision
             let key: String
