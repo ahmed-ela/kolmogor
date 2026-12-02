@@ -534,10 +534,13 @@ final class ProviderCLIIntegrationTests: XCTestCase {
         } catch AgentRuntimeCapabilityError.imageUnsupported { }
         XCTAssertFalse(FileManager.default.fileExists(atPath: recorded.path))
         try Data().write(to: root.appendingPathComponent("support"))
-        try await chats.submit("caption", image: image, id: UUID().uuidString, provider: .antigravity, modelID: ProviderCLI.antigravity.modelID)
+        let memory = try XCTUnwrap(AgentMemorySnapshot(agent: ["Use diagrams"], shared: []).context)
+        try await AgentMemorySnapshot.$turnContext.withValue(memory) {
+            try await chats.submit("caption", image: image, id: UUID().uuidString, provider: .antigravity, modelID: ProviderCLI.antigravity.modelID)
+        }
         for _ in 0..<100 where !FileManager.default.fileExists(atPath: recorded.path) { try await Task.sleep(for: .milliseconds(40)) }
         let blocks = try JSONDecoder().decode([[String:String]].self, from: Data(contentsOf: recorded))
-        XCTAssertEqual(blocks, [["type":"text", "text":"caption"], ["type":"image", "mimeType":"image/png", "data":png]])
+        XCTAssertEqual(blocks, [["type":"text", "text":"caption"], ["type":"image", "mimeType":"image/png", "data":png], ["type":"text", "text":memory]])
         _ = await chats.shutdown()
     }
 

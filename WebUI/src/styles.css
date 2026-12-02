@@ -594,6 +594,9 @@ pre { max-height: 240px; margin: 0; padding: 12px; overflow: auto; border: 1px s
 
 .agent-settings { width: min(360px, 90vw); padding: 18px; color: var(--text); background: var(--surface); border: 1px solid var(--border); border-radius: 10px; }
 .agent-settings::backdrop { background: rgb(0 0 0 / .22); }
+.agent-settings[aria-label="Memory"] { max-height: 80vh; overflow-y: auto; }
+.agent-settings[aria-label="Memory"] li { overflow-wrap: anywhere; margin: 4px 0; }
+.agent-settings[aria-label="Memory"] p { color: var(--text-secondary); }
 .agent-settings form, .agent-settings label { display: grid; gap: 8px; }
 .agent-settings form { gap: 14px; }
 .agent-settings input, .agent-settings textarea { padding: 7px; color: inherit; background: var(--surface); border: 1px solid var(--border); border-radius: 6px; }

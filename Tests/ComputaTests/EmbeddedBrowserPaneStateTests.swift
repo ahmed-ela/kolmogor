@@ -2600,6 +2600,15 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
             try await require("!!(\(item))")
             _ = try await web.evaluateJavaScript("(\(item)).click(); true")
         }
+        try await require("!!document.querySelector('#task-prompt')")
+        _ = try await web.evaluateJavaScript("""
+            const editor = document.querySelector('#task-prompt'); editor.value = 'Remember that my fixtures are blue.';
+            editor.dispatchEvent(new Event('input', {bubbles:true})); true
+            """)
+        try await require("document.querySelector('.composer-action')?.getAttribute('aria-label') === 'Save memory'")
+        _ = try await web.evaluateJavaScript("document.querySelector('.composer-action').click(); true")
+        try await require("document.querySelector('#task-prompt')?.value === '' && document.querySelector('main.workspace')?.textContent.includes('Saved memory for this agent.')")
+        XCTAssertEqual(state.tasks.first?.entries.count, 1, "Saving is local, not a conversational turn")
         try await choose("Agent settings")
         try await require("!!document.querySelector('dialog[open] input')")
         _ = try await web.evaluateJavaScript("""
@@ -2611,11 +2620,19 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
         try await choose("Start fresh")
         try await require("!!document.querySelector('.empty-conversation') && !document.querySelector('main.workspace')?.textContent.includes('Original conversation marker')")
         XCTAssertNotEqual(state.selectedTaskID, task.id)
+        try await choose("Memory")
+        try await require("document.querySelector('dialog[open]')?.textContent.includes('my fixtures are blue.') === true")
+        _ = try await web.evaluateJavaScript("document.querySelector('dialog[open]').close(); true")
         try await choose("History")
         try await require("!!document.querySelector('dialog[open] .agent-history-list button')")
         _ = try await web.evaluateJavaScript("document.querySelector('.agent-history-list button').click(); true")
         try await require("document.querySelector('main.workspace')?.textContent.includes('Original conversation marker') === true")
         XCTAssertEqual(state.selectedTaskID, task.id)
+        try await choose("Memory")
+        try await require("document.querySelector('dialog[open] li')?.textContent.includes('my fixtures are blue.') === true")
+        _ = try await web.evaluateJavaScript("document.querySelector('dialog[open] li button').click(); true")
+        try await require("!!document.querySelector('dialog[open]') && !document.querySelector('dialog[open] li')")
+        XCTAssertEqual(state.agentMemory.snapshot(state.memoryOwner(task)?.id).agent, [])
     }
 
     @MainActor

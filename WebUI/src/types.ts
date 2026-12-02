@@ -182,6 +182,8 @@ export interface CodexCLIUsageBucket {
 
 export interface AppSnapshot {
   selectedAgentProfile?: AgentProfile;
+  selectedMemory?: import('./agentMemory').AgentMemories;
+  memoryNotice?: string;
   agentNames?: Record<string, string>;
   agentAvatars?: Record<string, string>;
   priorAgentConversationIDs?: string[];
@@ -241,6 +243,7 @@ export interface AppSnapshot {
 export type NativeAction =
   | {action: 'startFresh'; taskID: string}
   | {action: 'saveAgentSettings'; taskID: string; name: string; instructions: string}
+  | {action: 'changeAgentMemory'; taskID: string; requestID: string; scope: 'agent' | 'shared'; note: string; forget: boolean; draft?: string}
   | {action: 'pickAgentAvatar' | 'deleteAgentAvatar' | 'deleteAgent'; taskID: string}
   | {action: 'openAgentHistory'; taskID: string; conversationID: string}
   | { action: 'ready' }

@@ -3805,6 +3805,28 @@ final class APIModelResponseCodecTests: XCTestCase {
             "The host checkpoint changes provider instructions, not the engine's echoed response configuration.")
     }
 
+    func testSavedMemoryRemainsUserContextBeforeCurrentRequestAcrossWireFormats() throws {
+        let note = "Saved preference: compact answers"
+        let current = "Explain in detail this time."
+        for api in [APIProviderDefinition.WireAPI.chatCompletions, .responses] {
+            let p = APIProviderDefinition(id: provider.id, name: provider.name, baseURL: provider.baseURL, wireAPI: api, models: provider.models)
+            let input = [["role": "user", "content": "Old question"], ["role": "assistant", "content": "Old answer"], ["role": "user", "content": current]]
+            let original = try request(["input": input], provider: p)
+            let projected = try APIModelResponseCodec.appendingHostDeveloperMessage("Trusted checkpoint", to: original, savedMemory: note)
+            let body = try XCTUnwrap(JSONSerialization.jsonObject(with: projected.body) as? [String: Any])
+            let messages = try XCTUnwrap(body[api == .responses ? "input" : "messages"] as? [[String: Any]])
+            func text(_ item: [String: Any]) -> String? {
+                (item["content"] as? String) ?? ((item["content"] as? [[String: Any]])?.first?["text"] as? String)
+            }
+            let i = try XCTUnwrap(messages.firstIndex { text($0) == current })
+            XCTAssertGreaterThan(i, 0)
+            guard i > 0 else { continue }
+            XCTAssertEqual(messages[i-1]["role"] as? String, "user")
+            XCTAssertEqual(text(messages[i-1]), note)
+            XCTAssertFalse(String(decoding: original.body, as: UTF8.self).contains(note))
+        }
+    }
+
     func testHostCheckpointReappliesOnlyOfficialCerebrasQwenOpeningTemplate() throws {
         let qwen = APIModelDefinition(id: "qwen-3.8-27b", name: "Qwen")
         let official = APIProviderDefinition(id: "custom-cerebras-name", name: "Cerebras",
@@ -3888,7 +3910,8 @@ final class APIModelResponseCodecTests: XCTestCase {
             let original = try request(["input": history, "tools": [], "tool_choice": "auto"], provider: profile)
             let originalBytes = original.body
             let projected = try APIModelResponseCodec.appendingHostDeveloperMessage(host, to: original,
-                userInputs: [active, steer], purpose: .nativeCompaction)
+                userInputs: [active, steer], purpose: .nativeCompaction, savedMemory: "Do not inject this preference into maintenance.")
+            XCTAssertFalse(String(decoding: projected.body, as: UTF8.self).contains("Do not inject this preference"))
             let key = profile.wireAPI == .chatCompletions ? "messages" : "input"
             var before = try XCTUnwrap(JSONSerialization.jsonObject(with: original.body) as? [String: Any])
             var after = try XCTUnwrap(JSONSerialization.jsonObject(with: projected.body) as? [String: Any])

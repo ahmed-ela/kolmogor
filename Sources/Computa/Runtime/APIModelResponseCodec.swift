@@ -632,7 +632,7 @@ enum APIModelResponseCodec {
     /// to the translated provider body keeps engine history, tool declarations,
     /// capsules and echoed response configuration unchanged.
     static func appendingHostDeveloperMessage(_ text: String, to original: Request, userInputs: [String] = [],
-                                             purpose: HostProjectionPurpose = .ordinaryInference) throws -> Request {
+                                             purpose: HostProjectionPurpose = .ordinaryInference, savedMemory: String? = nil) throws -> Request {
         guard !text.isEmpty, text.utf8.count <= 16_384,
               userInputs.count <= 1_024, userInputs.allSatisfy({ !$0.isEmpty }),
               userInputs.reduce(0, { $0 + $1.utf8.count }) <= maximumText,
@@ -662,6 +662,10 @@ enum APIModelResponseCodec {
         case .chatCompletions:
             guard var messages = body["messages"] as? [[String: Any]] else { throw Failure.invalidRequest }
             let maintenance = try removeMaintenanceTail(from: &messages)
+            if purpose == .ordinaryInference, let savedMemory {
+                let index = messages.lastIndex { $0["role"] as? String == "user" } ?? messages.count
+                messages.insert(["role": "user", "content": savedMemory], at: index)
+            }
             // Preserve the provider's template after adding trusted host text.
             // Cerebras Qwen requires its system instructions in one opening message;
             // merely mapping developer to system would create a late system
@@ -679,6 +683,10 @@ enum APIModelResponseCodec {
             else if let input = body["input"] as? [[String: Any]] { items = input }
             else { throw Failure.invalidRequest }
             let maintenance = try removeMaintenanceTail(from: &items)
+            if purpose == .ordinaryInference, let savedMemory {
+                let index = items.lastIndex { $0["role"] as? String == "user" } ?? items.count
+                items.insert(["type": "message", "role": "user", "content": [["type": "input_text", "text": savedMemory]]], at: index)
+            }
             items.append(["type": "message", "role": "developer", "content": [["type": "input_text", "text": text]]])
             items += userInputs.map { ["type": "message", "role": "user", "content": [["type": "input_text", "text": $0]]] }
             if let maintenance { items.append(maintenance) }
