@@ -1,16 +1,46 @@
 import AppKit
 import SwiftUI
 
+/// Resolve the same semantic AppKit paints as the adjacent SwiftUI rail. Their
+/// concrete values differ between macOS releases and between appearances.
+struct SidebarRailPaint: Codable, Equatable, Sendable {
+    let light, dark, lightDivider, darkDivider: String
+
+    @MainActor static let system: Self = {
+        func css(_ color: NSColor, _ name: NSAppearance.Name) -> String {
+            var result = "transparent"
+            NSAppearance(named: name)?.performAsCurrentDrawingAppearance {
+                if let c = color.usingColorSpace(.sRGB) {
+                    result = "color(srgb \(c.redComponent) \(c.greenComponent) \(c.blueComponent) / \(c.alphaComponent))"
+                }
+            }
+            return result
+        }
+        return .init(light: css(.windowBackgroundColor, .aqua), dark: css(.windowBackgroundColor, .darkAqua),
+                     lightDivider: css(.separatorColor, .aqua), darkDivider: css(.separatorColor, .darkAqua))
+    }()
+}
+
 struct SidebarRailGeometry: Codable, Equatable, Sendable {
     let width: CGFloat
     let iconCenter: CGFloat
+    let expandedWidth: CGFloat
+    let tile: CGFloat
+    let spacing: CGFloat
+    let iconSize: CGFloat
+    let radius: CGFloat
 
-    static let compact = Self(width: 44, iconCenter: 22)
+    // Mixed workspace tabs have their own address/navigation layout. The
+    // dedicated agent list takes its metrics from the native browser rail.
+    static let compact = Self(width: 44, iconCenter: 22, expandedWidth: 230, tile: 27, spacing: 1, iconSize: 20, radius: 6)
+    static let agents = Self(width: BrowserChromeMetrics.railWidth, iconCenter: BrowserChromeMetrics.railWidth / 2,
+        expandedWidth: BrowserChromeMetrics.expandedRailWidth, tile: BrowserChromeMetrics.verticalTabHeight,
+        spacing: BrowserChromeMetrics.tabSpacing, iconSize: BrowserChromeMetrics.railIconSize, radius: BrowserChromeMetrics.railRadius)
 }
 
 @MainActor
 final class SidebarRail: NSResponder {
-    static let expandedWidth: CGFloat = 230
+    static let expandedWidth = SidebarRailGeometry.compact.expandedWidth
     static let transitionDuration: TimeInterval = 0.14
     static let transitionCurve = UnitCurve.bezier(
         startControlPoint: .init(x: 0.65, y: 0), endControlPoint: .init(x: 0.35, y: 1)
@@ -20,21 +50,6 @@ final class SidebarRail: NSResponder {
     override func mouseExited(with event: NSEvent) { onHover(false) }
 }
 
-struct LeadingTitlebarControls: View {
-    let state: AppState
-    let tabs: WorkspaceTabs
-    let showsNewChat: Bool
-    let onNewChat: () -> Void
-
-    var body: some View {
-        HStack(spacing: 2) {
-            SidebarTitlebarToggle(state: state, tabs: tabs)
-            if showsNewChat {
-                NewChatTitlebarButton(state: state, tabs: tabs, action: onNewChat)
-            }
-        }
-    }
-}
 
 struct SidebarTitlebarToggle: View {
     let state: AppState
@@ -59,29 +74,6 @@ struct SidebarTitlebarToggle: View {
     }
 }
 
-struct NewChatTitlebarButton: View {
-    let state: AppState
-    let tabs: WorkspaceTabs
-    let action: () -> Void
-
-    var body: some View {
-        let hidden = tabs.presentedSheet != nil || tabs.showsPrimaryBrowser
-        Button(action: action) {
-            Image(systemName: "square.and.pencil")
-                .font(.system(size: 16.5, weight: .medium))
-                .foregroundStyle(.secondary)
-                .frame(width: 31, height: 24)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.borderless)
-        .accessibilityIdentifier("chat-new")
-        .accessibilityLabel("New agent")
-        .help("New agent (⇧⌘N)")
-        .opacity(hidden ? 0 : 1)
-        .allowsHitTesting(!hidden)
-        .disabled(hidden || state.approvalGateBlocksInteraction)
-    }
-}
 
 struct BrowserHistoryButtons: View {
     let session: EmbeddedBrowserSession

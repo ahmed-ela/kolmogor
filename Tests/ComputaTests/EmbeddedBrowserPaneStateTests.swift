@@ -94,19 +94,19 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
             XCTAssertEqual(chat.bounds.width, width, accuracy: 1, line: line)
         }
         state.toggleBrowserExpansion()
-        await waitForWidth(SidebarRailGeometry.compact.width)
+        await waitForWidth(SidebarRailGeometry.agents.width)
         let hidesChat = await waitForScriptBool(on: chat, script:
             "document.querySelector('.workspace')?.getBoundingClientRect().width === 0 && !!document.querySelector('.app-shell[data-browser-primary]')")
         XCTAssertTrue(hidesChat)
         let rail = try XCTUnwrap(chat.trackingAreas.compactMap { $0.owner as? SidebarRail }.first)
         rail.onHover(true)
-        await waitForWidth(SidebarRail.expandedWidth)
+        await waitForWidth(SidebarRailGeometry.agents.expandedWidth)
         rail.onHover(false)
-        await waitForWidth(SidebarRailGeometry.compact.width)
+        await waitForWidth(SidebarRailGeometry.agents.width)
         state.toggleBrowserExpansion()
         await settleLayout(host)
         XCTAssertTrue(chat.window === window)
-        XCTAssertGreaterThan(chat.bounds.width, SidebarRail.expandedWidth)
+        XCTAssertGreaterThan(chat.bounds.width, SidebarRailGeometry.agents.expandedWidth)
         let restoresChat = await waitForScriptBool(on: chat, script: "document.querySelector('.workspace')?.getBoundingClientRect().width > 0")
         XCTAssertTrue(restoresChat)
     }
@@ -2041,7 +2041,6 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
                     return !!sidebar?.closest('[data-native-sidebar-controls=true]') && !!strip && !!list
                         && !sidebar.querySelector('.window-drag-strip button, .primary-nav')
                         && sidebar.querySelector('#task-search').getBoundingClientRect().top >= strip.getBoundingClientRect().bottom
-                        && getComputedStyle(strip).backgroundColor !== getComputedStyle(sidebar).backgroundColor
                         && getComputedStyle(strip).borderBottomWidth === '1px'
                         && strip.getBoundingClientRect().bottom <= list.getBoundingClientRect().top
                         && !sidebar.querySelector('[aria-label="New tab"], [data-tab-kind=browser]')
@@ -2069,10 +2068,10 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
                         && getComputedStyle(title).fontSize === '14.5px'
                         && getComputedStyle(sidebarTab).fontSize === '14.5px'
                         && getComputedStyle(composer).fontSize === '14.5px'
-                        && Math.abs(sidebarRow.height - 27) <= 1;
+                        && Math.abs(sidebarRow.height - \(BrowserChromeMetrics.verticalTabHeight)) <= 0.5;
                 })()
                 """)
-            XCTAssertTrue(titleAligned, "The chat title, sidebar tab text, and composer should share 14.5px sizing without growing sidebar rows")
+            XCTAssertTrue(titleAligned, "Match the browser tab row height and keep 14.5px workspace text")
 
             let blankTitlebar = NSPoint(x: 300, y: trafficLight.midY)
             let dragTarget = try XCTUnwrap(frameView.hitTest(frameView.convert(blankTitlebar, from: nil)))
@@ -2080,14 +2079,14 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
             XCTAssertFalse(dragTarget === chat || dragTarget.isDescendant(of: chat))
 
             XCTAssertFalse(nativeViews(in: chat).contains { $0.identifier?.rawValue == "chat-new" },
-                           "New chat button should live in the leading titlebar accessory beside the sidebar toggle")
+                           "The titlebar should not duplicate the rail's New agent action")
             let leadingFrame = leading.convert(leading.bounds, to: nil)
-            XCTAssertGreaterThanOrEqual(leadingFrame.width, 60)
+            XCTAssertLessThan(leadingFrame.width, 60)
             XCTAssertEqual(leadingFrame.midY, trafficLight.midY, accuracy: 3)
             XCTAssertGreaterThanOrEqual(leadingFrame.minX, trafficLight.maxX)
-            let newChatPoint = NSPoint(x: leadingFrame.maxX - 15.5, y: leadingFrame.midY)
             let count = state.tasks.count
-            try await clickInWindow(at: newChatPoint, window: window)
+            _ = try await chat.evaluateJavaScript("document.querySelector('.agent-rail-add').click(); true")
+            await settleLayout(hosting)
             XCTAssertEqual(state.tasks.count, count)
             XCTAssertEqual(state.selectedTaskID, state.workspaceTabs.newAgentDraft?.task.id)
             XCTAssertNotEqual(state.selectedTaskID, task.id)
@@ -2103,7 +2102,7 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
                         return title.getBoundingClientRect().left >= \(leadingFrame.maxX);
                     })()
                     """)
-                XCTAssertTrue(collapsedTitleClears, "Collapsed chat title should clear both sidebar toggle and new chat button")
+                XCTAssertTrue(collapsedTitleClears, "Collapsed chat title should clear the sidebar toggle")
                 state.isTaskSidebarCollapsed = false
                 await settleLayout(hosting)
             }
@@ -2884,7 +2883,7 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
                 const spinnerStyle = getComputedStyle(spinnerEl);
                 const inset = title.left - rowRect.left;
                 const rightGap = rowRect.right - spinner.right;
-                return inset > 0 && inset <= 24
+                return Math.abs(inset - \(BrowserChromeMetrics.verticalTabHeight)) <= 0.5
                     && rightGap >= 0 && rightGap <= 10
                     && spinner.left - title.left > 100 && title.right <= spinner.left
                     && titleStyle.textOverflow === 'clip'
@@ -2900,7 +2899,7 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
                 return second.getBoundingClientRect().top - first.getBoundingClientRect().top;
             })()
             """)
-        XCTAssertEqual(rowPitch as? Double, 28)
+        XCTAssertEqual(rowPitch as? Double, BrowserChromeMetrics.verticalTabHeight + BrowserChromeMetrics.tabSpacing)
         let expandedCenters = try await sidebarIconCenters(in: chat)
         let button = try XCTUnwrap(window.titlebarAccessoryViewControllers.first { $0.layoutAttribute == .left }?.view)
         let bounds = button.convert(button.bounds, to: nil)
@@ -2936,7 +2935,7 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
                             && style.maskImage.includes('/icons/favicon-loading.svg')
                             && style.animationName === expectedAnim;
                     })
-                    && document.querySelector('.sidebar').getBoundingClientRect().width === 44
+                    && document.querySelector('.sidebar').getBoundingClientRect().width === \(BrowserChromeMetrics.railWidth)
                     && document.querySelector('.toolbar-title-block').getBoundingClientRect().left >= \(compactEnd)
                     && !document.querySelector('#task-search');
             })()
@@ -2963,7 +2962,7 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
                 return document.querySelectorAll('.agent-rail .task-row').length === 25
                     && document.querySelectorAll('[data-agent-status=working]').length === 1
                     && document.querySelectorAll('.agent-rail [data-agent-status=working] .task-row-spinner').length === 1
-                    && !!rect && Math.abs(rect.left + rect.width / 2 - 22) <= 0.5
+                    && !!rect && rect.right <= \(BrowserChromeMetrics.railWidth) && rect.left >= \(BrowserChromeMetrics.railWidth / 2)
                     && !document.querySelector('[data-agent-status=ready] .task-row-spinner');
             })()
             """)
@@ -3017,7 +3016,7 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
             !!document.querySelector('.agent-rail') && !document.querySelector('.agent-rail .agent-status-icon')
                 && !document.querySelector('[data-agent-status=working]')
                 && !document.querySelector('.agent-rail .task-row-spinner')
-                && !!document.querySelector('[data-native-sidebar-controls=true]') && !document.querySelector('.sidebar [aria-label="New agent"]')
+                && !!document.querySelector('[data-native-sidebar-controls=true]') && !!document.querySelector('.sidebar .agent-rail-add')
             """)
         XCTAssertTrue(idle)
 
@@ -3052,11 +3051,11 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
                 (() => {
                   const rail = document.querySelector('.sidebar')?.getBoundingClientRect();
                   const icon = document.querySelector('.sidebar-search-icon svg')?.getBoundingClientRect();
-                  return rail && icon && rail.right === 44 && rail.right < \(lights.green.maxX)
-                    && Math.abs(icon.left + icon.width / 2 - 22) <= 0.5;
+                  return rail && icon && rail.right === \(BrowserChromeMetrics.railWidth) && rail.right < \(lights.green.maxX)
+                    && Math.abs(icon.left + icon.width / 2 - \(BrowserChromeMetrics.railWidth / 2)) <= 0.5;
                 })()
                 """)
-            XCTAssertTrue(aligned, "The collapsed sidebar should stay 44 points wide with Search centered at 22 points.")
+            XCTAssertTrue(aligned, "Search stays centered in the browser-sized compact rail.")
         }
         try await check()
         let original = try trafficLightFrames(in: window)
@@ -3676,7 +3675,7 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
         defer { window.close() }
         hosting.layoutSubtreeIfNeeded()
         let chat = try XCTUnwrap(nativeViews(in: hosting).compactMap { $0 as? WKWebView }.first)
-        for (width, sidebarWidth) in [(1280, 230), (900, 216), (640, 190)] {
+        for width in [1280, 900, 640] {
             window.setContentSize(NSSize(width: width, height: 720))
             hosting.layoutSubtreeIfNeeded()
             let fits = await waitForScriptBool(on: chat, script: """
@@ -3684,13 +3683,133 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
                     const sidebar = document.querySelector('.sidebar')?.getBoundingClientRect();
                     const list = document.querySelector('.task-list')?.getBoundingClientRect();
                     const composer = document.querySelector('.composer-zone')?.getBoundingClientRect();
-                    return innerWidth === \(width) && innerHeight === 720 && sidebar?.width === \(sidebarWidth)
-                        && sidebar.bottom - list?.bottom === 34 && composer?.bottom === innerHeight
+                    const add = document.querySelector('.agent-rail-add')?.getBoundingClientRect();
+                    return innerWidth === \(width) && innerHeight === 720 && Math.abs(sidebar?.width - \(BrowserChromeMetrics.expandedRailWidth)) < 0.5
+                        && add?.top >= list?.bottom && add?.bottom <= sidebar.bottom - 34 && composer?.bottom === innerHeight
                         && !!document.elementFromPoint(sidebar.right + 3, innerHeight - 2)?.closest('.workspace');
                 })()
                 """)
             XCTAssertTrue(fits, "The Settings footer should end at the sidebar edge at window width \(width)")
         }
+    }
+
+    /// Render both shipping rails without ordering a window or borrowing the real user's workspace.
+    @MainActor
+    func testAgentAndBrowserRailVisualParityOffscreen() async throws {
+        let prefs = isolatedTestPreferences()
+        let session = EmbeddedBrowserSession(persistent: false, defaults: prefs)
+        defer { session.shutdown() }
+        let tasks = ["Notes", "Research", "Design"].map { AgentTask(title: $0, summary: "", status: .completed, workspace: "", model: "local") }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let avatars = AgentAvatarStore(directory: directory)
+        let state = AppState(tasks: tasks, preferences: prefs, browserSession: session, agentAvatarStore: avatars)
+        for task in tasks { state.workspaceTabs.open(.agent(task.id)) }
+        let site = try InitialRequestHTTPFixture(finalStatus: 200, finalHTML: "<title>Reference</title>", iconPath: "/favicon.ico")
+        defer { site.stop() }
+        session.enableWorkspaceFavicons()
+        let url = try await site.start()
+        let id = try session.createTab(url: url.appendingPathComponent("human/final"))
+        let page = try XCTUnwrap(session.humanTab(id: id))
+        let deadline = ContinuousClock.now + .seconds(6)
+        while page.favicon == nil, .now < deadline { try await Task.sleep(for: .milliseconds(25)) }
+        // Use exactly the same normalized PNG on both surfaces so the colored
+        // ink in the captures is directly comparable, independent of import.
+        let icon = try XCTUnwrap(page.favicon)
+        let filename = UUID().uuidString.lowercased() + ".png"
+        try icon.write(to: directory.appendingPathComponent(filename))
+        _ = try state.setAgentAvatar(id: tasks[2].id, filename: filename)
+        state.selectTask(tasks[2].id)
+        state.usesVerticalBrowserTabs = true
+        state.isBrowserPresented = true
+        state.appearance = .light
+        let host = NSHostingView(rootView: WebWorkspaceView(state: state))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1280, height: 650),
+                              styleMask: [.titled, .fullSizeContentView], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer { window.close() }
+        await settleLayout(host)
+        let chat = try XCTUnwrap(nativeViews(in: host).compactMap { $0 as? WKWebView }.first {
+            $0.configuration.urlSchemeHandler(forURLScheme: WebUIResourceLocator.scheme) != nil
+        })
+        let ready = await waitForScriptBool(on: chat, script: "document.querySelector('.task-row.selected img')?.naturalWidth > 0")
+        XCTAssertTrue(ready)
+        let geometry = """
+          (() => {
+            const q = s => document.querySelector(s), rect = s => q(s).getBoundingClientRect();
+            const row = rect('.task-row.selected'), icon = rect('.task-row.selected .agent-avatar'),
+              plus = q('.sidebar [aria-label="New agent"]')?.getBoundingClientRect(),
+              list = [...document.querySelectorAll('.task-row')].at(-1).getBoundingClientRect();
+            return [rect('.sidebar').width, row.width, row.height, icon.x, icon.y, icon.width, icon.height,
+              parseFloat(getComputedStyle(q('.task-row.selected')).borderRadius), plus ? plus.y - list.bottom : -100,
+              rect('.task-row .agent-avatar-default svg').width];
+          })()
+          """
+        var reference: [Double]?
+        for (mode, compact) in [("light", false), ("light", true), ("dark", false), ("dark", true)] {
+            state.appearance = mode == "dark" ? .dark : .light
+            window.appearance = NSAppearance(named: mode == "dark" ? .darkAqua : .aqua)
+            state.keepsVerticalBrowserTabsExpanded = !compact
+            state.isTaskSidebarCollapsed = compact
+            await settleLayout(host)
+            try await Task.sleep(for: .milliseconds(220))
+            let metrics = try await chat.evaluateJavaScript(geometry)
+            let v = try XCTUnwrap(metrics as? [Double])
+            let paint = try await chat.evaluateJavaScript("""
+                (() => { const row = document.querySelector('.task-row.selected'), s = getComputedStyle(row);
+                  return [document.documentElement.dataset.appearance, s.backgroundColor, s.color,
+                    s.getPropertyValue('--surface-selected').trim()]; })()
+                """)
+            let colors = try XCTUnwrap(paint as? [String])
+            XCTAssertEqual(colors[0], mode)
+            XCTAssertEqual(colors[1], mode == "dark" ? "rgb(48, 48, 53)" : "rgb(234, 234, 237)", colors.description)
+            XCTAssertEqual(colors[2], mode == "dark" ? "rgb(244, 244, 245)" : "rgb(24, 24, 27)", colors.description)
+            print("RAIL_GEOMETRY compact=\(compact) \(v)")
+            let anchor = try XCTUnwrap(nativeViews(in: host).compactMap { $0 as? BrowserTabAnchorView }.first { $0.vertical })
+            let tab = anchor.convert(anchor.bounds, to: nil)
+            XCTAssertEqual(v[0], compact ? BrowserChromeMetrics.railWidth : BrowserChromeMetrics.expandedRailWidth, accuracy: 0.6)
+            XCTAssertEqual(v[1], tab.width, accuracy: 0.6)
+            XCTAssertEqual(v[2], tab.height, accuracy: 0.6)
+            XCTAssertEqual(v[5], 14 * BrowserChromeMetrics.tabScale, accuracy: 0.02)
+            XCTAssertEqual(v[6], v[5], accuracy: 0.01)
+            XCTAssertEqual(v[7], 7 * BrowserChromeMetrics.tabScale, accuracy: 0.02)
+            XCTAssertEqual(v[8], BrowserChromeMetrics.tabSpacing, accuracy: 0.5, "Plus follows the last chat")
+            XCTAssertEqual(v[9], v[5], accuracy: 0.02, "The default glyph fills the same icon box as a custom picture")
+            if let reference {
+                XCTAssertEqual(v[3], reference[3], "Avatar's leading pixel must not move")
+                XCTAssertEqual(v[4], reference[4], "Avatar's top pixel must not move")
+            }
+            if let output = ProcessInfo.processInfo.environment["KOLMOGOR_RAIL_CAPTURE"] {
+                let prefix = output + "-" + mode + (compact ? "-compact" : "-expanded")
+                try await writeWebSnapshot(chat, path: prefix + "-chat.png")
+                try writeWorkspacePNG(host, path: prefix + "-shell.png")
+            }
+            reference = v
+        }
+        let track = try XCTUnwrap(chat.trackingAreas.compactMap { $0.owner as? SidebarRail }.first)
+        track.onHover(true)
+        let peek = await waitForScriptBool(on: chat, script: "!!document.querySelector('[data-sidebar-peeked] .task-row-title')")
+        XCTAssertTrue(peek)
+        let peekMetrics = try await chat.evaluateJavaScript(geometry)
+        let peeked = try XCTUnwrap(peekMetrics as? [Double])
+        XCTAssertEqual(Array(peeked[3...6]), Array(try XCTUnwrap(reference)[3...6]))
+        track.onHover(false)
+        // On overflow the plus stays reachable above Settings as the chats scroll independently.
+        state.tasks.append(contentsOf: (1...95).map { AgentTask(title: "Saved \($0)", summary: "", status: .completed, workspace: "", model: "local") })
+        let sticky = await waitForScriptBool(on: chat, script: """
+          (() => {
+            const list = document.querySelector('.task-list'), add = document.querySelector('.sidebar [aria-label="New agent"]');
+            if (!add || !list || list.scrollHeight < list.clientHeight * 2) return false;
+            const y = add.getBoundingClientRect().y; list.scrollTop = list.scrollHeight;
+            return list.scrollTop > 0 && y === add.getBoundingClientRect().y && y + add.offsetHeight <= innerHeight - 34;
+          })()
+          """)
+        XCTAssertTrue(sticky)
+        _ = try await chat.evaluateJavaScript("document.querySelector('.sidebar [aria-label=\"New agent\"]')?.click(); true")
+        await settleLayout(host)
+        XCTAssertNotNil(state.workspaceTabs.newAgentDraft)
     }
 
     /// Mounts the real shell offscreen, with synthetic chat data and an in-memory
@@ -3730,7 +3849,9 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
                 button.getAttribute('aria-label') || button.textContent.trim())
             """) as? [String]
         let buttons = try XCTUnwrap(toolbarButtons)
-        XCTAssertTrue(buttons.contains("New agent"), "Borderless workspaces use the chat header compose button")
+        XCTAssertFalse(buttons.contains("New agent"), "The titlebar does not duplicate the rail button")
+        let plus = await waitForScriptBool(on: chat, script: "!!document.querySelector('.task-list + .agent-rail-add')")
+        XCTAssertTrue(plus)
         XCTAssertFalse(buttons.contains("Toggle browser"), "The window title bar owns the browser toggle")
         XCTAssertFalse(buttons.contains("Toggle inspector"))
         XCTAssertFalse(buttons.contains("Toggle changes"))

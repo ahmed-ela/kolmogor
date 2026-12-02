@@ -2,7 +2,7 @@ import { useLayoutEffect, useMemo, useRef } from 'octane';
 import { Button } from '@octanejs/shadcn/Button';
 import { AgentAvatar, agentAvatarURL } from './AgentAvatar';
 import { Icon } from './Icon';
-import { sidebarRowHeight, useSidebarWindow } from './sidebarWindow';
+import { useSidebarWindow } from './sidebarWindow';
 import { TaskActivityIndicator } from './TaskActivityIndicator';
 import { displayedConversationID } from './completionAcknowledgment';
 import { sidebarAgentStatus } from './sidebarActivity';
@@ -97,7 +97,12 @@ export function WorkspaceSidebar({ snapshot, search, setSearch, nativeHost, post
   const viewedChat = displayedConversationID(snapshot);
   const items = useMemo(() => workspaceItems(snapshot, search), [snapshot, search]);
   const rows = useMemo(() => sidebarRows(items, !snapshot.mixesBrowserTabsInSidebar), [items, snapshot.mixesBrowserTabsInSidebar]);
-  const { start, end } = useSidebarWindow(tabList, rows.length);
+  const agents = !snapshot.mixesBrowserTabsInSidebar;
+  const rail = snapshot.sidebarRail ?? (agents
+    ? { width: 42, iconCenter: 21, expandedWidth: 160 * 34 / 26 + 8, tile: 34, spacing: 4, iconSize: 14 * 34 / 26, radius: 7 * 34 / 26 }
+    : { width: 44, iconCenter: 22, expandedWidth: 230, tile: 27, spacing: 1, iconSize: 20, radius: 6 });
+  const sidebarRowHeight = rail.tile + rail.spacing;
+  const { start, end } = useSidebarWindow(tabList, rows.length, sidebarRowHeight);
   const selectedTab = snapshot.primaryBrowserID
     ? 'browser:' + snapshot.primaryBrowserID.toLowerCase()
     : 'agent:' + (snapshot.savedChatSelection?.id ?? snapshot.selectedTaskID ?? '').toLowerCase();
@@ -131,19 +136,20 @@ export function WorkspaceSidebar({ snapshot, search, setSearch, nativeHost, post
     onClick={() => post({ action: 'setTaskSidebarCollapsed', collapsed: !snapshot.isTaskSidebarCollapsed })}>
     <Icon name={snapshot.isTaskSidebarCollapsed ? 'sidebarOpen' : 'sidebarClose'} size={16} /></Button>;
   return <aside className={snapshot.sidebarDropTarget ? "sidebar workspace-drop-target" : "sidebar"} aria-label="Workspace navigation"
-    style={snapshot.sidebarRail && {
-      '--rail-width': snapshot.sidebarRail.width + 'px',
-      '--rail-center': snapshot.sidebarRail.iconCenter + 'px',
+    data-agent-list={agents || undefined}
+    style={{
+      '--rail-width': rail.width + 'px', '--rail-center': rail.iconCenter + 'px',
+      '--rail-expanded': rail.expandedWidth + 'px', '--rail-tile': rail.tile + 'px',
+      '--rail-gap': rail.spacing + 'px', '--rail-radius': rail.radius + 'px',
+      '--rail-icon': rail.iconSize + 'px',
+      '--rail-light': snapshot.sidebarRailPaint?.light ?? '#fff', '--rail-dark': snapshot.sidebarRailPaint?.dark ?? '#1e1e1e',
+      '--rail-light-divider': snapshot.sidebarRailPaint?.lightDivider ?? 'rgb(0 0 0 / 10%)',
+      '--rail-dark-divider': snapshot.sidebarRailPaint?.darkDivider ?? 'rgb(255 255 255 / 10%)',
     }}
     onMouseEnter={() => { if (!nativeHost && snapshot.isTaskSidebarCollapsed) post({ action: 'setTaskSidebarPeeked', peeked: true }); }}
     onMouseLeave={() => { if (!nativeHost && snapshot.isTaskSidebarCollapsed) post({ action: 'setTaskSidebarPeeked', peeked: false }); }}>
     <div className="window-drag-strip" style={snapshot.titlebarHeight ? { height: snapshot.titlebarHeight + 'px' } : undefined}>
       {!snapshot.mixesBrowserTabsInSidebar && !nativeControls && sidebarToggle}
-      {!snapshot.mixesBrowserTabsInSidebar && !nativeControls && onNewChat && (
-        <Button variant="ghost" size="icon-xs" aria-label="New agent" title="New agent (⇧⌘N)" onClick={onNewChat}>
-          <Icon name="compose" size={18} />
-        </Button>
-      )}
     </div>
     {snapshot.mixesBrowserTabsInSidebar && <div className="sidebar-controls-row">
       {sidebarToggle}
@@ -172,10 +178,10 @@ export function WorkspaceSidebar({ snapshot, search, setSearch, nativeHost, post
     </button>}
     <div className="sidebar-search-row">
       {collapsed && <Button variant="ghost" size="icon-xs" className="sidebar-search-icon" aria-label={searchLabel}
-        onClick={() => document.dispatchEvent(new Event('kolmogor-focus-tab-search'))}><Icon name="search" size={15} /></Button>}
+        onClick={() => document.dispatchEvent(new Event('kolmogor-focus-tab-search'))}><Icon name="search" size={agents ? rail.iconSize : 15} /></Button>}
       {!collapsed && <div className="task-search">
-        <Icon name="search" size={15} />
-        <input ref={searchField} type="text" id="task-search" aria-label={searchLabel} placeholder="Search"
+        <Icon name="search" size={agents ? rail.iconSize : 15} />
+        <input ref={searchField} type="text" id="task-search" aria-label={searchLabel} placeholder={agents ? 'Search agents' : 'Search'}
           value={search} autoComplete="off" spellCheck={false}
           onKeyDown={event => { if (event.key === 'Escape') { event.preventDefault(); setSearch(''); } }}
           onInput={event => setSearch((event.currentTarget as HTMLInputElement).value)} />
@@ -239,7 +245,7 @@ export function WorkspaceSidebar({ snapshot, search, setSearch, nativeHost, post
               event.preventDefault(); const neighbor = rows[start + index + (event.key === 'ArrowUp' ? -1 : 1)];
               if (typeof neighbor !== 'string' && neighbor?.open) post({ action: 'moveWorkspaceTab', tab: item.ref, target: neighbor.ref });
             }}>
-            {item.browser ? <SiteIcon tab={item.browser} /> : <AgentAvatar src={agentAvatarURL(snapshot, item.ref.id)} size={20} />}
+            {item.browser ? <SiteIcon tab={item.browser} /> : <AgentAvatar src={agentAvatarURL(snapshot, item.ref.id)} size={rail.iconSize} fullSizeGlyph={agents} />}
             {!collapsed && <span className="task-row-title">{item.title}</span>}
             {item.task && <TaskActivityIndicator task={item.task} status={status} overAvatar={collapsed && !item.browser} />}
           </Button>
@@ -254,5 +260,7 @@ export function WorkspaceSidebar({ snapshot, search, setSearch, nativeHost, post
       {end < rows.length && <div aria-hidden="true" style={{ height: (rows.length - end) * sidebarRowHeight + 'px' }} />}
       {!items.length && !collapsed && <div className="sidebar-empty">{search ? 'No matching ' + noun : 'No ' + noun}</div>}
     </nav>
+    {agents && onNewChat && <button className="agent-rail-add" type="button" aria-label="New agent" title="New agent (⇧⌘N)"
+      onClick={onNewChat}><Icon name="plus" size={rail.iconSize} />{!collapsed && <span>New agent</span>}</button>}
   </aside>;
 }

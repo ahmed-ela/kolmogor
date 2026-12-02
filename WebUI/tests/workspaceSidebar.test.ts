@@ -139,15 +139,16 @@ test('a browser in the main pane does not acknowledge the previously selected ag
   expect(displayedCompletionAcknowledgment({...snapshot,primaryBrowserID:undefined},true,true)?.taskID).toBe(task.id);
 });
 
-test('chat-only navigation hides browser rows and creation in either sidebar width', () => {
+test('the dedicated agent rail has a single New agent plus after the chats at either width', () => {
   for (const isTaskSidebarCollapsed of [false, true]) {
     const snapshot = { ...fixture(), mixesBrowserTabsInSidebar: false, primaryBrowserID: undefined, isTaskSidebarCollapsed };
     const html = renderToStaticMarkup(h(WorkspaceSidebar, {
-      snapshot, search: '', setSearch: () => {}, nativeHost: true, post: () => {},
+      snapshot, search: '', setSearch: () => {}, nativeHost: true, post: () => {}, onNewChat: () => {},
     })).html;
     expect(html).toContain('aria-label="Agents"');
     expect(html).not.toContain('Show chat history');
-    expect(html).not.toContain('aria-label="New agent"');
+    expect(html.match(/aria-label="New agent"/g)).toHaveLength(1);
+    expect(html.indexOf('class="agent-rail-add"')).toBeGreaterThan(html.lastIndexOf('data-tab-kind="agent"'));
     expect(html).toContain('data-tab-kind="agent"');
     expect(html).toContain('aria-current="page"');
     expect(html).not.toContain('data-tab-kind="browser"');
