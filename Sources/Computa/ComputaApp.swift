@@ -184,6 +184,12 @@ struct WorkspaceCommands: Commands {
             .keyboardShortcut("b", modifiers: .command)
             .disabled(isTestHost || sidebarCollapsed == nil)
 
+            Button("Toggle Agent Pane") {
+                tabWorkspace?.windowHosting.toggleAgentPane(in: NSApp.keyWindow)
+            }
+            .keyboardShortcut("b", modifiers: [.command, .shift])
+            .disabled(workspaceUnavailable || tabWorkspace == nil || browserPageCommandsAllowed != true)
+
             Button("Fill Saved Login…") {
                 guard let tabWorkspace, let window = NSApp.keyWindow else { return }
                 if tabNavigationInBrowserPane,

@@ -652,7 +652,8 @@ extension AppState {
     }
 
     var primaryBrowserID: UUID? {
-        workspaceTabs.showsPrimaryBrowser ? displayedBrowserTab?.workspaceID : nil
+        let browserOnly = !workspaceLayout.allowsBrowserSidePane && workspaceTabs.isBrowserExpanded
+        return workspaceTabs.showsPrimaryBrowser || browserOnly ? displayedBrowserTab?.workspaceID : nil
     }
 
     var openWorkspaceTabs: [WorkspaceTabID] {
@@ -873,6 +874,33 @@ extension AppState {
         guard workspaceLayout.allowsBrowserSidePane, !workspaceTabs.isClosed, presentedSheet == nil,
               !workspaceTabs.isAPIProvidersPresented, !approvalGateBlocksInteraction else { return }
         workspaceTabs.expandedBrowserRailCollapsed = workspaceTabs.isBrowserExpanded ? nil : true
+    }
+
+    /// Change the panes, not the selected chat or page. In particular, don't
+    /// reselect an agent: that would dismiss an unsent new-agent draft.
+    func toggleAgentPane() {
+        let tabs = workspaceTabs
+        guard !isShuttingDown, !tabs.isClosed, tabs.presentedSheet == nil,
+              !tabs.isAPIProvidersPresented, !approvalGateBlocksInteraction else { return }
+        if tabs.isBrowserExpanded || primaryBrowserID != nil {
+            tabs.expandedBrowserRailCollapsed = nil
+            tabs.browserIsPrimary = false
+            if displayedBrowserTab != nil && workspaceLayout.allowsBrowserSidePane { isBrowserPresented = true }
+            if tabs.presentedTaskID == nil && savedChatSelection == nil {
+                if let agent = openWorkspaceTabs.first(where: { $0.kind == .agent }) {
+                    selectTask(agent.id)
+                } else {
+                    presentNewAgent()
+                }
+            }
+            isTaskSidebarCollapsed = false
+        } else if workspaceLayout.allowsBrowserSidePane || displayedBrowserTab != nil {
+            // Keep the chat mounted behind the icon rail, including its editor.
+            tabs.expandedBrowserRailCollapsed = true
+        } else {
+            // A tab-only workspace with no browser tab has no page to expand.
+            isTaskSidebarCollapsed.toggle()
+        }
     }
 
     func toggleWorkspaceBrowser() {

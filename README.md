@@ -8,6 +8,8 @@ Kolmogor lets the AI you already use browse websites, edit files, and run comman
 
 Drag **Kolmogor** from the disk image into **Applications**. Open the app and use the model picker to sign in to a chat service like ChatGPT or connect an installed tool like Codex CLI.
 
+When the browser fills the window, press **⇧⌘B** to bring back your agent conversation. Press it again to give the browser the space back, leaving just the agent icons. **⌘B** still changes only the sidebar width.
+
 Under **Settings → Browser**, choose horizontal or vertical browser pane tabs. The address bar shortens HTTPS addresses at rest; select it to edit or copy the full URL. Hover over the address and choose the sliders button for connection details, the types of data WebKit stores for the site, and site-specific password prompt settings.
 
 **Spaces** keep a project's agents and browser tabs together in the same window. Choose **Spaces → New Space…** at the foot of the left sidebar. Swipe horizontally over the sidebar, click its arrows, or press **⌥⌘← / ⌥⌘→** to switch. Right-click an open agent or browser tab and choose **Move to Space** to organize existing work. Switching restores that space’s selection without stopping agents or their queues. Spaces share the same browser sign-in; they aren’t separate profiles.
