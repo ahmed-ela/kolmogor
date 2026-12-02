@@ -116,6 +116,8 @@ extension AppState {
         }
         guard moved.isDisjoint(with: destination.order) else { return false }
         let sourceSelection = source.selection
+        let browserOnlyDestination = destination.order.isEmpty && destination.newAgentDraft == nil
+            && tabs.allSatisfy { $0.kind == .browser }
         let nextIndex = sourceSelection.flatMap(source.order.firstIndex(of:)) ?? 0
         transferringWorkspaceTabs = true
         let movedDrafts = source.temporaryDraftIDs.filter { moved.contains(.agent($0)) }
@@ -129,6 +131,11 @@ extension AppState {
         }
         if let page = source.selectedPage, moved.contains(.browser(page)) {
             source.selectedPage = source.visibleOrder.first { $0.kind == .browser }.flatMap { UUID(uuidString: $0.id) }
+            if source.selectedPage == nil {
+                source.expandedBrowserRailCollapsed = nil
+                source.browserSidePaneOpen = false
+                source.browserIsPrimary = false
+            }
         }
         if let sourceSelection, moved.contains(sourceSelection) {
             if source.visibleOrder.isEmpty { source.browserIsPrimary = false }
@@ -136,6 +143,10 @@ extension AppState {
         }
         handOffComposerDrafts(for: tabs, from: source, to: destination)
         selectTransferred(sourceSelection.flatMap { moved.contains($0) ? $0 : nil } ?? tabs[0], in: destination)
+        if browserOnlyDestination && !mixesBrowserTabsInSidebar {
+            // A torn-out page gets its window, not half a window beside an empty chat.
+            destination.expandedBrowserRailCollapsed = true
+        }
         transferringWorkspaceTabs = false
         saveWorkspace()
         return true

@@ -382,7 +382,6 @@ private struct WorkspaceScene: View {
         if let tabs {
             WebWorkspaceView(state: state, window: tabs)
                 .preferredColorScheme(state.appearance.colorScheme)
-                .frame(minWidth: 980, minHeight: 640)
                 .onAppear {
                     state.windowHosting.openScene = { openWindow(id: "workspace", value: $0) }
                     state.startRuntimeIfNeeded()

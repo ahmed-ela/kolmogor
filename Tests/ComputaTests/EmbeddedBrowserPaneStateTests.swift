@@ -3490,6 +3490,108 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
     }
 
     @MainActor
+    func testDetachedBrowserAndAgentFitEqualWindowManagerTiles() async throws {
+        let prefs = isolatedTestPreferences()
+        let session = EmbeddedBrowserSession(persistent: false, defaults: prefs)
+        defer { session.shutdown() }
+        let task = AgentTask(title: "Tiling fixture", summary: "", status: .draft, workspace: "", model: "local")
+        let state = AppState(tasks: [task], preferences: prefs, browserSession: session)
+        let left = state.workspaceWindows.primary, right = state.workspaceWindows.createTemporary()
+        let id = try session.createTab()
+        let page = try XCTUnwrap(session.humanTab(id: id)), web = try XCTUnwrap(session.webView(for: id))
+        state.selectTask(task.id)
+        state.isBrowserPresented = true
+        let windows = [left, right].map { tabs in
+            let w = NSWindow(contentRect: .init(x: 0, y: 0, width: 1200, height: 760),
+                             styleMask: [.titled, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
+            w.isReleasedWhenClosed = false
+            w.contentView = NSHostingView(rootView: WebWorkspaceView(state: state, window: tabs))
+            return w
+        }
+        defer { windows.forEach { $0.close() } }
+        let hosts = try windows.map { try XCTUnwrap($0.contentView) }
+        for host in hosts { await settleLayout(host) }
+        XCTAssertTrue(state.transferTabs([.browser(page.workspaceID)], from: left, to: right))
+        for host in hosts { await settleLayout(host) }
+        for (desktop, gap): (CGFloat, CGFloat) in [(1440, 0), (1280, 12), (1024, 16)] {
+            let width = (desktop - gap) / 2
+            for (index, w) in windows.enumerated() {
+                // Tilers must honor the advertised AppKit minimum. setFrame alone
+                // can bypass it, so also verify that constraint independently.
+                XCTAssertLessThanOrEqual(w.minSize.width, width)
+                w.setFrame(.init(x: CGFloat(index) * (width + gap), y: 0, width: width, height: 700), display: false)
+                await settleLayout(hosts[index])
+                XCTAssertEqual(w.frame.width, width, accuracy: 1)
+                XCTAssertEqual(hosts[index].bounds.width, width, accuracy: 1)
+            }
+            XCTAssertEqual(windows[1].frame.minX - windows[0].frame.maxX, gap, accuracy: 1)
+            XCTAssertTrue(web.window === windows[1])
+            XCTAssertGreaterThan(web.bounds.width, width / 2, "The detached page gets the tile, not an empty chat")
+            let pageRect = web.convert(web.bounds, to: hosts[1])
+            XCTAssertGreaterThanOrEqual(pageRect.minX, -1)
+            XCTAssertLessThanOrEqual(pageRect.maxX, width + 1)
+            let chat = try XCTUnwrap(nativeViews(in: hosts[0]).compactMap { $0 as? WKWebView }.first {
+                $0.configuration.urlSchemeHandler(forURLScheme: WebUIResourceLocator.scheme) != nil
+            })
+            let fits = await waitForScriptBool(on: chat, script: """
+                Math.abs(innerWidth - \(Int(width))) <= 1 &&
+                document.querySelector('.app-shell')?.getBoundingClientRect().right <= innerWidth + 1 &&
+                document.querySelector('.composer-action')?.getBoundingClientRect().right <= innerWidth + 1
+                """)
+            XCTAssertTrue(fits, "No clipped chat shell in a \(width)-point tile")
+        }
+        XCTAssertEqual(left.presentedTaskID, task.id)
+        XCTAssertEqual(right.selectedPage, page.workspaceID)
+        XCTAssertTrue(session.webView(for: id) === web)
+    }
+
+    @MainActor
+    func testSharedPanesReflowWithoutReplacingDraftOrBrowserOnResize() async throws {
+        let prefs = isolatedTestPreferences()
+        let session = EmbeddedBrowserSession(persistent: false, defaults: prefs)
+        defer { session.shutdown() }
+        let state = AppState(tasks: [], preferences: prefs, browserSession: session)
+        let id = try session.createTab()
+        let page = try XCTUnwrap(session.webView(for: id))
+        let draft = state.presentNewAgent()
+        state.isBrowserPresented = true
+        let host = NSHostingView(rootView: WebWorkspaceView(state: state))
+        let w = NSWindow(contentRect: .init(x: 0, y: 0, width: 1280, height: 760),
+                         styleMask: [.titled, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
+        w.isReleasedWhenClosed = false
+        w.contentView = host
+        defer { w.close() }
+        await settleLayout(host)
+        let chat = try XCTUnwrap(nativeViews(in: host).compactMap { $0 as? WKWebView }.first {
+            $0.configuration.urlSchemeHandler(forURLScheme: WebUIResourceLocator.scheme) != nil
+        })
+        let ready = await waitForScriptBool(on: chat, script: """
+            (() => { const t = document.querySelector('#task-prompt'); if (!t) return false;
+            t.value = 'unsent tiling fixture'; t.dispatchEvent(new Event('input', {bubbles:true})); return true })()
+            """)
+        XCTAssertTrue(ready)
+        for width in [720, 504, 1280] {
+            w.setContentSize(.init(width: CGFloat(width), height: 760))
+            await settleLayout(host)
+            let a = chat.convert(chat.bounds, to: host), b = page.convert(page.bounds, to: host)
+            XCTAssertTrue(chat.window === w && page.window === w)
+            XCTAssertTrue(session.webView(for: id) === page)
+            XCTAssertGreaterThan(min(a.height, b.height), 100)
+            if width < 960 {
+                XCTAssertEqual(a.width, CGFloat(width), accuracy: 1)
+                XCTAssertGreaterThan(b.width, CGFloat(width) * 0.8)
+                XCTAssertLessThanOrEqual(a.intersection(b).height, 1)
+            } else {
+                XCTAssertLessThanOrEqual(a.maxX, b.minX + 1)
+                XCTAssertGreaterThan(b.width, 350)
+            }
+            XCTAssertEqual(state.workspaceTabs.presentedTaskID, draft.id)
+            let kept = await waitForScriptBool(on: chat, script: "document.querySelector('#task-prompt')?.value === 'unsent tiling fixture'")
+            XCTAssertTrue(kept)
+        }
+    }
+
+    @MainActor
     func testBrowserViewportFollowsSplitPane() async throws {
         let session = EmbeddedBrowserSession(persistent: false)
         defer { session.shutdown() }
