@@ -269,6 +269,13 @@ try {
   const client = await browser.newContext({ viewport: { width:390, height:720 }, isMobile:true, hasTouch:true,
     ...(phone && {userAgent:'Mozilla/5.0 (iPhone) Mobile KolmogorPhoneUI/1'}) });
   const page = await client.newPage();
+  const touch = phone && await client.newCDPSession(page);
+  async function swipe(points, end = 'touchEnd') {
+    for (const [index, [x, y]] of points.entries()) {
+      await touch.send('Input.dispatchTouchEvent', { type: index ? 'touchMove' : 'touchStart', touchPoints: [{x,y}] });
+    }
+    await touch.send('Input.dispatchTouchEvent', { type: end, touchPoints: [] });
+  }
   for (const [agent, expected] of [
     ['Mozilla/5.0 (iPhone) Mobile Safari/605.1', false],
     ['Mobile KolmogorProviderSheet/1', false],
@@ -334,7 +341,19 @@ try {
     await model.selectOption('fixture-a');
   } else assert.equal(await page.locator('#model-usage').isVisible(),false);
   await input.fill('Unsent draft');
-  await back.click();
+  if (phone) {
+    await swipe([[150,300],[300,300]]);           // Starts inside the page.
+    await swipe([[5,300],[12,250],[14,180]]);    // Vertical scroll from the edge.
+    await swipe([[5,300],[50,300]]);             // Too short.
+    await swipe([[5,300],[160,300],[25,300]]);   // Reversed before release.
+    await swipe([[5,300],[130,300]], 'touchCancel');
+    assert.equal(await input.inputValue(), 'Unsent draft');
+    assert.ok(await back.isVisible());
+    await swipe([[5,300],[65,301],[150,303]]);
+    await connections.waitFor();
+    await swipe([[5,300],[140,300]]);
+    assert.equal(await chats.getAttribute('aria-current'),'page','Back at the chat list stays in the workspace');
+  } else await back.click();
   await connections.click();
   await page.getByText('owner@example.invalid', { exact:true }).waitFor();
   assert.equal(await connections.getAttribute('aria-current'),'page');
@@ -681,7 +700,11 @@ try {
       await sheet.getByText('The original tab is signed in as fixture-login.').waitFor();
       assert.equal(await link.count(),0);
       assert.deepEqual(handoffs,[]);
-      await sheet.getByRole('button',{name:'Back to chat'}).click();
+      if (phone) {
+        await swipe([[4,240],[70,241],[155,242]]);
+        await sheet.waitFor({state:'hidden'});
+        assert.ok(await back.isVisible(),'Swiping with the sign-in sheet open only returns to its chat');
+      } else await sheet.getByRole('button',{name:'Back to chat'}).click();
       sheetStep = {host:'github.com',step:'github-sms'};
       await page.setViewportSize({...priorViewport,width:390});
       await handoff.click();
