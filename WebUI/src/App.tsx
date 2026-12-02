@@ -281,6 +281,8 @@ function queueStatusLabel(item: QueuedPromptSnapshot) {
 }
 
 function PromptQueue({ task }: { task: TaskSnapshot }) {
+  const [expanded, setExpanded] = useState(() => task.queuedPrompts.some(item => item.status === 'editing'));
+  const listID = 'queued-messages-' + task.id;
   const [localEdit, setTaskEdit] = useState<QueueEditDraft | undefined>(undefined);
   const [draggedID, setDraggedID] = useState<string | null>(null);
   const nativeEditingItem = task.queuedPrompts.find((item) => item.status === 'editing');
@@ -329,7 +331,6 @@ function PromptQueue({ task }: { task: TaskSnapshot }) {
     setDraggedID(null);
   };
 
-  if (task.queuedPrompts.length === 0) return null;
   const hasFailure = task.queuedPrompts.some((item) => item.status === 'failed');
   const hasUncertainFailure = task.queuedPrompts.some((item) => item.status === 'failed' && item.deliveryUncertain !== false);
 
@@ -337,16 +338,21 @@ function PromptQueue({ task }: { task: TaskSnapshot }) {
     <section
       className={`prompt-queue ${task.queuePaused ? 'is-paused' : ''}`}
       aria-label="Queued messages"
-      onDragOver={(event) => { if (draggedID) event.preventDefault(); }}
-      onDrop={(event) => drop(event)}
+      onDragOver={(event) => { if (expanded && draggedID) event.preventDefault(); }}
+      onDrop={(event) => { if (expanded && draggedID) drop(event); }}
     >
-      <div className="queue-header" title="Queued messages are kept while Kolmogor is open">
-        <div><strong>Up next</strong><span>{task.queuedPrompts.length}</span></div>
+      <div className="queue-header">
+        <div><strong>Up next</strong><span>{task.queuedPrompts.length}</span>{!expanded && editDraft && <span>Editing</span>}</div>
         {task.queuePaused ? (
           <Button variant="outline" size="sm" className="queue-resume-button" onClick={() => post({ action: 'resumeQueue', taskID: task.id })}>
             <Icon name="resume" size={13} /> Resume queue
           </Button>
         ) : null}
+        <button type="button" className="queue-disclosure" aria-controls={listID} aria-expanded={expanded}
+          aria-label={expanded ? 'Collapse queue' : 'Expand queue'} title={expanded ? 'Collapse queue' : 'Expand queue'}
+          onClick={() => setExpanded(!expanded)}>
+          <Icon name="chevron" size={15} />
+        </button>
       </div>
       {task.queuePaused || hasFailure ? (
         <div className="queue-warning" role="status">
@@ -358,8 +364,8 @@ function PromptQueue({ task }: { task: TaskSnapshot }) {
               : 'The queue is paused. Send one message or resume the queue.'}</span>
         </div>
       ) : null}
-      <div className="queue-list">
-        {task.queuedPrompts.map((item, index) => {
+      <div id={listID} className="queue-list" hidden={!expanded}>
+        {expanded && task.queuedPrompts.map((item, index) => {
           const locked = item.status === 'sending';
           const canRetry = item.status === 'failed' && item.deliveryUncertain === false;
           const canSend = item.deliveryUncertain !== true &&
@@ -545,7 +551,7 @@ function Composer({
   return (
     <div className="composer-zone">
       <WebsiteSessionCleanupControl task={task} blocked={snapshot.pendingApprovalCount > 0} post={post} />
-      <PromptQueue key={task.id} task={task} />
+      {task.queuedPrompts.length > 0 && <PromptQueue key={task.id} task={task} />}
       <div className="composer-shell">
         {imageDraft && <div className="composer-image">
           {imageDraft.url && <img src={imageDraft.url} alt="Attached image" />}

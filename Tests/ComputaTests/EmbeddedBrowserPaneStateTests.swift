@@ -701,8 +701,9 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
             let cleared = await waitForScriptBool(on: chat, script: "document.querySelector('#task-prompt')?.value === ''")
             XCTAssertTrue(cleared)
         }
-        let settled = await waitForScriptBool(on: chat, script: "Array.from(document.querySelectorAll('.queue-item-text'), row => row.textContent).join(',') === 'Later' && document.querySelector('.conversation-content')?.textContent.includes('Right now')")
+        let settled = await waitForScriptBool(on: chat, script: "document.querySelector('.queue-disclosure')?.getAttribute('aria-expanded') === 'false' && document.querySelector('.queue-header span')?.textContent === '1' && !document.querySelector('.queue-item') && document.querySelector('.conversation-content')?.textContent.includes('Right now')")
         XCTAssertTrue(settled)
+        XCTAssertEqual(state.queuedPrompts[task.id]?.map(\.text), ["Later"])
         let steers = await runtime.steers, starts = await runtime.submissions, stops = await runtime.interruptions
         XCTAssertEqual(steers.map(\.prompt), ["Right now"])
         XCTAssertEqual(starts.map(\.prompt), ["Original"])
@@ -737,13 +738,38 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1000, height: 680), styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.contentView = host
-        window.orderBack(nil)
         defer { window.close() }
         await settleLayout(host)
         let chat = try XCTUnwrap(nativeViews(in: host).compactMap { $0 as? WKWebView }.first {
             $0.configuration.urlSchemeHandler(forURLScheme: WebUIResourceLocator.scheme) != nil
         })
         let buttons = "Array.from(document.querySelectorAll('.queue-item-actions button[aria-label^=\"Send queued message\"]'))"
+        func check(_ script: String, line: UInt = #line) async throws {
+            let matched = await waitForScriptBool(on: chat, script: script)
+            XCTAssertTrue(matched, script, line: line)
+            if !matched { throw CocoaError(.coderInvalidValue) }
+        }
+        let compact = """
+            (() => {
+                const b = document.querySelector('button[aria-label="Expand queue"]');
+                const list = b && document.getElementById(b.getAttribute('aria-controls'));
+                const header = b?.closest('.queue-header');
+                return b?.getAttribute('aria-expanded') === 'false' && list?.hidden && !list.getClientRects().length
+                    && !list.querySelector('.queue-item') && header.querySelector('span').textContent === '3'
+                    && b.getBoundingClientRect().left > header.getBoundingClientRect().right - 48;
+            })()
+            """
+        let show = "document.querySelector('.queue-disclosure').click(); true"
+        try await check(compact)
+        if afterFailure {
+            try await check("!!document.querySelector('.queue-warning')?.getClientRects().length && !!document.querySelector('.queue-resume-button')?.getClientRects().length")
+        }
+        _ = try await chat.evaluateJavaScript(show)
+        try await check("document.querySelector('[aria-label=\"Collapse queue\"]')?.getAttribute('aria-expanded') === 'true' && document.querySelectorAll('.queue-item').length === 3")
+        _ = try await chat.evaluateJavaScript(show)
+        try await check(compact)
+        XCTAssertEqual(state.queuedPrompts[task.id]?.map(\.text), ["First", "Second", "Third"])
+        _ = try await chat.evaluateJavaScript(show)
         let ready = await waitForScriptBool(on: chat, script: """
             (() => {
                 const buttons = \(buttons);

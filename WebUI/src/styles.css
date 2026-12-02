@@ -359,7 +359,12 @@ pre { max-height: 240px; margin: 0; padding: 12px; overflow: auto; border: 1px s
 .prompt-queue { margin-bottom: 8px; overflow: hidden; border: 1px solid var(--border); border-radius: 9px; background: color-mix(in srgb, var(--surface-raised) 94%, var(--surface-subtle)); }
 .prompt-queue.is-paused { border-color: color-mix(in srgb, var(--orange) 36%, var(--border)); }
 .queue-header { display: flex; min-height: 38px; align-items: center; justify-content: space-between; gap: 12px; padding: 7px 9px 7px 13px; border-bottom: 1px solid var(--border); }
-.queue-header > div { display: flex; min-width: 0; align-items: center; gap: 7px; }
+.queue-header > div { display: flex; flex: 1; min-width: 0; align-items: center; gap: 7px; }
+.prompt-queue:not(:has(.queue-warning)) .queue-header:has(.queue-disclosure[aria-expanded="false"]) { border-bottom-color: transparent; }
+.queue-disclosure { display: grid; place-items: center; flex: none; width: 28px; height: 26px; padding: 0; border: 0; border-radius: 5px; background: transparent; color: var(--text-secondary); }
+.queue-disclosure:is(:hover, :focus-visible) { background: var(--surface-hover); color: var(--text); }
+.queue-disclosure:focus-visible { outline: 2px solid var(--focus); }
+.queue-disclosure[aria-expanded="true"] .icon { transform: rotate(90deg); }
 .queue-header strong { font-size: 11px; font-weight: 500; }
 .queue-header > div > span { color: var(--text-tertiary); font-size: 10px; font-variant-numeric: tabular-nums; }
 .queue-resume-button { flex: 0 0 auto; }
