@@ -3726,7 +3726,8 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
         state.appearance = .light
         let host = NSHostingView(rootView: WebWorkspaceView(state: state))
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1280, height: 650),
-                              styleMask: [.titled, .fullSizeContentView], backing: .buffered, defer: false)
+                              styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+                              backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.contentView = host
         defer { window.close() }
@@ -3736,6 +3737,11 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
         })
         let ready = await waitForScriptBool(on: chat, script: "document.querySelector('.task-row.selected img')?.naturalWidth > 0")
         XCTAssertTrue(ready)
+        let toggle = try XCTUnwrap(window.titlebarAccessoryViewControllers.compactMap {
+            $0.view as? NSHostingView<SidebarTitlebarToggle>
+        }.first)
+        let zoom = try XCTUnwrap(window.standardWindowButton(.zoomButton))
+        XCTAssertGreaterThanOrEqual(toggle.convert(toggle.bounds, to: nil).minX, zoom.convert(zoom.bounds, to: nil).maxX)
         let geometry = """
           (() => {
             const q = s => document.querySelector(s), rect = s => q(s).getBoundingClientRect();
@@ -3785,6 +3791,9 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
                 let prefix = output + "-" + mode + (compact ? "-compact" : "-expanded")
                 try await writeWebSnapshot(chat, path: prefix + "-chat.png")
                 try writeWorkspacePNG(host, path: prefix + "-shell.png")
+                // The agent toggle lives in AppKit's titlebar, outside the workspace content.
+                let frameView = try XCTUnwrap(window.contentView?.superview)
+                try writeWorkspacePNG(frameView, path: prefix + "-window.png")
             }
             reference = v
         }
