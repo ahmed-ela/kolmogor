@@ -3,6 +3,7 @@ import {
   composerKeyAction,
   composerPrimaryAction,
   dropQueuedPrompt,
+  queueEdgeStep,
   isValidPrompt,
   moveQueuedPrompt,
   reorderQueuedPrompts,
@@ -91,6 +92,24 @@ describe('prompt submission receipts', () => {
 
 describe('queued prompt ordering', () => {
   const items = [{ id: 'a' }, { id: 'b' }, { id: 'c' }];
+
+  test('autoscroll is directional and accelerates nearer either edge', () => {
+    const h = 228;
+    expect(queueEdgeStep(0, h)).toBe(-14);
+    expect(queueEdgeStep(30, h)).toBeLessThan(0);
+    expect(queueEdgeStep(30, h)).toBeGreaterThan(queueEdgeStep(5, h));
+    expect(queueEdgeStep(h - 30, h)).toBe(-queueEdgeStep(30, h));
+    expect(queueEdgeStep(h, h)).toBe(14);
+    for (const y of [-1, 44, 110, h - 44, h + 1]) expect(queueEdgeStep(y, h)).toBe(0);
+  });
+
+  test('a short list viewport keeps a stationary middle zone', () => {
+    expect(queueEdgeStep(5, 60)).toBeLessThan(0);
+    expect(queueEdgeStep(23, 60)).toBe(0);
+    expect(queueEdgeStep(36, 60)).toBe(0);
+    expect(queueEdgeStep(54, 60)).toBeGreaterThan(0);
+    expect(queueEdgeStep(0, 0)).toBe(0);
+  });
 
   test('inserts before an item or at the end using the native contract', () => {
     expect(reorderQueuedPrompts(items, 'c', 'a').map(({ id }) => id)).toEqual(['c', 'a', 'b']);

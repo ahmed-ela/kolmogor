@@ -803,6 +803,93 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
     }
 
     @MainActor
+    func testLongQueueAutoscrollsDuringOneDragAndDropsAtTheVisibleRow() async throws {
+        let runtime = QueueControlledRuntime()
+        let task = AgentTask(title: "Queue scroll", summary: "", status: .running, workspace: "/tmp", model: "local")
+        let session = EmbeddedBrowserSession(persistent: false)
+        defer { session.shutdown() }
+        let state = AppState(tasks: [task], runtime: runtime, preferences: isolatedTestPreferences(), browserSession: session)
+        state.connectionState = .connected(provider: runtime.providerName)
+        state.activeTurnTaskIDs.insert(task.id)
+        let initial = (1...16).map { "Message \($0)" }
+        for prompt in initial { _ = await state.submitOrQueue(prompt: prompt, toTaskID: task.id) }
+        let host = NSHostingView(rootView: WebWorkspaceView(state: state))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1100, height: 820), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer { window.close() }
+        await settleLayout(host)
+        let chat = try XCTUnwrap(nativeViews(in: host).compactMap { $0 as? WKWebView }.first {
+            $0.configuration.urlSchemeHandler(forURLScheme: WebUIResourceLocator.scheme) != nil
+        })
+        // Exercise the shipped WebKit document and native queue bridge without
+        // sending mouse events to the desktop or altering a real conversation.
+        chat.configuration.preferences.inactiveSchedulingPolicy = .none
+        func check(_ script: String, _ message: String, seconds: Int = 6, line: UInt = #line) async throws {
+            let deadline = ContinuousClock.now + .seconds(seconds)
+            repeat {
+                if try await chat.evaluateJavaScript(script) as? Bool == true { return }
+                try await Task.sleep(for: .milliseconds(80))
+            } while ContinuousClock.now < deadline
+            let position = try? await chat.evaluateJavaScript("String(window.q?.scrollTop)")
+            XCTFail("\(message) (scrollTop: \(position ?? "unknown"))", line: line)
+            throw CocoaError(.coderInvalidValue)
+        }
+        try await check("!!document.querySelector('.queue-disclosure')", "Queue is ready")
+        _ = try await chat.evaluateJavaScript("document.querySelector('.queue-disclosure').click(); true")
+        try await check("document.querySelectorAll('.queue-item').length === 16", "Expanded queue")
+        _ = try await chat.evaluateJavaScript("""
+            window.q = document.querySelector('.queue-list');
+            window.dispatchQueueDrag = (kind, where, target) => {
+                const r = q.getBoundingClientRect(), x = r.left + r.width / 2;
+                const y = where === 'top' ? r.top + 2 : where === 'bottom' ? r.bottom - 2 : r.top + r.height / 2;
+                const hit = document.elementFromPoint(x, y);
+                if (!target && !q.contains(hit)) throw Error('No queue hit');
+                const e = new DragEvent(kind, {bubbles:true, cancelable:true, clientX:x, clientY:y});
+                (target || hit).dispatchEvent(e);
+            };
+            q.scrollTop = q.scrollHeight;
+            window.sourceRow = q.lastElementChild;
+            dispatchQueueDrag('dragstart', 'bottom', sourceRow); true
+            """)
+        try await check("!!q.querySelector('.is-dragging')", "Internal drag started")
+        _ = try await chat.evaluateJavaScript("dispatchQueueDrag('dragover','top'); dispatchQueueDrag('dragleave','top',sourceRow); true")
+        // Some WebKit versions coalesce timers to 1 Hz in an unordered test window.
+        try await check("q.scrollTop <= 1", "A stationary pointer at the top must reveal the first message without a drop", seconds: 55)
+        XCTAssertEqual(state.queuedPrompts[task.id]?.map(\.text), initial)
+        _ = try await chat.evaluateJavaScript("dispatchQueueDrag('drop','top',sourceRow); true")
+        try await check("q.firstElementChild.querySelector('.queue-item-text').textContent === 'Message 16'", "Use the row now under the pointer")
+        XCTAssertEqual(state.queuedPrompts[task.id]?.map(\.text), [initial.last!] + Array(initial.dropLast()))
+        _ = try await chat.evaluateJavaScript("window.sourceRow = q.firstElementChild; dispatchQueueDrag('dragstart','top',sourceRow); true")
+        try await check("!!q.querySelector('.is-dragging')", "Second drag started")
+        _ = try await chat.evaluateJavaScript("dispatchQueueDrag('dragover','bottom'); true")
+        try await check("q.scrollTop + q.clientHeight >= q.scrollHeight - 1", "A stationary pointer at the bottom must reveal the last message", seconds: 55)
+        _ = try await chat.evaluateJavaScript("dispatchQueueDrag('drop','bottom',sourceRow); true")
+        try await check("q.lastElementChild.querySelector('.queue-item-text').textContent === 'Message 16'", "Append on release at the bottom")
+        XCTAssertEqual(state.queuedPrompts[task.id]?.map(\.text), initial)
+        _ = try await chat.evaluateJavaScript("""
+            q.scrollTop = Math.floor((q.scrollHeight - q.clientHeight) / 2);
+            const r = q.getBoundingClientRect();
+            window.sourceRow = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2).closest('.queue-item');
+            window.startAt = q.scrollTop; dispatchQueueDrag('dragstart','middle',sourceRow); true
+            """)
+        try await check("!!q.querySelector('.is-dragging')", "Cancellation fixture started")
+        _ = try await chat.evaluateJavaScript("dispatchQueueDrag('dragover','top'); true")
+        try await check("q.scrollTop < startAt", "Scrolling before leaving the edge")
+        _ = try await chat.evaluateJavaScript("dispatchQueueDrag('dragover','middle'); window.stoppedAt = q.scrollTop; true")
+        try await Task.sleep(for: .milliseconds(1250))
+        try await check("q.scrollTop === stoppedAt", "Returning to the center must stop scrolling")
+        _ = try await chat.evaluateJavaScript("dispatchQueueDrag('dragover','bottom'); true")
+        try await check("q.scrollTop > stoppedAt", "Dragging back to an edge resumes scrolling")
+        _ = try await chat.evaluateJavaScript("dispatchQueueDrag('dragend','bottom',sourceRow); window.stoppedAt = q.scrollTop; dispatchQueueDrag('dragover','bottom'); true")
+        try await Task.sleep(for: .milliseconds(1250))
+        try await check("q.scrollTop === stoppedAt && !q.querySelector('.is-dragging')", "Cancellation stops without moving a message")
+        XCTAssertEqual(state.queuedPrompts[task.id]?.map(\.text), initial)
+        let submissions = await runtime.submissions
+        XCTAssertTrue(submissions.isEmpty)
+    }
+
+    @MainActor
     func testSendNowInSecondQueueRowSteersOnlyThatPrompt() async throws {
         try await verifySecondQueueRow(afterFailure: false)
     }

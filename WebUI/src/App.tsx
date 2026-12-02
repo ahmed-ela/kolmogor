@@ -33,6 +33,7 @@ import {
   composerKeyAction,
   composerPrimaryAction,
   dropQueuedPrompt,
+  queueDragScroll,
   isValidPrompt,
   moveQueuedPrompt,
   shouldSubmitPromptKey,
@@ -285,8 +286,30 @@ function PromptQueue({ task }: { task: TaskSnapshot }) {
   const listID = 'queued-messages-' + task.id;
   const [localEdit, setTaskEdit] = useState<QueueEditDraft | undefined>(undefined);
   const [draggedID, setDraggedID] = useState<string | null>(null);
+  const drag = useRef<{ id: string; scroll: ReturnType<typeof queueDragScroll> } | null>(null);
   const nativeEditingItem = task.queuedPrompts.find((item) => item.status === 'editing');
   const editDraft = localEdit ?? (nativeEditingItem ? { id: nativeEditingItem.id, text: nativeEditingItem.text } : undefined);
+
+  const endDrag = () => {
+    drag.current?.scroll.stop();
+    drag.current = null;
+    setDraggedID(null);
+  };
+  const dragAllowed = expanded && editDraft?.id !== draggedID &&
+    task.queuedPrompts.some(item => item.id === draggedID && item.status !== 'sending');
+  useEffect(() => {
+    if (!draggedID) return;
+    if (!dragAllowed) { endDrag(); return; }
+    const scroll = drag.current?.scroll;
+    const visibility = () => { if (document.hidden) endDrag(); };
+    window.addEventListener('blur', endDrag);
+    document.addEventListener('visibilitychange', visibility);
+    return () => {
+      scroll?.stop();
+      window.removeEventListener('blur', endDrag);
+      document.removeEventListener('visibilitychange', visibility);
+    };
+  }, [draggedID, dragAllowed]);
 
   const beginEdit = (item: QueuedPromptSnapshot) => {
     if (item.status === 'sending' || (editDraft && editDraft.id !== item.id)) return;
@@ -311,24 +334,23 @@ function PromptQueue({ task }: { task: TaskSnapshot }) {
     if (result) post({ action: 'moveQueuedPrompt', taskID: task.id, id, beforeID: result.beforeID });
   };
 
-  const drop = (event: DragEvent, targetID?: string) => {
+  const drop = (event: DragEvent) => {
+    const id = drag.current?.id;
+    if (!id) return;
     event.preventDefault();
     event.stopPropagation();
-    const id = draggedID || event.dataTransfer?.getData('text/plain');
+    endDrag();
     const moving = task.queuedPrompts.find((item) => item.id === id);
-    if (!id || !moving || moving.status === 'sending') return;
-
-    if (!targetID) {
-      post({ action: 'moveQueuedPrompt', taskID: task.id, id, beforeID: null });
-    } else {
-      const bounds = (event.currentTarget as HTMLElement).getBoundingClientRect();
-      const result = dropQueuedPrompt(task.queuedPrompts, id, targetID, event.clientY >= bounds.top + bounds.height / 2);
-      const beforeItem = task.queuedPrompts.find((item) => item.id === result?.beforeID);
-      if (result && beforeItem?.status !== 'sending') {
-        post({ action: 'moveQueuedPrompt', taskID: task.id, id, beforeID: result.beforeID });
-      }
+    if (!expanded || !moving || moving.status === 'sending' || editDraft?.id === id) return;
+    // Scrolling can put a different row under an unmoved pointer. Hit-test at
+    // release rather than committing to the last dragover or event target.
+    const row = document.elementFromPoint(event.clientX, event.clientY)?.closest<HTMLElement>('[data-queue-id]');
+    if (!row || row.parentElement !== event.currentTarget || !row.dataset.queueId) return;
+    const bounds = row.getBoundingClientRect();
+    const result = dropQueuedPrompt(task.queuedPrompts, id, row.dataset.queueId, event.clientY >= bounds.top + bounds.height / 2);
+    if (result && !task.queuedPrompts.some(item => item.id === result.beforeID && item.status === 'sending')) {
+      post({ action: 'moveQueuedPrompt', taskID: task.id, id, beforeID: result.beforeID });
     }
-    setDraggedID(null);
   };
 
   const hasFailure = task.queuedPrompts.some((item) => item.status === 'failed');
@@ -338,8 +360,6 @@ function PromptQueue({ task }: { task: TaskSnapshot }) {
     <section
       className={`prompt-queue ${task.queuePaused ? 'is-paused' : ''}`}
       aria-label="Queued messages"
-      onDragOver={(event) => { if (expanded && draggedID) event.preventDefault(); }}
-      onDrop={(event) => { if (expanded && draggedID) drop(event); }}
     >
       <div className="queue-header">
         <div><strong>Up next</strong><span>{task.queuedPrompts.length}</span>{!expanded && editDraft && <span>Editing</span>}</div>
@@ -364,7 +384,25 @@ function PromptQueue({ task }: { task: TaskSnapshot }) {
               : 'The queue is paused. Send one message or resume the queue.'}</span>
         </div>
       ) : null}
-      <div id={listID} className="queue-list" hidden={!expanded}>
+      <div id={listID} className="queue-list" hidden={!expanded}
+        onDragOver={event => {
+          if (!expanded || !drag.current) return;
+          event.preventDefault();
+          if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
+          drag.current.scroll.update(event.clientX, event.clientY);
+        }}
+        onDragLeave={event => {
+          const list = event.currentTarget as HTMLElement;
+          if (event.relatedTarget instanceof Node && list.contains(event.relatedTarget)) return;
+          // WebKit may omit relatedTarget when a scrolling row moves out from
+          // under the pointer. A child transition isn't a departure from the list.
+          if (!event.relatedTarget && event.target !== list) {
+            const r = list.getBoundingClientRect();
+            if (event.clientX >= r.left && event.clientX < r.right && event.clientY >= r.top && event.clientY < r.bottom) return;
+          }
+          drag.current?.scroll.stop();
+        }}
+        onDrop={drop}>
         {expanded && task.queuedPrompts.map((item, index) => {
           const locked = item.status === 'sending';
           const canRetry = item.status === 'failed' && item.deliveryUncertain === false;
@@ -376,18 +414,21 @@ function PromptQueue({ task }: { task: TaskSnapshot }) {
           return (
             <div
               key={item.id}
+              data-queue-id={item.id}
               className={`queue-item queue-item-${item.status} ${draggedID === item.id ? 'is-dragging' : ''}`}
               draggable={!locked && !editing}
               onDragStart={(event) => {
+                const row = event.currentTarget as HTMLElement;
+                if (locked || editing || !expanded || event.target !== row || !row.parentElement) return;
+                drag.current?.scroll.stop();
+                drag.current = { id: item.id, scroll: queueDragScroll(row.parentElement, row) };
                 setDraggedID(item.id);
                 if (event.dataTransfer) {
                   event.dataTransfer.effectAllowed = 'move';
                   event.dataTransfer.setData('text/plain', item.id);
                 }
               }}
-              onDragEnd={() => setDraggedID(null)}
-              onDragOver={(event) => { if (draggedID && draggedID !== item.id) event.preventDefault(); }}
-              onDrop={(event) => drop(event, item.id)}
+              onDragEnd={endDrag}
             >
               <span className="queue-drag-handle" aria-hidden="true"><Icon name="drag" size={14} /></span>
               {editing ? (
