@@ -11,26 +11,54 @@ function output(value) {
   process.stdout.write(JSON.stringify(value) + '\n');
 }
 
-function launch() {
-  return spawn('codex', ['--disable', 'shell_tool', 'app-server', '--listen', 'stdio://'], {
+function launch(tools) {
+  const args = ['--disable','shell_tool'];
+  if (tools) args.push('-c','mcp_servers.kolmogor.command='+JSON.stringify(tools.spec.command),
+    '-c','mcp_servers.kolmogor.args='+JSON.stringify(tools.spec.args),
+    '-c','mcp_servers.kolmogor.required=true',
+    '-c','mcp_servers.kolmogor.default_tools_approval_mode="approve"');
+  return spawn('codex', [...args, 'app-server', '--listen', 'stdio://'], {
     cwd, env: { ...process.env, CODEX_HOME: '/opt/kolmogor-chat/home' },
     detached: true, stdio: ['pipe', 'pipe', 'ignore'],
   });
 }
 
-async function reply({ thread, prompt, model, operation, expectedEmail }, start = launch, publish = output) {
-  const proc = start();
+// Only publish a category from Codex's typed error. Provider text can contain private request data.
+function failureStatus(error) {
+  const info = error?.codexErrorInfo;
+  switch (info) {
+    case 'usageLimitExceeded': return 'usage_limit';
+    case 'rateLimitExceeded': return 'rate_limited';
+    case 'contextWindowExceeded': return 'context_limit';
+    case 'sessionBudgetExceeded': return 'session_budget';
+    case 'serverOverloaded': return 'provider_busy';
+    case 'modelNotFound': return 'model_unavailable';
+    case 'unauthorized': return 'provider_auth';
+  }
+  for (const kind of ['httpConnectionFailed', 'responseStreamConnectionFailed', 'responseStreamDisconnected', 'responseTooManyFailedAttempts']) {
+    switch (info?.[kind]?.httpStatusCode) {
+      case 401: return 'provider_auth';
+      case 403: return 'provider_forbidden';
+      case 429: return 'rate_limited';
+      case 503: return 'provider_busy';
+    }
+  }
+}
+
+async function reply({ thread, prompt, context, image, tools, model, operation, expectedEmail }, start = launch, publish = output, signal) {
+  const proc = start(tools);
   const stop = () => {
     if (proc.pid && proc.exitCode === null && proc.signalCode === null) {
       try { process.kill(-proc.pid, 'SIGKILL'); } catch (err) { if (err.code !== 'ESRCH') throw err; }
     }
   };
+  signal?.addEventListener('abort', stop, {once:true});
   const closed = new Promise((resolve) => {
     proc.once('error', () => resolve(-1));
     proc.once('close', resolve);
   });
   proc.stdin.on('error', () => {});
-  const timeout = setTimeout(stop, 115000);
+  const timeout = setTimeout(stop, operation === 'usage' ? 15000 : 115000);
   const send = (value) => proc.stdin.write(JSON.stringify(value) + '\n');
   const options = { cwd, sandbox: 'read-only', approvalPolicy: 'never', modelProvider: 'openai' };
   const listOnly = operation === 'models';
@@ -42,6 +70,7 @@ async function reply({ thread, prompt, model, operation, expectedEmail }, start 
     send({id:2, method:thread ? 'thread/resume' : 'thread/start', params:options});
   }
   let resolvedModel, catalogResult, plan, account, rerouted = false;
+  let finalFailure;
   let session, turn, item, answer, bytes = 0, completed = false, failed = false;
   try {
     send({ id: 1, method: 'initialize', params: {clientInfo: {name:'kolmogor_workspace',version:'1'}} });
@@ -52,12 +81,17 @@ async function reply({ thread, prompt, model, operation, expectedEmail }, start 
         if (event.method || event.error) throw Error('Unexpected worker request or error');
         if (event.id === 1) {
           send({method:'initialized'});
-          if (listOnly || operation === 'account' || model || expectedEmail) send({id:6,method:'account/read',params:{refreshToken:false}});
+          if (listOnly || operation === 'account' || operation === 'usage' || model || expectedEmail) send({id:6,method:'account/read',params:{refreshToken:false}});
           else if (model) list(null);
           else openThread();
         } else if (event.id === 6) {
           const reported = event.result?.account?.email;
           account = typeof reported === 'string' ? reported.trim().toLowerCase() : undefined;
+          if (operation === 'usage') {
+            if (account) send({id:7,method:'account/rateLimits/read',params:{}});
+            else { catalogResult = {status:'disconnected'}; proc.stdin.end(); }
+            continue;
+          }
           if (operation === 'account') { catalogResult = {account}; proc.stdin.end(); continue; }
           if (expectedEmail && account !== expectedEmail) {
             catalogResult = {status:'identity_mismatch'};
@@ -67,6 +101,9 @@ async function reply({ thread, prompt, model, operation, expectedEmail }, start 
           const tier = event.result?.account?.planType;
           if (typeof tier === 'string' && /^[a-z_]{1,32}$/.test(tier)) plan = tier;
           if (listOnly || model) list(null); else openThread();
+        } else if (event.id === 7 && operation === 'usage') {
+          catalogResult = {account,usage:event.result};
+          proc.stdin.end();
         } else if (event.id === 4) {
           for (const row of event.result.data) {
             if (!row.hidden && typeof row.model === 'string' && modelID.test(row.model))
@@ -90,7 +127,8 @@ async function reply({ thread, prompt, model, operation, expectedEmail }, start 
             catalogResult = {status:'model_unavailable'};
             proc.stdin.end();
           } else {
-            const params = {threadId:session, input:[{type:'text',text:prompt}]};
+            const params = {threadId:session, input:[...(context ? [{type:'text',text:context}] : []),{type:'text',text:prompt}]};
+            if (image) params.input.push({type:'image',url:'data:image/jpeg;base64,'+image});
             if (model) params.model = model;
             send({id:3, method:'turn/start', params});
           }
@@ -100,14 +138,22 @@ async function reply({ thread, prompt, model, operation, expectedEmail }, start 
         }
         continue;
       }
-      if (!turn || p?.threadId !== session) continue;
+      if (!turn || p?.threadId !== session || completed || failed) continue;
       if (event.method === 'turn/completed' && p.turn?.id === turn) {
         completed = p.turn.status === 'completed';
         failed = p.turn.status === 'failed';
+        if (failed) finalFailure = failureStatus(p.turn.error) ?? finalFailure;
         proc.stdin.end();
         continue;
       }
-      if (completed || failed || p.turnId !== turn) continue;
+      if (p.turnId !== turn) continue;
+      if (tools && event.method==='item/completed' && p.item?.type==='mcpToolCall' &&
+          p.item.server==='kolmogor' && p.item.status==='completed' && Array.isArray(p.item.result?.content))
+        tools.confirm(p.item.tool,p.item.result.content);
+      if (event.method === 'error' && p.willRetry === false) {
+        finalFailure = failureStatus(p.error) ?? finalFailure;
+        continue;
+      }
       if (event.method === 'model/rerouted') {
         if (p.fromModel !== resolvedModel || typeof p.toModel !== 'string' || !modelID.test(p.toModel))
           throw Error('Invalid model reroute');
@@ -132,13 +178,15 @@ async function reply({ thread, prompt, model, operation, expectedEmail }, start 
     if (code === 0 && completed && !failed && typeof answer === 'string' &&
         answer.trim() && Buffer.byteLength(answer) <= maxText)
       return {status:'completed', thread:session, reply:answer, ...(account && {account}), ...(resolvedModel ? {model:resolvedModel} : {}), ...(rerouted && {rerouted})};
-    return {status:failed ? 'failed' : 'interrupted', thread:session};
+    return {status:failed ? (finalFailure ?? 'failed') : 'interrupted', thread:session};
   } finally {
+    signal?.removeEventListener('abort',stop);
     clearTimeout(timeout);
     stop();
   }
 }
 
+const runWorkspaceTurn = (turn,emit,signal) => reply(turn,launch,emit,signal);
 module.exports = { reply };
 if (require.main === module || (!process.argv[1] && process.execArgv.includes('-e')))
   reply(JSON.parse(readFileSync(0, 'utf8'))).then(output).catch(() => { process.exitCode = 1; });

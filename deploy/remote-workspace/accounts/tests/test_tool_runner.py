@@ -1,27 +1,18 @@
 import json
 import unittest
 from unittest.mock import Mock
-from tool_runner import ActionProtocol, terminal
+from tool_runner import execute, terminal
 
 
 class WorkspaceToolTests(unittest.TestCase):
-    def test_only_verified_complete_requests_are_routed_and_never_streamed(self):
-        shown=[]
-        p=ActionProtocol(shown.append)
-        reply=p.marker+' {"tool":"connections"}'
-        for chunk in [reply[:2],reply[2:10],reply[10:]]:
-            p.delta(chunk)
-        self.assertEqual(shown,[])
-        r={'status':'completed','model':'m','thread':'id','reply':reply}
-        self.assertEqual(p.finish(r)['action'],{'tool':'connections'})
-        self.assertNotIn('action',p.finish(dict(r,status='failed')))
-        with self.assertRaises(ValueError):
-            p.finish(dict(r,rerouted=True))
-        other=ActionProtocol(shown.append)
-        for chunk in ['K','olmogor',' is connected']:
-            other.delta(chunk)
-        self.assertEqual(''.join(shown),'Kolmogor is connected')
-        self.assertEqual(other.finish(r),r)
+    def test_visual_and_identifier_requests_route_to_tenant_chrome(self):
+        for name in ['browser_screenshot', 'browser_click_at', 'browser_press_at', 'browser_enter_identifier']:
+            with self.subTest(name=name):
+                container = Mock(return_value=['fixture-browser'])
+                run = Mock(return_value=Mock(stdout='{"ok":true,"output":"fixture"}'))
+                self.assertTrue(execute('tenant', {'tool': name}, kubectl=None, run=run, container=container, status=None)['ok'])
+                self.assertEqual(container.call_args.args[:2], ('tenant', 'chrome'))
+                self.assertEqual(json.loads(run.call_args.kwargs['data']), {'tool': name})
 
     def test_jobs_use_only_owner_volume_drop_privileges_and_do_not_retry(self):
         ns='tenant'

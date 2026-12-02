@@ -1,0 +1,37 @@
+#!/bin/bash
+# Run from a Terminal in the signed-in guest's GUI session.
+set -euo pipefail
+umask 077
+source_app=${1:?Supply the built Kolmogor Messages.app path}
+codesign --verify --strict "$source_app"
+state="$HOME/.kolmogor-imessage"
+mkdir -p "$state" "$HOME/Applications" "$HOME/Library/LaunchAgents"
+if [[ ! -s "$state/token" ]]; then
+  IFS= read -r -s -p 'Workspace pairing token: ' token
+  printf '\n'
+  [[ "$token" =~ ^[A-Za-z0-9_-]{43}$ ]]
+  printf '%s' "$token" > "$state/token"
+  unset token
+fi
+if [[ ! -s "$state/self" ]]; then
+  IFS= read -r -p 'Your verified iMessage phone number or email: ' address
+  [[ -n "$address" ]]
+  printf '%s' "$address" > "$state/self"
+fi
+label=com.kolmogor.MessagesWorker
+target="$HOME/Applications/Kolmogor Messages.app"
+plist="$HOME/Library/LaunchAgents/$label.plist"
+domain="gui/$(id -u)"
+launchctl bootout "$domain/$label" 2>/dev/null || true
+/usr/bin/ditto "$source_app" "$target"
+codesign --verify --strict "$target"
+plutil -create xml1 "$plist"
+plutil -insert Label -string "$label" "$plist"
+plutil -insert ProgramArguments -json '[]' "$plist"
+plutil -insert ProgramArguments.0 -string "$target/Contents/MacOS/MessagesWorker" "$plist"
+plutil -insert RunAtLoad -bool YES "$plist"
+plutil -insert KeepAlive -dictionary "$plist"
+plutil -insert KeepAlive.SuccessfulExit -bool NO "$plist"
+plutil -insert ThrottleInterval -integer 15 "$plist"
+launchctl bootstrap "$domain" "$plist"
+echo 'Messages worker registered for this guest login.'

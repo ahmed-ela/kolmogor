@@ -15,6 +15,7 @@
       <symbol id="i-compose" viewBox="0 0 24 24"><path d="M12 5H6a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-6M10 14l.7-3L18 3.7a1.6 1.6 0 0 1 2.3 2.3L13 13.3Z"/></symbol>
       <symbol id="i-back" viewBox="0 0 24 24"><path d="m14.5 5-7 7 7 7"/></symbol>
       <symbol id="i-next" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
+      <symbol id="i-pause" viewBox="0 0 24 24"><rect x="14" y="3" width="5" height="18" rx="1"/><rect x="5" y="3" width="5" height="18" rx="1"/></symbol>
       <symbol id="i-send" viewBox="0 0 24 24"><path d="M12 19V5m-6 6 6-6 6 6"/></symbol>
       <symbol id="i-brand" viewBox="0 0 1024 1024"><g fill="currentColor" stroke="none"><path d="M512 208C537 319 573 355 684 380C573 405 537 441 512 552C487 441 451 405 340 380C451 355 487 319 512 208ZM684 474C702 554 728 580 808 598C728 616 702 642 684 722C666 642 640 616 560 598C640 580 666 554 684 474ZM348 548C362 611 383 632 446 646C383 660 362 681 348 744C334 681 313 660 250 646C313 632 334 611 348 548Z"/></g></symbol>
     </svg>
@@ -31,6 +32,14 @@
             <button class="btn icon-button" id="all-chats" aria-label="All chats" hidden data-variant="ghost"><svg aria-hidden="true"><use href="#i-back"/></svg></button>
             <h1 id="chat-heading" tabindex="-1">Chats</h1>
             <select id="chat-model" aria-label="Model" hidden class="select"></select>
+            <button type="button" id="model-usage" class="btn icon-button" data-variant="ghost" popovertarget="usage-detail" aria-label="Model usage" hidden>
+              <svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2">
+                <circle cx="8" cy="8" r="6" opacity=".25"/><circle cx="8" cy="8" r="6" pathLength="100" transform="rotate(-90 8 8)" stroke-linecap="round"/>
+              </svg>
+            </button>
+            <div id="usage-detail" popover="auto" role="region" aria-labelledby="usage-heading">
+              <h2 id="usage-heading">Model usage</h2><div id="usage-windows" aria-live="polite"></div>
+            </div>
             <button type="button" id="retry-models" hidden class="btn" data-variant="outline">Reload models</button>
             <button class="btn icon-button compose" id="new-chat" aria-label="New chat" title="New chat" data-variant="secondary"><svg aria-hidden="true"><use href="#i-compose"/></svg></button>
           </header>
@@ -55,15 +64,38 @@
                 <select id="chat-profile" aria-label="Provider account" hidden class="select"></select>
               </div>
               <p id="thread-profile" hidden></p>
+              <label id="browser-profile-choice" hidden>Browser for next message
+                <select id="chat-browser" class="select">
+                  <option value="model">Model account’s Chrome</option>
+                  <option value="primary">Primary Chrome</option>
+                </select>
+              </label>
               <ol id="messages" aria-label="Conversation"></ol>
+              <section id="chat-queue" aria-labelledby="queue-heading" hidden>
+                <h2 id="queue-heading">Queued</h2>
+                <ol id="queued-prompts"></ol>
+                <button type="button" class="btn" id="resume-queue" hidden>Resume queue</button>
+              </section>
             </div>
           </div>
+          <dialog id="chat-sign-in" aria-labelledby="chat-sign-in-title">
+            <header><h2 id="chat-sign-in-title">Continue sign-in</h2>
+              <form method="dialog"><button class="btn" data-variant="outline">Back to chat</button></form></header>
+            <p role="status" aria-live="polite"></p>
+            <div class="sign-in-controls">
+              <a id="chat-provider-handoff" class="btn" data-variant="primary" target="_blank" rel="noopener noreferrer" hidden>Continue on this device</a>
+              <button id="check-chat-sign-in" class="btn" data-variant="outline" type="button" hidden>Check again</button>
+              <button id="show-chat-sign-in-tab" class="btn" data-variant="ghost" type="button" hidden>Open workspace browser</button>
+            </div>
+            <div class="browser-display" role="region" aria-label="Website view" hidden></div>
+          </dialog>
+          <p id="chat-sign-in-result" role="status" hidden></p>
           <p id="chat-status" role="status"></p>
           <form id="chat-form" hidden>
             <div class="composer">
               <label class="sr-only" for="chat-input">Message</label>
               <textarea id="chat-input" placeholder="Message" rows="1" required class="textarea"></textarea>
-              <button id="chat-send" aria-label="Send" title="Send" class="btn"><svg aria-hidden="true"><use href="#i-send"/></svg></button>
+              <button id="chat-send" aria-label="Send" title="Send" class="btn"><svg aria-hidden="true"><use href="#i-send"/></svg><span hidden>Queue</span></button>
             </div>
           </form>
         </section>

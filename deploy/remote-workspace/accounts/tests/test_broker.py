@@ -12,6 +12,52 @@ module.loader.exec_module(broker)
 
 
 class BrokerTests(unittest.TestCase):
+    def test_native_channel_forwards_a_split_receipt_and_pauses_on_disconnect(self):
+        import os
+        import socket
+        import uuid
+        from types import SimpleNamespace
+
+        read_fd, write_fd = os.pipe()
+        with os.fdopen(read_fd, "rb") as reader, os.fdopen(write_fd, "wb") as writer:
+            peer, client = socket.socketpair()
+            with peer, client, broker.watch_chat_peer(peer, SimpleNamespace(stdin=writer), native=True):
+                receipt = {"id": str(uuid.uuid4()), "toolResult": {"tool": "connections", "ok": True, "output": "connected"}}
+                line = broker.json.dumps(receipt).encode() + b"\n"
+                client.sendall(line[:10])
+                client.sendall(line[10:])
+                client.shutdown(socket.SHUT_WR)
+                self.assertTrue(broker.select.select([reader], [], [], 2)[0])
+                self.assertEqual(broker.json.loads(reader.readline()), receipt)
+                self.assertEqual(reader.readline(), b"pause\n")
+
+    def test_chat_sign_in_focus_checks_the_recorded_tab_before_returning_a_viewer(self):
+        ns = "kolmogor-ws-u-" + "d" * 40
+        target = {"tab": "fixture", "url": "https://example.org/login"}
+        with patch.object(broker, "allocation", return_value=True), patch.object(broker, "run") as run, patch.object(broker, "viewer") as viewer:
+            run.return_value.stdout = '{"ok":false}'
+            self.assertFalse(broker.dispatch(ns, "browser-sign-in", turn=target)["ready"])
+            viewer.assert_not_called()
+            run.return_value.stdout = '{"ok":true}'
+            viewer.return_value = {"password": "viewer-fixture"}
+            self.assertTrue(broker.dispatch(ns, "browser-sign-in", turn=target)["ready"])
+            self.assertEqual(broker.json.loads(run.call_args.kwargs["data"]), {"tool": "focus_sign_in", **target})
+            viewer.assert_called_once_with(ns)
+            with self.assertRaisesRegex(ValueError, "Unknown workspace tool"):
+                broker.dispatch(ns, "tool", turn={"tool": "focus_sign_in", **target})
+
+    def test_chat_sheet_reads_step_without_requesting_display_credentials(self):
+        ns = "kolmogor-ws-u-" + "e" * 40
+        target = {"tab": "fixture", "url": "https://github.com/login"}
+        with patch.object(broker, "allocation", return_value=True), patch.object(broker, "run") as run, patch.object(broker, "viewer") as viewer:
+            run.return_value.stdout = '{"ok":true,"status":{"step":"github-passkey","host":"github.com"}}'
+            self.assertEqual(broker.dispatch(ns, "browser-sign-in-status", turn=target),
+                             {"ready": True, "status": {"step": "github-passkey", "host": "github.com"}})
+            self.assertEqual(broker.json.loads(run.call_args.kwargs["data"]), {"tool": "inspect_sign_in", **target})
+            viewer.assert_not_called()
+            with self.assertRaisesRegex(ValueError, "Unknown workspace tool"):
+                broker.dispatch(ns, "tool", turn={"tool": "inspect_sign_in", **target})
+
     def test_profile_authorization_uses_only_the_selected_live_provider_login(self):
         a, b = "kolmogor-ws-u-" + "a" * 40, "kolmogor-ws-u-" + "b" * 40
         login = MagicMock()
@@ -66,8 +112,24 @@ class BrokerTests(unittest.TestCase):
             seen = []
             self.assertEqual(broker.dispatch(ns, "chat", turn=message, on_delta=seen.append), {"status": "interrupted"})
             self.assertEqual(seen, ["first"])
-            self.assertEqual(launch.call_args.args[0], broker.container(ns, "codex", "node", "-e", broker.CHAT_WORKER, interactive=True))
+            self.assertEqual(launch.call_args.args[0], broker.container(ns, "codex", "node", "-e", broker.CHAT_WORKER + "\n" + broker.TURN_INPUT, "workspace-chat", interactive=True))
             self.assertEqual(broker.json.loads(proc.stdin.write.call_args.args[0]), message)
+
+    def test_user_text_and_context_reach_each_cli_separately(self):
+        ns = "kolmogor-ws-u-" + "b" * 40
+        message = "  Exact message\nsecond line  "
+        context = '{"partial":false,"turns":[{"prompt":"first","reply":"prior answer"}]}'
+        for model in ("gpt-a", "claude/claude-a", "gemini/gemini-a"):
+            with self.subTest(model=model), patch.object(broker, "provider_state", return_value=True), patch.object(broker.subprocess, "Popen") as launch:
+                proc = launch.return_value.__enter__.return_value
+                proc.stdout = io.BytesIO(b'{"status":"interrupted"}\n')
+                proc.wait.return_value = 0
+                broker.chat_reply(ns, {"thread":None,"prompt":message,"model":model,
+                                     "workspaceTools":True,"context":context}, lambda _text: None)
+                worker_input = broker.json.loads(proc.stdin.write.call_args.args[0])
+                self.assertEqual(worker_input["prompt"], message)
+                self.assertEqual(worker_input["context"], context)
+                self.assertEqual(worker_input["tools"], {"imessage":False,"contacts":False})
 
     def test_catalog_uses_only_the_authenticated_workspace_codex_worker(self):
         ns = "kolmogor-ws-u-" + "b" * 40
