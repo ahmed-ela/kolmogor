@@ -1,0 +1,138 @@
+const { isIP } = require('node:net');
+
+function webURL(raw) {
+  const url = new URL(raw);
+  const host = url.hostname.replace(/\.$/, '').toLowerCase();
+  if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password ||
+      url.port || !host.includes('.') || isIP(host) || host.startsWith('[') ||
+      /(^|\.)(localhost|local|internal|kolmogor\.com)$/.test(host)) throw Error('Choose an ordinary website in workspace Chrome.');
+  if (['myaccount.google.com','accounts.google.com','auth.openai.com','login.microsoftonline.com','appleid.apple.com'].includes(host) ||
+      (host === 'chatgpt.com' && url.pathname === '/codex/device') ||
+      /(?:^|[/_.-])(?:oauth2?|authorize|callback|deviceauth)(?:$|[/_.-])/i.test(url.pathname) ||
+      /(?:[?&#])(?:access_token|id_token|refresh_token|ticket|code)=/i.test(url.search + url.hash))
+    throw Error('Open account authorization in Connections.');
+  return url.href;
+}
+
+const roles = new Set(['link','button','textbox','searchbox','checkbox','radio','combobox','menuitem','tab','option','switch']);
+function label(node) { return String(node.name?.value || '').slice(0,160); }
+
+async function browserAction(context, action) {
+  const result = (ok, output) => ({ok, output: typeof output === 'string' ? output : JSON.stringify(output)});
+  const target = async page => {
+    const cdp = await context.newCDPSession(page);
+    const {targetInfo} = await cdp.send('Target.getTargetInfo');
+    return {page,cdp,id:targetInfo.targetId};
+  };
+  if (action.tool === 'browser_open') {
+    const url = webURL(action.url);
+    const page = await context.newPage();
+    // A timeout or redirect after navigation may still have opened the tab. Never replay it.
+    await page.goto(url,{waitUntil:'commit',timeout:12000});
+    return result(true,{tab:(await target(page)).id,url:webURL(page.url())});
+  }
+  const tabs = [];
+  let selected;
+  for (const page of context.pages()) {
+    try { webURL(page.url()); } catch { continue; }
+    const item = await target(page);
+    if (action.tool === 'browser_tabs') {
+      tabs.push({tab:item.id,url:page.url(),title:(await page.title()).slice(0,100)});
+      if (tabs.length >= 40) break;
+    }
+    else if (item.id === action.tab) { selected = item; break; }
+  }
+  if (action.tool === 'browser_tabs') return result(true,tabs);
+  if (!selected) return result(false,'Tab unavailable. Read the tab list again.');
+  const {page,cdp} = selected;
+  const url = webURL(page.url());
+  const {frameTree:{frame}} = await cdp.send('Page.getFrameTree');
+  if (new URL(frame.url).origin !== new URL(url).origin || action.url !== url) return result(false,'The page changed. Read the tab list again.');
+  if (action.tool === 'browser_read') {
+    const {nodes} = await cdp.send('Accessibility.getFullAXTree',{frameId:frame.id});
+    const document = nodes.find(node => !node.ignored && node.role?.value === 'RootWebArea');
+    const title = document ? label(document) : '';
+    const controls = [], headings = [], text = [];
+    let size = 0;
+    for (const node of nodes) {
+      if (node.ignored) continue;
+      const role = node.role?.value, name = label(node);
+      if (role === 'heading' && name && headings.length < 16) headings.push(name);
+      if (roles.has(role) && node.backendDOMNodeId && controls.length < 32)
+        controls.push({role,label:name,ref:frame.loaderId + '.' + node.backendDOMNodeId});
+      else if (role === 'StaticText' && name && size < 1800) { text.push(name); size += name.length; }
+    }
+    return result(true,{tab:action.tab,url,title,headings,text:text.join(' ').slice(0,1800),controls});
+  }
+  const [document,number] = String(action.ref).split('.');
+  if (document !== frame.loaderId || !/^[1-9]\d{0,9}$/.test(number)) return result(false,'The page changed. Read it again.');
+  const backendNodeId = Number(number);
+  const {nodes} = await cdp.send('Accessibility.getPartialAXTree',{backendNodeId,fetchRelatives:false});
+  const node = nodes.find(n=>n.backendDOMNodeId===backendNodeId);
+  if (!node || node.ignored || !roles.has(node.role?.value) || label(node)!==action.label)
+    return result(false,'The control changed. Read the page again.');
+  const {executionContextId} = await cdp.send('Page.createIsolatedWorld',{frameId:frame.id,worldName:'Kolmogor workspace actions'});
+  const {object} = await cdp.send('DOM.resolveNode',{backendNodeId,executionContextId});
+  // This fixed function runs in an isolated world. The agent supplies data arguments only.
+  function act(tool, value, expectedURL) {
+    if (location.href!==expectedURL || !this.isConnected || !this.getClientRects().length ||
+        this.matches(':disabled,[aria-disabled=true],input[type=password],input[type=file]') ||
+        this.closest('[inert]')) return 'Control unavailable';
+    if (tool === 'browser_click') {
+      const link = this.closest('a[href]');
+      if (link && !['http:','https:'].includes(new URL(link.href).protocol)) return 'Unsupported link';
+      this.click();
+    } else if (tool === 'browser_fill') {
+      const proto = this instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype :
+        this instanceof HTMLInputElement && ['text','email','url','tel','number','search'].includes(this.type) ? HTMLInputElement.prototype : null;
+      if (this.readOnly || (!proto && !this.isContentEditable)) return 'Field unavailable';
+      this.focus();
+      if (proto) Object.getOwnPropertyDescriptor(proto,'value').set.call(this,value);
+      else this.textContent = value;
+      this.dispatchEvent(new Event('input',{bubbles:true}));
+      this.dispatchEvent(new Event('change',{bubbles:true}));
+    } else if (tool === 'browser_press') {
+      // Dispatch inside the same document and on the element the user approved.
+      // A focus or navigation change must never redirect a keystroke to another control.
+      this.focus();
+      if (document.activeElement !== this || location.href !== expectedURL) return 'Control lost focus';
+      const key = value === 'Space' ? ' ' : value;
+      const event = type => new KeyboardEvent(type, {key, code:value, bubbles:true, cancelable:true});
+      const allowDefault = this.dispatchEvent(event('keydown'));
+      if (!this.isConnected || location.href !== expectedURL || document.activeElement !== this) return 'dispatched';
+      const released = this.dispatchEvent(event('keyup'));
+      if (allowDefault && released) {
+        if (this.matches('button,input[type=button],input[type=submit],input[type=reset]') ||
+            (value === 'Space' && this.matches('input[type=checkbox],input[type=radio]')) ||
+            (value === 'Enter' && this.matches('a[href]'))) {
+          if (value === 'Enter' || value === 'Space') {
+            if (this.matches('a[href]') && !['http:','https:'].includes(new URL(this.href).protocol)) return 'Unsupported link';
+            this.click();
+          }
+        } else if (value === 'Enter' && this instanceof HTMLInputElement && this.form) {
+          this.form.requestSubmit();
+        }
+      }
+    }
+    else return 'Unknown action';
+    return 'dispatched';
+  }
+  if (action.tool === 'browser_press' && !['Enter','Escape','Space'].includes(action.key)) return result(false,'Unsupported key.');
+  const observed = await cdp.send('Runtime.callFunctionOn',{objectId:object.objectId,functionDeclaration:act.toString(),
+    arguments:[{value:action.tool},{value:action.key ?? action.text ?? ''},{value:url}],returnByValue:true});
+  if (observed.exceptionDetails) throw Error('Action outcome unconfirmed');
+  if (observed.result.value !== 'dispatched') return result(false,observed.result.value);
+  return result(true,'Action dispatched to the observed control. Read the page to verify the result.');
+}
+
+module.exports = {browserAction,webURL};
+if (!process.argv[1] && process.execArgv.includes('-e')) {
+  const pw = require(require.resolve('playwright',{paths:['/opt/workspace-tools']}));
+  (async () => {
+    const action = JSON.parse(require('node:fs').readFileSync(0,'utf8'));
+    const browser = await pw.chromium.connectOverCDP('http://127.0.0.1:9222');
+    try { console.log(JSON.stringify(await browserAction(browser.contexts()[0],action))); }
+    finally { await browser.close(); }
+  })().catch(() => {process.exitCode=1;});
+}
+

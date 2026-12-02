@@ -2,11 +2,13 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import net from 'node:net';
+import {createServer} from 'node:http';
 import { Duplex } from 'node:stream';
 import { chromium } from 'playwright-core';
 import { workspaceAccount } from '../browser-account.cjs';
-import { Accounts } from '../identity.mjs';
+import { Accounts, workspaceFor } from '../identity.mjs';
 import { accountServer } from '../server.mjs';
+import actions from '../browser-action.cjs';
 
 const reservation = net.createServer();
 reservation.listen(0, '127.0.0.1');
@@ -14,41 +16,54 @@ await once(reservation, 'listening');
 const port = reservation.address().port;
 await new Promise((resolve) => reservation.close(resolve));
 const origin = 'http://127.0.0.1:' + port;
+const chooser = createServer((req,res) => {
+  const state = new URL(req.url,'http://localhost').searchParams.get('state');
+  const callback = origin + '/oauth/callback?code=work&amp;state=' + encodeURIComponent(state);
+  res.writeHead(200,{'Content-Type':'text/html'});
+  res.end('<h1>Choose an account</h1><a href="'+callback+'">work@example.invalid</a>');
+});
+chooser.listen(0,'127.0.0.1');
+await once(chooser,'listening');
+const chooserOrigin = 'http://oauth.localhost:' + chooser.address().port;
 const accounts = new Accounts(':memory:');
 const providers = { codex: 'disconnected', claude: 'disconnected', antigravity: 'disconnected', chrome: 'ready' };
 const starts = [];
-let codexAccountSwitches = 0;
+const primary = workspaceFor('fixture'), viewers = [], authorizations = [];
+let second, showGoogleChooser = false;
 const firstChunk = Promise.withResolvers();
 const lastChunk = Promise.withResolvers();
 let sendCount = 0, push;
+let executed = 0;
 
 const server = accountServer({
   origin,
   accounts,
   google: {
-    url: ({ state }) => origin + '/oauth/callback?code=fixture&state=' + state,
-    verify: async (_, tx) => ({
-      sub: 'fixture',
-      email: 'owner@example.invalid',
+    url: ({ state }) => (showGoogleChooser ? chooserOrigin + '/?state=' : origin + '/oauth/callback?code=fixture&state=') + state,
+    verify: async (code, tx) => ({
+      sub: code,
+      email: code === 'fixture' ? 'owner@example.invalid' : 'work@example.invalid',
       email_verified: true,
       nonce: tx.nonce,
     }),
   },
   broker: {
-    async call(_workspace, action, provider, code) {
+    async call(workspace, action, provider, code) {
+      if (workspace !== primary) {
+        second ??= workspace;
+        assert.equal(workspace, second);
+        if (action === 'chat-models') return {models:provider === 'codex' ? [{id:'secondary-model',name:'Secondary Model'}] : []};
+        if (action === 'ensure') return {ready:true};
+        if (action === 'status') return {ready:true,providers:{codex:'disconnected',claude:'disconnected',antigravity:'disconnected',chrome:'ready'}};
+        if (action === 'start' && provider === 'chrome') return {password:'fixture-secondary'};
+        if (action === 'authorize') { authorizations.push([workspace,provider]); return {password:'fixture-secondary'}; }
+      }
       if (action === 'chat-models' && provider === 'gemini') return {models:[{id:'gemini/gemini-fixture',name:'Gemini Fixture'}]};
       if (action === 'chat-models') return {plan:'pro',models:[
         {id:'fixture-a', name:'Fixture A', isDefault:true}, {id:'fixture-b', name:'Fixture B', isDefault:false}
       ]};
       if (action === 'ensure') return { ready: true };
       if (action === 'status') return { ready: true, providers };
-      if (action === 'switch') {
-        assert.equal(provider, 'codex');
-        assert.equal(providers.codex, 'connected');
-        codexAccountSwitches++;
-        providers.codex = 'pending';
-        return { url: 'https://auth.openai.com/codex/device', message: 'Approve the account change.' };
-      }
       if (action === 'code') {
         assert.ok(['claude', 'antigravity'].includes(provider));
         assert.equal(code, 'fixture-' + provider);
@@ -67,8 +82,24 @@ const server = accountServer({
         message: 'Approve the synthetic connection.',
       };
     },
-    async chat(_owner,{thread,prompt,model,context}, onDelta) {
+    async tool(_owner, action) {
+      assert.deepEqual(action,{tool:'terminal',command:'printf fixture'});
+      executed++;
+      return {ok:true,output:'terminal-receipt-39'};
+    },
+    async chat(owner,{thread,prompt,model,context}, onDelta) {
+      if (prompt === 'Confirm second profile') {
+        assert.equal(owner,second); assert.equal(model,'secondary-model');
+        return {status:'completed',thread:crypto.randomUUID(),model,reply:'Account two replied'};
+      }
+      assert.equal(owner,primary);
       const session = '10000000-0000-4000-8000-000000000003';
+      if (prompt === 'Run the approval fixture')
+        return {status:'action',model,thread:session,action:{tool:'terminal',command:'printf fixture'}};
+      if (prompt.startsWith('Kolmogor tool result')) {
+        assert.equal(thread,session); assert.ok(prompt.includes('terminal-receipt-39'));
+        return {status:'completed',model,thread,reply:'Received terminal-receipt-39'};
+      }
       if (prompt === 'A streamed fixture') {
         sendCount++;
         push = onDelta;
@@ -89,7 +120,8 @@ const server = accountServer({
       assert.equal(model,thread ? 'fixture-b' : 'fixture-a');
       return {status:'completed',thread:session,model,reply:thread ? 'I remember' : 'Stored'};
     },
-    async display() {
+    async display(workspace) {
+      viewers.push(workspace);
       return new Duplex({
         read() {},
         write(_, __, done) {
@@ -108,6 +140,7 @@ try {
     executablePath:
       process.env.CHROME_BIN || (process.platform === 'darwin' ? macChrome : '/usr/bin/google-chrome'),
     headless: true,
+    args:['--host-resolver-rules=MAP oauth.localhost 127.0.0.1'],
   });
   const page = await browser.newPage({ viewport: { width:390, height:720 }, isMobile:true, hasTouch:true });
   async function fits(target) {
@@ -120,7 +153,7 @@ try {
       bounds.y >= -1 && bounds.y + bounds.height <= view.h + 1, JSON.stringify({target:await target.getAttribute('id'),bounds,view}));
   }
   await page.route('**/*', async (route) => {
-    if (new URL(route.request().url()).origin === origin) await route.continue();
+    if ([origin,chooserOrigin].includes(new URL(route.request().url()).origin)) await route.continue();
     else await route.abort();
   });
   await page.goto(origin);
@@ -213,6 +246,33 @@ try {
   await page.setViewportSize({width:390,height:720});
   await page.emulateMedia({colorScheme:'light'});
   await back.click();
+  await page.getByRole('button',{name:'Settings',exact:true}).click();
+  const access=page.getByLabel('Workspace access');
+  await page.waitForFunction(()=>!document.querySelector('#workspace-access').disabled);
+  assert.equal(await access.inputValue(),'restricted');
+  const chatsNav=page.getByRole('button',{name:'Chats',exact:true});
+  for (const mode of ['deny','allow','full']) {
+    if (mode === 'full') {
+      await page.getByRole('button',{name:'Settings',exact:true}).click();
+      await access.selectOption('full');
+      await page.getByText('Saved.',{exact:true}).waitFor();
+      await page.reload();
+      await page.getByRole('button',{name:'Settings',exact:true}).click();
+      await page.waitForFunction(()=>!document.querySelector('#workspace-access').disabled);
+      assert.equal(await access.inputValue(),'full');
+    }
+    await chatsNav.click(); await newChat.click();
+    await page.getByLabel('Model',{exact:true}).selectOption('gemini/gemini-fixture');
+    await input.fill('Run the approval fixture'); await send.click();
+    if (mode !== 'full') {
+      await page.getByRole('button',{name:'Deny',exact:true}).waitFor();
+      await page.reload();
+      await page.getByRole('button',{name:mode==='deny'?'Deny':'Allow once',exact:true}).click();
+    }
+    await page.getByText(mode==='deny'?'Action declined. It did not run.':'Received terminal-receipt-39',{exact:true}).waitFor();
+    assert.equal(executed,mode==='deny'?0:mode==='allow'?1:2);
+    await back.click();
+  }
   await connections.click();
   console.log('Verified phone, landscape and desktop layouts, persistent composer, navigation and draft.');
   await page.getByRole('button', { name: 'Connect all accounts' }).click();
@@ -234,11 +294,49 @@ try {
   assert.deepEqual(starts, ['codex', 'claude', 'antigravity', 'chrome']);
   providers.codex = 'connected';
   await page.locator('#close-view').click();
-  await page.getByRole('button', { name: 'Switch account' }).click();
-  await page.getByText('Approve the account change.', { exact: true }).waitFor();
-  assert.equal(await page.getByRole('link', { name: 'Open sign-in page' }).getAttribute('href'),
-    'https://auth.openai.com/codex/device');
-  assert.equal(codexAccountSwitches, 1);
+  const settings = page.getByRole('button',{name:'Settings',exact:true});
+  await settings.click();
+  showGoogleChooser = true;
+  await page.getByRole('link',{name:'Connect another Google account'}).click();
+  assert.equal(new URL(page.url()).origin,chooserOrigin);
+  await page.getByRole('heading',{name:'Choose an account'}).waitFor();
+  await page.getByRole('link',{name:'work@example.invalid'}).click();
+  await page.getByText('Connected work@example.invalid',{exact:true}).waitFor();
+  showGoogleChooser = false;
+  await page.getByRole('button',{name:'Manage connections'}).click();
+  await page.waitForFunction(()=>document.querySelector('#connection-profile').selectedOptions[0]?.textContent==='work@example.invalid');
+  await page.getByRole('button',{name:'Open browser',exact:true}).click();
+  await page.locator('#screen canvas').waitFor({state:'attached'});
+  await page.waitForFunction(() => !!document.querySelector('#screen canvas'));
+  for (let i=0; i<100 && viewers.length<2; i++) await new Promise(resolve=>setTimeout(resolve,10));
+  assert.deepEqual(viewers,[primary,second]);
+  await page.locator('#close-view').click();
+  await page.locator('#providers li').filter({hasText:'Antigravity'}).getByRole('button').click();
+  await page.getByRole('button',{name:'Sign in with workspace Chrome'}).click();
+  await page.locator('#screen canvas').waitFor({state:'attached'});
+  assert.deepEqual(authorizations,[[second,'antigravity']]);
+  await settings.click();
+  const preferred=page.getByLabel('Account for new chats');
+  assert.equal(await preferred.inputValue(),'primary');
+  await preferred.selectOption({label:'work@example.invalid'});
+  await page.getByText('Account for new chats saved.').waitFor();
+  await chats.click(); await newChat.click();
+  await page.getByLabel('Model',{exact:true}).selectOption('secondary-model');
+  const accountPicker = page.getByLabel('Provider account',{exact:true});
+  await accountPicker.selectOption({label:'Primary'});
+  await picker.selectOption('fixture-a');
+  await accountPicker.selectOption({label:'work@example.invalid'});
+  await picker.selectOption('secondary-model');
+  await input.fill('Confirm second profile'); await send.click();
+  await page.getByText('Account two replied',{exact:true}).waitFor();
+  await page.reload();
+  await page.getByText('Account · work@example.invalid',{exact:true}).waitFor();
+  await back.click();
+  await page.getByRole('button',{name:'Remember the fixture'}).click();
+  await page.getByText('Account · Primary',{exact:true}).waitFor();
+  await picker.selectOption('fixture-b');
+  await back.click(); await connections.click();
+  console.log('Verified two scoped browser displays, provider authorization, account-specific catalogs, default selection, reply routing and reopened chat bindings.');
   await page.getByRole('button', { name: 'Sign out' }).click();
   await page.getByRole('link', { name: 'Sign in with Google' }).waitFor();
   assert.equal(await page.getByRole('button', { name: 'Connect all accounts' }).isVisible(), false);
@@ -247,6 +345,36 @@ try {
   );
 
   const remoteChrome = await browser.newContext();
+  await remoteChrome.route('https://fixture.example.org/**',route=>route.fulfill({contentType:'text/html',
+    body:'<title>Test document title</title><label>Name<input id="name"></label><button onclick="document.querySelector(\'p\').textContent=document.querySelector(\'input\').value">Apply</button><p>Ready</p>'}));
+  const {browserAction}=actions;
+  const opened=JSON.parse((await browserAction(remoteChrome,{tool:'browser_open',url:'https://fixture.example.org/'})).output);
+  const readPage=async()=>JSON.parse((await browserAction(remoteChrome,{tool:'browser_read',...opened})).output);
+  const snapshot=await readPage();
+  assert.equal(snapshot.title,'Test document title');
+  assert.deepEqual(snapshot.headings,[]);
+  await remoteChrome.pages()[0].evaluate(()=>{ const h=document.createElement('h1');h.textContent='Actual heading';document.body.prepend(h); });
+  assert.deepEqual((await readPage()).headings,['Actual heading']);
+  const field=snapshot.controls.find(c=>c.role==='textbox'), apply=snapshot.controls.find(c=>c.label==='Apply');
+  assert.ok(field && apply);
+  assert.ok((await browserAction(remoteChrome,{tool:'browser_fill',...opened,...field,text:'gentian'})).ok);
+  assert.ok((await browserAction(remoteChrome,{tool:'browser_click',...opened,...apply})).ok);
+  assert.ok((await readPage()).text.includes('gentian'));
+  const fixturePage=remoteChrome.pages()[0];
+  await fixturePage.evaluate(() => {
+    const button = document.querySelector('button');
+    button.addEventListener('focus', () => document.querySelector('input').focus(), {once:true});
+    window.addEventListener('keydown', () => { document.querySelector('p').textContent='unexpected key'; });
+  });
+  assert.equal((await browserAction(remoteChrome,{tool:'browser_press',...opened,...apply,key:'Enter'})).ok,false);
+  assert.ok((await readPage()).text.includes('gentian'));
+  await fixturePage.evaluate(() => { document.querySelector('input').value='bound key'; });
+  assert.ok((await browserAction(remoteChrome,{tool:'browser_press',...opened,...apply,key:'Enter'})).ok);
+  assert.ok((await readPage()).text.includes('bound key'));
+  await fixturePage.reload();
+  assert.equal((await browserAction(remoteChrome,{tool:'browser_click',...opened,...apply})).ok,false);
+  await assert.rejects(browserAction(remoteChrome,{tool:'browser_open',url:'https://accounts.kolmogor.com'}));
+  await fixturePage.close();
   await remoteChrome.route('**/*', (route) => route.fulfill({ contentType: 'text/html', body: '<main>Fixture</main>' }));
   const unrelated = await remoteChrome.newPage();
   await unrelated.goto('https://example.invalid/user-work');
@@ -272,6 +400,8 @@ try {
   console.log('Verified that Chrome reuses the Google tab, preserves an active challenge, and checks the signed-in account menu.');
 } finally {
   await browser?.close();
+  chooser.closeAllConnections();
+  await new Promise(resolve=>chooser.close(resolve));
   server.closeAllConnections();
   await new Promise((resolve) => server.close(resolve));
   accounts.db.close();

@@ -4,6 +4,10 @@ In the Mac app, open **Settings → Account → Manage account**. Google signs y
 
 Codex CLI uses OpenAI’s device-code flow. If OpenAI reports that it is disabled, the account owner can enable device-code sign-in in ChatGPT’s Security settings, then return to **Connect**. Claude Code uses its own authorization page. Antigravity CLI opens Google’s personal-account consent flow. Enter the code from Google’s Antigravity confirmation page in the account window. Its worker checks the authenticated model catalog and keeps its credentials in its own persistent home. Remote Chrome opens Google’s sign-in page in the workspace and preserves the current verification step when reopened. Kolmogor shows Chrome as connected after it sees the signed-in Google Account menu.
 
+In the signed-in workspace, **Settings → Connect another Google account** opens Google’s account chooser. Returning from Google adds its verified email to your workspace. Choosing the same Google account again reopens its existing profile. In **Connections**, choose that profile and connect each service you use. **Open sign-in page** uses the device browser. **Sign in with workspace Chrome** opens the provider’s current authorization page in that profile’s private Chrome. Google can offer an account already signed in to the chosen browser. Each provider still requires its own authorization. Adding a Google identity requests only identity and email scopes. It does not grant provider subscriptions or create another workspace login.
+
+Choose the default account for new chats in Settings, or choose an account in the new chat composer. A chat keeps its account when reopened, including after a default change. Existing chats and connections start under **Primary**. Each additional provisioned profile consumes one broker allocation and has separate provider homes, Chrome storage and display credentials. The workspace owner shares chat history, access settings, and the terminal tool’s files across their profiles.
+
 ## Account and workspace boundaries
 
 The gateway verifies Google's signed ID token, audience, nonce, verified email and browser-bound, single-use state. The Google subject identifies the workspace. The email is used for display and pilot admission. The Mac exchanges a one-minute, single-use ticket with a per-attempt PKCE verifier. Its dedicated WebKit store receives an HTTP-only, Secure, SameSite session cookie. The account window has no agent bridge. Signing out revokes that session. Existing provider connections belong to the remote workspace and persist across Kolmogor sign-ins.
@@ -24,7 +28,27 @@ When upgrading an existing workspace, apply the updated Codex pod manifest befor
 
 The workspace picker groups models by provider. Codex lists every selectable model for the remote Codex login and shows its plan. To use another subscription, open **Connections → Codex CLI → Switch account** and authorize the new login on OpenAI’s device page. Gemini lists the Google models and reasoning levels available through the workspace’s Antigravity CLI connection.
 
-Within a provider, the next message resumes the bound CLI session. Switching providers starts a new provider session in the same Kolmogor chat and includes recent completed exchanges from that chat. Transfers are limited to 32 KiB and 64 exchanges. The transfer marks omitted or shortened history, while the complete transcript stays in SQLite. Gemini checks the selected model and effort in its ACP session before dispatch and runs with a conversation-only agent. Completed replies retain their model and reopening restores the last successful choice.
+Within a provider, the next message resumes the bound CLI session. Switching providers starts a new provider session in the same Kolmogor chat and includes recent completed exchanges from that chat. Transfers are limited to 32 KiB and 64 exchanges. The transfer marks omitted or shortened history, while the complete transcript stays in SQLite. Gemini checks the selected model and effort in its ACP session before dispatch. Completed replies retain their model and reopening restores the last successful choice.
+
+### Workspace access
+
+In **Settings → Workspace access**, **Restricted** asks for approval on each action.
+**Full Access** runs actions automatically in that user's workspace. This preference
+is stored in SQLite and shared by the user's devices. Both Codex and Gemini can read
+connection statuses, run Bash commands, and list, open, read and interact with
+ordinary web pages in workspace Chrome.
+
+The account service binds each decision to the owner, chat, turn and complete action.
+Pending approvals survive closing and reopening a client. They expire after five
+minutes or a service restart. An uncertain result stops the turn. Changing to Full
+Access still requires an explicit decision on an already-pending action.
+
+Each shell action gets a disposable non-root Kubernetes Job with the user's
+`/workspace` volume, a read-only root filesystem, no network access or mounted
+provider credentials, and a 60-second deadline. Files persist across commands.
+Browser actions run in the workspace's existing headed Chrome. Controls are
+identified by tab, document, accessibility label and node. The viewer,
+OAuth flows and Kolmogor's own account controls remain under the user's control.
 
 The broker exposes fixed chat and model-list operations. The phone can supply message text, an optional model ID and a request ID. Only the service chooses the provider thread and only the broker chooses the executable and pod. A retry with the same request ID returns the original receipt. An interrupted service records an unconfirmed send and never automatically resubmits it. The pilot runs a single account-service writer. Moving to multiple account-service replicas requires coordinated dispatch/recovery and shared storage.
 

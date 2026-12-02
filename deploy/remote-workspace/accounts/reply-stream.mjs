@@ -12,6 +12,10 @@ export class LiveReply {
     for (const listener of this.listeners) listener('delta', delta);
   }
 
+  changed() {
+    for (const listener of this.listeners) listener('actions', null);
+  }
+
   finish() {
     for (const listener of this.listeners) listener('settled', null);
     this.listeners.clear();

@@ -20,10 +20,10 @@ test('native handoff is one-use, bound to PKCE, revocable and time limited', () 
   assert.throws(() => a.identify({ ...claims, nonce: 'wrong' }, login));
   assert.throws(() => a.identify({ ...claims, email_verified: false }, login));
   const { ticket } = a.identify(claims, login);
-  assert.equal(a.redeem(ticket, opaque()), undefined);
-  const session = a.redeem(ticket, verifier);
+  assert.equal(a.takeProof(ticket, opaque()), undefined);
+  const session = a.startSession(a.takeProof(ticket, verifier));
   assert.equal(a.user(session).subject, claims.sub);
-  assert.equal(a.redeem(ticket, verifier), undefined);
+  assert.equal(a.takeProof(ticket, verifier), undefined);
   a.logout(session);
   assert.equal(a.user(session), undefined);
   const other = a.session(claims.sub);

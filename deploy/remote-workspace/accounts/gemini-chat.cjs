@@ -1,4 +1,4 @@
-// Conversation-only ACP client for the signed-in Antigravity worker.
+// The provider handles inference. The workspace broker independently mediates actions.
 const { spawn } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -18,7 +18,7 @@ plugins: []
 skills: []
 commandExecutionPolicy: off
 ---
-Answer the user's message in conversation. You have no tools.
+Answer the user directly. Workspace actions are provided by Kolmogor in the current turn. Use them for live information and requested work. Only a receipt confirms an action ran.
 `;
 
 function chatModel(r) {

@@ -48,7 +48,9 @@ export function openChats(account) {
   const drafts = new Map();
   const choices = new Map();
   const picker = $('chat-model');
-  let catalog = [], providers = {}, loadingModels, catalogError = '', storedModel, historyReady = false;
+  const profilePicker = $('chat-profile');
+  let modelRequest = 0, draftProfile, catalogProfile;
+  let catalog = [], providers = {}, catalogError = '', storedModel, historyReady = false;
   function renderPicker() {
     const choice = choices.get(selected) || storedModel || catalog.find((m) => m.isDefault)?.id || catalog[0]?.id;
     const options = [];
@@ -69,23 +71,40 @@ export function openChats(account) {
     controls();
   }
   async function loadModels() {
-    if (loadingModels) return loadingModels;
+    const current = ++modelRequest, chat = selected;
+    const query = new URLSearchParams(chat ? {chat} : draftProfile ? {profile:draftProfile} : {});
+    catalog = [];
+    catalogProfile = undefined;
     catalogError = '';
-    loadingModels = api('/models').then((result) => {
+    renderPicker();
+    try {
+      const result = await api('/models' + (query.size ? '?' + query : ''));
+      if (current !== modelRequest || selected !== chat) return;
+      catalogProfile = result.profile;
       catalog = result.models || [];
       providers = result.providers || {};
+      const choices = result.profiles ?? [];
+      profilePicker.replaceChildren(...choices.map(p => new Option(p.label,p.id)));
+      profilePicker.value = catalogProfile;
+      profilePicker.hidden = chat !== '' || choices.length < 2;
+      const indicator = $('thread-profile');
+      indicator.hidden = !chat || choices.length < 2;
+      indicator.textContent = 'Account · ' + (choices.find(p => p.id === catalogProfile)?.label ?? '');
       if (!catalog.length) catalogError = 'Connect a provider in Connections';
       else if (Object.values(providers).some(p => p.status === 'unavailable')) catalogError = 'Some models are unavailable';
-    }).catch(() => {
-      catalog = [];
+    } catch {
+      if (current !== modelRequest || selected !== chat) return;
       catalogError = 'Models unavailable';
-    }).finally(() => {
-      loadingModels = undefined;
-      renderPicker();
-    });
+    }
     renderPicker();
-    return loadingModels;
   }
+  profilePicker.onchange = () => {
+    if (selected !== '' || sending || (retry && retry.prompt === input.value)) return;
+    retry = undefined;
+    draftProfile = profilePicker.value;
+    choices.delete('');
+    void loadModels();
+  };
   picker.onchange = () => {
     choices.set(selected, picker.value);
     controls();
@@ -122,11 +141,13 @@ export function openChats(account) {
     const events = new EventSource('/api/chats/' + selected + '/turns/' + request + '/events');
     streamRequest = request;
     source = events;
+    events.addEventListener('actions', () => { if (source === events) requestActionRefresh(); });
     for (const type of ['snapshot', 'delta']) {
       events.addEventListener(type, (event) => {
         if (source !== events) return;
         const text = JSON.parse(event.data);
         preview = type === 'snapshot' ? text : preview + text;
+        if (type === 'snapshot') requestActionRefresh();
         paint ??= requestAnimationFrame(showPreview);
       });
     }
@@ -160,6 +181,7 @@ export function openChats(account) {
     $('workspace').toggleAttribute('data-thread', visible);
     $('destinations').hidden = visible;
     picker.hidden = !visible;
+    profilePicker.disabled = sending || Boolean(retry && retry.prompt === input.value);
     picker.disabled = !historyReady || !catalog.length || sending || working || Boolean(retry && retry.prompt === input.value);
     $('retry-models').hidden = !visible || !catalogError;
     $('chat-send').disabled = sending || working || !historyReady || !picker.value || !$('chat-input').value.trim();
@@ -176,6 +198,12 @@ export function openChats(account) {
     generation++;
     closeStream();
     selected = id;
+    modelRequest++;
+    catalog = [];
+    catalogProfile = undefined;
+    $('thread-profile').hidden = true;
+    profilePicker.hidden = true;
+    if (id === '' && !drafts.has('')) draftProfile = undefined;
     storedModel = undefined;
     historyReady = id === '';
     if (id) localStorage.setItem(key, id);
@@ -249,6 +277,37 @@ export function openChats(account) {
     };
     for (const turn of turns) {
       line('You', turn.prompt);
+      for (const item of turn.actions || []) {
+        const a = item.action;
+        const card = document.createElement('li');
+        card.className = 'action-card';
+        const title = document.createElement('strong'), details = document.createElement('pre');
+        title.textContent = a.tool.replaceAll('_',' ') + ' · ' + (item.state === 'pending' ? 'Approval needed' : item.state);
+        details.textContent = a.tool === 'terminal' ? a.command : a.tool === 'connections' ? 'Read provider connection statuses' :
+          Object.entries(a).filter(([k])=>k !== 'tool').map(([k,v])=>k + ': ' + v).join('\n') || 'List workspace browser tabs';
+        card.append(title,details);
+        if (item.state === 'pending') {
+          const buttons = document.createElement('div'), error = document.createElement('p');
+          const chat = selected;
+          for (const choice of ['Allow once','Deny']) {
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.textContent = choice;
+            button.onclick = async () => {
+              for (const b of buttons.children) b.disabled = true;
+              try {
+                const response = await fetch('/api/chats/' + chat + '/turns/' + turn.request + '/actions/' + item.id,
+                  {method:'POST',body:new URLSearchParams({decision:choice === 'Deny' ? 'deny' : 'allow'})});
+                if (!response.ok) throw Error((await response.json()).error);
+              } catch (err) { error.textContent = err.message; for (const b of buttons.children) b.disabled = false; }
+              if (selected === chat) void refresh();
+            };
+            buttons.append(button);
+          }
+          card.append(buttons,error);
+        }
+        messages.push(card);
+      }
       if (turn.state === 'completed') {
         const label = turn.model && (turn.requestedModel && turn.requestedModel !== turn.model
           ? turn.model + ' (requested ' + turn.requestedModel + ')' : turn.model.replace(/^gemini\//,''));
@@ -265,18 +324,26 @@ export function openChats(account) {
     working = turns.at(-1)?.state === 'working';
     $('messages').replaceChildren(...messages);
     $('older-turns').hidden = !next;
-    $('chat-status').textContent = working ? sourceName(turns.at(-1).requestedModel) + ' is replying…' : '';
+    const latest = turns.at(-1);
+    $('chat-status').textContent = !working ? '' : latest.actions?.at(-1)?.state === 'pending'
+      ? 'Waiting for your approval' : sourceName(latest.requestedModel) + ' is replying…';
     controls();
     if (older) scroller.scrollTop = scroller.scrollHeight - anchor;
     else if (jumpToEnd) scroller.scrollTop = scroller.scrollHeight;
     followReply = false;
   }
 
+  let actionRefreshPending = false;
+  function requestActionRefresh() {
+    actionRefreshPending = true;
+    if (!busyRead && !sending) void refresh();
+  }
   async function refresh(older = false) {
     if (selected === '' || busyRead || sending || (older && !next)) return;
     const epoch = generation,
       before = older ? '?before=' + next : '';
     busyRead = true;
+    actionRefreshPending = false;
     try {
       const page = await api((selected ? '/' + selected : '') + before);
       if (epoch !== generation) return;
@@ -297,7 +364,7 @@ export function openChats(account) {
       for (const row of incoming) {
         const id = idOf(row),
           prior = cache.get(id);
-        if (!prior || (selected ? prior.state !== row.state : prior.updated !== row.updated))
+        if (!prior || (selected ? prior.state !== row.state || JSON.stringify(prior.actions) !== JSON.stringify(row.actions) : prior.updated !== row.updated))
           changed = true;
         cache.set(id, row);
       }
@@ -325,7 +392,10 @@ export function openChats(account) {
       }
       $('chat-status').textContent = err.message;
     } finally {
-      if (generation === epoch) busyRead = false;
+      if (generation === epoch) {
+        busyRead = false;
+        if (actionRefreshPending) void refresh();
+      }
     }
   }
 
@@ -340,7 +410,7 @@ export function openChats(account) {
     event.preventDefault();
     const prompt = $('chat-input').value;
     if ($('chat-send').disabled) return;
-    if (!retry || retry.prompt !== prompt) retry = { prompt, model: picker.value, request: crypto.randomUUID() };
+    if (!retry || retry.prompt !== prompt) retry = { prompt, model: picker.value, profile:catalogProfile, request: crypto.randomUUID() };
     generation++;
     busyRead = false;
     sending = true;
@@ -354,6 +424,11 @@ export function openChats(account) {
       storedModel = retry.model;
       followReply = true;
       selected = result.id;
+      if (!same) {
+        draftProfile = undefined;
+        profilePicker.hidden = true;
+        $('thread-profile').hidden = profilePicker.options.length < 2;
+      }
       localStorage.setItem(key, selected);
       if (!same) rows.clear();
       retry = undefined;
