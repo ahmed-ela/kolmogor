@@ -369,12 +369,18 @@ enum AppServerCompletedToolItemContract {
 /// Index every page. Read transcripts eagerly for recent, open, unread and active chats.
 struct WorkspaceThreadList {
     private let eagerThreadIDs: Set<String>
+    private let excludedThreadIDs: Set<String>
+    private let eagerFirstPage: Bool
     private var seenCursors = Set<String>()
     private var seenIDs = Set<String>()
     private(set) var cursor: String?
     private(set) var savedChats: [SavedChatSummary] = []
 
-    init(eagerThreadIDs: Set<String>) { self.eagerThreadIDs = Set(eagerThreadIDs.map(AgentTask.identityKey)) }
+    init(eagerThreadIDs: Set<String>, excludedThreadIDs: Set<String> = [], eagerFirstPage: Bool = true) {
+        self.eagerThreadIDs = Set(eagerThreadIDs.map(AgentTask.identityKey))
+        self.excludedThreadIDs = Set(excludedThreadIDs.map(AgentTask.identityKey))
+        self.eagerFirstPage = eagerFirstPage
+    }
 
     mutating func takePage(_ response: Data) throws -> [[String: Any]] {
         guard let object = try JSONSerialization.jsonObject(with: response) as? [String: Any],
@@ -385,9 +391,9 @@ struct WorkspaceThreadList {
         let selected = page.filter { record in
             guard let id = record["id"] as? String else { return false }
             let key = AgentTask.identityKey(id)
-            guard seenIDs.insert(key).inserted else { return false }
+            guard seenIDs.insert(key).inserted, !excludedThreadIDs.contains(key) else { return false }
             let status = record["status"] as? [String: Any]
-            if first || eagerThreadIDs.contains(key) || status?["type"] as? String == "active" { return true }
+            if (first && eagerFirstPage) || eagerThreadIDs.contains(key) || status?["type"] as? String == "active" { return true }
             savedChats.append(SavedChatSummary(id: id, title: AppServerThreadHistoryContract.displayTitle(
                 name: record["name"] as? String, preview: record["preview"] as? String),
                 workspace: record["cwd"] as? String ?? "", updatedAt: (record["updatedAt"] as? NSNumber)?.doubleValue ?? 0))
@@ -422,7 +428,11 @@ enum AppServerThreadHistoryContract {
     /// Unknown/missing turn outcomes provide no evidence of failure.
     static func latestUserTurnStatus(from data: Data, rejectedTurns: Set<String> = [],
                                      failedTurns: Set<String> = []) throws -> TaskStatus? {
-        let turns = try savedTurns(data)
+        latestUserTurnStatus(in: try savedTurns(data), rejectedTurns: rejectedTurns, failedTurns: failedTurns)
+    }
+
+    static func latestUserTurnStatus(in turns: [[String: Any]], rejectedTurns: Set<String> = [],
+                                     failedTurns: Set<String> = []) -> TaskStatus? {
         guard let turn = turns.last(where: { ($0["items"] as? [[String: Any]] ?? []).contains { $0["type"] as? String == "userMessage" } }),
               let id = turn["id"] as? String, !id.isEmpty, id.utf8.count <= 512 else { return nil }
         // Native safety stops invalidate output without certifying a failed
@@ -439,14 +449,22 @@ enum AppServerThreadHistoryContract {
     }
 
     static func turnIDs(from data: Data) throws -> Set<String> {
-        Set(try savedTurns(data).compactMap { turn in
+        turnIDs(in: try savedTurns(data))
+    }
+
+    static func turnIDs(in turns: [[String: Any]]) -> Set<String> {
+        Set(turns.compactMap { turn in
             guard let id = turn["id"] as? String, !id.isEmpty, id.utf8.count <= 512 else { return nil }
             return id
         })
     }
 
     static func restartInterruptedTurnID(from data: Data, rejectedTurns: Set<String>) throws -> String? {
-        guard let turn = try savedTurns(data).last, let id = turn["id"] as? String,
+        restartInterruptedTurnID(in: try savedTurns(data), rejectedTurns: rejectedTurns)
+    }
+
+    static func restartInterruptedTurnID(in turns: [[String: Any]], rejectedTurns: Set<String>) -> String? {
+        guard let turn = turns.last, let id = turn["id"] as? String,
               turn["status"] as? String == "interrupted", !hasSavedError(turn), !rejectedTurns.contains(id),
               let items = turn["items"] as? [[String: Any]],
               items.contains(where: { $0["type"] as? String == "userMessage" }) else { return nil }
@@ -463,12 +481,16 @@ enum AppServerThreadHistoryContract {
     }
 
     static func latestUserTurnID(from data: Data) throws -> String? {
-        guard let turn = try savedTurns(data).last(where: { ($0["items"] as? [[String: Any]] ?? []).contains { $0["type"] as? String == "userMessage" } }),
+        latestUserTurnID(in: try savedTurns(data))
+    }
+
+    static func latestUserTurnID(in turns: [[String: Any]]) -> String? {
+        guard let turn = turns.last(where: { ($0["items"] as? [[String: Any]] ?? []).contains { $0["type"] as? String == "userMessage" } }),
               let id = turn["id"] as? String, !id.isEmpty, id.utf8.count <= 512 else { return nil }
         return id
     }
 
-    private static func savedTurns(_ data: Data) throws -> [[String: Any]] {
+    static func savedTurns(_ data: Data) throws -> [[String: Any]] {
         guard let envelope = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let result = envelope["result"] as? [String: Any],
               let thread = result["thread"] as? [String: Any],
@@ -490,12 +512,10 @@ enum AppServerThreadHistoryContract {
     /// Preserve actual user-turn ordering, including a later turn that made no
     /// patch changes. Maintenance-only turns do not replace a user-turn review.
     static func turnDiffs(from data: Data, saved: [AgentTurnDiff]) throws -> [AgentTurnDiff] {
-        guard let envelope = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let result = envelope["result"] as? [String: Any],
-              let thread = result["thread"] as? [String: Any],
-              let turns = thread["turns"] as? [[String: Any]] else {
-            throw AgentRPCError(object: ["code": -32603, "message": "Saved chat history could not be read."])
-        }
+        turnDiffs(in: try savedTurns(data), saved: saved)
+    }
+
+    static func turnDiffs(in turns: [[String: Any]], saved: [AgentTurnDiff]) -> [AgentTurnDiff] {
         let byID = Dictionary(uniqueKeysWithValues: saved.map { ($0.id, $0) })
         var seen = Set<String>()
         return turns.compactMap { turn in
@@ -507,7 +527,10 @@ enum AppServerThreadHistoryContract {
     }
 
     static func entries(from data: Data, excludingAssistantTurns excluded: Set<String> = []) throws -> [TimelineEntry] {
-        let turns = try savedTurns(data)
+        try entries(fromTurns: try savedTurns(data), excludingAssistantTurns: excluded)
+    }
+
+    static func entries(fromTurns turns: [[String: Any]], excludingAssistantTurns excluded: Set<String> = []) throws -> [TimelineEntry] {
         var seen = Set<String>()
         var entries: [TimelineEntry] = []
         for turn in turns {
@@ -1113,11 +1136,15 @@ final class CodexAppServerRuntime: AgentRuntimeClient, @unchecked Sendable {
 
     func hasBoundThread(taskID: String) async -> Bool { await core.hasBoundThread(taskID: taskID) }
 
-    func loadTasks() async throws -> [AgentTask] { try await loadWorkspaceHistory(including: [], excluding: []).tasks }
+    func loadTasks() async throws -> [AgentTask] { try await loadWorkspaceHistory(including: [], excluding: [], eagerFirstPage: true).tasks }
 
     func loadWorkspaceHistory(including threadIDs: Set<String>, excluding deletedIDs: Set<String>) async throws -> WorkspaceHistory {
+        try await loadWorkspaceHistory(including: threadIDs, excluding: deletedIDs, eagerFirstPage: true)
+    }
+
+    func loadWorkspaceHistory(including threadIDs: Set<String>, excluding deletedIDs: Set<String>, eagerFirstPage: Bool) async throws -> WorkspaceHistory {
         try await core.start()
-        return try await core.loadWorkspaceHistory(including: threadIDs, excluding: deletedIDs)
+        return try await core.loadWorkspaceHistory(including: threadIDs, excluding: deletedIDs, eagerFirstPage: eagerFirstPage)
     }
 
     func readSavedChat(_ id: String) async throws -> AgentTask {
@@ -1681,6 +1708,7 @@ private extension CodexAppServerRuntime {
             if configuration.usesInstalledCLI {
                 try FileManager.default.createDirectory(at: configuration.cliProfile, withIntermediateDirectories: true,
                                                         attributes: [.posixPermissions: 0o700])
+                InstalledCodexCLI.linkUserAuthIfNeeded(from: configuration.legacyCLIProfile, to: configuration.cliProfile)
                 environment["CODEX_HOME"] = configuration.cliProfile.path
             }
             // The explicitly opted-in external test/backend retains only its
@@ -3644,8 +3672,10 @@ private extension CodexAppServerRuntime {
             }
         }
 
-        private func bundledThreadRecords(including openThreadIDs: Set<String>) async throws -> (records: [[String: Any]], savedChats: [SavedChatSummary]) {
-            var list = WorkspaceThreadList(eagerThreadIDs: openThreadIDs)
+        private func bundledThreadRecords(including openThreadIDs: Set<String>,
+                                          excluding deletedIDs: Set<String>,
+                                          eagerFirstPage: Bool) async throws -> (records: [[String: Any]], savedChats: [SavedChatSummary]) {
+            var list = WorkspaceThreadList(eagerThreadIDs: openThreadIDs, excludedThreadIDs: deletedIDs, eagerFirstPage: eagerFirstPage)
             var records: [[String: Any]] = []
             repeat {
                 var params: [String: Any] = [
@@ -3678,14 +3708,146 @@ private extension CodexAppServerRuntime {
             }
         }
 
-        private func readThread(_ threadID: String) async throws -> (record: [String: Any], history: Data) {
-            let history = try await request(method: "thread/read", params: ["threadId": threadID, "includeTurns": true])
+        private func readThread(_ threadID: String, includeTurns: Bool = true) async throws -> (record: [String: Any], history: Data) {
+            let history = try await request(method: "thread/read", params: ["threadId": threadID, "includeTurns": includeTurns])
+            let record = try Self.parseThreadRecord(threadID: threadID, from: history)
+            return (record, history)
+        }
+
+        private nonisolated static func parseThreadRecord(threadID: String, from history: Data) throws -> [String: Any] {
             let object = try JSONSerialization.jsonObject(with: history) as? [String: Any]
             let result = object?["result"] as? [String: Any]
             guard let record = result?["thread"] as? [String: Any], record["id"] as? String == threadID else {
                 throw RuntimeError.malformedResponse("thread/read returned a different thread")
             }
-            return (record, history)
+            return record
+        }
+
+        private struct ParsedThreadMetadata: Sendable {
+            let id: String
+            let cwd: String?
+            let preview: String
+            let name: String?
+            let statusType: String?
+            let updatedAt: Double?
+            let model: String?
+
+            func asRecord() -> [String: Any] {
+                var record: [String: Any] = ["id": id, "preview": preview]
+                if let cwd { record["cwd"] = cwd }
+                if let name { record["name"] = name }
+                if let statusType { record["status"] = ["type": statusType] }
+                if let updatedAt { record["updatedAt"] = updatedAt }
+                if let model { record["model"] = model }
+                return record
+            }
+        }
+
+        private struct ParsedRestoredHistory: Sendable {
+            let entries: [TimelineEntry]
+            let latestUserTurnID: String?
+            let restoredStatus: TaskStatus?
+            let restartInterruptedTurnID: String?
+            let rejectedTurns: Set<String>
+            let websiteFailures: [WebsiteTurnFailureStore.Record]
+            let turnDiffs: [AgentTurnDiff]?
+            let diffLoadError: String?
+        }
+
+        private struct ParsedThreadPayload: Sendable {
+            let metadata: ParsedThreadMetadata
+            let history: ParsedRestoredHistory?
+        }
+
+        private nonisolated static func parseThreadMetadata(
+            threadID: String,
+            record: [String: Any],
+            modelOverride: String? = nil
+        ) throws -> ParsedThreadMetadata {
+            guard record["id"] as? String == threadID else {
+                throw RuntimeError.malformedResponse("thread/read returned a different thread")
+            }
+            return ParsedThreadMetadata(
+                id: threadID,
+                cwd: record["cwd"] as? String,
+                preview: record["preview"] as? String ?? "",
+                name: record["name"] as? String,
+                statusType: (record["status"] as? [String: Any])?["type"] as? String,
+                updatedAt: (record["updatedAt"] as? NSNumber)?.doubleValue,
+                model: modelOverride ?? (record["model"] as? String)
+            )
+        }
+
+        private nonisolated static func parseRestoredHistory(
+            threadID: String,
+            turns: [[String: Any]],
+            codexHomePath: String
+        ) throws -> ParsedRestoredHistory {
+            let nativeStore = try NativeFailureEvidenceStore(
+                directory: URL(fileURLWithPath: codexHomePath).appendingPathComponent("heydash-native-failures", isDirectory: true))
+            let failures = try nativeStore.load(threadID: threadID)
+            let historyTurnIDs = AppServerThreadHistoryContract.turnIDs(in: turns)
+            let websiteStore = WebsiteTurnFailureStore(
+                directory: URL(fileURLWithPath: codexHomePath).appendingPathComponent("WebsiteTurnFailureStore-v1", isDirectory: true))
+            let websiteFailures = ((try? websiteStore.load(threadID: threadID)) ?? [])
+                .filter { historyTurnIDs.contains($0.turnID) }
+            let rejectedTurns = Set(failures.map(\.turnID) + websiteFailures.map(\.turnID))
+            let entries = NativeFailureEvidenceStore.restoringFailures(
+                failures,
+                in: try AppServerThreadHistoryContract.entries(fromTurns: turns, excludingAssistantTurns: rejectedTurns))
+            let latestTurnID = AppServerThreadHistoryContract.latestUserTurnID(in: turns)
+            let restoredStatus = AppServerThreadHistoryContract.latestUserTurnStatus(
+                in: turns, rejectedTurns: rejectedTurns, failedTurns: Set(websiteFailures.map(\.turnID)))
+            let interrupted = AppServerThreadHistoryContract.restartInterruptedTurnID(in: turns, rejectedTurns: rejectedTurns)
+            let diffStore = AgentTurnDiffStore(
+                directory: URL(fileURLWithPath: codexHomePath, isDirectory: true).appendingPathComponent("ComputaTurnDiffs", isDirectory: true))
+            let turnDiffs: [AgentTurnDiff]?
+            let diffLoadError: String?
+            do {
+                turnDiffs = AppServerThreadHistoryContract.turnDiffs(in: turns, saved: try diffStore.load(threadID: threadID))
+                diffLoadError = nil
+            } catch {
+                turnDiffs = nil
+                diffLoadError = error.localizedDescription
+            }
+            return ParsedRestoredHistory(
+                entries: entries,
+                latestUserTurnID: latestTurnID,
+                restoredStatus: restoredStatus,
+                restartInterruptedTurnID: interrupted,
+                rejectedTurns: rejectedTurns,
+                websiteFailures: websiteFailures,
+                turnDiffs: turnDiffs,
+                diffLoadError: diffLoadError
+            )
+        }
+
+        private nonisolated static func parseRestoredHistory(
+            threadID: String,
+            data: Data,
+            codexHomePath: String
+        ) throws -> ParsedRestoredHistory {
+            try parseRestoredHistory(
+                threadID: threadID,
+                turns: try AppServerThreadHistoryContract.savedTurns(data),
+                codexHomePath: codexHomePath)
+        }
+
+        private nonisolated static func parseThreadPayload(
+            threadID: String,
+            data: Data,
+            modelOverride: String?,
+            includeTurns: Bool,
+            codexHomePath: String
+        ) throws -> ParsedThreadPayload {
+            let record = try parseThreadRecord(threadID: threadID, from: data)
+            let metadata = try parseThreadMetadata(threadID: threadID, record: record, modelOverride: modelOverride)
+            guard includeTurns else { return ParsedThreadPayload(metadata: metadata, history: nil) }
+            guard let turns = record["turns"] as? [[String: Any]] else {
+                throw AgentRPCError(object: ["code": -32603, "message": "Saved chat history could not be read."])
+            }
+            let history = try parseRestoredHistory(threadID: threadID, turns: turns, codexHomePath: codexHomePath)
+            return ParsedThreadPayload(metadata: metadata, history: history)
         }
 
         private func migrationClient(candidates: [URL]) -> PrivateCodexCLIClient {
@@ -3694,10 +3856,12 @@ private extension CodexAppServerRuntime {
                 codexHome: configuration.cliProfile)
         }
 
-        private func readOwnedCLIThread(_ id: String, using client: PrivateCodexCLIClient) async throws -> (record: [String: Any], history: Data) {
+        private func readOwnedCLIThread(_ id: String, using client: PrivateCodexCLIClient,
+                                        sourceIndex: InstalledCLIHistoryMigration.RolloutIndex? = nil) async throws -> (record: [String: Any], history: Data) {
             guard let entry = try cliThreads.entry(threadID: id) else { throw CocoaError(.fileNoSuchFile) }
             if !entry.isPrivate {
-                let file = try InstalledCLIHistoryMigration.copyIfNeeded(id: id, from: configuration.legacyCLIProfile, to: configuration.cliProfile)
+                let file = try InstalledCLIHistoryMigration.copyIfNeeded(
+                    id: id, from: configuration.legacyCLIProfile, to: configuration.cliProfile, sourceIndex: sourceIndex)
                 try await client.indexPrivateRollout(file, id: id)
             }
             var result = try await readThread(id)
@@ -3720,23 +3884,124 @@ private extension CodexAppServerRuntime {
             return task
         }
 
-        func loadWorkspaceHistory(including openThreadIDs: Set<String>, excluding deletedIDs: Set<String>) async throws -> WorkspaceHistory {
+        func loadWorkspaceHistory(including openThreadIDs: Set<String>, excluding deletedIDs: Set<String>,
+                                  eagerFirstPage: Bool = true) async throws -> WorkspaceHistory {
             var records: [[String: Any]] = []
             var histories: [String: Data] = [:]
+            var preparsedHistories: [String: ParsedRestoredHistory] = [:]
             var unavailable: [AgentTask] = []
             var savedChats: [SavedChatSummary] = []
             if case .installedCLI(let candidates) = configuration.executable {
-                let client = migrationClient(candidates: candidates)
-                for (id, model) in try cliThreads.entries() where !deletedIDs.contains(id.lowercased()) {
-                    do {
-                        let thread = try await readOwnedCLIThread(id, using: client)
-                        records.append(thread.record)
-                        histories[id] = thread.history
-                    } catch { unavailable.append(InstalledCodexCLI.unavailableTask(threadID: id, modelID: model, error: error)) }
+                let excluded = Set(deletedIDs.map(AgentTask.identityKey))
+                let eager = Set(openThreadIDs.map(AgentTask.identityKey))
+                var legacyIDs: [(id: String, model: String)] = []
+                var eagerPrivateIDs: [(id: String, model: String)] = []
+                var summaryPrivateIDs: [(id: String, model: String)] = []
+                for (id, model) in try cliThreads.entries() where !excluded.contains(AgentTask.identityKey(id)) {
+                    let isPrivate = (try? cliThreads.entry(threadID: id)?.isPrivate) ?? false
+                    if !isPrivate {
+                        legacyIDs.append((id, model))
+                    } else if eagerFirstPage || eager.contains(AgentTask.identityKey(id)) {
+                        eagerPrivateIDs.append((id, model))
+                    } else {
+                        summaryPrivateIDs.append((id, model))
+                    }
                 }
-                await client.close()
-            } else { (records, savedChats) = try await bundledThreadRecords(including: openThreadIDs) }
-            var tasks = try await restoreTasks(records, histories: histories)
+
+                // Fetch and parse already-private CLI threads concurrently (bounded) so
+                // large transcripts decode once across cores instead of serially on the actor.
+                struct CLIFetchItem: Sendable {
+                    let id: String
+                    let model: String
+                    let includeTurns: Bool
+                }
+                let fetchQueue = eagerPrivateIDs.map { CLIFetchItem(id: $0.id, model: $0.model, includeTurns: true) }
+                    + summaryPrivateIDs.map { CLIFetchItem(id: $0.id, model: $0.model, includeTurns: false) }
+                let codexHomePath = configuration.codexHomePath
+                if !fetchQueue.isEmpty {
+                    let fetched = await withTaskGroup(of: (CLIFetchItem, Result<ParsedThreadPayload, Error>).self) { group in
+                        let limit = 4
+                        var next = 0
+                        func enqueue() {
+                            guard next < fetchQueue.count else { return }
+                            let item = fetchQueue[next]
+                            next += 1
+                            group.addTask {
+                                do {
+                                    let data = try await self.request(
+                                        method: "thread/read",
+                                        params: ["threadId": item.id, "includeTurns": item.includeTurns])
+                                    let payload = try Self.parseThreadPayload(
+                                        threadID: item.id, data: data, modelOverride: item.model,
+                                        includeTurns: item.includeTurns, codexHomePath: codexHomePath)
+                                    return (item, .success(payload))
+                                } catch {
+                                    return (item, .failure(error))
+                                }
+                            }
+                        }
+                        for _ in 0..<min(limit, fetchQueue.count) { enqueue() }
+                        var results: [(CLIFetchItem, Result<ParsedThreadPayload, Error>)] = []
+                        while let result = await group.next() {
+                            results.append(result)
+                            enqueue()
+                        }
+                        return results
+                    }
+                    var promotedActive: [(id: String, model: String)] = []
+                    for (item, outcome) in fetched {
+                        switch outcome {
+                        case .failure(let error):
+                            unavailable.append(InstalledCodexCLI.unavailableTask(threadID: item.id, modelID: item.model, error: error))
+                        case .success(let payload):
+                            if item.includeTurns {
+                                records.append(payload.metadata.asRecord())
+                                if let parsed = payload.history { preparsedHistories[item.id] = parsed }
+                            } else if payload.metadata.statusType == "active" {
+                                promotedActive.append((item.id, item.model))
+                            } else {
+                                savedChats.append(SavedChatSummary(
+                                    id: taskForThread[item.id] ?? item.id,
+                                    title: AppServerThreadHistoryContract.displayTitle(
+                                        name: payload.metadata.name, preview: payload.metadata.preview),
+                                    workspace: payload.metadata.cwd ?? "",
+                                    updatedAt: payload.metadata.updatedAt ?? 0))
+                            }
+                        }
+                    }
+                    for active in promotedActive {
+                        do {
+                            let data = try await request(method: "thread/read", params: ["threadId": active.id, "includeTurns": true])
+                            let payload = try Self.parseThreadPayload(
+                                threadID: active.id, data: data, modelOverride: active.model,
+                                includeTurns: true, codexHomePath: codexHomePath)
+                            records.append(payload.metadata.asRecord())
+                            if let parsed = payload.history { preparsedHistories[active.id] = parsed }
+                        } catch {
+                            unavailable.append(InstalledCodexCLI.unavailableTask(threadID: active.id, modelID: active.model, error: error))
+                        }
+                    }
+                }
+
+                if !legacyIDs.isEmpty {
+                    let sourceIndex = try? InstalledCLIHistoryMigration.RolloutIndex(desktop: configuration.legacyCLIProfile)
+                    let client = migrationClient(candidates: candidates)
+                    for item in legacyIDs {
+                        do {
+                            let thread = try await readOwnedCLIThread(item.id, using: client, sourceIndex: sourceIndex)
+                            records.append(thread.record)
+                            histories[item.id] = thread.history
+                        } catch {
+                            unavailable.append(InstalledCodexCLI.unavailableTask(threadID: item.id, modelID: item.model, error: error))
+                        }
+                    }
+                    await client.close()
+                }
+            } else {
+                (records, savedChats) = try await bundledThreadRecords(
+                    including: openThreadIDs, excluding: deletedIDs, eagerFirstPage: eagerFirstPage)
+            }
+            var tasks = try await restoreTasks(records, histories: histories, preparsedHistories: preparsedHistories)
             for receipt in await webModelServer.latestCleanupReceipts() {
                 events.yield(.websiteSessionCleanupUpdated(receipt))
                 if receipt.outcome == .unconfirmed, let thread = receipt.threadID,
@@ -3748,8 +4013,10 @@ private extension CodexAppServerRuntime {
         }
 
         private func restoreTasks(_ records: [[String: Any]], histories: [String: Data],
+                                  preparsedHistories: [String: ParsedRestoredHistory] = [:],
                                   requireHistory: Bool = false) async throws -> [AgentTask] {
             var cachedHistories = histories
+            var cachedParsed = preparsedHistories
             var explicitlyNamedTaskIDs = Set<AgentTask.ID>()
             var tasks = records.compactMap { record -> AgentTask? in
                 guard let threadID = record["id"] as? String else { return nil }
@@ -3797,26 +4064,65 @@ private extension CodexAppServerRuntime {
                     entries: nativeFailureEntries(threadID: threadID)
                 )
             }
+            struct RestoreWorkItem: Sendable {
+                let index: Int
+                let threadID: String
+                let cachedHistory: Data?
+            }
+            var parsedResults = [Int: Result<ParsedRestoredHistory, Error>](minimumCapacity: tasks.count)
+            var workItems: [RestoreWorkItem] = []
             for index in tasks.indices {
                 let taskID = tasks[index].id
                 let threadID = threadForTask[taskID] ?? taskID
-                do {
-                    let history: Data
-                    if let cached = cachedHistories.removeValue(forKey: threadID) { history = cached }
-                    else { history = try await request(method: "thread/read", params: ["threadId": threadID, "includeTurns": true]) }
-                    let failures = try nativeFailureStore().load(threadID: threadID)
-                    let historyTurnIDs = try AppServerThreadHistoryContract.turnIDs(from: history)
-                    let websiteFailures = ((try? websiteTurnFailureStore().load(threadID: threadID)) ?? [])
-                        .filter { historyTurnIDs.contains($0.turnID) }
-                    let rejectedTurns = Set(failures.map(\.turnID) + websiteFailures.map(\.turnID))
-                    tasks[index].entries = NativeFailureEvidenceStore.restoringFailures(failures,
-                        in: try AppServerThreadHistoryContract.entries(from: history,
-                            excludingAssistantTurns: rejectedTurns))
+                if let preparsed = cachedParsed.removeValue(forKey: threadID) {
+                    parsedResults[index] = .success(preparsed)
+                } else {
+                    workItems.append(RestoreWorkItem(index: index, threadID: threadID, cachedHistory: cachedHistories.removeValue(forKey: threadID)))
+                }
+            }
+            let codexHomePath = configuration.codexHomePath
+            if !workItems.isEmpty {
+                let fetchedParsed = await withTaskGroup(of: (Int, Result<ParsedRestoredHistory, Error>).self) { group in
+                    let limit = 4
+                    var next = 0
+                    func enqueue() {
+                        guard next < workItems.count else { return }
+                        let item = workItems[next]
+                        next += 1
+                        group.addTask {
+                            do {
+                                let history: Data
+                                if let cached = item.cachedHistory { history = cached }
+                                else { history = try await self.request(method: "thread/read", params: ["threadId": item.threadID, "includeTurns": true]) }
+                                let parsed = try Self.parseRestoredHistory(
+                                    threadID: item.threadID, data: history, codexHomePath: codexHomePath)
+                                return (item.index, .success(parsed))
+                            } catch {
+                                return (item.index, .failure(error))
+                            }
+                        }
+                    }
+                    for _ in 0..<min(limit, workItems.count) { enqueue() }
+                    var results = [Int: Result<ParsedRestoredHistory, Error>](minimumCapacity: workItems.count)
+                    while let (index, outcome) = await group.next() {
+                        results[index] = outcome
+                        enqueue()
+                    }
+                    return results
+                }
+                for (index, outcome) in fetchedParsed { parsedResults[index] = outcome }
+            }
+            for index in tasks.indices {
+                let taskID = tasks[index].id
+                guard let outcome = parsedResults[index] else { continue }
+                switch outcome {
+                case .success(let parsed):
+                    tasks[index].entries = parsed.entries
                     if !explicitlyNamedTaskIDs.contains(taskID) {
                         tasks[index].title = AppServerThreadHistoryContract.displayTitle(name: nil,
                             preview: tasks[index].title, entries: tasks[index].entries)
                     }
-                    for record in websiteFailures {
+                    for record in parsed.websiteFailures {
                         guard let user = tasks[index].entries.first(where: { $0.kind == .user && $0.turnID == record.turnID }) else { continue }
                         var restored = record.entry
                         restored.activityGroupID = user.activityGroupID
@@ -3826,28 +4132,25 @@ private extension CodexAppServerRuntime {
                             tasks[index].entries.insert(restored, at: lastIndex + 1)
                         }
                     }
-                    let latestTurnID = try AppServerThreadHistoryContract.latestUserTurnID(from: history)
-                    if let latestTurnID { turnIdentity.restoreLatestTurnID(taskID: taskID, turnID: latestTurnID) }
-                    if (tasks[index].status != .running || latestTurnID.map(rejectedTurns.contains) == true),
-                       let restoredStatus = try AppServerThreadHistoryContract.latestUserTurnStatus(from: history,
-                            rejectedTurns: rejectedTurns, failedTurns: Set(websiteFailures.map(\.turnID))) {
+                    if let latestTurnID = parsed.latestUserTurnID {
+                        turnIdentity.restoreLatestTurnID(taskID: taskID, turnID: latestTurnID)
+                    }
+                    if (tasks[index].status != .running || parsed.latestUserTurnID.map(parsed.rejectedTurns.contains) == true),
+                       let restoredStatus = parsed.restoredStatus {
                         tasks[index].status = restoredStatus
                     }
-                    if tasks[index].status == .waiting, let interrupted = try AppServerThreadHistoryContract.restartInterruptedTurnID(
-                        from: history, rejectedTurns: rejectedTurns) {
+                    if tasks[index].status == .waiting, let interrupted = parsed.restartInterruptedTurnID {
                         tasks[index].restartInterruptedTurnID = interrupted
                         tasks[index].restartModelFromReceipt = tasksWithUnknownPersistedModel.contains(taskID)
                     }
-                    do {
-                        tasks[index].turnDiffs = try AppServerThreadHistoryContract.turnDiffs(from: history,
-                            saved: turnDiffStore().load(threadID: threadID))
-                        initializedDiffTurns[taskID] = Set(tasks[index].turnDiffs.map(\.id))
-                    }
-                    catch {
+                    if let turnDiffs = parsed.turnDiffs {
+                        tasks[index].turnDiffs = turnDiffs
+                        initializedDiffTurns[taskID] = Set(turnDiffs.map(\.id))
+                    } else if let diffLoadError = parsed.diffLoadError {
                         tasks[index].entries.append(TimelineEntry(kind: .system, title: "Saved changes unavailable",
-                            body: "The local diff record could not be loaded. Source files have not been changed. " + error.localizedDescription))
+                            body: "The local diff record could not be loaded. Source files have not been changed. " + diffLoadError))
                     }
-                } catch {
+                case .failure(let error):
                     if requireHistory { throw error }
                     if configuration.usesInstalledCLI { tasks[index].historyLoadError = error.localizedDescription }
                     tasks[index].entries.append(TimelineEntry(kind: .system, title: "Saved chat history unavailable",
@@ -3952,25 +4255,76 @@ private extension CodexAppServerRuntime {
             }
         }
 
-        private func receive(output data: Data, generation: UUID) {
-            guard !isShuttingDown, generation == serverGeneration, process != nil else { return }
-            outputBuffer.append(data)
+        private struct LargeRPCEnvelope: Decodable {
+            let id: Int?
+            let method: String?
+            let hasError: Bool
 
-            while let newline = outputBuffer.firstIndex(of: 0x0A) {
-                let lineData = Data(outputBuffer[..<newline])
-                let wireData = Data(outputBuffer[...newline])
-                outputBuffer.removeSubrange(...newline)
-                recordProtocolBytes(wireData, direction: "server_to_client")
-                guard !lineData.isEmpty,
-                      let line = String(data: lineData, encoding: .utf8)
-                else { continue }
-                receive(line: line)
+            enum CodingKeys: String, CodingKey { case id, method, error }
+
+            init(from decoder: Decoder) throws {
+                let container = try decoder.container(keyedBy: CodingKeys.self)
+                id = try? container.decodeIfPresent(Int.self, forKey: .id)
+                method = try? container.decodeIfPresent(String.self, forKey: .method)
+                hasError = container.contains(.error) && ((try? container.decodeNil(forKey: .error)) == false)
             }
         }
 
-        private func receive(line: String) {
-            guard let data = line.data(using: .utf8),
-                  let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        private func receive(output data: Data, generation: UUID) {
+            guard !isShuttingDown, generation == serverGeneration, process != nil else { return }
+            guard !data.isEmpty else { return }
+            // Only scan newly arrived bytes for 0x0A so multi-megabyte JSON-RPC
+            // responses (e.g. thread/read) stay O(N) instead of O(N^2).
+            let previousCount = outputBuffer.count
+            outputBuffer.append(data)
+            let totalCount = outputBuffer.count
+            var scanOffset = previousCount
+            var lineStart = 0
+            var lines: [Data] = []
+            while scanOffset < totalCount {
+                let foundOffset: Int? = outputBuffer.withUnsafeBytes { raw in
+                    guard let base = raw.baseAddress else { return nil }
+                    let remaining = totalCount - scanOffset
+                    guard remaining > 0,
+                          let match = memchr(base.advanced(by: scanOffset), 0x0A, remaining)
+                    else { return nil }
+                    return base.distance(to: match)
+                }
+                guard let newlineOffset = foundOffset else { break }
+                let startIndex = outputBuffer.index(outputBuffer.startIndex, offsetBy: lineStart)
+                let newlineIndex = outputBuffer.index(outputBuffer.startIndex, offsetBy: newlineOffset)
+                let lineData = Data(outputBuffer[startIndex..<newlineIndex])
+                if protocolTraceHandle != nil {
+                    let wireData = Data(outputBuffer[startIndex...newlineIndex])
+                    recordProtocolBytes(wireData, direction: "server_to_client")
+                }
+                if !lineData.isEmpty { lines.append(lineData) }
+                lineStart = newlineOffset + 1
+                scanOffset = lineStart
+            }
+            if lineStart >= totalCount {
+                outputBuffer.removeAll(keepingCapacity: totalCount <= 256 * 1024)
+            } else if lineStart > 0 {
+                outputBuffer.removeSubrange(..<outputBuffer.index(outputBuffer.startIndex, offsetBy: lineStart))
+            }
+            for lineData in lines {
+                guard !isShuttingDown, generation == serverGeneration, process != nil else { return }
+                receive(lineData: lineData)
+            }
+        }
+
+        private func receive(lineData: Data) {
+            if lineData.count > 65_536,
+               let envelope = try? JSONDecoder().decode(LargeRPCEnvelope.self, from: lineData),
+               let id = envelope.id,
+               envelope.method == nil,
+               !envelope.hasError,
+               let continuation = pending.removeValue(forKey: id) {
+                continuation.resume(returning: lineData)
+                return
+            }
+
+            guard let object = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any]
             else { return }
 
             if let id = (object["id"] as? NSNumber)?.intValue,
@@ -3979,7 +4333,7 @@ private extension CodexAppServerRuntime {
                 if let error = object["error"] as? [String: Any] {
                     continuation.resume(throwing: AgentRPCError(object: error))
                 } else {
-                    continuation.resume(returning: data)
+                    continuation.resume(returning: lineData)
                 }
                 return
             }

@@ -145,6 +145,70 @@ enum InstalledCodexCLI {
             .appendingPathComponent("InstalledCLI/Profile", isDirectory: true)
     }
 
+    /// Reuse the user's file-based Codex CLI credentials without sharing
+    /// sessions, SQLite history, or thread writer locks. Symlinking both
+    /// `auth.json` and its lock files keeps OAuth refresh-token rotation
+    /// synchronized with standalone `codex` and Codex desktop while keeping
+    /// all Kolmogor chat history isolated in `privateProfile`.
+    static func linkUserAuthIfNeeded(from userProfile: URL, to privateProfile: URL) {
+        let manager = FileManager.default
+        let sourceRoot = userProfile.resolvingSymlinksInPath()
+        let destRoot = privateProfile.resolvingSymlinksInPath()
+        guard sourceRoot != destRoot else { return }
+        let sourceAuth = sourceRoot.appendingPathComponent("auth.json")
+        guard isValidAuthFile(sourceAuth) else { return }
+        do {
+            try manager.createDirectory(at: privateProfile, withIntermediateDirectories: true,
+                                        attributes: [.posixPermissions: 0o700])
+        } catch { return }
+        let destAuth = privateProfile.appendingPathComponent("auth.json")
+        var destStat = stat()
+        if lstat(destAuth.path, &destStat) == 0 {
+            // Preserve an existing regular file (explicit private login or test fixture).
+            // Only ensure lock symlinks exist when `auth.json` already points to `sourceAuth`.
+            guard (destStat.st_mode & S_IFMT) == S_IFLNK,
+                  let target = try? manager.destinationOfSymbolicLink(atPath: destAuth.path),
+                  URL(fileURLWithPath: target, relativeTo: privateProfile).standardizedFileURL.path == sourceAuth.path
+            else { return }
+            linkAuthLocks(from: sourceRoot, to: privateProfile)
+            return
+        }
+        guard errno == ENOENT else { return }
+        linkAuthLocks(from: sourceRoot, to: privateProfile)
+        _ = symlink(sourceAuth.path, destAuth.path)
+    }
+
+    private static func isValidAuthFile(_ file: URL) -> Bool {
+        var st = stat()
+        guard stat(file.path, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_size > 0, st.st_size <= 1_048_576,
+              let data = try? Data(contentsOf: file),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return false }
+        if object["tokens"] is [String: Any] { return true }
+        if let key = object["OPENAI_API_KEY"] as? String, !key.isEmpty { return true }
+        if let mode = object["auth_mode"] as? String, !mode.isEmpty { return true }
+        return false
+    }
+
+    private static func linkAuthLocks(from sourceRoot: URL, to privateProfile: URL) {
+        for name in ["auth.lock", "auth.json.lock"] {
+            let source = sourceRoot.appendingPathComponent(name)
+            let dest = privateProfile.appendingPathComponent(name)
+            var destStat = stat()
+            if lstat(dest.path, &destStat) == 0 {
+                // Replace a 0-byte local lock file created while signed out so
+                // concurrent token refreshes serialize on the shared lock inode.
+                guard (destStat.st_mode & S_IFMT) == S_IFREG, destStat.st_size == 0 else { continue }
+                guard unlink(dest.path) == 0 else { continue }
+            } else if errno != ENOENT {
+                continue
+            }
+            _ = symlink(source.path, dest.path)
+        }
+    }
+
     static var candidateURLs: [URL] {
         let home = FileManager.default.homeDirectoryForCurrentUser
         return [home.appendingPathComponent(".local/bin/codex").path,
@@ -248,6 +312,39 @@ enum InstalledCodexCLI {
 }
 
 extension InstalledCodexCLI {
+    private struct CandidateFingerprint: Hashable, Sendable {
+        let path: String
+        let device: UInt64
+        let inode: UInt64
+        let size: Int64
+        let modifiedSeconds: Int
+        let modifiedNanoseconds: Int
+
+        init?(url: URL) {
+            var st = stat()
+            guard stat(url.path, &st) == 0 else { return nil }
+            path = url.path
+            device = UInt64(bitPattern: Int64(st.st_dev))
+            inode = UInt64(st.st_ino)
+            size = Int64(st.st_size)
+            modifiedSeconds = st.st_mtimespec.tv_sec
+            modifiedNanoseconds = st.st_mtimespec.tv_nsec
+        }
+    }
+
+    private actor ExecutableCache {
+        private var resolved: [[CandidateFingerprint]: URL] = [:]
+
+        func lookup(_ key: [CandidateFingerprint]) -> URL? { resolved[key] }
+
+        func store(_ url: URL, for key: [CandidateFingerprint]) {
+            if resolved.count >= 16 { resolved.removeAll(keepingCapacity: true) }
+            resolved[key] = url
+        }
+    }
+
+    private static let executableCache = ExecutableCache()
+
     /// Probe in disposable homes. Only the selected server subsequently sees the user's CLI account.
     static func executable(candidates: [URL] = candidateURLs) async throws -> URL {
         var seen = Set<URL>()
@@ -255,6 +352,10 @@ extension InstalledCodexCLI {
             seen.insert($0).inserted && FileManager.default.isExecutableFile(atPath: $0.path)
         }
         guard !paths.isEmpty else { throw Failure.missing }
+        let fingerprints = paths.compactMap(CandidateFingerprint.init(url:))
+        if fingerprints.count == paths.count, let cached = await executableCache.lookup(fingerprints) {
+            return cached
+        }
         let best = await withTaskGroup(of: (Int, Version?).self) { group in
             for (index, path) in paths.enumerated() {
                 group.addTask { (index, try? await probe(path)) }
@@ -269,7 +370,11 @@ extension InstalledCodexCLI {
         }
         try Task.checkCancellation()
         guard let best else { throw Failure.incompatible }
-        return paths[best.index]
+        let selected = paths[best.index]
+        if fingerprints.count == paths.count {
+            await executableCache.store(selected, for: fingerprints)
+        }
+        return selected
     }
 
     struct Version: Comparable {

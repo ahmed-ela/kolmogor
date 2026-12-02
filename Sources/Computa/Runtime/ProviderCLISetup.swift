@@ -49,6 +49,7 @@ enum ProviderCLISetup {
             : InstalledCodexCLI.userProfile
         if route == InstalledCodexCLI.route {
             try FileManager.default.createDirectory(at: profile, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            InstalledCodexCLI.linkUserAuthIfNeeded(from: InstalledCodexCLI.userProfile, to: profile)
         }
         try await runInTerminal(arguments: arguments, profile: profile)
     }

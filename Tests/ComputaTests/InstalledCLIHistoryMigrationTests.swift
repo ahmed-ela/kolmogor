@@ -62,6 +62,134 @@ final class InstalledCLIHistoryMigrationTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: source), original)
     }
 
+    func testLinkUserAuthSymlinksAuthAndLocksWithoutSharingChatsOrOverwritingPrivateLogin() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let desktop = root.appendingPathComponent("desktop")
+        let profile = InstalledCodexCLI.privateProfile(appHome: root.path)
+        try FileManager.default.createDirectory(at: desktop, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: profile, withIntermediateDirectories: true)
+
+        // Invalid sentinel auth files are ignored.
+        let desktopAuth = desktop.appendingPathComponent("auth.json")
+        try Data("test credential sentinel".utf8).write(to: desktopAuth)
+        InstalledCodexCLI.linkUserAuthIfNeeded(from: desktop, to: profile)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: profile.appendingPathComponent("auth.json").path))
+
+        // Valid auth.json + lock files are symlinked, replacing an empty local lock file.
+        let profileLock = profile.appendingPathComponent("auth.lock")
+        try Data().write(to: profileLock)
+        try Data(#"{"auth_mode":"chatgpt","tokens":{"access_token":"a","refresh_token":"r"}}"#.utf8).write(to: desktopAuth)
+        InstalledCodexCLI.linkUserAuthIfNeeded(from: desktop, to: profile)
+        let profileAuth = profile.appendingPathComponent("auth.json")
+        XCTAssertEqual(
+            try FileManager.default.destinationOfSymbolicLink(atPath: profileAuth.path),
+            desktopAuth.resolvingSymlinksInPath().path
+        )
+        XCTAssertEqual(
+            try FileManager.default.destinationOfSymbolicLink(atPath: profileLock.path),
+            desktop.resolvingSymlinksInPath().appendingPathComponent("auth.lock").path
+        )
+        XCTAssertEqual(
+            try FileManager.default.destinationOfSymbolicLink(atPath: profile.appendingPathComponent("auth.json.lock").path),
+            desktop.resolvingSymlinksInPath().appendingPathComponent("auth.json.lock").path
+        )
+
+        // An existing independent private auth.json is never overwritten.
+        let secondProfile = root.appendingPathComponent("private-custom")
+        try FileManager.default.createDirectory(at: secondProfile, withIntermediateDirectories: true)
+        let customAuth = secondProfile.appendingPathComponent("auth.json")
+        let customPayload = Data(#"{"OPENAI_API_KEY":"custom-private-key"}"#.utf8)
+        try customPayload.write(to: customAuth)
+        InstalledCodexCLI.linkUserAuthIfNeeded(from: desktop, to: secondProfile)
+        var st = stat()
+        XCTAssertEqual(lstat(customAuth.path, &st), 0)
+        XCTAssertEqual(st.st_mode & S_IFMT, S_IFREG)
+        XCTAssertEqual(try Data(contentsOf: customAuth), customPayload)
+
+        // Batch RolloutIndex locates rollouts in a single scan.
+        let source = try seedRollout(in: desktop)
+        let index = try InstalledCLIHistoryMigration.RolloutIndex(desktop: desktop)
+        let copied = try InstalledCLIHistoryMigration.copyIfNeeded(id: id, from: desktop, to: secondProfile, sourceIndex: index)
+        XCTAssertEqual(try Data(contentsOf: copied), try Data(contentsOf: source))
+    }
+
+    func testLazyLoadingClosedPrivateCLIThreadsAndSharedAuth() async throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["KOLMOGOR_PRIVATE_CLI_TEST"] == "1", "Opt in to the installed Codex app-server with disposable profiles.")
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let desktop = root.appendingPathComponent("desktop")
+        let profile = InstalledCodexCLI.privateProfile(appHome: root.path)
+        let openID = id
+        let closedID = UUID().uuidString.lowercased()
+
+        func seed(threadID: String, marker: String) throws {
+            let dir = desktop.appendingPathComponent("sessions/2026/12/01")
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let file = dir.appendingPathComponent("rollout-2026-12-01T09-00-00-\(threadID).jsonl")
+            let ts = "2026-12-01T09:00:00.000Z"
+            let turn = UUID().uuidString.lowercased()
+            let records: [(String, [String: Any])] = [
+                ("session_meta", ["id": threadID, "session_id": threadID, "timestamp": ts, "cwd": desktop.path,
+                                  "originator": "kolmogor_test", "cli_version": "0.171.0", "source": "vscode",
+                                  "model_provider": "openai", "history_mode": "paginated", "base_instructions": ["text": ""]]),
+                ("event_msg", ["type": "task_started", "turn_id": turn, "started_at": 1796115600]),
+                ("event_msg", ["type": "item_completed", "thread_id": threadID, "turn_id": turn,
+                               "item": ["type": "UserMessage", "id": "u0", "content": [["type": "text", "text": marker, "text_elements": []]]]]),
+                ("event_msg", ["type": "item_completed", "thread_id": threadID, "turn_id": turn,
+                               "item": ["type": "AgentMessage", "id": "a0", "content": [["type": "Text", "text": "reply-" + marker]]]]),
+                ("event_msg", ["type": "task_complete", "turn_id": turn, "last_agent_message": "reply-" + marker, "completed_at": 1796115601]),
+            ]
+            var data = Data()
+            for (ordinal, record) in records.enumerated() {
+                data.append(try JSONSerialization.data(withJSONObject: ["timestamp": ts, "ordinal": ordinal, "type": record.0, "payload": record.1]))
+                data.append(10)
+            }
+            try data.write(to: file)
+        }
+        try seed(threadID: openID, marker: "open-marker")
+        try seed(threadID: closedID, marker: "closed-marker")
+        try Data(#"{"OPENAI_API_KEY":"synthetic-shared-auth"}"#.utf8).write(to: desktop.appendingPathComponent("auth.json"))
+
+        var config = CodexAppServerRuntime.Configuration.localQwen
+        config.executable = .installedCLI()
+        config.installedCLIProfile = profile
+        config.legacyCLIProfile = desktop
+        config.backend = .external
+        config.modelProvider = "openai"
+        config.codexHomePath = root.appendingPathComponent("InstalledCLI").path
+        config.workspacePath = root.appendingPathComponent("workspace").path
+        let owned = InstalledCodexCLI.Threads(home: config.codexHomePath)
+        try FileManager.default.createDirectory(at: owned.directory, withIntermediateDirectories: true)
+        try Data(model.utf8).write(to: owned.directory.appendingPathComponent(openID))
+        try Data(model.utf8).write(to: owned.directory.appendingPathComponent(closedID))
+
+        // First boot migrates both threads and links desktop/auth.json automatically.
+        let first = CodexAppServerRuntime(configuration: config)
+        do {
+            let migrated = try await first.loadWorkspaceHistory(including: [openID], excluding: [], eagerFirstPage: true)
+            XCTAssertEqual(Set(migrated.tasks.map(\.id)), [openID, closedID])
+            let options = try await first.installedCLIModels()
+            XCTAssertFalse(options.isEmpty)
+        } catch { _ = await first.shutdown(); throw error }
+        _ = await first.shutdown()
+        XCTAssertEqual(
+            try FileManager.default.destinationOfSymbolicLink(atPath: profile.appendingPathComponent("auth.json").path),
+            desktop.resolvingSymlinksInPath().appendingPathComponent("auth.json").path
+        )
+
+        // Second boot with eagerFirstPage=false loads only openID eagerly and defers closedID to savedChats.
+        let second = CodexAppServerRuntime(configuration: config)
+        do {
+            let history = try await second.loadWorkspaceHistory(including: [openID], excluding: [], eagerFirstPage: false)
+            XCTAssertEqual(history.tasks.map(\.id), [openID])
+            XCTAssertEqual(history.savedChats.map(\.id), [closedID])
+            let hydrated = try await second.readSavedChat(closedID)
+            XCTAssertEqual(hydrated.entries.filter { $0.kind == .assistant }.map(\.body), ["reply-closed-marker"])
+        } catch { _ = await second.shutdown(); throw error }
+        _ = await second.shutdown()
+    }
+
     func testCompressedOwnedHistoryExpandsOnlyInPrivateProfile() async throws {
         let paths = ["/opt/homebrew/bin/zstd", "/usr/local/bin/zstd", "/usr/bin/zstd"]
         guard ProcessInfo.processInfo.environment["KOLMOGOR_PRIVATE_CLI_TEST"] == "1",

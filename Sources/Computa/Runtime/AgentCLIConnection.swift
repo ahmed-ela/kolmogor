@@ -69,16 +69,39 @@ actor AgentCLIConnection {
                     if count == 0 { break }
                     if count < 0 && errno == EINTR { continue }
                     guard count > 0 else { throw POSIXError(.EIO) }
+                    let previousCount = buffer.count
                     buffer.append(contentsOf: bytes.prefix(count))
-                    while let end = buffer.firstIndex(of: 10) {
-                        guard buffer.distance(from: buffer.startIndex, to: end) <= 8 * 1024 * 1024 else {
+                    let totalCount = buffer.count
+                    var scanOffset = previousCount
+                    var lineStart = 0
+                    var frames: [Data] = []
+                    while scanOffset < totalCount {
+                        let foundOffset: Int? = buffer.withUnsafeBytes { raw in
+                            guard let base = raw.baseAddress else { return nil }
+                            let remaining = totalCount - scanOffset
+                            guard remaining > 0,
+                                  let match = memchr(base.advanced(by: scanOffset), 0x0A, remaining)
+                            else { return nil }
+                            return base.distance(to: match)
+                        }
+                        guard let newlineOffset = foundOffset else { break }
+                        guard newlineOffset - lineStart <= 8 * 1024 * 1024 else {
                             throw AgentCLIError.protocolError("CLI response exceeded its frame limit.")
                         }
-                        let data = Data(buffer[..<end])
-                        buffer = Data(buffer[buffer.index(after: end)...])
-                        if !data.isEmpty { try await self?.receive(data) }
+                        let startIndex = buffer.index(buffer.startIndex, offsetBy: lineStart)
+                        let endIndex = buffer.index(buffer.startIndex, offsetBy: newlineOffset)
+                        let data = Data(buffer[startIndex..<endIndex])
+                        if !data.isEmpty { frames.append(data) }
+                        lineStart = newlineOffset + 1
+                        scanOffset = lineStart
+                    }
+                    if lineStart >= totalCount {
+                        buffer.removeAll(keepingCapacity: totalCount <= 256 * 1024)
+                    } else if lineStart > 0 {
+                        buffer.removeSubrange(..<buffer.index(buffer.startIndex, offsetBy: lineStart))
                     }
                     guard buffer.count <= 8 * 1024 * 1024 else { throw AgentCLIError.protocolError("CLI response exceeded its frame limit.") }
+                    for frame in frames { try await self?.receive(frame) }
                 }
                 await self?.close(reason: .protocolError("The CLI closed its connection."))
             } catch { await self?.close(reason: .protocolError("The CLI returned an invalid response.")) }

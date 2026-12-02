@@ -224,7 +224,7 @@ final class WorkspaceTabs {
 
     // Session-only history of explicit user closes. Closed pages retain no WebKit or tool handles.
     private(set) var recentlyClosed: [(content: ClosedTab, sectionIndex: Int, pinned: Bool)] = []
-    private var hasSavedAgents: Bool
+    private(set) var hasSavedAgents: Bool
     var browserSidePaneOpen = false
     var browserIsPrimary = false {
         didSet { if oldValue != browserIsPrimary { onChange?() } }

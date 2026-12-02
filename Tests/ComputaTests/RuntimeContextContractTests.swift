@@ -27,6 +27,26 @@ final class RuntimeContextContractTests: XCTestCase {
         XCTAssertThrowsError(try repeated.takePage(page([], next: "same")))
     }
 
+    func testWorkspaceHistoryExcludesDeletedAndDefersClosedPageOneWhenSavedWorkspaceExists() throws {
+        func page(_ ids: [String], next: String? = nil) throws -> Data {
+            let rows: [[String: Any]] = ids.map { ["id": $0, "preview": "Preview " + $0, "cwd": "/project",
+                "status": ["type": $0 == "running" ? "active" : "idle"]] }
+            return try JSONSerialization.data(withJSONObject: ["result": ["data": rows, "nextCursor": next as Any]])
+        }
+        let openID = UUID().uuidString
+        let deletedID = UUID().uuidString
+        var list = WorkspaceThreadList(
+            eagerThreadIDs: [openID],
+            excludedThreadIDs: [deletedID.lowercased(), "deleted-closed"],
+            eagerFirstPage: false
+        )
+        let pageOne = try list.takePage(page([deletedID.uppercased(), "closed-1", openID.lowercased(), "running", "deleted-closed"], next: "page2"))
+        XCTAssertEqual(pageOne.compactMap { $0["id"] as? String }, [openID.lowercased(), "running"])
+        let pageTwo = try list.takePage(page(["closed-2", deletedID.lowercased()]))
+        XCTAssertTrue(pageTwo.isEmpty)
+        XCTAssertEqual(list.savedChats.map(\.id), ["closed-1", "closed-2"])
+    }
+
     func testIntermediateContextFullSentinelDoesNotInterruptSuccessfulCompaction() {
         var guardrail = AppServerCompactionProgressGuard()
         guardrail.observeTurnStart(taskID: "task", turnID: "turn")
