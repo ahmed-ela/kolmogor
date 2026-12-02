@@ -196,6 +196,8 @@ export interface AppSnapshot {
   draftHandoff?: { id: string; drafts: Record<string, string> };
   sidebarDropTarget?: boolean;
   workspaceOrder?: WorkspaceTab[];
+  workspaceSpaces?: { id: string; name: string }[];
+  currentSpaceID?: string;
   workspacePinnedCount?: number;
   savedChats?: { id: string; title: string; workspace: string; updatedAt: number }[];
   restoringAgents?: Record<string, string>;
@@ -290,6 +292,8 @@ export type NativeAction =
   | { action: 'reviewMutation'; taskID: string; snapshotID: string; operation: ReviewOperation; fileID?: string; hunkID?: string }
   | { action: 'openReviewFile'; taskID: string; snapshotID: string; fileID: string }
   | { action: 'showSettings' }
+  | { action: 'showSpaces'; from: string }
+  | { action: 'selectSpace'; from: string; id: string }
   | { action: 'openWorkspaceAccount' }
   | { action: 'importChromeProfile' }
   | { action: 'dismissSettings' }

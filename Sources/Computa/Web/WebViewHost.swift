@@ -116,6 +116,11 @@ struct WebWorkspaceView: View {
         .onChange(of: state.addressableBrowserPage(in: windowTabs)) { _, current in
             if current != editingBrowserID { editingBrowserID = nil }
         }
+        .onChange(of: windowTabs.activeSpace.id) { _, _ in
+            launcherPresented = false
+            launcherError = nil
+            editingBrowserID = nil
+        }
         .onChange(of: commandPanelPresented) { _, presented in if presented { sidebarPeeked = false } }
         .onChange(of: launcherAllowed) { _, allowed in
             if !allowed {

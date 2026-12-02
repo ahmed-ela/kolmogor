@@ -336,6 +336,29 @@ final class AppStateQueueTests: XCTestCase {
         XCTAssertEqual(userText(state), ["For original task"])
     }
 
+    func testSpaceSwitchKeepsRunningTurnAndDrainsItsQueueInBackground() async throws {
+        let (state, runtime) = fixture(running: true)
+        let home = state.workspaceTabs.activeSpace.id
+        _ = await state.submitOrQueue(prompt: "Continue in the background", toTaskID: taskID)
+        let other = try XCTUnwrap(state.createSpace(named: "Research"))
+        let agent = try state.createAgent(name: "Reader", select: true)
+        XCTAssertNotEqual(home, other)
+        XCTAssertFalse(state.openWorkspaceTabs.contains(.agent(taskID)))
+        XCTAssertTrue(state.activeTurnTaskIDs.contains(taskID))
+        XCTAssertEqual(queueText(state), ["Continue in the background"])
+        state.apply(.taskStatusChanged(taskID: taskID, status: .completed))
+        try await waitForSubmissionCount(1, runtime: runtime)
+        await settleScheduledWork()
+        let calls = await runtime.submissions
+        XCTAssertEqual(calls.map(\.taskID), [taskID])
+        XCTAssertEqual(state.selectedTaskID, agent.id)
+        XCTAssertEqual(state.workspaceTabs.activeSpace.id, other)
+        XCTAssertEqual(state.selectedTask?.entries.count, 0)
+        state.selectSpace(home)
+        XCTAssertEqual(state.selectedTaskID, taskID)
+        XCTAssertEqual(userText(state), ["Continue in the background"])
+    }
+
     func testKnownPreflightRejectionAllowsModelChangeButRequiresManualResume() async throws {
         let (state, runtime) = fixture()
         await runtime.rejectNextSubmissionBeforeDispatch()

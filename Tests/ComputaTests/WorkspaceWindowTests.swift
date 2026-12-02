@@ -5,6 +5,139 @@ import XCTest
 
 @MainActor
 final class WorkspaceWindowTests: XCTestCase {
+    func testWholeSpacesRestoreSelectionsPagesMovesAndAnEmptySpaceAcrossLaunch() throws {
+        let prefs = isolatedTestPreferences()
+        let profile = UUID() // Only identifier-backed stores opt in to page restoration.
+        let session = EmbeddedBrowserSession(profileID: profile, defaults: prefs)
+        let state = AppState(tasks: [], preferences: prefs, browserSession: session)
+        defer { session.shutdown() }
+        let home = state.workspaceTabs.activeSpace.id
+        let a = try state.createAgent(name: "Writer", select: true)
+        let p = try session.createTab()
+        let page = try XCTUnwrap(session.humanTab(id: p))
+        let live = try XCTUnwrap(session.webView(for: p))
+        state.isBrowserPresented = true
+        let research = try XCTUnwrap(state.createSpace(named: "Research"))
+        XCTAssertTrue(state.openWorkspaceTabs.isEmpty)
+        XCTAssertTrue(state.windowBrowserTabs.isEmpty)
+        XCTAssertNil(state.selectedTaskID)
+        XCTAssertNil(state.displayedBrowserTab)
+        XCTAssertFalse(state.isBrowserPresented)
+        XCTAssertNil(state.createSpace(named: " research "))
+        let b = try state.createAgent(name: "Reader", select: true)
+        let q = try session.createTab()
+        let other = try XCTUnwrap(session.humanTab(id: q))
+        state.isBrowserPresented = true
+        state.renameSpace(research, to: "Reading")
+        state.selectAdjacentSpace(-1)
+        XCTAssertEqual(state.selectedTaskID, a.id)
+        XCTAssertEqual(state.displayedBrowserTab?.id, p)
+        XCTAssertTrue(session.webView(for: p) === live)
+        XCTAssertTrue(state.isBrowserPresented)
+        XCTAssertEqual(WebUISnapshot(state: state).tasks.map(\.id), [a.id])
+        state.moveTab(.browser(page.workspaceID), toSpace: research)
+        XCTAssertTrue(state.windowBrowserTabs.isEmpty)
+        state.selectSpace(research)
+        XCTAssertEqual(Set(state.windowBrowserTabs.map(\.workspaceID)), [other.workspaceID, page.workspaceID])
+        XCTAssertEqual(state.displayedBrowserTab?.workspaceID, other.workspaceID)
+        XCTAssertTrue(session.webView(for: p) === live)
+        state.selectSpace(home)
+        state.moveTab(.agent(a.id), toSpace: research)
+        XCTAssertNil(state.selectedTaskID)
+        XCTAssertTrue(WebUISnapshot(state: state).tasks.isEmpty)
+        state.selectSpace(research)
+        let empty = try XCTUnwrap(state.createSpace(named: "Later"))
+        state.saveWorkspace()
+        let fresh = EmbeddedBrowserSession(profileID: profile, defaults: prefs)
+        let restored = AppState(tasks: [], preferences: prefs, browserSession: fresh)
+        defer { fresh.shutdown() }
+        XCTAssertEqual(restored.workspaceTabs.activeSpace.id, empty)
+        XCTAssertNil(restored.selectedTaskID)
+        XCTAssertNil(restored.displayedBrowserTab)
+        XCTAssertTrue(restored.openWorkspaceTabs.isEmpty)
+        restored.removeEmptySpace(empty)
+        XCTAssertEqual(restored.workspaceTabs.activeSpace.id, research)
+        XCTAssertEqual(restored.workspaceTabs.activeSpace.name, "Reading")
+        XCTAssertEqual(restored.selectedTaskID, b.id)
+        XCTAssertEqual(restored.displayedBrowserTab?.workspaceID, other.workspaceID)
+        XCTAssertEqual(Set(restored.windowBrowserTabs.map(\.workspaceID)), [page.workspaceID, other.workspaceID])
+        restored.removeEmptySpace(research)
+        XCTAssertEqual(restored.workspaceTabs.spaces.count, 2)
+        restored.presentSettings()
+        restored.selectSpace(home)
+        XCTAssertEqual(restored.workspaceTabs.activeSpace.id, research)
+        XCTAssertNil(restored.createSpace(named: "Blocked"))
+    }
+
+    func testSpaceMembershipMigratesThroughThreadBindingsAndWindowTransfers() throws {
+        let prefs = isolatedTestPreferences()
+        let tabs = WorkspaceTabs(defaults: prefs)
+        tabs.open(.agent("existing"))
+        tabs.spaces.append(.init(name: "Other"))
+        tabs.activeIndex = 1
+        tabs.open(.agent("draft"))
+        tabs.restoreBinding(draft: "draft", thread: "thread")
+        XCTAssertEqual(tabs.visibleOrder, [.agent("thread")])
+        let task = AgentTask(id: "thread", title: "Thread", summary: "", status: .completed, workspace: "", model: "local")
+        tabs.startConversation(after: task, newID: "fresh")
+        XCTAssertEqual(tabs.visibleOrder, [.agent("fresh")])
+        tabs.removeTransferred([.agent("fresh")])
+        let detached = WorkspaceTabs(temporaryFor: tabs)
+        detached.insertTransferred([.agent("fresh")], pinned: [], before: nil)
+        XCTAssertTrue(tabs.visibleOrder.isEmpty)
+        XCTAssertEqual(detached.visibleOrder, [.agent("fresh")])
+        XCTAssertEqual(tabs.order, [.agent("existing")])
+    }
+
+    func testSpaceBackgroundBrowserToolsCreateInOriginWithoutRevealingOrRetargeting() async throws {
+        let prefs = isolatedTestPreferences()
+        let session = EmbeddedBrowserSession(persistent: false, defaults: prefs)
+        defer { session.shutdown() }
+        let state = AppState(tasks: [], preferences: prefs, browserSession: session)
+        let first = try state.createAgent(name: "Writer", select: true)
+        let home = state.workspaceTabs.activeSpace.id
+        let research = try XCTUnwrap(state.createSpace(named: "Reading"))
+        _ = try state.createAgent(name: "Reader", select: true)
+        let owned = try XCTUnwrap(session.humanTab(id: try session.createTab()))
+        let fixture = try InitialRequestHTTPFixture(finalStatus: 200, finalHTML: "<title>Background reference</title>")
+        let url = try await fixture.start().appendingPathComponent("human/final")
+        defer { fixture.stop() }
+        let args = try JSONSerialization.data(withJSONObject: ["url": url.absoluteString, "select": true, "show_browser": true])
+        _ = try await state.executeWorkspaceBrowserTool("browser_tab_create", argumentsData: args, callingTaskID: first.id)
+        let listed = try await state.executeWorkspaceBrowserTool("browser_tab_list", argumentsData: Data("{}".utf8), callingTaskID: first.id)
+        let data = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(listed.utf8)) as? [String: Any])
+        XCTAssertEqual(data["count"] as? Int, 1)
+        XCTAssertNotEqual(data["active_tab_id"] as? String, owned.id.uuidString)
+        XCTAssertEqual(state.workspaceTabs.activeSpace.id, research)
+        XCTAssertEqual(state.displayedBrowserTab?.id, owned.id)
+        XCTAssertEqual(state.windowBrowserTabs.map(\.id), [owned.id])
+        state.selectSpace(home)
+        XCTAssertEqual(state.selectedTaskID, first.id)
+        XCTAssertEqual(state.displayedBrowserTab?.url, url)
+        XCTAssertTrue(state.isBrowserPresented)
+    }
+
+    func testSpaceMixedLayoutRestoresPrimaryPageAndUnsentNewAgent() throws {
+        let prefs = isolatedTestPreferences()
+        let session = EmbeddedBrowserSession(persistent: false, defaults: prefs)
+        defer { session.shutdown() }
+        let state = AppState(tasks: [], preferences: prefs, browserSession: session, workspaceLayout: .mixedTabs)
+        let home = state.workspaceTabs.activeSpace.id
+        _ = try state.createAgent(name: "Main agent", select: true)
+        let page = try XCTUnwrap(session.humanTab(id: try session.createTab()))
+        state.selectWorkspaceTab(.browser(page.workspaceID))
+        let other = try XCTUnwrap(state.createSpace(named: "Writing"))
+        let draft = state.presentNewAgent()
+        state.selectSpace(home)
+        XCTAssertEqual(state.primaryBrowserID, page.workspaceID)
+        XCTAssertNil(state.workspaceTabs.newAgentDraft)
+        state.selectSpace(other)
+        XCTAssertTrue(state.workspaceTabs.showsNewAgent)
+        XCTAssertEqual(state.selectedTask?.id, draft.id)
+        XCTAssertTrue(state.windowBrowserTabs.isEmpty)
+    }
+
+
     func testColdStartShowsSavedRowsAndLastAgentBeforeHistoryArrives() throws {
         let prefs = isolatedTestPreferences()
         let tabs: [WorkspaceTabID] = [.agent("first"), .agent("last")]

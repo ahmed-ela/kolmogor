@@ -53,6 +53,9 @@ struct WebUISnapshot: Codable, Equatable, Sendable {
     var draftHandoff: WorkspaceTabs.DraftHandoff?
     var sidebarDropTarget: Bool?
     let workspaceOrder: [WorkspaceTabID]
+    struct SpaceLabel: Codable, Equatable, Sendable { let id: UUID; let name: String }
+    let workspaceSpaces: [SpaceLabel]
+    let currentSpaceID: UUID
     let workspacePinnedCount: Int
     let workspaceBrowsers: [WorkspaceBrowserSnapshot]
     let primaryBrowserID: String?
@@ -111,6 +114,15 @@ struct WebUISnapshot: Codable, Equatable, Sendable {
         draftHandoff = state.workspaceTabs.draftHandoff
         sidebarDropTarget = state.workspaceTabs.isDropTarget ? true : nil
         workspaceOrder = state.openWorkspaceTabs
+        let window = state.workspaceTabs
+        workspaceSpaces = window.spaces.map { SpaceLabel(id: $0.id, name: $0.name) }
+        currentSpaceID = window.activeSpace.id
+        // Filter presentation, never the canonical task list or its queues. Legacy saved chats
+        // stay discoverable in Main; secondary spaces show only their own conversations.
+        let includesLibrary = window.activeIndex == 0
+        let spaceAgents = Set((includesLibrary ? window.spaces.dropFirst().flatMap(\.members) : Array(window.activeSpace.members))
+            .filter { $0.kind == .agent }.map { $0.id.lowercased() })
+        func visibleAgent(_ id: String) -> Bool { includesLibrary != spaceAgents.contains(id.lowercased()) }
         let open = Set(workspaceOrder)
         workspacePinnedCount = mixesBrowserTabsInSidebar ? state.workspaceTabs.pinnedTabs.filter(open.contains).count : 0
         workspaceBrowsers = mixesBrowserTabsInSidebar ? state.browserSession.workspaceBrowserTabs.filter { open.contains(.browser($0.workspaceID)) }.map {
@@ -156,7 +168,7 @@ struct WebUISnapshot: Codable, Equatable, Sendable {
         priorAgentConversationIDs = prior.union(priorLocalIDs).sorted()
         agentNames = names
         agentAvatars = avatars
-        savedChats = state.savedChats
+        savedChats = state.savedChats.filter { visibleAgent($0.id) }
         // A window can paint its saved tabs before any backend has returned tasks.
         // Keep these references presentation-only: no fake tasks, prompts or read receipts.
         var pending: [String: String] = [:]
@@ -175,7 +187,7 @@ struct WebUISnapshot: Codable, Equatable, Sendable {
         } else {
             savedChatSelection = state.savedChatSelection
         }
-        tasks = state.tasks.map { task in
+        tasks = state.tasks.filter { visibleAgent($0.id) }.map { task in
             WebTaskSnapshot(
                 task,
                 includeEntries: task.id == state.selectedTaskID,

@@ -205,6 +205,17 @@ pre, code, .mono { font-family: ui-monospace, "SFMono-Regular", Menlo, monospace
 }
 .agent-rail-add:where(:hover, :focus-visible) { background: var(--surface-hover); }
 .agent-rail-add:active { translate: none; }
+.space-switcher { margin-top: auto; flex: none; display: flex; align-items: center; gap: 2px; border-top: 1px solid var(--border); padding: 3px var(--sidebar-inset); min-width: 0; }
+.space-switcher button { height: 28px; min-width: 24px; display: inline-flex; align-items: center; justify-content: center; padding: 2px 4px; border: 0; border-radius: 6px; background: transparent; color: var(--text-secondary); }
+.space-switcher button:is(:hover, :focus-visible):not(:disabled) { color: var(--text); background: var(--surface-hover); }
+.space-switcher button:disabled { opacity: .3; }
+.space-switcher .space-current { flex: 1; min-width: 0; gap: 6px; font-size: 12px; font-weight: 550; }
+.space-current span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.space-welcome { padding: 24px; text-align: center; }
+.space-welcome h2 { margin: 0; font-size: 18px; font-weight: 600; color: var(--text); }
+.space-welcome > div { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
+.space-welcome small { max-width: 34ch; color: var(--text-secondary); }
+.app-shell[data-native-host] .sidebar:has(.space-switcher)::after { margin-top: 0; }
 .sidebar[data-agent-list] .task-row.selected { color: var(--text); }
 .app-shell[data-native-host] .sidebar[data-agent-list]::after { margin-top: var(--rail-gap); }
 

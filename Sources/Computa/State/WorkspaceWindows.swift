@@ -124,15 +124,15 @@ extension AppState {
         source.removeTransferred(moved)
         destination.insertTransferred(tabs, pinned: pins, before: target)
         if let agent = source.selectedTaskID, moved.contains(.agent(agent)) {
-            source.selectedTaskID = source.order.first { $0.kind == .agent }?.id
+            source.selectedTaskID = source.visibleOrder.first { $0.kind == .agent }?.id
             source.selectedEntryID = nil
         }
         if let page = source.selectedPage, moved.contains(.browser(page)) {
-            source.selectedPage = source.order.first { $0.kind == .browser }.flatMap { UUID(uuidString: $0.id) }
+            source.selectedPage = source.visibleOrder.first { $0.kind == .browser }.flatMap { UUID(uuidString: $0.id) }
         }
         if let sourceSelection, moved.contains(sourceSelection) {
-            if source.order.isEmpty { source.browserIsPrimary = false }
-            else { selectTransferred(source.order[min(nextIndex, source.order.count - 1)], in: source) }
+            if source.visibleOrder.isEmpty { source.browserIsPrimary = false }
+            else { selectTransferred(source.visibleOrder[min(nextIndex, source.visibleOrder.count - 1)], in: source) }
         }
         handOffComposerDrafts(for: tabs, from: source, to: destination)
         selectTransferred(sourceSelection.flatMap { moved.contains($0) ? $0 : nil } ?? tabs[0], in: destination)

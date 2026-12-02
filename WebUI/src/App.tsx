@@ -1103,6 +1103,7 @@ export function App() {
   const nativeHost = Boolean(window.webkit?.messageHandlers?.localCodex);
   const [snapshot, setSnapshot] = useState<AppSnapshot | null>(nativeHost ? null : previewSnapshot);
   const [search, setSearch] = useState('');
+  useEffect(() => { setSearch(''); }, [snapshot?.currentSpaceID]);
   const draftState = useConversationDrafts(snapshot?.promptReceipts, snapshot?.draftHandoff,
     id => post({ action: 'acknowledgeDraftHandoff', id }));
   const focusSearchOnExpand = useRef(false);
@@ -1200,6 +1201,8 @@ export function App() {
   if (!snapshot) return nativeHost ? <LoadingView /> : <BridgeUnavailableView />;
 
   const task = selectedTask;
+  const namedSpace = (snapshot.workspaceSpaces?.length ?? 0) > 1
+    ? snapshot.workspaceSpaces?.find(space => space.id === snapshot.currentSpaceID) : undefined;
   return (
     <div className="app-shell" data-native-host={nativeHost ? 'true' : undefined} data-native-sidebar-controls={snapshot.nativeSidebarControls || undefined}
       style={nativeHost && !snapshot.allowsBrowserSidePane ? {
@@ -1232,6 +1235,14 @@ export function App() {
           </div>
         ) : task ? (
           <Conversation snapshot={snapshot} task={task} draftState={draftState} />
+        ) : namedSpace ? (
+          <section className="no-task-view space-welcome" aria-label="Space overview">
+            <Icon name="spaces" size={24} /><h2>{namedSpace.name}</h2>
+            <p>Start an agent or open a browser tab here.</p>
+            <div><Button onClick={createChat}>New agent</Button>
+              <Button variant="outline" onClick={() => post({ action: 'newWorkspaceBrowserTab' })}>New browser tab</Button></div>
+            <small>To bring existing work here, right-click an agent or tab and choose Move to Space.</small>
+          </section>
         ) : (
           <div className="no-task-view">
             <p>Choose a model for your next task.</p>

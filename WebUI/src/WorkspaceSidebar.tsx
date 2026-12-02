@@ -94,6 +94,15 @@ export function WorkspaceSidebar({ snapshot, search, setSearch, nativeHost, post
   const dragging = useRef<WorkspaceTab | null>(null);
   const tabList = useRef<HTMLElement | null>(null);
   const collapsed = sidebarIsCompact(snapshot);
+  const spaces = snapshot.workspaceSpaces ?? [];
+  const spaceIndex = spaces.findIndex(space => space.id === snapshot.currentSpaceID);
+  const currentSpace = spaces[spaceIndex];
+  const gesture = useRef({ last: -Infinity, distance: 0, switched: false });
+  const switchTo = (i: number) => {
+    if (!currentSpace || !spaces[i] || i === spaceIndex) return;
+    setSearch('');
+    post({ action: 'selectSpace', from: currentSpace.id, id: spaces[i].id });
+  };
   const viewedChat = displayedConversationID(snapshot);
   const items = useMemo(() => workspaceItems(snapshot, search), [snapshot, search]);
   const rows = useMemo(() => sidebarRows(items, !snapshot.mixesBrowserTabsInSidebar), [items, snapshot.mixesBrowserTabsInSidebar]);
@@ -108,7 +117,7 @@ export function WorkspaceSidebar({ snapshot, search, setSearch, nativeHost, post
     : 'agent:' + (snapshot.savedChatSelection?.id ?? snapshot.selectedTaskID ?? '').toLowerCase();
   useLayoutEffect(() => {
     if (tabList.current) tabList.current.scrollTop = 0;
-  }, [search]);
+  }, [search, snapshot.currentSpaceID]);
   useLayoutEffect(() => {
     const list = tabList.current;
     if (!list) return;
@@ -137,6 +146,19 @@ export function WorkspaceSidebar({ snapshot, search, setSearch, nativeHost, post
     <Icon name={snapshot.isTaskSidebarCollapsed ? 'sidebarOpen' : 'sidebarClose'} size={16} /></Button>;
   return <aside className={snapshot.sidebarDropTarget ? "sidebar workspace-drop-target" : "sidebar"} aria-label="Workspace navigation"
     data-agent-list={agents || undefined}
+    onWheel={event => {
+      if (!nativeHost || spaces.length < 2 || event.ctrlKey || event.metaKey) return;
+      const g = gesture.current, now = event.timeStamp;
+      if (now - g.last > 190) { g.distance = 0; g.switched = false; }
+      g.last = now;
+      if (Math.abs(event.deltaX) < 1 || Math.abs(event.deltaX) <= Math.abs(event.deltaY) * 1.5) return;
+      event.preventDefault();
+      if (g.switched) return;
+      const dx = event.deltaX * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? 100 : 1);
+      if (dx * g.distance < 0) g.distance = 0;
+      g.distance += dx;
+      if (Math.abs(g.distance) >= 44) { g.switched = true; switchTo(spaceIndex + Math.sign(g.distance)); }
+    }}
     style={{
       '--rail-width': rail.width + 'px', '--rail-center': rail.iconCenter + 'px',
       '--rail-expanded': rail.expandedWidth + 'px', '--rail-tile': rail.tile + 'px',
@@ -262,5 +284,16 @@ export function WorkspaceSidebar({ snapshot, search, setSearch, nativeHost, post
     </nav>
     {agents && onNewChat && <button className="agent-rail-add" type="button" aria-label="New agent" title="New agent (⇧⌘N)"
       onClick={onNewChat}><Icon name="plus" size={rail.iconSize} />{!collapsed && <span>New agent</span>}</button>}
+    {nativeHost && currentSpace && <div className="space-switcher" role="group" aria-label="Spaces">
+      {!collapsed && spaces.length > 1 && <button type="button" title="Previous space (⌥⌘←)" aria-label="Previous space"
+        disabled={spaceIndex === 0} onClick={() => switchTo(spaceIndex - 1)}><Icon name="back" size={14} /></button>}
+      <button type="button" className="space-current" aria-haspopup="menu" aria-label={'Spaces: ' + currentSpace.name}
+        title={currentSpace.name + ' · Manage spaces. Swipe left or right over the sidebar to switch.'} onClick={() => post({ action: 'showSpaces', from: currentSpace.id })}>
+        <Icon name="spaces" size={16} />
+        {!collapsed && <span>{spaces.length === 1 && currentSpace.name === 'Main' ? 'Spaces' : currentSpace.name}</span>}
+      </button>
+      {!collapsed && spaces.length > 1 && <button type="button" title="Next space (⌥⌘→)" aria-label="Next space"
+        disabled={spaceIndex === spaces.length - 1} onClick={() => switchTo(spaceIndex + 1)}><Icon name="chevron" size={14} /></button>}
+    </div>}
   </aside>;
 }
