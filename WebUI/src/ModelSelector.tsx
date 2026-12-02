@@ -85,7 +85,8 @@ export function groupModelOptions(options: ModelOption[], model: string, setups:
 }
 
 function effortLabel(value: string): string {
-  return value === 'xhigh' ? 'Extra high' : value.charAt(0).toUpperCase() + value.slice(1);
+  if (value === 'xhigh') return 'Extra high';
+  return value.split(/[_-]/).filter(Boolean).map((part) => part.charAt(0).toUpperCase() + part.slice(1)).join(' ');
 }
 
 function ThinkingEffortSubmenu({ option, selected, effort, disabled, onSelect }: {
@@ -115,7 +116,7 @@ function ThinkingEffortSubmenu({ option, selected, effort, disabled, onSelect }:
 
 type CLISetupOperation = Extract<NativeAction, { action: 'manageCLISetup' }>['operation'];
 export function ModelSelector({ options, model, thinkingEffort, label, disabled = false, className,
-  setups = [], canConnect = false, boundToRuntime = false, onConnect, onCLISetup, onRefresh, onSelect }: { boundToRuntime?: boolean; options: ModelOption[]; setups?: ModelProviderSetup[];
+  setups = [], canConnect = false, onConnect, onCLISetup, onRefresh, onSelect }: { boundToRuntime?: boolean; options: ModelOption[]; setups?: ModelProviderSetup[];
   onRefresh?: (action: WebsiteModelsRefreshAction) => void; canConnect?: boolean; onConnect?: (route: string) => void; onCLISetup?: (route: string, operation: CLISetupOperation) => void; model: string; label: string; disabled?: boolean;
   thinkingEffort?: string; className?: string; onSelect: (model: string, effort?: string) => void }) {
   const selected = options.find((option) => option.id === model);
@@ -123,9 +124,7 @@ export function ModelSelector({ options, model, thinkingEffort, label, disabled 
   const effortText = thinkingEffort && selected && !selected.thinkingEfforts?.includes(thinkingEffort)
     ? (selected.thinkingEfforts?.length ? 'Choose effort' : 'Reselect model')
     : displayedEffort && effortLabel(displayedEffort);
-  const cliRoute = model.startsWith('cli/') ? model.split('/').slice(0, 2).join('/') : undefined;
-  const groups = groupModelOptions(options, model, setups).filter(group =>
-    !boundToRuntime || (cliRoute ? group.route === cliRoute : !group.route.startsWith('cli/')));
+  const groups = groupModelOptions(options, model, setups);
   const needsSelection = setups.length > 0 && (!selected || selected.available === false || selected.selectable === false);
   const setupLabel = groups.some(group => group.options.some(option => option.available !== false)) ? 'Choose model' : 'Connect a provider';
   const [open, setOpen] = useState(false);

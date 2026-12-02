@@ -15,9 +15,9 @@ const render = (value: ActivityGroup, manualOpen?: boolean) => renderToStaticMar
 })).html;
 
 describe('unified activity disclosure', () => {
-  test('starts open while working and exposes an activity region', () => {
+  test('starts collapsed while working and exposes an activity region', () => {
     const html = render(group());
-    expect(html).toMatch(/<details[^>]*\sopen(?:=|\s|>)/);
+    expect(html).not.toMatch(/<details[^>]*\sopen(?:=|\s|>)/);
     expect(html).toContain('Working…');
     expect(html).toContain('aria-label="Activity"');
     expect(html).toContain('aria-live="off"');
@@ -25,10 +25,11 @@ describe('unified activity disclosure', () => {
     expect(html).toContain('&lt;script&gt;');
     expect(html).not.toMatch(/<script\b/);
   });
-  test('final answer starts collapsed while the turn is still running', () => {
+  test('final answer remains collapsed while the turn is still running', () => {
     expect(render(group({ hasFinalAnswer: true }))).not.toMatch(/<details[^>]*\sopen(?:=|\s|>)/);
   });
-  test('manual open and closed choices override automatic phases', () => {
+  test('manual open and closed choices override default collapsed state', () => {
+    expect(render(group(), true)).toMatch(/<details[^>]*\sopen(?:=|\s|>)/);
     expect(render(group(), false)).not.toMatch(/<details[^>]*\sopen(?:=|\s|>)/);
     expect(render(group({ isRunning: false, hasFinalAnswer: true }), true)).toMatch(/<details[^>]*\sopen(?:=|\s|>)/);
   });

@@ -26,6 +26,7 @@ private struct ActiveTurnTiming {
 @MainActor
 @Observable
 final class AppState {
+    var conversationRuntime: (any AgentRuntimeClient)? { runtime }
     @ObservationIgnored private let runtime: (any AgentRuntimeClient)?
     @ObservationIgnored private var runtimeShutdown: Task<RuntimeShutdownReport, Never>?
     @ObservationIgnored private var runtimeEventConsumer: Task<Void, Never>?
@@ -42,6 +43,15 @@ final class AppState {
     private var unreadCompletions: [String: ChatUnreadCompletionStore.Record] = [:]
     private(set) var unreadCompletionPersistenceFailed = false
     private static let unreadLog = Logger(subsystem: "com.ahmedelamin.LocalCodex", category: "ChatReadState")
+    @ObservationIgnored private let queuedPromptStore: QueuedPromptStore?
+    @ObservationIgnored private let queueSyncTransport: (any WorkspaceQueueSyncTransport)?
+    @ObservationIgnored private var queuedPromptStoreLoaded = true
+    @ObservationIgnored private var persistedQueueRecords: [String: QueuedPromptStore.TaskQueue] = [:]
+    @ObservationIgnored private var restoredUnpausedQueueKeys: Set<String> = []
+    @ObservationIgnored private var queueSyncTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var startupQueueSyncTask: Task<Void, Never>?
+    private(set) var queuedPromptPersistenceFailed = false
+    private static let queueLog = Logger(subsystem: "com.ahmedelamin.LocalCodex", category: "ChatQueueState")
     @ObservationIgnored private let cookieMaintenanceOnlyLaunch: Bool
     @ObservationIgnored private let cookieMaintenanceRunner: @MainActor (EmbeddedBrowserSession) async -> Void
     @ObservationIgnored private var embeddedModelTransport: EmbeddedWebModelTransport?
@@ -105,6 +115,9 @@ final class AppState {
 
     var tasks: [AgentTask]
     private(set) var savedChats: [SavedChatSummary] = []
+    func removeSavedChats(matching lowerIDs: Set<String>) {
+        savedChats.removeAll { lowerIDs.contains($0.id.lowercased()) }
+    }
     var savedChatSelection: SavedChatSelection? {
         get { workspaceTabs.savedChatSelection }
         set { workspaceTabs.savedChatSelection = newValue }
@@ -121,12 +134,24 @@ final class AppState {
     var isInspectorPresented = false
     private static let sidebarCollapsedKey = "taskSidebarCollapsed"
     private static let addressPlacementKey = "Kolmogor.browserAddressPlacement"
+    private static let verticalBrowserTabsKey = "Kolmogor.verticalBrowserTabs"
+    private static let verticalBrowserTabsExpandedKey = "Kolmogor.verticalBrowserTabsExpanded"
+    var usesVerticalBrowserTabs: Bool {
+        didSet { preferences.set(usesVerticalBrowserTabs, forKey: Self.verticalBrowserTabsKey) }
+    }
+    var keepsVerticalBrowserTabsExpanded: Bool {
+        didSet { preferences.set(keepsVerticalBrowserTabsExpanded, forKey: Self.verticalBrowserTabsExpandedKey) }
+    }
     var browserAddressPlacement: BrowserAddressPlacement {
         didSet { preferences.set(browserAddressPlacement.rawValue, forKey: Self.addressPlacementKey) }
     }
     var isTaskSidebarCollapsed: Bool {
-        get { workspaceTabs.isSidebarCollapsed }
+        get { workspaceTabs.effectiveSidebarCollapsed }
         set {
+            if workspaceTabs.isBrowserExpanded {
+                workspaceTabs.expandedBrowserRailCollapsed = newValue
+                return
+            }
             workspaceTabs.isSidebarCollapsed = newValue
             if workspaceTabs === workspaceWindows.primary { preferences.set(newValue, forKey: Self.sidebarCollapsedKey) }
         }
@@ -143,12 +168,13 @@ final class AppState {
     let workspaceWindows: WorkspaceWindows
     var workspaceTabs: WorkspaceTabs { workspaceWindows.current }
     @ObservationIgnored lazy var windowHosting = WorkspaceWindowHosting(state: self)
-    private var browserSidePaneOpen = false
     var isBrowserPresented: Bool {
-        get { browserSidePaneOpen }
+        get { workspaceTabs.presentsBrowserSidePane }
         set {
-            guard workspaceLayout.allowsBrowserSidePane, newValue != browserSidePaneOpen else { return }
-            browserSidePaneOpen = newValue
+            guard workspaceLayout.allowsBrowserSidePane, newValue != workspaceTabs.presentsBrowserSidePane else { return }
+            if !newValue { workspaceTabs.expandedBrowserRailCollapsed = nil }
+            guard newValue != workspaceTabs.browserSidePaneOpen else { return }
+            workspaceTabs.browserSidePaneOpen = newValue
             workspaceTabs.onChange?()
         }
     }
@@ -179,8 +205,28 @@ final class AppState {
     private var reviewMutationTaskIDs: Set<String> = []
     @ObservationIgnored private var reviewNeedsRefresh: Set<String> = []
     let browserSession: EmbeddedBrowserSession
-    @ObservationIgnored private lazy var embeddedBrowserTools = EmbeddedBrowserToolController(
+    let agentAvatarStore: AgentAvatarStore
+    let modelSwitchTranscriptStore: ModelSwitchTranscriptStore
+    @ObservationIgnored var boundModelByTask: [AgentTask.ID: String] = [:]
+    @ObservationIgnored var backendTaskIDByTask: [AgentTask.ID: String] = [:]
+    @ObservationIgnored var taskIDByBackendTaskID: [String: AgentTask.ID] = [:]
+    @ObservationIgnored var modelSwitchRecordsByKey: [String: ModelSwitchTranscriptStore.Record] = [:]
+    @ObservationIgnored lazy var embeddedBrowserTools = EmbeddedBrowserToolController(
         transport: EmbeddedBrowserTabTransport(session: browserSession))
+    @ObservationIgnored private lazy var workspaceBrowserTools = WorkspaceBrowserToolController { [weak self] tool, argumentsData, callingTaskID in
+        guard let self else {
+            throw WorkspaceBrowserTools.ValidationError.invalidArguments("Kolmogor workspace is unavailable.")
+        }
+        let logicalID = callingTaskID.map { self.logicalTaskID(forBackendTaskID: $0) }
+        return try await self.executeWorkspaceBrowserTool(tool, argumentsData: argumentsData, callingTaskID: logicalID)
+    }
+    @ObservationIgnored private lazy var agentManagementTools = AgentManagementToolController { [weak self] tool, argumentsData, callingTaskID in
+        guard let self else {
+            throw AgentManagementTools.ValidationError.invalidArguments("Kolmogor workspace is unavailable.")
+        }
+        let logicalID = callingTaskID.map { self.logicalTaskID(forBackendTaskID: $0) }
+        return try await self.executeAgentManagementTool(tool, argumentsData: argumentsData, callingTaskID: logicalID)
+    }
     var presentedSheet: SheetDestination? {
         get { workspaceTabs.presentedSheet }
         set { workspaceTabs.presentedSheet = approvalGateBlocksInteraction ? nil : newValue }
@@ -231,7 +277,7 @@ final class AppState {
     var pausedQueueTaskIDs: Set<AgentTask.ID> = []
     var promptReceipts: [PromptReceipt] = []
     @ObservationIgnored private var promptReceiptRevision: UInt64 = 0
-    @ObservationIgnored private var acceptedPromptRequests: [String: (taskID: String, digest: Data)] = [:]
+    @ObservationIgnored private var acceptedPromptRequests: [String: (taskID: String, digest: Data, steeringInto: String?)] = [:]
     // Diagnostic metadata belongs to an exact FIFO item, never to whichever
     // request happens to schedule its drain. Missing/evicted metadata simply
     // yields a separately labelled runtime-origin trace. It grants no authority.
@@ -252,7 +298,11 @@ final class AppState {
         permissionClient: any AutomationPermissionClient = PermissionInspector(),
         preferences: UserDefaults = .standard,
         unreadCompletionStore: ChatUnreadCompletionStore? = nil,
+        queuedPromptStore: QueuedPromptStore? = nil,
+        queueSyncTransport: (any WorkspaceQueueSyncTransport)? = nil,
         browserSession: EmbeddedBrowserSession? = nil,
+        agentAvatarStore: AgentAvatarStore = .shared,
+        modelSwitchTranscriptStore: ModelSwitchTranscriptStore = .shared,
         workspaceLayout: WorkspaceLayout = .chatListWithSidePane,
         websiteModelDiscovery: (@MainActor (String) async throws -> [WebsiteModelChoice])? = nil,
         websiteModeDiscovery: (@MainActor (String) async throws -> [WebsiteModeChoice])? = nil,
@@ -264,10 +314,17 @@ final class AppState {
         self.runtime = runtime
         self.permissionClient = permissionClient
         self.preferences = preferences
+        self.agentAvatarStore = agentAvatarStore
+        self.modelSwitchTranscriptStore = modelSwitchTranscriptStore
+        usesVerticalBrowserTabs = preferences.bool(forKey: Self.verticalBrowserTabsKey)
+        keepsVerticalBrowserTabsExpanded = preferences.bool(forKey: Self.verticalBrowserTabsExpandedKey)
         browserAddressPlacement = preferences.string(forKey: Self.addressPlacementKey)
             .flatMap(BrowserAddressPlacement.init(rawValue:)) ?? .titleBar
         self.workspaceLayout = workspaceLayout
-        workspaceWindows = WorkspaceWindows(defaults: preferences)
+        var localRecords: [FirstMessageStore.Record] = []
+        do { localRecords = try runtime?.firstMessageStore?.load() ?? [] }
+        catch { FirstMessageStore.log.error("Local first-message history could not be loaded.") }
+        workspaceWindows = WorkspaceWindows(defaults: preferences, firstMessages: localRecords)
         workspaceWindows.primary.isSidebarCollapsed = preferences.bool(forKey: Self.sidebarCollapsedKey)
         self.unreadCompletionStore = unreadCompletionStore
         do { unreadCompletions = try unreadCompletionStore?.load() ?? [:] }
@@ -275,6 +332,18 @@ final class AppState {
             unreadCompletionStoreLoaded = false
             unreadCompletionPersistenceFailed = true
             Self.unreadLog.error("chatReadState operation=load result=failed")
+        }
+        self.queuedPromptStore = queuedPromptStore
+        self.queueSyncTransport = queueSyncTransport
+        do {
+            let loadedQueues = try queuedPromptStore?.load() ?? [:]
+            let recoveredQueues = QueuedPromptStore.normalizeForRecovery(loadedQueues)
+            persistedQueueRecords = recoveredQueues.records
+            restoredUnpausedQueueKeys = recoveredQueues.unpausedKeys
+        } catch {
+            queuedPromptStoreLoaded = false
+            queuedPromptPersistenceFailed = true
+            Self.queueLog.error("chatQueueState operation=load result=failed")
         }
         let maintenanceHome = URL(fileURLWithPath: CodexAppServerRuntime.Configuration.localQwen.codexHomePath, isDirectory: true)
         self.cookieMaintenanceOnlyLaunch = cookieMaintenanceOnlyLaunch
@@ -299,9 +368,9 @@ final class AppState {
         websiteModelChoices = WebsiteModelCatalog.load(from: preferences)
         websiteModeChoices = WebsiteModeCatalog.load(from: preferences)
         automationPermissions = permissionClient.current()
-        var localRecords: [FirstMessageStore.Record] = []
-        do { localRecords = try runtime?.firstMessageStore?.load() ?? [] }
-        catch { FirstMessageStore.log.error("Local first-message history could not be loaded.") }
+        let deleted = workspaceWindows.primary.deletedAgentIDs
+        localRecords.removeAll { deleted.contains($0.id.lowercased()) }
+        let tasks = tasks.filter { !$0.matchesAnyAgentID(in: deleted) }
         for record in localRecords {
             if let thread = record.threadID {
                 workspaceWindows.primary.restoreBinding(draft: record.localID.uuidString, thread: thread)
@@ -329,6 +398,7 @@ final class AppState {
             selectedTaskID = workspaceTabs.initialAgent(in: self.tasks)
         }
         selectedEntryID = selectedTask?.entries.last?.id
+        rehydratePersistedQueues(preservingExisting: false)
         retireWebsiteModelSelections()
         apiProviderSettings = APIProviderSettings(preferences: preferences,
             listModels: { provider, key in
@@ -352,7 +422,9 @@ final class AppState {
             workspaceTabs.browserIsPrimary = mixesBrowserTabsInSidebar && restoredPrimary
             isBrowserPresented = snapshot.showsBrowserPane || (!mixesBrowserTabsInSidebar && restoredPrimary)
         }
-        for tab in self.browserSession.workspaceBrowserTabs { workspaceTabs.open(.browser(tab.workspaceID)) }
+        for tab in self.browserSession.workspaceBrowserTabs {
+            workspaceTabs.open(.browser(tab.workspaceID), atEnd: !mixesBrowserTabsInSidebar)
+        }
         workspaceTabs.selectedPage = self.browserSession.workspaceBrowserTabs.first { $0.id == self.browserSession.selectedTabID }?.workspaceID
         if !self.cookieMaintenanceOnlyLaunch {
             workspaceTabs.onChange = { [weak self] in self?.saveWorkspace() }
@@ -361,7 +433,7 @@ final class AppState {
         self.browserSession.onWorkspaceTabOpened = { [weak self] page, opener in
             guard let self else { return }
             let owner = opener.flatMap { workspaceWindows.owner(of: .browser($0)) } ?? workspaceTabs
-            owner.open(.browser(page))
+            owner.open(.browser(page), atEnd: !mixesBrowserTabsInSidebar)
         }
         self.browserSession.onWorkspacePageSelected = { [weak self] page in
             guard let self, let owner = workspaceWindows.owner(of: .browser(page)), owner.selectedPage != page else { return }
@@ -372,11 +444,22 @@ final class AppState {
             guard let self, let owner = workspaceWindows.owner(of: .browser(id)) else { return }
             workspaceWindows.withWindow(owner) {
                 let closingSelection = owner.selectedPage == id
+                let browserOrder = owner.order.compactMap { $0.kind == .browser ? UUID(uuidString: $0.id) : nil }
+                let closingBrowserIndex = browserOrder.firstIndex(of: id) ?? 0
                 let localOpener = opener.flatMap { owner.order.contains(.browser($0)) ? $0 : nil }
                 if closingSelection { owner.selectedPage = localOpener }
                 removeWorkspaceTab(.browser(id), wasSelected: closingSelection && owner.browserIsPrimary && localOpener == nil)
                 if owner.selectedPage == nil {
-                    owner.selectedPage = owner.order.first { $0.kind == .browser }.flatMap { UUID(uuidString: $0.id) }
+                    let remainingBrowsers = owner.order.compactMap { $0.kind == .browser ? UUID(uuidString: $0.id) : nil }
+                    if !remainingBrowsers.isEmpty {
+                        owner.selectedPage = remainingBrowsers[min(closingBrowserIndex, remainingBrowsers.count - 1)]
+                    }
+                }
+                if closingSelection, (!mixesBrowserTabsInSidebar || owner.browserIsPrimary),
+                   let nextPage = owner.selectedPage,
+                   let tab = self.browserSession.workspaceBrowserTabs.first(where: { $0.workspaceID == nextPage }),
+                   self.browserSession.selectedTabID != tab.id {
+                    self.browserSession.selectTab(tab.id, notifyWorkspace: false)
                 }
                 saveWorkspace()
             }
@@ -396,6 +479,10 @@ final class AppState {
         }
         self.browserSession.onProviderSignInRecoveryCandidate = { [weak self] candidate in
             self?.requestProviderSignInRecovery(candidate)
+        }
+        loadModelSwitchRecords()
+        for task in self.tasks where task.runtimeThreadID != nil {
+            boundModelByTask[task.id] = task.model
         }
         if !tasks.isEmpty { saveWorkspace() }
     }
@@ -446,11 +533,12 @@ final class AppState {
             ?? returningPin.flatMap { $0.kind == .browser ? UUID(uuidString: $0.id) : nil }
         let temporaryKeys = Set(temporaryDrafts.map { $0.lowercased() })
         let profiles = workspaceTabs.agents.filter { !temporaryKeys.contains($0.key) }
-        workspaceTabs.save(SavedWorkspace(thinkingSelections: threadThinkingSelections.isEmpty ? nil : threadThinkingSelections, agents: profiles.isEmpty ? nil : profiles, order: order,
+        let deletedIDs = workspaceTabs.deletedAgentIDs.sorted()
+        workspaceTabs.save(SavedWorkspace(thinkingSelections: threadThinkingSelections.isEmpty ? nil : threadThinkingSelections, agents: profiles.isEmpty ? nil : profiles, deletedAgentIDs: deletedIDs.isEmpty ? nil : deletedIDs, order: order,
             pinnedCount: pins.isEmpty ? nil : pins.count, selectedAgent: selected, drafts: drafts,
             browserProfile: pages.isEmpty ? nil : browserSession.workspaceProfileID,
             pages: pages, selectedPage: selectedPage, browserIsPrimary: selectedPage != nil && (selectionWindow.browserIsPrimary || returningPin?.kind == .browser),
-            showsBrowserPane: isBrowserPresented))
+            showsBrowserPane: selectionWindow.browserSidePaneOpen))
     }
 
     var selectedTask: AgentTask? {
@@ -699,6 +787,34 @@ final class AppState {
         }
     }
 
+    // Simultaneous views share only an in-flight read for the same selection and workspace.
+    // Completed reads are never reused across sign-ins.
+    @ObservationIgnored private var quotaReads: [[String]: Task<[CodexCLIUsage.Bucket], Error>] = [:]
+
+    func readSelectedCLIQuota(_ model: String, directory: String?) async throws -> [CodexCLIUsage.Bucket] {
+        guard !isShuttingDown, !approvalGateBlocksInteraction else { throw CLIQuotaReader.Failure.unavailable }
+        let key = [model, directory ?? ""]
+        if let active = quotaReads[key] { return try await active.value }
+        guard quotaReads.count < 6 else { throw CLIQuotaReader.Failure.unavailable }
+        let read = Task { () throws -> [CodexCLIUsage.Bucket] in
+            if InstalledCodexCLI.slug(model) != nil {
+                // A passive meter must never restart the agent runtime or interrupt a turn.
+                let client = PrivateCodexCLIClient(candidates: InstalledCodexCLI.candidateURLs,
+                    home: FileManager.default.homeDirectoryForCurrentUser,
+                    codexHome: InstalledCodexCLI.privateProfile(appHome: CodexAppServerRuntime.Configuration.localQwen.codexHomePath))
+                do {
+                    let buckets = try await client.usage()
+                    await client.close()
+                    return buckets
+                } catch { await client.close(); throw error }
+            }
+            return try await CLIQuotaReader.read(model, directory: directory)
+        }
+        quotaReads[key] = read
+        defer { quotaReads[key] = nil }
+        return try await read.value
+    }
+
     func refreshCodexCLIUsage(taskID: String) async {
         guard let runtime, !isShuttingDown, !codexCLIUsageRefreshing,
               !approvalGateBlocksInteraction, presentedSheet == nil, !isAPIProvidersPresented,
@@ -822,7 +938,7 @@ final class AppState {
         scheduleStartupWebsiteModelRefresh()
     }
 
-    private func requestAutomaticWebsiteModelRefresh(for modelID: String) {
+    func requestAutomaticWebsiteModelRefresh(for modelID: String) {
         guard didStartWebsiteModelDiscovery, !cookieMaintenanceOnlyLaunch, !isShuttingDown,
               let provider = WebsiteModelCatalog.selection(for: modelID)?.provider,
               WebsiteModelCatalog.discoveryProviders.contains(provider),
@@ -1286,9 +1402,11 @@ final class AppState {
         let revision = taskSelectionRevision
         Task {
             do {
-                let chat = try await runtime.readSavedChat(id)
+                var chat = try await runtime.readSavedChat(id)
                 guard chat.id == id else { throw CocoaError(.coderReadCorrupt) }
                 guard !isShuttingDown, taskSelectionRevision == revision, savedChatSelection?.id == id else { return }
+                stitchModelSwitchHistory(onto: &chat)
+                if chat.runtimeThreadID != nil { boundModelByTask[chat.id] = chat.model }
                 if !tasks.contains(where: { $0.id == id }) { tasks.append(chat) }
                 savedChats.removeAll { $0.id == id }
                 selectTask(id)
@@ -1307,6 +1425,7 @@ final class AppState {
     }
 
     func updateSelectedConversation(_ id: AgentTask.ID?, acknowledging: Bool) {
+        workspaceTabs.expandedBrowserRailCollapsed = nil
         workspaceTabs.showsNewAgent = false
         savedChatSelection = nil
         taskSelectionRevision &+= 1
@@ -1336,7 +1455,7 @@ final class AppState {
     /// completion identity prevents an old rendered snapshot reading a new turn.
     @discardableResult
     func acknowledgeTaskCompletion(taskID: AgentTask.ID, completionID: String) -> Bool {
-        guard primaryBrowserID == nil, selectedTaskID == taskID, !isBusy(taskID: taskID),
+        guard primaryBrowserID == nil, !workspaceTabs.isBrowserExpanded, selectedTaskID == taskID, !isBusy(taskID: taskID),
               tasks.first(where: { $0.id == taskID })?.status == .completed,
               unreadCompletionID(for: taskID) == completionID else { return false }
         return markTaskCompletionRead(taskID: taskID)
@@ -1375,6 +1494,10 @@ final class AppState {
                 || ChatUnreadCompletionStore.identity(tasks[index].runtimeThreadID) == stable else { return false }
         workspaceTabs.bindAgent(draft: taskID, thread: stable)
         tasks[index].runtimeThreadID = stable
+        if boundModelByTask[taskID] == nil { boundModelByTask[taskID] = tasks[index].model }
+        let previousQueueThread = modelSwitchRecord(for: tasks[index])?.pendingSourceThreadID
+        rebindPersistedQueue(draftID: taskID, threadID: stable, from: previousQueueThread)
+        rebindModelSwitchRecord(taskID: taskID, threadID: stable)
         rememberThreadThinkingSelection(tasks[index])
         bindFirstMessage(taskID: taskID, threadID: stable)
         saveWorkspace()
@@ -1459,6 +1582,7 @@ final class AppState {
 
     @discardableResult
     func presentNewAgent() -> AgentTask {
+        workspaceTabs.expandedBrowserRailCollapsed = nil
         let draft = workspaceTabs.newAgentDraft ?? .init(task: AgentTask(
             title: "Untitled task", summary: "A new local task", status: .draft,
             workspace: "No workspace selected", model: defaultModel, thinkingEffort: defaultThinkingEffort
@@ -1658,7 +1782,7 @@ final class AppState {
     func setTaskWorkspace(_ url: URL, taskID: String) async throws {
         guard taskID == selectedTaskID, canChooseTaskWorkspace, url.isFileURL,
               let runtime else { return }
-        try await runtime.configureWorkspace(path: url.path, forTaskID: taskID)
+        try await runtime.configureWorkspace(path: url.path, forTaskID: backendTaskID(for: taskID))
         if workspaceTabs.newAgentDraft?.task.id == taskID {
             workspaceTabs.newAgentDraft?.task.workspace = url.path
             return
@@ -1684,7 +1808,10 @@ final class AppState {
 
     private func restoreThinkingSelection(_ task: inout AgentTask) {
         guard let thread = task.runtimeThreadID, let saved = threadThinkingSelections[thread.lowercased()],
-              saved.model == task.model || (InstalledCodexCLI.slug(saved.model) != nil && InstalledCodexCLI.slug(task.model) != nil) else { return }
+              saved.model == task.model
+                || (InstalledCodexCLI.slug(saved.model) != nil && InstalledCodexCLI.slug(task.model) != nil)
+                || (ProviderCLI(modelID: saved.model) != nil && ProviderCLI(modelID: saved.model) == ProviderCLI(modelID: task.model))
+        else { return }
         task.model = saved.model
         task.thinkingEffort = saved.effort
     }
@@ -1711,10 +1838,10 @@ final class AppState {
             updateWebsitePrewarming()
             return true
         }
-        guard let index = tasks.firstIndex(where: { $0.id == taskID }),
-              tasks[index].runtimeThreadID == nil || ((InstalledCodexCLI.slug(tasks[index].model) != nil) == (InstalledCodexCLI.slug(modelID) != nil)
-                && ProviderCLI(modelID: tasks[index].model) == ProviderCLI(modelID: modelID))
-        else { return false }
+        guard let index = tasks.firstIndex(where: { $0.id == taskID }) else { return false }
+        if tasks[index].runtimeThreadID != nil, boundModelByTask[taskID] == nil {
+            boundModelByTask[taskID] = tasks[index].model
+        }
         rememberDefaultModel(modelID, thinkingEffort: thinkingEffort)
         let changedModel = tasks[index].model != modelID
         guard changedModel || tasks[index].thinkingEffort != thinkingEffort else { return true }
@@ -1794,12 +1921,14 @@ final class AppState {
     func requestWebsiteSessionCleanup(taskID: AgentTask.ID) -> Bool {
         guard canRetryWebsiteSessionCleanup(taskID: taskID), let runtime else { return false }
         websiteSessionCleanupTaskIDs.insert(taskID)
-        pausedQueueTaskIDs.insert(taskID)
+        pauseQueue(taskID: taskID)
+        let runtimeTaskID = backendTaskID(for: taskID)
         Task { @MainActor [weak self] in
-            let receipt = await runtime.retryWebsiteSessionCleanup(taskID: taskID)
+            let receipt = await runtime.retryWebsiteSessionCleanup(taskID: runtimeTaskID)
             guard let self else { return }
             self.websiteSessionCleanupTaskIDs.remove(taskID)
-            guard !self.isShuttingDown, receipt.isValid, receipt.taskID == taskID.lowercased(),
+            guard !self.isShuttingDown, receipt.isValid,
+                  receipt.taskID == runtimeTaskID.lowercased() || receipt.taskID == taskID.lowercased(),
                   let index = self.tasks.firstIndex(where: { $0.id == taskID }) else { return }
             self.recordWebsiteSessionCleanupReceipt(receipt, taskID: taskID)
             // The runtime persists the finite receipt separately. This local
@@ -1841,8 +1970,12 @@ final class AppState {
 
     private func projectWebsiteSessionCleanupReceipt(_ receipt: WebsiteSessionCleanupReceipt) {
         guard receipt.isValid else { return }
-        let task = tasks.first(where: { $0.id.lowercased() == receipt.taskID })
-            ?? receipt.threadID.flatMap { thread in tasks.first(where: { $0.id.lowercased() == thread }) }
+        let logical = logicalTaskID(forBackendTaskID: receipt.taskID).lowercased()
+        let task = tasks.first(where: { $0.id.lowercased() == receipt.taskID || $0.id.lowercased() == logical })
+            ?? receipt.threadID.flatMap { thread in
+                let mapped = logicalTaskID(forBackendTaskID: thread).lowercased()
+                return tasks.first(where: { $0.id.lowercased() == thread || $0.id.lowercased() == mapped })
+            }
         if let task {
             // A persisted thread match is presentation provenance, never a
             // recreation of the receipt's old live website-session association.
@@ -1888,10 +2021,10 @@ final class AppState {
         else { return false }
 
         interruptingTaskIDs.insert(taskID)
-        pausedQueueTaskIDs.insert(taskID)
+        pauseQueue(taskID: taskID)
         let activityGroupID = activeActivityGroupID(for: taskID)
         do {
-            try await runtime.interrupt(taskID: taskID)
+            try await runtime.interrupt(taskID: backendTaskID(for: taskID))
             return true
         } catch {
             interruptingTaskIDs.remove(taskID)
@@ -2227,12 +2360,18 @@ final class AppState {
             try await runtime.configureAPIProviders(apiProviders)
             await runtime.configureEmbeddedWebModelTransport(websiteTransport())
             await runtime.configureEmbeddedBrowserTools(embeddedBrowserTools)
+            await runtime.configureWorkspaceBrowserTools(workspaceBrowserTools)
+            await runtime.configureAgentManagementTools(agentManagementTools)
             guard !Task.isCancelled, !isShuttingDown else { return }
             let openThreads = workspaceWindows.all.flatMap(\.order).compactMap { tab -> String? in
                 guard tab.kind == .agent, workspaceWindows.primary.saved?.drafts[tab.id] == nil else { return nil }
                 return tab.id
             }
             let unreadThreads = unreadCompletions.compactMap { $1.hasUnreadCompletion ? $0 : nil }
+            let queuedThreads = persistedQueueRecords.compactMap { key, queue -> String? in
+                guard !queue.prompts.isEmpty, UUID(uuidString: key) != nil else { return nil }
+                return key
+            }
             let restartReceipts: [AgentRestartStore.Receipt]
             do { restartReceipts = try runtime.restartStore?.pending() ?? [] }
             catch {
@@ -2240,11 +2379,20 @@ final class AppState {
                 restartReceipts = []
             }
             let history = try await runtime.loadWorkspaceHistory(including:
-                Set(openThreads).union(unreadThreads).union(restartReceipts.map(\.threadID)))
+                Set(openThreads).union(unreadThreads).union(queuedThreads).union(restartReceipts.map(\.threadID)),
+                excluding: workspaceWindows.primary.deletedAgentIDs)
             guard !Task.isCancelled, !isShuttingDown else { return }
             if taskSnapshotRevision == snapshotRevisionBeforeLoading {
-                savedChats = history.savedChats
-                restoreStartupTasks(history.tasks, replacing: tasksBeforeLoading,
+                loadModelSwitchRecords(history: history.tasks)
+                let hidden = workspaceWindows.primary.deletedAgentIDs.union(modelSwitchSupersededIDs())
+                savedChats = history.savedChats.filter { !hidden.contains($0.id.lowercased()) }
+                let filteredTasks = history.tasks.compactMap { rawTask -> AgentTask? in
+                    guard !rawTask.matchesAnyAgentID(in: hidden) else { return nil }
+                    var stitched = rawTask
+                    stitchModelSwitchHistory(onto: &stitched)
+                    return stitched
+                }
+                restoreStartupTasks(filteredTasks, replacing: tasksBeforeLoading,
                                     selectionRevisionBeforeLoading: selectionRevisionBeforeLoading)
             }
             guard !Task.isCancelled, !isShuttingDown else { return }
@@ -2256,6 +2404,8 @@ final class AppState {
                     await resumeInterruptedAgent(receipt, store: store, loaded: history.tasks)
                 }
             }
+            restoredUnpausedQueueKeys.removeAll()
+            startRemoteQueueSync()
             for provider in Set([defaultModel, selectedTask?.model].compactMap { $0 }.compactMap(ProviderCLI.init(modelID:))) {
                 Task { await refreshProviderCLI(provider) }
             }
@@ -2303,15 +2453,22 @@ final class AppState {
               }), let continuation = AgentRestartStore.continuation(for: restored.entries[original...]) else { return }
         let request = restored.entries[original].body
         tasks[index].model = receipt.model
-        await AgentRestartStore.$originalRequest.withValue(request) {
-            _ = await submitDelivery(prompt: continuation, toTaskID: restored.id)
+        let accepted = await AgentRestartStore.$originalRequest.withValue(request) {
+            await submit(prompt: continuation, toTaskID: restored.id)
         }
+        // A busy status alone is not proof that this particular turn resumed.
+        // Queue mutations while awaiting acceptance invalidate the startup key.
+        guard accepted, !Task.isCancelled, !isShuttingDown, activeTurnTaskIDs.contains(restored.id),
+              let key = QueuedPromptStore.canonicalKey(receipt.threadID), restoredUnpausedQueueKeys.contains(key),
+              queuedPrompts[restored.id]?.isEmpty == false else { return }
+        pausedQueueTaskIDs.remove(restored.id)
     }
 
     func prepareWorkspaceForQuit() {
         guard !isShuttingDown else { return }
         saveWorkspace(includingOpenWindows: true)
         isShuttingDown = true
+        startupQueueSyncTask?.cancel()
     }
 
     func shutdownRuntime() async -> RuntimeShutdownReport {
@@ -2401,6 +2558,21 @@ final class AppState {
         saveFirstMessage(record, taskID: taskID)
     }
 
+    /// A restored task may be known to the UI only by its thread ID. Tombstone its
+    /// original draft ID as well, before retiring the on-disk handoff.
+    func markDeletedAgentsAndRetireHandoffs(_ ids: [String]) {
+        let deleted = Set(ids.map { $0.lowercased() })
+        let matches = firstMessages.filter {
+            deleted.contains($0.value.localID.uuidString.lowercased()) || deleted.contains($0.value.id.lowercased())
+        }
+        workspaceTabs.markAgentsDeleted(ids + matches.values.flatMap { [$0.localID.uuidString, $0.id] })
+        for key in matches.keys { firstMessages.removeValue(forKey: key) }
+        for localID in Set(matches.values.map(\.localID)) {
+            do { try runtime?.firstMessageStore?.remove(localID) }
+            catch { FirstMessageStore.log.error("A deleted agent's first-message record could not be retired.") }
+        }
+    }
+
     @discardableResult
     private func saveFirstMessage(_ record: FirstMessageStore.Record, taskID: String) -> Bool {
         do {
@@ -2471,10 +2643,16 @@ final class AppState {
         let priorThreads = Dictionary(uniqueKeysWithValues: tasks.compactMap { task in
             task.runtimeThreadID.map { (task.id, $0) }
         })
+        let deleted = workspaceWindows.primary.deletedAgentIDs
+        let newTasks = newTasks.filter { !$0.matchesAnyAgentID(in: deleted) }
         tasks = newTasks.map { task in
             var restored = task
             if restored.runtimeThreadID == nil { restored.runtimeThreadID = priorThreads[task.id] }
+            stitchModelSwitchHistory(onto: &restored)
             restoreThinkingSelection(&restored)
+            if restored.runtimeThreadID != nil, boundModelByTask[restored.id] == nil {
+                boundModelByTask[restored.id] = restored.model
+            }
             return restored
         }
         waitingForWorkspaceHistory = false
@@ -2509,6 +2687,7 @@ final class AppState {
         compactionStateByTask = compactionStateByTask.filter { liveTaskIDs.contains($0.key) }
         websiteSessionCleanupReceipts = websiteSessionCleanupReceipts.filter { liveTaskIDs.contains($0.key) }
         for receipt in cleanupReceipts { projectWebsiteSessionCleanupReceipt(receipt) }
+        rehydratePersistedQueues(preservingExisting: true)
         retireWebsiteModelSelections()
         // Disk restoration and runtime snapshots can select a provider after
         // the WebUI ready event. Reuse selected-provider demand and its launch
@@ -2516,7 +2695,8 @@ final class AppState {
         requestAutomaticWebsiteModelRefresh(for: selectedTask?.model ?? defaultModel)
     }
 
-    func apply(_ event: AgentRuntimeEvent) {
+    func apply(_ rawEvent: AgentRuntimeEvent) {
+        let event = rawEvent.remappingTaskID { logicalTaskID(forBackendTaskID: $0) }
         guard !workspaceWindows.temporary.isEmpty, let taskID = event.workspaceTaskID,
               let owner = workspaceWindows.owner(of: .agent(taskID))
         else { applyRuntimeEvent(event); return }
@@ -2548,6 +2728,7 @@ final class AppState {
             unreadCompletions = next
 
         case .taskUpserted(let task):
+            guard !task.matchesAnyAgentID(in: workspaceWindows.primary.deletedAgentIDs) else { return }
             discardAssistantDrafts(taskID: task.id)
             discardReasoningDrafts(taskID: task.id)
             if let index = tasks.firstIndex(where: { $0.id == task.id }) {
@@ -2556,11 +2737,25 @@ final class AppState {
                 if tasks[index].runtimeThreadID == nil, let thread = replacement.runtimeThreadID {
                     workspaceTabs.bindAgent(draft: task.id, thread: thread)
                     bindFirstMessage(taskID: task.id, threadID: thread)
+                    rebindPersistedQueue(draftID: task.id, threadID: thread,
+                                         from: modelSwitchRecord(for: tasks[index])?.pendingSourceThreadID)
+                    rebindModelSwitchRecord(taskID: task.id, threadID: thread)
                 }
+                stitchModelSwitchHistory(onto: &replacement)
                 restoreThinkingSelection(&replacement)
+                if replacement.runtimeThreadID != nil, boundModelByTask[task.id] == nil {
+                    boundModelByTask[task.id] = replacement.model
+                }
                 tasks[index] = replacement
             } else {
-                tasks.insert(task, at: 0)
+                guard !task.matchesAnyAgentID(in: modelSwitchSupersededIDs()) else { return }
+                var inserted = task
+                stitchModelSwitchHistory(onto: &inserted)
+                if inserted.runtimeThreadID != nil, boundModelByTask[inserted.id] == nil {
+                    boundModelByTask[inserted.id] = inserted.model
+                }
+                tasks.insert(inserted, at: 0)
+                rehydratePersistedQueues(preservingExisting: true)
             }
             retireWebsiteModelSelections()
             if workspaceTabs.order.contains(.agent(task.id)) { saveWorkspace() }
@@ -2753,7 +2948,7 @@ final class AppState {
                 if status == .completed {
                     scheduleQueueDrain(taskID: taskID)
                 } else if !queuedPrompts[taskID, default: []].isEmpty {
-                    pausedQueueTaskIDs.insert(taskID)
+                    pauseQueue(taskID: taskID)
                 }
                 if isReviewPresented, selectedTaskID == taskID {
                     // Shell edits have no native patch item. Refresh current Git
@@ -2774,7 +2969,7 @@ final class AppState {
             guard tasks.contains(where: { $0.id == taskID }) else { return }
             compactionStateByTask[taskID] = state
             if case .failed = state {
-                pausedQueueTaskIDs.insert(taskID)
+                pauseQueue(taskID: taskID)
             }
 
         case .approvalRequested(let request):
@@ -2850,12 +3045,14 @@ final class AppState {
                 activeTurnTimings.removeAll()
                 interruptingTaskIDs.removeAll()
                 pausedQueueTaskIDs.formUnion(queuedPrompts.keys)
+                persistAllActiveQueues()
                 markDisconnectedTurnsWaiting()
             } else if case .disconnected = state {
                 invalidateApprovalsForDisconnectedRuntime()
                 invalidateContextForDisconnectedRuntime()
                 discardAllMessageDrafts()
                 pausedQueueTaskIDs.formUnion(queuedPrompts.keys)
+                persistAllActiveQueues()
                 activeTurnTaskIDs.removeAll()
                 activeTurnTimings.removeAll()
                 interruptingTaskIDs.removeAll()
@@ -2903,7 +3100,7 @@ final class AppState {
         guard !Task.isCancelled else { return .notDelivered("Submission was cancelled before delivery.") }
         retireWebsiteModelSelections()
         guard let userText = validatedPrompt(rawPrompt), !isShuttingDown, !isBusy(taskID: taskID),
-              registerSubmittedTask(taskID), let index = tasks.firstIndex(where: { $0.id == taskID })
+              registerSubmittedTask(taskID), let initial = tasks.firstIndex(where: { $0.id == taskID })
         else {
             return .notDelivered("Submission was rejected before delivery.")
         }
@@ -2911,18 +3108,57 @@ final class AppState {
         guard !missingRuntimeThreads.contains(taskID) else {
             return .notDelivered("This chat’s runtime history must load before sending another message.")
         }
+        if tasks[initial].historyLoadError != nil, let runtime {
+            let threadID = tasks[initial].runtimeThreadID ?? taskID
+            do {
+                let loaded = try await runtime.readSavedChat(threadID)
+                guard !isShuttingDown, !Task.isCancelled, !isBusy(taskID: taskID),
+                      let current = tasks.firstIndex(where: { $0.id == taskID }),
+                      tasks[current].runtimeThreadID == threadID,
+                      tasks[current].historyLoadError != nil, loaded.historyLoadError == nil else {
+                    return .notDelivered("The chat changed while its history was loading. Try again.")
+                }
+                var restored = loaded.withID(taskID)
+                boundModelByTask[taskID] = loaded.model
+                restored.model = tasks[current].model
+                restored.thinkingEffort = tasks[current].thinkingEffort
+                stitchModelSwitchHistory(onto: &restored)
+                tasks[current] = restored
+            } catch { return .notDelivered(error.localizedDescription) }
+        }
+        guard let index = tasks.firstIndex(where: { $0.id == taskID }), tasks[index].historyLoadError == nil else {
+            return .notDelivered("Load this conversation’s history before sending.")
+        }
         let task = tasks[index]
-        let newThread = task.runtimeThreadID == nil
-        let instructions = newThread ? workspaceTabs.agent(for: task)?.instructions ?? "" : ""
-        // Persist exactly what is sent as user input so a resumed turn keeps the same scope and digest.
-        let prompt = instructions.isEmpty ? userText : userText + "\n\nSaved agent instructions\n" + instructions
+        let isHandoff = needsCrossProviderHandoff(for: task)
+        let submitTaskID: String
+        let displayPrompt: String
+        let wirePrompt: String
+        let newThread: Bool
+        if isHandoff {
+            let prepared: PreparedCrossProviderHandoff
+            do { prepared = try prepareCrossProviderModelSwitch(taskIndex: index, userText: userText) }
+            catch { return .notDelivered("Could not save this conversation before switching models. " + error.localizedDescription) }
+            submitTaskID = prepared.backendTaskID
+            displayPrompt = prepared.displayPrompt
+            wirePrompt = prepared.wirePrompt
+            newThread = true
+        } else {
+            submitTaskID = backendTaskID(for: taskID)
+            newThread = task.runtimeThreadID == nil
+            let instructions = newThread ? workspaceTabs.agent(for: task)?.instructions ?? "" : ""
+            // Persist exactly what is sent as user input so a resumed turn keeps the same scope and digest.
+            let combined = instructions.isEmpty ? userText : userText + "\n\nSaved agent instructions\n" + instructions
+            displayPrompt = combined
+            wirePrompt = combined
+        }
         var entry = TimelineEntry(
             kind: .user,
             title: "You",
-            body: prompt
+            body: displayPrompt
         )
         entry.activityGroupID = entry.id
-        if newThread, runtime?.firstMessageStore != nil, let id = UUID(uuidString: taskID) {
+        if newThread, !isHandoff, runtime?.firstMessageStore != nil, let id = UUID(uuidString: taskID) {
             var record = firstMessages[taskID.lowercased()] ?? .init(localID: id, threadID: nil,
                 metadata: .init(task), entries: [])
             record.metadata = .init(task)
@@ -2944,18 +3180,27 @@ final class AppState {
             let modelID = tasks[index].model
             activeTurnTimings[taskID] = ActiveTurnTiming(
                 userEntryID: entry.id, accessMode: accessMode,
-                requestDigest: AgentRestartStore.digest(AgentRestartStore.originalRequest ?? prompt),
+                requestDigest: AgentRestartStore.digest(AgentRestartStore.originalRequest ?? displayPrompt),
                 startedAt: entry.timestamp
             )
             activeTurnTaskIDs.insert(taskID)
             do {
                 // Bind the persisted native choice to this submission, rather
                 // than racing a global mode update against another task.
-                if newThread, workspaceTabs.agent(for: task)?.history.isEmpty == false, task.workspace.hasPrefix("/") {
-                    try await runtime.configureWorkspace(path: task.workspace, forTaskID: taskID)
+                if newThread, (isHandoff || workspaceTabs.agent(for: task)?.history.isEmpty == false), task.workspace.hasPrefix("/") {
+                    try await runtime.configureWorkspace(path: task.workspace, forTaskID: submitTaskID)
+                }
+                if boundModelByTask[taskID] == nil || isHandoff {
+                    boundModelByTask[taskID] = modelID
                 }
                 profile?.mark(.runtimeSubmitRequested)
-                try await runtime.submit(prompt: prompt, toTaskID: taskID, modelID: modelID, accessMode: accessMode, thinkingEffort: task.thinkingEffort)
+                if isHandoff {
+                    try await AgentRestartStore.$originalRequest.withValue(AgentRestartStore.originalRequest ?? userText) {
+                        try await runtime.submit(prompt: wirePrompt, toTaskID: submitTaskID, modelID: modelID, accessMode: accessMode, thinkingEffort: task.thinkingEffort)
+                    }
+                } else {
+                    try await runtime.submit(prompt: wirePrompt, toTaskID: submitTaskID, modelID: modelID, accessMode: accessMode, thinkingEffort: task.thinkingEffort)
+                }
                 profile?.mark(.runtimeSubmitFinished)
             } catch {
                 profile?.mark(.runtimeSubmitFailed)
@@ -3102,18 +3347,19 @@ final class AppState {
     /// The web composer waits for this receipt before clearing its draft. A
     /// retransmitted request ID can acknowledge the same prompt, never send twice.
     @discardableResult
-    func acceptPrompt(prompt: String, taskID: String, requestID: String) -> Bool {
+    func acceptPrompt(prompt: String, taskID: String, requestID: String, steeringInto group: String? = nil) -> Bool {
         let profile = WebsiteDispatchProfile.matching(taskID: taskID, requestID: requestID)
         guard !requestID.isEmpty, requestID.utf8.count <= 128 else { return false }
         let digest = Data(SHA256.hash(data: Data(prompt.utf8)))
         let accepted: Bool
         if let prior = acceptedPromptRequests[requestID] {
-            accepted = prior.taskID == taskID && prior.digest == digest
+            accepted = prior.taskID == taskID && prior.digest == digest && prior.steeringInto == group
         } else {
             accepted = WebsiteDispatchProfile.$current.withValue(profile) {
-                enqueuePrompt(prompt: prompt, taskID: taskID)
+                if let group { return requestDraftSteer(prompt, taskID: taskID, group: group) }
+                return enqueuePrompt(prompt: prompt, taskID: taskID)
             }
-            if accepted { acceptedPromptRequests[requestID] = (taskID, digest) }
+            if accepted { acceptedPromptRequests[requestID] = (taskID, digest, group) }
         }
         promptReceipts.removeAll { $0.id == requestID }
         promptReceiptRevision &+= 1
@@ -3124,7 +3370,7 @@ final class AppState {
             if composerDrafts[taskID]?.trimmingCharacters(in: .whitespacesAndNewlines) == prompt.trimmingCharacters(in: .whitespacesAndNewlines) {
                 composerDrafts.removeValue(forKey: taskID)
             }
-            scheduleQueueDrain(taskID: taskID, profile: profile)
+            if group == nil { scheduleQueueDrain(taskID: taskID, profile: profile) }
         }
         return accepted
     }
@@ -3140,6 +3386,7 @@ final class AppState {
         if queuedDispatchProfiles.count < 64, let profile = WebsiteDispatchProfile.matching(taskID: taskID) {
             queuedDispatchProfiles[item.id] = profile
         }
+        persistQueuedPrompts(for: taskID)
         return true
     }
 
@@ -3204,10 +3451,12 @@ final class AppState {
         if let item = queuedPrompts[taskID]?[index], item.error != nil, item.deliveryUncertain != false {
             // Editing the text cannot establish whether the previous send arrived.
             queuedPrompts[taskID]?[index].status = .failed
+            persistQueuedPrompts(for: taskID)
             return true
         }
         queuedPrompts[taskID]?[index].status = .queued
         queuedPrompts[taskID]?[index].error = nil
+        persistQueuedPrompts(for: taskID)
         scheduleQueueDrain(taskID: taskID)
         return true
     }
@@ -3219,6 +3468,7 @@ final class AppState {
         queueEditDrafts.removeValue(forKey: id)
         let restoredStatus: QueuedPrompt.Status = queuedPrompts[taskID]?[index].error == nil ? .queued : .failed
         queuedPrompts[taskID]?[index].status = restoredStatus
+        persistQueuedPrompts(for: taskID)
         scheduleQueueDrain(taskID: taskID)
         return true
     }
@@ -3229,6 +3479,7 @@ final class AppState {
         queuedDispatchProfiles.removeValue(forKey: id)
         queueEditDrafts.removeValue(forKey: id)
         queuedPrompts[taskID]?.remove(at: index)
+        persistQueuedPrompts(for: taskID)
         retireWebsiteModelSelections()
         scheduleQueueDrain(taskID: taskID)
         return true
@@ -3245,6 +3496,7 @@ final class AppState {
         let destination = beforeID.flatMap { target in items.firstIndex { $0.id == target } } ?? items.endIndex
         items.insert(item, at: destination)
         queuedPrompts[taskID] = items
+        persistQueuedPrompts(for: taskID)
         scheduleQueueDrain(taskID: taskID)
         return true
     }
@@ -3261,6 +3513,7 @@ final class AppState {
             queuedPrompts[taskID]?[index].error = nil
             queuedPrompts[taskID]?[index].deliveryUncertain = nil
         }
+        persistQueuedPrompts(for: taskID)
         await drainQueue(taskID: taskID)
         return true
     }
@@ -3276,7 +3529,23 @@ final class AppState {
     @discardableResult
     func requestSteerQueuedPrompt(taskID: String, id: String) -> Bool {
         guard let submission = claimSteer(taskID: taskID, id: id) else { return false }
+        scheduleSteer(submission)
+        return true
+    }
+
+    private func scheduleSteer(_ submission: SteerSubmission) {
         Task { @MainActor [weak self] in await self?.deliverSteer(submission) }
+    }
+
+    /// Bind the shortcut to the turn shown in the composer. Persist the new row
+    /// as sending, never as a FIFO message eligible to run after that turn.
+    private func requestDraftSteer(_ raw: String, taskID: String, group: String) -> Bool {
+        guard canSteer(taskID: taskID), activeActivityGroupID(for: taskID) == group,
+              let text = validatedPrompt(raw) else { return false }
+        let item = QueuedPrompt(text: text)
+        let index = queuedPrompts[taskID]?.count ?? 0
+        queuedPrompts[taskID, default: []].append(item)
+        scheduleSteer(reserveSteer(taskID: taskID, item: item, index: index))
         return true
     }
 
@@ -3309,9 +3578,14 @@ final class AppState {
         guard canSteer(taskID: taskID),
               let index = editableQueueIndex(taskID: taskID, id: id),
               let item = queuedPrompts[taskID]?[index], item.status == .queued else { return nil }
-        queuedDispatchProfiles.removeValue(forKey: id)
+        return reserveSteer(taskID: taskID, item: item, index: index)
+    }
+
+    private func reserveSteer(taskID: String, item: QueuedPrompt, index: Int) -> SteerSubmission {
+        queuedDispatchProfiles.removeValue(forKey: item.id)
         steeringTaskIDs.insert(taskID)
         queuedPrompts[taskID]?[index].status = .sending
+        persistQueuedPrompts(for: taskID)
         return SteerSubmission(taskID: taskID, item: item,
             transcriptPosition: tasks.first(where: { $0.id == taskID })?.entries.count ?? 0,
             submittedAt: .now, activityGroupID: activeActivityGroupID(for: taskID))
@@ -3330,8 +3604,9 @@ final class AppState {
             return false
         }
         do {
-            try await runtime.steer(prompt: item.text, toTaskID: taskID)
+            try await runtime.steer(prompt: item.text, toTaskID: backendTaskID(for: taskID))
             queuedPrompts[taskID]?.removeAll { $0.id == id }
+            persistQueuedPrompts(for: taskID)
             if let taskIndex = tasks.firstIndex(where: { $0.id == taskID }) {
                 let entry = TimelineEntry(kind: .user, title: "You", body: item.text,
                     timestamp: submission.submittedAt, activityGroupID: submission.activityGroupID)
@@ -3389,6 +3664,7 @@ final class AppState {
         dispatchingQueueTaskIDs.insert(taskID)
         queuedPrompts[taskID]?[index].status = .sending
         queuedPrompts[taskID]?[index].error = nil
+        persistQueuedPrompts(for: taskID)
     }
 
     private func deliverQueuedTurn(taskID: String, item: QueuedPrompt) async {
@@ -3401,6 +3677,7 @@ final class AppState {
         let delivered = delivery.wasDelivered
         if delivered {
             queuedPrompts[taskID]?.removeAll { $0.id == item.id }
+            persistQueuedPrompts(for: taskID)
         } else {
             switch delivery {
             case .notDelivered(let reason):
@@ -3425,5 +3702,191 @@ final class AppState {
             queuedPrompts[taskID]?[index].deliveryUncertain = deliveryUncertain
         }
         pausedQueueTaskIDs.insert(taskID)
+        persistQueuedPrompts(for: taskID)
+    }
+
+    func pauseQueue(taskID: AgentTask.ID) {
+        pausedQueueTaskIDs.insert(taskID)
+        if !queuedPrompts[taskID, default: []].isEmpty {
+            persistQueuedPrompts(for: taskID)
+        }
+    }
+
+    private func canonicalQueueKey(for taskID: AgentTask.ID) -> String? {
+        let task = tasks.first { $0.id == taskID }
+        let previous = task.flatMap { modelSwitchRecord(for: $0)?.pendingSourceThreadID }
+        let resolved = task?.runtimeThreadID ?? previous ?? taskID
+        return QueuedPromptStore.canonicalKey(resolved)
+    }
+
+    private func persistAllActiveQueues() {
+        for taskID in queuedPrompts.keys where !queuedPrompts[taskID, default: []].isEmpty {
+            persistQueuedPrompts(for: taskID)
+        }
+    }
+
+    private func persistQueuedPrompts(for taskID: AgentTask.ID) {
+        guard let key = canonicalQueueKey(for: taskID) else { return }
+        restoredUnpausedQueueKeys.remove(key)
+        let prompts = queuedPrompts[taskID] ?? []
+        let paused = !prompts.isEmpty && pausedQueueTaskIDs.contains(taskID)
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let previousMs = persistedQueueRecords[key]?.updatedAtMs ?? 0
+        let record = QueuedPromptStore.TaskQueue(
+            prompts: prompts,
+            paused: paused,
+            updatedAtMs: max(nowMs, previousMs + 1)
+        )
+        persistedQueueRecords[key] = record
+        persistedQueueRecords = QueuedPromptStore.pruned(persistedQueueRecords)
+        writePersistedQueueStore()
+        scheduleServerQueueSync(canonicalKey: key)
+    }
+
+    func rebindPersistedQueue(draftID: AgentTask.ID, threadID: String, from previousThread: String? = nil) {
+        guard let oldKey = QueuedPromptStore.canonicalKey(previousThread ?? draftID),
+              let newKey = QueuedPromptStore.canonicalKey(threadID),
+              oldKey != newKey else { return }
+        // A prior bind may already have written the destination and retired
+        // the old queue before the handoff record was committed.
+        if previousThread != nil, persistedQueueRecords[newKey] != nil,
+           persistedQueueRecords[oldKey]?.prompts.isEmpty != false { return }
+        let oldRecord = persistedQueueRecords.removeValue(forKey: oldKey)
+        if restoredUnpausedQueueKeys.remove(oldKey) != nil {
+            restoredUnpausedQueueKeys.insert(newKey)
+        }
+        guard oldRecord != nil || !queuedPrompts[draftID, default: []].isEmpty else { return }
+        let prompts = queuedPrompts[draftID] ?? oldRecord?.prompts ?? []
+        let paused = !prompts.isEmpty && (pausedQueueTaskIDs.contains(draftID) || (oldRecord?.paused ?? false))
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let previousMs = max(oldRecord?.updatedAtMs ?? 0, persistedQueueRecords[newKey]?.updatedAtMs ?? 0)
+        persistedQueueRecords[newKey] = QueuedPromptStore.TaskQueue(
+            prompts: prompts,
+            paused: paused,
+            updatedAtMs: max(nowMs, previousMs + 1)
+        )
+        if previousThread != nil, let oldRecord {
+            // Superseded provider threads are still visible to workspace sync.
+            // Retire their old queue before it can be downloaded a second time.
+            persistedQueueRecords[oldKey] = .init(prompts: [], paused: false, updatedAtMs: max(nowMs, oldRecord.updatedAtMs + 1))
+        }
+        persistedQueueRecords = QueuedPromptStore.pruned(persistedQueueRecords)
+        writePersistedQueueStore()
+        if previousThread != nil { scheduleServerQueueSync(canonicalKey: oldKey) }
+        scheduleServerQueueSync(canonicalKey: newKey)
+    }
+
+    private func rehydratePersistedQueues(preservingExisting: Bool) {
+        for task in tasks {
+            guard let key = QueuedPromptStore.canonicalKey(task.runtimeThreadID ?? task.id),
+                  let record = persistedQueueRecords[key], !record.prompts.isEmpty else { continue }
+            if preservingExisting && queuedPrompts[task.id]?.isEmpty == false { continue }
+            queuedPrompts[task.id] = record.prompts
+            // Restored queues start safely paused until startup either resumes the
+            // task's interrupted turn or the user explicitly clicks Resume / Send.
+            pausedQueueTaskIDs.insert(task.id)
+        }
+    }
+
+    @discardableResult
+    private func writePersistedQueueStore() -> Bool {
+        guard let store = queuedPromptStore else { return true }
+        do {
+            guard queuedPromptStoreLoaded else { throw QueuedPromptStore.Failure.invalid }
+            try store.save(persistedQueueRecords)
+            queuedPromptPersistenceFailed = false
+            return true
+        } catch {
+            queuedPromptPersistenceFailed = true
+            Self.queueLog.error("chatQueueState operation=save result=failed")
+            return false
+        }
+    }
+
+    private func scheduleServerQueueSync(canonicalKey: String) {
+        guard queueSyncTransport != nil, UUID(uuidString: canonicalKey) != nil else { return }
+        let previous = queueSyncTasks[canonicalKey]
+        queueSyncTasks[canonicalKey] = Task { @MainActor [weak self] in
+            _ = await previous?.value
+            guard let self, let transport = self.queueSyncTransport,
+                  let latest = self.persistedQueueRecords[canonicalKey] else { return }
+            do {
+                try await transport.syncQueue(chatID: canonicalKey, queue: latest)
+            } catch is CancellationError {
+                return
+            } catch WorkspaceQueueSyncError.signedOut, WorkspaceQueueSyncError.sessionExpired {
+                return
+            } catch {
+                Self.queueLog.error("chatQueueState operation=remoteSync result=failed")
+            }
+        }
+    }
+
+    func syncQueuesWithServer() async {
+        guard let transport = queueSyncTransport, !isShuttingDown else { return }
+        let remote: [String: QueuedPromptStore.TaskQueue]
+        do {
+            remote = try await transport.fetchQueues()
+        } catch is CancellationError {
+            return
+        } catch WorkspaceQueueSyncError.signedOut, WorkspaceQueueSyncError.sessionExpired {
+            return
+        } catch {
+            Self.queueLog.error("chatQueueState operation=remoteFetch result=failed")
+            return
+        }
+        guard !Task.isCancelled, !isShuttingDown else { return }
+
+        var localChanged = false
+        var keysToPush: [String] = []
+        let recovered = QueuedPromptStore.normalizeForRecovery(remote).records
+        for (key, remoteQueue) in recovered {
+            let localRecord = persistedQueueRecords[key]
+            let localUpdated = localRecord?.updatedAtMs ?? 0
+            if remoteQueue.updatedAtMs > localUpdated {
+                let matchingTask = tasks.first { QueuedPromptStore.canonicalKey($0.runtimeThreadID ?? $0.id) == key }
+                if let matchingTask,
+                   dispatchingQueueTaskIDs.contains(matchingTask.id) || steeringTaskIDs.contains(matchingTask.id) {
+                    continue
+                }
+                let pausedRemote = QueuedPromptStore.TaskQueue(
+                    prompts: remoteQueue.prompts,
+                    paused: !remoteQueue.prompts.isEmpty,
+                    updatedAtMs: remoteQueue.updatedAtMs
+                )
+                persistedQueueRecords[key] = pausedRemote
+                localChanged = true
+                if let matchingTask {
+                    queuedPrompts[matchingTask.id] = pausedRemote.prompts
+                    if pausedRemote.prompts.isEmpty {
+                        pausedQueueTaskIDs.remove(matchingTask.id)
+                    } else {
+                        pausedQueueTaskIDs.insert(matchingTask.id)
+                    }
+                }
+            } else if let localRecord, localRecord.updatedAtMs > remoteQueue.updatedAtMs {
+                keysToPush.append(key)
+            }
+        }
+        for (key, localRecord) in persistedQueueRecords where recovered[key] == nil {
+            if !localRecord.prompts.isEmpty || localRecord.updatedAtMs > 0 {
+                keysToPush.append(key)
+            }
+        }
+        if localChanged {
+            persistedQueueRecords = QueuedPromptStore.pruned(persistedQueueRecords)
+            writePersistedQueueStore()
+        }
+        for key in keysToPush {
+            scheduleServerQueueSync(canonicalKey: key)
+        }
+    }
+
+    private func startRemoteQueueSync() {
+        guard queueSyncTransport != nil else { return }
+        startupQueueSyncTask?.cancel()
+        startupQueueSyncTask = Task { @MainActor [weak self] in
+            await self?.syncQueuesWithServer()
+        }
     }
 }

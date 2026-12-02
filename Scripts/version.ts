@@ -100,12 +100,51 @@ export async function checkVersion(root: string): Promise<AppVersion> {
   return (await sources(root)).current;
 }
 
+function updateConfig(text: string, next: AppVersion): string {
+  const updated = text.replace(/^([ \t]*MARKETING_VERSION[ \t]*=[ \t]*)\S+/m, (_, prefix) => prefix + next.version)
+    .replace(/^([ \t]*CURRENT_PROJECT_VERSION[ \t]*=[ \t]*)\S+/m, (_, prefix) => prefix + next.build);
+  const parsed = parseVersionConfig(updated);
+  if (parsed.version !== next.version || parsed.build !== next.build) throw new Error("Unsupported version config layout");
+  return updated;
+}
+
+export async function iosVersion(root: string, bump?: Bump): Promise<AppVersion> {
+  const path = join(root, "Mobile/Version.xcconfig");
+  const text = await readFile(path, "utf8");
+  const current = parseVersionConfig(text);
+  if (current.alphaBuildAnchor) throw new Error("iOS allocates its TestFlight build per upload");
+  if (!bump) return current;
+  const next = nextVersion(current, bump);
+  await writeVersionFiles([path], [text], [updateConfig(text, next)]);
+  return next;
+}
+
+export async function verifyIOSArchive(root: string, archive: string): Promise<AppVersion> {
+  const current = await iosVersion(root);
+  const metadata = join(archive, "Info.plist");
+  const app = join(archive, "Products/Applications/Kolmogor.app/Info.plist");
+  function expectValue(file: string, key: string, expected: string) {
+    const field = Bun.spawnSync(["/usr/bin/plutil", "-extract", key, "raw", "-o", "-", file]);
+    if (field.exitCode !== 0 || field.stdout.toString().trim() !== expected)
+      throw new Error(`Expected ${key} = ${expected} in ${file}`);
+  }
+  for (const [key, expected] of Object.entries({
+    CFBundleIdentifier: "com.ahmedelamin.Kolmogor",
+    CFBundleShortVersionString: current.version,
+    CFBundleVersion: current.build,
+  })) {
+    expectValue(app, key, expected);
+    expectValue(metadata, "ApplicationProperties." + key, expected);
+  }
+  expectValue(app, "CFBundleSupportedPlatforms.0", "iPhoneOS");
+  return current;
+}
+
 export async function bumpVersion(root: string, kind: Bump): Promise<AppVersion> {
   const { paths, texts, current, names } = await sources(root);
   const next = nextVersion(current, kind);
   const updated = [
-    texts[0].replace(/^([ \t]*MARKETING_VERSION[ \t]*=[ \t]*)\S+/m, (_, prefix) => `${prefix}${next.version}`)
-      .replace(/^([ \t]*CURRENT_PROJECT_VERSION[ \t]*=[ \t]*)\S+/m, (_, prefix) => `${prefix}${next.build}`),
+    updateConfig(texts[0], next),
     texts[1].replace(/^(\[workspace\.package\][^\r\n]*\r?\n)([\s\S]*?)(?=^\[|(?![\s\S]))/m,
       (_, header, body) => header + body.replace(/^([ \t]*version[ \t]*=[ \t]*)(["'])[\s\S]*?\2/m,
         (_: string, prefix: string, quote: string) => `${prefix}${quote}${next.version}${quote}`)),
@@ -117,14 +156,18 @@ export async function bumpVersion(root: string, kind: Bump): Promise<AppVersion>
   ];
   // Parsing accepts more TOML layouts than the surgical text updates support.
   // Refuse any incomplete rewrite before replacing even the canonical file.
-  const planned = parseVersionConfig(updated[0]);
   const plannedCargo = Bun.TOML.parse(updated[1]) as any;
   const plannedLock = Bun.TOML.parse(updated[2]) as any;
-  if (planned.version !== next.version || planned.build !== next.build || plannedCargo.workspace?.package?.version !== next.version
+  if (plannedCargo.workspace?.package?.version !== next.version
     || [...names].some(name => {
       const entries = plannedLock.package?.filter((pkg: any) => pkg.name === name && pkg.source === undefined) ?? [];
       return entries.length !== 1 || entries[0].version !== next.version;
     })) throw new Error("Unsupported version file layout; no files were changed");
+  await writeVersionFiles(paths, texts, updated);
+  return next;
+}
+
+async function writeVersionFiles(paths: string[], texts: string[], updated: string[]): Promise<void> {
   const stages = paths.map(path => `${path}.version-${randomUUID()}`);
   const changed: number[] = [];
   try {
@@ -143,17 +186,18 @@ export async function bumpVersion(root: string, kind: Bump): Promise<AppVersion>
   } finally {
     await Promise.all(stages.map(path => rm(path, { force: true })));
   }
-  return next;
 }
 
-const help = "Usage: bun Scripts/version.ts [show | check | alpha-tag | bump major|minor|patch|build]";
+const help = "Usage: bun Scripts/version.ts [ios] [show | check | bump major|minor|patch|build]\n       bun Scripts/version.ts alpha-tag\n       bun Scripts/version.ts ios verify-archive PATH";
 if (import.meta.main) {
   try {
     const args = process.argv.slice(2), root = resolve(import.meta.dir, "..");
     if (args.length === 1 && args[0] === "--help") console.log(help);
     else {
       let version: AppVersion;
-      if (args.length === 1 && args[0] === "alpha-tag") {
+      const ios = args[0] === "ios";
+      if (ios) args.shift();
+      if (!ios && args.length === 1 && args[0] === "alpha-tag") {
         const config = await checkVersion(root);
         if (!config.alphaBuildAnchor) throw new Error("Missing alpha build anchor");
         const git = (...args: string[]) => Bun.spawnSync(["git", ...args], { cwd: root });
@@ -163,10 +207,12 @@ if (import.meta.main) {
         console.log(`v${config.version}-alpha.${alphaBuild(config, Number(count.stdout.toString().trim()))}`);
         process.exit(0);
       }
-      if (!args.length || (args.length === 1 && ["show", "check"].includes(args[0]))) version = await checkVersion(root);
-      else if (args.length === 2 && args[0] === "bump" && ["major", "minor", "patch", "build"].includes(args[1])) version = await bumpVersion(root, args[1] as Bump);
+      if (ios && args.length === 2 && args[0] === "verify-archive") version = await verifyIOSArchive(root, resolve(args[1]));
+      else if (!args.length || (args.length === 1 && ["show", "check"].includes(args[0]))) version = ios ? await iosVersion(root) : await checkVersion(root);
+      else if (args.length === 2 && args[0] === "bump" && ["major", "minor", "patch", "build"].includes(args[1]))
+        version = ios ? await iosVersion(root, args[1] as Bump) : await bumpVersion(root, args[1] as Bump);
       else throw new Error(help);
-      console.log(`Kolmogor ${version.version} (${version.build})`);
+      console.log(`Kolmogor${ios ? " iOS" : ""} ${version.version} (${version.build})`);
     }
   } catch (error) { console.error(error instanceof Error ? error.message : error); process.exitCode = 1; }
 }

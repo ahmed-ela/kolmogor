@@ -141,7 +141,10 @@ export async function publishAlpha(options: PublishOptions, context: PublishCont
     if (content.encoding !== "base64" || typeof content.content !== "string") throw new Error(`Tagged installer file is missing: ${path}`);
     installerFiles.set(destination, Buffer.from(content.content, "base64"));
   }
-  const stage = await realpath(await mkdtemp(join(tmpdir(), "computa-alpha-")));
+  // Large draft downloads can use the signing job's volume. Keep the private
+  // hdiutil mount point in the system temporary directory.
+  const downloadRoot = process.env.COMPUTA_RELEASE_DOWNLOAD_DIR || tmpdir();
+  const stage = await realpath(await mkdtemp(join(downloadRoot, "computa-alpha-")));
   try {
     await context.run(["gh", "release", "download", tag, "--repo", repo, "--dir", stage,
       ...expected.flatMap(name => ["--pattern", name])]);

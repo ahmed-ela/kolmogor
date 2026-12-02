@@ -3,7 +3,8 @@ import Foundation
 import WebKit
 
 @MainActor
-final class WebBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
+final class WebBridge: NSObject, WKScriptMessageHandler, WKScriptMessageHandlerWithReply, WKNavigationDelegate {
+    static let quotaHandler = "agentCLIUsage"
     static let handlerName = "localCodex"
     static var diagnosticsEnabled: Bool {
         ProcessInfo.processInfo.environment["COMPUTA_WEBUI_DIAGNOSTICS"] == "1"
@@ -63,9 +64,24 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
 
     var presentTabMenu: (NSMenu) -> Void = { $0.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil) }
 
-    private func pinMenu(for tab: WorkspaceTabID) -> NSMenu {
+    private func tabMenu(for tab: WorkspaceTabID) -> NSMenu {
         let menu = NSMenu()
         guard let state, let view = webView, view.window != nil else { return menu }
+        if tab.kind == .agent && !state.mixesBrowserTabsInSidebar {
+            let changeAvatar = menu.addItem(withTitle: "Change Avatar…", action: #selector(chooseChangeAvatarAction(_:)), keyEquivalent: "")
+            changeAvatar.target = self
+            changeAvatar.representedObject = tab.id
+            if state.agentAvatarWebURL(for: tab.id) != nil {
+                let removeAvatar = menu.addItem(withTitle: "Remove Avatar", action: #selector(chooseRemoveAvatarAction(_:)), keyEquivalent: "")
+                removeAvatar.target = self
+                removeAvatar.representedObject = tab.id
+            }
+            menu.addItem(.separator())
+            let deleteItem = menu.addItem(withTitle: "Delete Agent", action: #selector(chooseDeleteAgentAction(_:)), keyEquivalent: "")
+            deleteItem.target = self
+            deleteItem.representedObject = tab.id
+            return menu
+        }
         let pinned = windowTabs.pinnedTabs.contains(tab)
         let page = state.browserSession.workspaceBrowserTabs.first { .browser($0.workspaceID) == tab }
         let title = pinned ? "Unpin Tab" : (page?.pinIsTemporary == true ? "Pin Tab for This Session" : "Pin Tab")
@@ -80,16 +96,31 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         setPinned(tab, pinned: pinned)
     }
 
+    @objc private func chooseChangeAvatarAction(_ item: NSMenuItem) {
+        guard let state, !windowTabs.isClosed, let id = item.representedObject as? String else { return }
+        state.workspaceWindows.withWindow(windowTabs) {
+            state.pickAgentAvatar(for: id, in: webView?.window)
+        }
+    }
+
+    @objc private func chooseRemoveAvatarAction(_ item: NSMenuItem) {
+        guard let state, !windowTabs.isClosed, let id = item.representedObject as? String else { return }
+        state.workspaceWindows.withWindow(windowTabs) {
+            _ = try? state.deleteAgentAvatar(id: id)
+        }
+    }
+
+    @objc private func chooseDeleteAgentAction(_ item: NSMenuItem) {
+        guard let state, !windowTabs.isClosed, let id = item.representedObject as? String else { return }
+        state.workspaceWindows.withWindow(windowTabs) {
+            _ = try? state.deleteAgent(id: id)
+        }
+    }
+
     private func setPinned(_ tab: WorkspaceTabID, pinned: Bool) {
         guard let state, !windowTabs.isClosed else { return }
         state.workspaceWindows.withWindow(windowTabs) {
-            guard !state.approvalGateBlocksInteraction, state.presentedSheet == nil,
-                  state.openWorkspaceTabs.contains(tab), windowTabs.pinnedTabs.contains(tab) != pinned else { return }
-            if tab.kind == .browser {
-                guard let page = state.browserSession.workspaceBrowserTabs.first(where: { .browser($0.workspaceID) == tab }) else { return }
-                state.browserSession.setPopupPinned(page, pinned: pinned)
-            }
-            windowTabs.setPinned(tab, pinned: pinned)
+            state.setWorkspaceTabPinned(tab, pinned: pinned)
         }
     }
 
@@ -117,17 +148,65 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         state.workspaceWindows.withWindow(windowTabs) { receive(message) }
     }
 
+    func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage,
+                               replyHandler: @escaping @MainActor (Any?, String?) -> Void) {
+        guard message.name == Self.quotaHandler, message.frameInfo.isMainFrame,
+              message.webView === webView, WebUIResourceLocator.contains(webView?.url),
+              let state, let body = message.body as? [String: Any],
+              let action = body["action"] as? String else { replyHandler(nil, "Unavailable quota request."); return }
+        guard action == "readCLIUsage", Set(body.keys).isSubset(of: ["action", "model", "taskID"]) else {
+            replyHandler(nil, "Unsupported quota request.")
+            return
+        }
+        guard !windowTabs.isClosed, !state.approvalGateBlocksInteraction, let expected = body["model"] as? String
+        else { replyHandler(nil, "Usage unavailable."); return }
+        let selected: String?
+        var directory: String?
+        if let id = body["taskID"] as? String {
+            let task = state.workspaceWindows.withWindow(windowTabs) { state.selectedTask }
+            selected = task?.id == id ? task?.model : nil
+            if let path = task?.workspace, path.hasPrefix("/") { directory = path }
+            else if UUID(uuidString: id) != nil {
+                // ProviderCLIChats uses this app-owned workspace when no project was picked.
+                directory = URL(fileURLWithPath: CodexAppServerRuntime.Configuration.localQwen.codexHomePath)
+                    .appendingPathComponent("ProviderCLIChats/Workspaces/" + id).path
+            }
+        } else {
+            selected = state.defaultModel
+            directory = URL(fileURLWithPath: CodexAppServerRuntime.Configuration.localQwen.codexHomePath)
+                .appendingPathComponent("ProviderCLIChats/Discovery").path
+        }
+        guard expected == selected, InstalledCodexCLI.slug(expected) != nil || ProviderCLI(modelID: expected) != nil
+        else { replyHandler(nil, "Model selection changed."); return }
+        Task {
+            do {
+                let buckets = try await state.readSelectedCLIQuota(expected, directory: directory)
+                replyHandler(try JSONSerialization.jsonObject(with: JSONEncoder().encode(buckets)), nil)
+            } catch { replyHandler(nil, "Usage unavailable.") }
+        }
+    }
+
     private func receive(_ message: WKScriptMessage) {
         guard message.name == Self.handlerName,
               message.frameInfo.isMainFrame,
               message.webView === webView,
-              WebUIResourceLocator.contains(webView?.url),
-              let body = message.body as? [String: Any],
-              let action = body["action"] as? String
+              WebUIResourceLocator.contains(webView?.url)
         else {
             return
         }
+        guard let body = message.body as? [String: Any] else { return }
+        receive(body: body)
+    }
 
+    #if DEBUG
+    func receiveForTesting(_ body: [String: Any]) {
+        guard let state, !windowTabs.isClosed else { return }
+        state.workspaceWindows.withWindow(windowTabs) { receive(body: body) }
+    }
+    #endif
+
+    private func receive(body: [String: Any]) {
+        guard let action = body["action"] as? String else { return }
         guard let state else { return }
 
         if let taskID = body["taskID"] as? String,
@@ -192,7 +271,10 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
 
         case "selectWorkspaceTab", "closeWorkspaceTab", "moveWorkspaceTab", "setWorkspaceTabPinned", "showWorkspaceTabMenu":
             guard !state.approvalGateBlocksInteraction, state.presentedSheet == nil,
-                  let tab = Self.workspaceTab(body["tab"]), state.openWorkspaceTabs.contains(tab) else { return }
+                  let tab = Self.workspaceTab(body["tab"]) else { return }
+            let isSavedAgentMenu = action == "showWorkspaceTabMenu" && !state.mixesBrowserTabsInSidebar && tab.kind == .agent
+                && (state.resolveAgentTask(id: tab.id) != nil || state.savedChats.contains { $0.id.lowercased() == tab.id.lowercased() })
+            guard state.openWorkspaceTabs.contains(tab) || isSavedAgentMenu else { return }
             switch action {
             case "selectWorkspaceTab": state.selectWorkspaceTab(tab)
             case "closeWorkspaceTab": state.closeWorkspaceTab(tab)
@@ -200,7 +282,7 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
                 if let pinned = body["pinned"] as? Bool { setPinned(tab, pinned: pinned) }
             case "showWorkspaceTabMenu":
                 guard let view = webView, view.window != nil else { return }
-                presentTabMenu(pinMenu(for: tab))
+                presentTabMenu(tabMenu(for: tab))
             default:
                 guard let target = Self.workspaceTab(body["target"]), state.openWorkspaceTabs.contains(target) else { return }
                 state.workspaceTabs.move(tab, to: target)
@@ -241,6 +323,19 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
                   let instructions = body["instructions"] as? String else { return }
             state.saveAgentSettings(taskID: id, name: name, instructions: instructions)
 
+        case "pickAgentAvatar":
+            guard !state.approvalGateBlocksInteraction, let id = body["taskID"] as? String else { return }
+            state.pickAgentAvatar(for: id, in: webView?.window)
+
+        case "deleteAgentAvatar":
+            guard !state.approvalGateBlocksInteraction, let id = body["taskID"] as? String else { return }
+            _ = try? state.deleteAgentAvatar(id: id)
+
+        case "deleteAgent":
+            guard !state.approvalGateBlocksInteraction, state.presentedSheet == nil,
+                  let id = body["taskID"] as? String else { return }
+            _ = try? state.deleteAgent(id: id)
+
         case "openAgentHistory":
             guard let id = body["taskID"] as? String, let conversation = body["conversationID"] as? String else { return }
             state.openAgentHistory(taskID: id, conversationID: conversation)
@@ -256,6 +351,13 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         case "refreshCodexCLIUsage":
             guard Set(body.keys) == ["action", "taskID"], let taskID = body["taskID"] as? String else { return }
             Task { await state.refreshCodexCLIUsage(taskID: taskID) }
+
+        case "steerPrompt":
+            guard Set(body.keys) == ["action", "taskID", "prompt", "requestID", "activityGroupID"],
+                  let taskID = body["taskID"] as? String, let prompt = body["prompt"] as? String,
+                  let requestID = body["requestID"] as? String,
+                  let group = body["activityGroupID"] as? String else { return }
+            _ = state.acceptPrompt(prompt: prompt, taskID: taskID, requestID: requestID, steeringInto: group)
 
         case "submitPrompt":
             guard let prompt = body["prompt"] as? String,
@@ -314,7 +416,7 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
             else { return }
             // Pause before yielding: completion cannot start a queued message
             // between receipt of Stop and the asynchronous interrupt operation.
-            state.pausedQueueTaskIDs.insert(taskID)
+            state.pauseQueue(taskID: taskID)
             Task { @MainActor [weak state] in
                 await state?.interrupt(taskID: taskID)
             }
@@ -400,10 +502,21 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         case "showSettings":
             state.presentSettings()
 
+        case "openWorkspaceAccount":
+            guard Set(body.keys) == ["action"], state.presentedSheet == .settings,
+                  !state.approvalGateBlocksInteraction else { return }
+            WorkspaceAccountWindow.shared.open()
+
         case "importChromeProfile":
-            guard Set(body.keys) == ["action"], state.presentedSheet == .settings, !state.approvalGateBlocksInteraction,
-                  let window = webView?.window, let profile = state.browserSession.workspaceProfileID,
-                  let library = ChromeProfileLibrary(profile: profile) else { return }
+            guard Set(body.keys) == ["action"], state.presentedSheet == .settings, !state.approvalGateBlocksInteraction else { return }
+            guard let window = webView?.window else {
+                state.chromeProfileImportStatus = "Reopen Settings in a Kolmogor window to import from Chrome."
+                return
+            }
+            guard let profile = state.browserSession.workspaceProfileID, let library = ChromeProfileLibrary(profile: profile) else {
+                state.chromeProfileImportStatus = "Open Settings in a window with a persistent browser profile to import from Chrome."
+                return
+            }
             Task { @MainActor in
                 await ChromeProfileImport.run(in: window, state: state, root: state.chromeImportSourceRoot,
                                               library: library, vault: .forProfile(profile))

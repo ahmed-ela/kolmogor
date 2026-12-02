@@ -397,6 +397,7 @@ actor EmbeddedBrowserToolController {
         var stalePreflightRecoveryIDs = Set<UUID>()
         var changedFilterRecoveryCursors = Set<String>()
         var scope: ComputerTaskScope?
+        var ownerTaskID: String?
         var cleanupTargets = [EmbeddedBrowserCleanupReport.Target]()
         var cleanupFailures = [EmbeddedBrowserCleanupReport.Issue]()
         var userBindingReleased = false
@@ -512,15 +513,26 @@ actor EmbeddedBrowserToolController {
         }
     }
 
-    func execute(taskKey: String, tool: String, arguments: Data, scope: ComputerTaskScope? = nil)
+    /// Active tab leases mapped from browser tab target ID to the owning task identifier
+    /// (falling back to the turn's `taskKey` if no logical/backend task ID was supplied).
+    func activeLeaseOwners() -> [String: String] {
+        leases.reduce(into: [:]) { result, pair in
+            result[pair.key] = contexts[pair.value]?.ownerTaskID ?? pair.value
+        }
+    }
+
+    func execute(taskKey: String, tool: String, arguments: Data, scope: ComputerTaskScope? = nil,
+                 ownerTaskID: String? = nil)
         async throws -> String
     {
-        try await executeResult(taskKey: taskKey, tool: tool, arguments: arguments, scope: scope).response
+        try await executeResult(taskKey: taskKey, tool: tool, arguments: arguments, scope: scope,
+                                ownerTaskID: ownerTaskID).response
     }
 
     func executeResult(taskKey: String, tool: String, arguments: Data, scope: ComputerTaskScope? = nil,
                        prepared: EmbeddedBrowserActionReferences.Prepared? = nil,
-                       lifecycleObservationsEnabled: Bool = false)
+                       lifecycleObservationsEnabled: Bool = false,
+                       ownerTaskID: String? = nil)
         async throws -> EmbeddedBrowserToolExecution
     {
         guard !closed, !retiredKeys.contains(taskKey) else { throw BrowserTabBrokerError.handleMissing }
@@ -533,7 +545,8 @@ actor EmbeddedBrowserToolController {
         }
         guard inFlight.insert(taskKey).inserted else { throw BrowserTabBrokerError.operationInProgress }
         defer { inFlight.remove(taskKey) }
-        if contexts[taskKey] == nil { contexts[taskKey] = Context(scope: scope) }
+        if contexts[taskKey] == nil { contexts[taskKey] = Context(scope: scope, ownerTaskID: ownerTaskID) }
+        else if let ownerTaskID, contexts[taskKey]?.ownerTaskID == nil { contexts[taskKey]?.ownerTaskID = ownerTaskID }
         guard contexts[taskKey]?.scope == scope else {
             throw BrowserTabBrokerError.scopeDenied(
                 "The host browser scope changed within this turn; start a new turn.")

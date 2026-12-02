@@ -1117,15 +1117,20 @@ describe('ChatGPT exact fenced request presentation', () => {
     }
   });
 
-  test('first and later clipped fences get only the existing authorized expansion before exact binding', async () => {
+  test.each(['inside', 'after'])('first and later messages clipped %s the fence get only the existing authorized expansion before exact binding', async position => {
     for (const sequence of [1, 2]) {
       const x = await chatTurnFixture(choice);
       if (sequence === 2) { const first = await x.dispatch(fencedRequest()); x.answer('First'); await x.observe(first); }
       const record = await x.dispatch(fencedRequest()); x.answer('Expanded');
       const root = x.f.document.querySelectorAll('article[data-turn="user"]')[sequence - 1], body = root.children[0];
-      renderFencedSubmission(body, record.outbound, true);
+      const dom = renderFencedSubmission(body, record.outbound, position === 'inside');
+      if (position === 'after') dom.suffix.textContent = '\nEND_COMPLETE_RESPONSES_REQUEST_JSON.';
       const more = new Element('BUTTON', { 'aria-label': 'Show more' });
-      more.onClick = () => { renderFencedSubmission(body, record.outbound); }; root.append(more);
+      more.onClick = () => queueMicrotask(() => {
+        renderFencedSubmission(body, record.outbound);
+        x.f.observers.at(-1)?.callback([{ type: 'childList', target: body }]);
+      });
+      root.append(more);
       const observed = await x.observe(record, { allowFirstUserExpansion: true, firstUserExpansionModelChoice: choice,
         allowSubmissionExpansion: true });
       expect(observed.error).toBeUndefined(); expect(observed.submissionProof?.fingerprint).toBe(record.fingerprint);
@@ -2498,15 +2503,33 @@ describe('ChatGPT bounded in-flight model proof deferral', () => {
     expect(pin.provisionalHeader).toBe(provisional); expect(provisional.completed).toBe(true); expect(disconnected).toBe(1);
   });
 
+  test('a replacement header may repeat the pinned version and effort but cannot change either', async () => {
+    const choice = { key: 'chat/latest/medium', label: 'Medium' };
+    for (const label of ['6 Medium', '5.5 Medium', '6 High']) {
+      const x = await chatTurnFixture(choice), picker = x.picker!;
+      const record = await x.dispatch('Verify the versioned replacement header'); x.answer('Hello');
+      picker.replaceTrigger();
+      expect((await x.observe(record, { deferModelVerification: true })).modelVerificationPending).toBe(true);
+      const pin = x.f.world.__computaChatPresetPin, node = new Element('SPAN', {}, label);
+      pin.provisionalHeader.observer.callback([{ type: 'childList', target: picker.trigger, addedNodes: [node], removedNodes: [] }]);
+      const full = await x.observe(record);
+      if (label === '6 Medium') {
+        expect(full.modelEvidence?.selected).toEqual(choice); expect(pin.provisionalHeader.completed).toBe(true);
+      } else {
+        expect(pin.invalidated).toBe(true); expect(full.modelEvidence).toBeUndefined();
+      }
+      expect(x.send.clicks).toBe(1);
+    }
+  });
   test('a replacement span with joined labels is neutral only during full proof of its pinned power', async () => {
-    for (const variant of ['same', 'wrong_power', 'outside_proof', 'wrong_element']) {
+    for (const variant of ['same', 'version', 'wrong_family', 'wrong_power', 'outside_proof', 'wrong_element']) {
       const x = await chatTurnFixture(choice), picker: any = x.picker;
       const record = await x.dispatch('Owned header formatting'); x.answer('Owned answer');
       const pin = x.f.world.__computaChatPresetPin, old = picker.replaceTrigger();
       expect((await x.observe(record, { deferModelVerification: true })).modelVerificationPending).toBe(true);
       const pending = pin.provisionalHeader;
       const span = new Element(variant === 'wrong_element' ? 'DIV' : 'SPAN', {},
-        'Thinking effort' + (variant === 'wrong_power' ? 'Pro' : choice.label));
+        'Thinking effort' + (variant === 'version' ? '6 ' : variant === 'wrong_family' ? '5.5 ' : '') + (variant === 'wrong_power' ? 'Pro' : choice.label));
       const change = () => pending.observer.callback([{ type: 'childList', target: picker.trigger, addedNodes: [span], removedNodes: [] }]);
       if (variant === 'outside_proof') change();
       else {
@@ -2514,7 +2537,7 @@ describe('ChatGPT bounded in-flight model proof deferral', () => {
         picker.trigger.onClick = () => { open(); change(); };
       }
       const full = await x.observe(record, { deferModelVerification: false });
-      if (variant === 'same') {
+      if (variant === 'same' || variant === 'version') {
         expect(full.error).toBeUndefined(); expect(full.modelEvidence.selected).toEqual(choice);
         expect(pending.completed).toBe(true); expect(pin.headerTrigger).toBe(picker.trigger);
       } else {
@@ -5336,6 +5359,21 @@ describe('ChatGPT optimistic submission body deferral', () => {
         return { root: durable, body: currentBody, more };
       } };
   };
+  test('a clipped first DIV stays pending on the temporary root and binds only on the durable page', async () => {
+    const x = await chatTurnFixture(choice), record = await x.dispatch('Owned ' + 'A'.repeat(11_000));
+    const o = optimistic(x, record), wrapper = new Element('DIV');
+    const body = new Element('DIV', { class: 'whitespace-pre-wrap' }, record.outbound.slice(0, 10_240));
+    const more = new Element('BUTTON', { 'aria-label': 'Show more' });
+    o.root.children.pop(); o.body.connected = false; wrapper.append(body, more); o.root.append(wrapper);
+    const pending = await x.observe(record);
+    expect(pending).toEqual({ error: 'submission_observation_pending', detail: 'optimistic_user_body',
+      submissionSequence: 1, submissionFingerprint: record.fingerprint });
+    expect(more.clicks).toBe(0); expect(x.send.clicks).toBe(1);
+    o.remount(); x.answer('Final');
+    const result = await x.observe(record);
+    expect(result.submissionProof).toEqual({ sequence: 1, fingerprint: record.fingerprint });
+    expect(result.modelEvidence.selected).toEqual(choice); expect(x.send.clicks).toBe(1);
+  });
   test('first optimistic full echo stays negative without hashing or pinning and normal DIV binds once', async () => {
     const x = await chatTurnFixture(choice), record = await x.dispatch('Owned optimistic first ' + 'A'.repeat(11_000));
     const o = optimistic(x, record); x.answer('Final');

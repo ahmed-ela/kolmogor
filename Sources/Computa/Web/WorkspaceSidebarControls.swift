@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 struct SidebarRailGeometry: Codable, Equatable, Sendable {
@@ -19,42 +20,99 @@ final class SidebarRail: NSResponder {
     override func mouseExited(with event: NSEvent) { onHover(false) }
 }
 
-struct SidebarTitlebarToggle: View {
-    @Bindable var state: AppState
+struct LeadingTitlebarControls: View {
+    let state: AppState
+    let tabs: WorkspaceTabs
+    let showsNewChat: Bool
+    let onNewChat: () -> Void
 
     var body: some View {
-        let label = state.isTaskSidebarCollapsed ? "Expand chat sidebar" : "Collapse chat sidebar"
-        Button { state.isTaskSidebarCollapsed.toggle() } label: {
+        HStack(spacing: 2) {
+            SidebarTitlebarToggle(state: state, tabs: tabs)
+            if showsNewChat {
+                NewChatTitlebarButton(state: state, tabs: tabs, action: onNewChat)
+            }
+        }
+    }
+}
+
+struct SidebarTitlebarToggle: View {
+    let state: AppState
+    let tabs: WorkspaceTabs
+
+    var body: some View {
+        let label = tabs.effectiveSidebarCollapsed ? "Expand agent sidebar" : "Collapse agent sidebar"
+        Button {
+            state.workspaceWindows.withWindow(tabs) { state.isTaskSidebarCollapsed.toggle() }
+        } label: {
             Image(systemName: "sidebar.left")
-                .font(.system(size: 15, weight: .medium))
+                .font(.system(size: 16.5, weight: .medium))
                 .foregroundStyle(.secondary)
-                .frame(width: 28, height: 22)
+                .frame(width: 31, height: 24)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.borderless)
         .accessibilityIdentifier("task-sidebar-toggle")
         .accessibilityLabel(label)
         .help(label)
-        .disabled(state.presentedSheet != nil || state.approvalGateBlocksInteraction)
+        .disabled(tabs.presentedSheet != nil || state.approvalGateBlocksInteraction)
+    }
+}
+
+struct NewChatTitlebarButton: View {
+    let state: AppState
+    let tabs: WorkspaceTabs
+    let action: () -> Void
+
+    var body: some View {
+        let hidden = tabs.presentedSheet != nil || tabs.showsPrimaryBrowser
+        Button(action: action) {
+            Image(systemName: "square.and.pencil")
+                .font(.system(size: 16.5, weight: .medium))
+                .foregroundStyle(.secondary)
+                .frame(width: 31, height: 24)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.borderless)
+        .accessibilityIdentifier("chat-new")
+        .accessibilityLabel("New agent")
+        .help("New agent (⇧⌘N)")
+        .opacity(hidden ? 0 : 1)
+        .allowsHitTesting(!hidden)
+        .disabled(hidden || state.approvalGateBlocksInteraction)
     }
 }
 
 struct BrowserHistoryButtons: View {
     let session: EmbeddedBrowserSession
     let selectedTab: EmbeddedBrowserTab?
+    var scale: CGFloat = 1
+
+    private var buttonSize: CGFloat { (22 * scale).rounded() }
+    private var iconSize: CGFloat { NSFont.systemFontSize * scale }
 
     var body: some View {
         HStack(spacing: 2) {
             Button {
                 if let id = selectedTab?.id { session.goBack(tabID: id) }
-            } label: { Image(systemName: "chevron.left").frame(width: 22, height: 22).contentShape(Rectangle()) }
+            } label: {
+                Image(systemName: "chevron.left")
+                    .font(.system(size: iconSize))
+                    .frame(width: buttonSize, height: buttonSize)
+                    .contentShape(Rectangle())
+            }
             .disabled(selectedTab?.canGoBack != true)
             .help("Back")
             .accessibilityLabel("Back")
 
             Button {
                 if let id = selectedTab?.id { session.goForward(tabID: id) }
-            } label: { Image(systemName: "chevron.right").frame(width: 22, height: 22).contentShape(Rectangle()) }
+            } label: {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: iconSize))
+                    .frame(width: buttonSize, height: buttonSize)
+                    .contentShape(Rectangle())
+            }
             .disabled(selectedTab?.canGoForward != true)
             .help("Forward")
             .accessibilityLabel("Forward")
@@ -65,7 +123,9 @@ struct BrowserHistoryButtons: View {
                 else { session.reload(tabID: tab.id) }
             } label: {
                 Image(systemName: selectedTab?.isLoading == true ? "xmark" : "arrow.clockwise")
-                    .frame(width: 22, height: 22).contentShape(Rectangle())
+                    .font(.system(size: iconSize))
+                    .frame(width: buttonSize, height: buttonSize)
+                    .contentShape(Rectangle())
             }
             .disabled(selectedTab == nil || (selectedTab?.url == nil && selectedTab?.isLoading != true))
             .help(selectedTab?.isLoading == true ? "Stop loading" : "Reload")

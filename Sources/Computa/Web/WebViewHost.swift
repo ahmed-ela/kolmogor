@@ -21,11 +21,13 @@ struct WebWorkspaceView: View {
     @State private var launcherPresented = false
     @State private var editingBrowserID: UUID?
     @State private var addressFocusRequest = 0
+    @State private var inlineAddressFocusRequest = 0
+    @State private var tabSearchRequest = 0
 
     private var commandPanelPresented: Bool { launcherPresented || editingBrowserID != nil }
 
     var sidebarCollapseBinding: Binding<Bool> {
-        Binding(get: { windowTabs.isSidebarCollapsed }, set: { collapsed in
+        Binding(get: { windowTabs.effectiveSidebarCollapsed }, set: { collapsed in
             state.workspaceWindows.withWindow(windowTabs) { state.isTaskSidebarCollapsed = collapsed }
         })
     }
@@ -33,8 +35,20 @@ struct WebWorkspaceView: View {
     private func openBrowserAddress() {
         guard launcherAllowed, let id = state.addressableBrowserPage(in: windowTabs) else { return }
         launcherPresented = false
-        editingBrowserID = id
-        addressFocusRequest &+= 1
+        if (!state.mixesBrowserTabsInSidebar || windowTabs.isBrowserExpanded) && !windowTabs.showsPrimaryBrowser {
+            editingBrowserID = nil
+            inlineAddressFocusRequest &+= 1
+        } else {
+            editingBrowserID = id
+            addressFocusRequest &+= 1
+        }
+    }
+
+    private func openBrowserTabSearch() {
+        guard launcherAllowed, !state.mixesBrowserTabsInSidebar || windowTabs.isBrowserExpanded, !windowTabs.showsPrimaryBrowser else { return }
+        launcherPresented = false
+        editingBrowserID = nil
+        tabSearchRequest &+= 1
     }
 
     private func closeBrowserAddress() {
@@ -85,7 +99,8 @@ struct WebWorkspaceView: View {
         .focusedSceneValue(\.tabWorkspace, state)
         .focusedSceneValue(\.workspaceSidebarCollapsed, launcherAllowed && !commandPanelPresented ? sidebarCollapseBinding : nil)
         .focusedSceneValue(\.browserPageCommandsAllowed, launcherAllowed && !commandPanelPresented)
-        .onChange(of: windowTabs.isSidebarCollapsed) { _, _ in sidebarPeeked = false }
+        .onChange(of: windowTabs.effectiveSidebarCollapsed) { _, _ in sidebarPeeked = false }
+        .onChange(of: windowTabs.isBrowserExpanded) { _, _ in sidebarPeeked = false }
         .onChange(of: windowTabs.requestedBrowserAddress, initial: true) { _, requested in
             guard let requested else { return }
             windowTabs.requestedBrowserAddress = nil
@@ -133,10 +148,13 @@ struct WebWorkspaceView: View {
             tabRowHeight: rowHeight,
             usesSidebarTabs: browserPrimary,
             workspacePageID: browserPrimary ? selectedPageID : nil,
+            workspace: (state, windowTabs),
             openTitlebarAddress: edit,
+            externalAddressFocusRequest: inlineAddressFocusRequest,
+            externalTabSearchRequest: tabSearchRequest,
             reservesWindowTitlebar: windowAddress,
             showsNewTabButton: state.workspaceLayout.allowsBrowserSidePane,
-            titlebarLeadingInset: titlebarAddress ? max(0, trafficLightClearance - sidebarWidth) : 0,
+            titlebarLeadingInset: titlebarAddress || windowTabs.isBrowserExpanded ? max(0, trafficLightClearance - sidebarWidth) : 0,
             titlebarTrailingInset: topInset > 0 && state.workspaceLayout.allowsBrowserSidePane ? BrowserTitlebarToggle.width : 0,
             isInteractionBlocked: state.approvalGateBlocksInteraction || commandPanelPresented,
             canLoadModels: state.canRefreshWebsiteModels,
@@ -144,11 +162,11 @@ struct WebWorkspaceView: View {
             onLoadModels: { id in Task { await state.loadSignedInModels(tabID: id) } },
             canConfigureKimiProfile: state.canConfigureKimiProfile,
             onSwitchKimiProfile: state.switchKimiSignInProfile(from:),
-            onCloseTab: state.closeWorkspaceTab,
+            onCloseTab: { tab in state.workspaceWindows.withWindow(windowTabs) { state.closeWorkspaceTab(tab) } },
             onClose: {
                 guard state.workspaceLayout.allowsBrowserSidePane else { return }
                 windowTabs.browserIsPrimary = false
-                state.isBrowserPresented = false
+                state.workspaceWindows.withWindow(windowTabs) { state.isBrowserPresented = false }
             }
         )
     }
@@ -165,8 +183,9 @@ struct WebWorkspaceView: View {
 
     private func workspace(topInset: CGFloat) -> some View {
         // Align the sidebar and any visible pane controls with the native title bar.
-        let rowHeight = topInset > 0 ? topInset : 32
+        let rowHeight = BrowserChromeMetrics.headerHeight(nativeInset: topInset, scaled: state.workspaceLayout.allowsBrowserSidePane)
         let browserPrimary = state.primaryBrowserID != nil && state.shouldPresentBrowserPane
+        let sidebarOnly = browserPrimary || (windowTabs.isBrowserExpanded && state.shouldPresentBrowserPane)
         let titlebarAddress = browserPrimary && state.browserAddressPlacement == .titleBar
         let windowAddress = titlebarAddress && !state.workspaceLayout.allowsBrowserSidePane
         let compact = state.isTaskSidebarCollapsed && !sidebarPeeked
@@ -175,7 +194,7 @@ struct WebWorkspaceView: View {
         var snapshot = WebUISnapshot(state: state, titlebarHeight: rowHeight)
         snapshot.trafficLightClearance = trafficLightClearance
         snapshot.isTaskSidebarPeeked = sidebarPeeked
-        snapshot.canViewConversation = controlActiveState == .key && launcherAllowed && !commandPanelPresented
+        snapshot.canViewConversation = !sidebarOnly && controlActiveState == .key && launcherAllowed && !commandPanelPresented
         return ZStack(alignment: .center) {
             workspacePanes {
                 CodexWebView(
@@ -186,16 +205,17 @@ struct WebWorkspaceView: View {
                     setSidebarPeeked: { sidebarPeeked = $0 },
                     openTabLauncher: openLauncher,
                     openBrowserAddress: openBrowserAddress,
+                    openBrowserTabSearch: openBrowserTabSearch,
                     consumeLauncherChat: { id, request in
                         guard windowTabs.launcherChat?.taskID == id, windowTabs.launcherChat?.id == request else { return false }
                         windowTabs.launcherChat = nil
-                        return windowTabs.presentedTaskID == id && !windowTabs.showsPrimaryBrowser && launcherAllowed && !commandPanelPresented
+                        return windowTabs.presentedTaskID == id && !windowTabs.showsPrimaryBrowser && !windowTabs.isBrowserExpanded && launcherAllowed && !commandPanelPresented
                     },
                     showAccessModeSettings: { showsAccessModeSettings = true }
                 )
-                .modifier(WorkspaceShellWidth(browserPrimary: browserPrimary, sidebarWidth: sidebarWidth))
+                .modifier(WorkspaceShellWidth(browserPrimary: sidebarOnly, sidebarWidth: sidebarWidth))
                 .animation(
-                    browserPrimary && !reduceMotion ? .timingCurve(SidebarRail.transitionCurve, duration: SidebarRail.transitionDuration) : nil,
+                    sidebarOnly && !reduceMotion ? .timingCurve(SidebarRail.transitionCurve, duration: SidebarRail.transitionDuration) : nil,
                     value: compact
                 )
                 // Each split item has its own safe area. Let the web sidebar
@@ -246,13 +266,13 @@ struct WebWorkspaceView: View {
                 }
             } else if launcherPresented && launcherAllowed {
                 Color.black.opacity(0.10).onTapGesture { launcherPresented = false }
-                WorkspaceTabLauncher(library: ChromeProfileLibrary(profile: state.browserSession.workspaceProfileID),
+                WorkspaceTabLauncher(library: state.browserSession.historyLibrary,
                                      error: launcherError, protectFocus: { field, active in
                     if let selectedPageID { state.browserSession.protectCommandField(field, on: selectedPageID, active: active) }
                 }, launch: launch, openPage: { url in
                     guard launcherPresented, launcherAllowed else { return }
                     launcherPresented = false
-                    state.workspaceWindows.withWindow(windowTabs) { state.newWorkspaceBrowserTab(url: url) }
+                    state.workspaceWindows.withWindow(windowTabs) { _ = state.newWorkspaceBrowserTab(url: url) }
                 }, cancel: { launcherPresented = false })
             }
 
@@ -343,6 +363,7 @@ private struct CodexWebView: NSViewRepresentable {
     let setSidebarPeeked: (Bool) -> Void
     let openTabLauncher: () -> Void
     let openBrowserAddress: () -> Void
+    let openBrowserTabSearch: () -> Void
     let consumeLauncherChat: (String, UUID) -> Bool
     let showAccessModeSettings: () -> Void
 
@@ -353,6 +374,7 @@ private struct CodexWebView: NSViewRepresentable {
     func makeNSView(context: Context) -> WKWebView {
         let controller = WKUserContentController()
         controller.add(context.coordinator, name: WebBridge.handlerName)
+        controller.addScriptMessageHandler(context.coordinator, contentWorld: .page, name: WebBridge.quotaHandler)
         if WebBridge.diagnosticsEnabled {
             controller.addUserScript(WKUserScript(
                 source: WebBridge.diagnosticBootstrapScript,
@@ -367,18 +389,20 @@ private struct CodexWebView: NSViewRepresentable {
         configuration.preferences.isElementFullscreenEnabled = false
         configuration.defaultWebpagePreferences.allowsContentJavaScript = true
         configuration.setURLSchemeHandler(
-            WebUIResourceSchemeHandler(),
+            WebUIResourceSchemeHandler(avatarStore: state.agentAvatarStore),
             forURLScheme: WebUIResourceLocator.scheme
         )
 
         let webView = WindowConfiguredWebView(frame: .zero, configuration: configuration)
         webView.openTabLauncher = openTabLauncher
         webView.openBrowserAddress = openBrowserAddress
+        webView.openBrowserTabSearch = openBrowserTabSearch
         webView.windowTabs = windowTabs
+        webView.browserCommandsAllowed = sidebarControlsEnabled
         context.coordinator.onComposerReady = { [weak webView] request in
             webView?.deliverComposerInput(for: request)
         }
-        webView.configureTitlebarControls(state: state)
+        webView.configureTitlebarControls(state: state, tabs: windowTabs)
         webView.navigationDelegate = context.coordinator
         webView.setValue(false, forKey: "drawsBackground")
         webView.allowsMagnification = false
@@ -406,6 +430,7 @@ private struct CodexWebView: NSViewRepresentable {
         let railWidth = compact ? snapshot.sidebarRail.width : SidebarRail.expandedWidth
         shell?.discardStaleComposerInput()
         shell?.sidebarWidth = railWidth
+        shell?.browserCommandsAllowed = sidebarControlsEnabled
         shell?.trackSidebar(width: snapshot.isTaskSidebarCollapsed && sidebarControlsEnabled ? railWidth : 0)
         webView.needsLayout = true
         context.coordinator.update(snapshot: snapshot)
@@ -415,6 +440,7 @@ private struct CodexWebView: NSViewRepresentable {
         webView.configuration.userContentController.removeScriptMessageHandler(
             forName: WebBridge.handlerName
         )
+        webView.configuration.userContentController.removeScriptMessageHandler(forName: WebBridge.quotaHandler, contentWorld: .page)
         webView.navigationDelegate = nil
     }
 
@@ -435,8 +461,10 @@ private struct CodexWebView: NSViewRepresentable {
 private final class WindowConfiguredWebView: WKWebView {
     weak var windowTabs: WorkspaceTabs?
     var sidebarWidth = SidebarRail.expandedWidth
+    var browserCommandsAllowed = true
     var openTabLauncher: (() -> Void)?
     var openBrowserAddress: (() -> Void)?
+    var openBrowserTabSearch: (() -> Void)?
     let rail = SidebarRail()
     var onTrafficLightClearance: ((CGFloat) -> Void)?
     private var lastTrafficLightClearance: CGFloat?
@@ -447,7 +475,7 @@ private final class WindowConfiguredWebView: WKWebView {
     private var pendingComposerInput: [NSEvent] = []
 
     private var composerFocusRequest: UUID? {
-        guard let tabs = windowTabs, !tabs.isClosed, tabs.showsNewAgent,
+        guard let tabs = windowTabs, !tabs.isClosed, !tabs.isBrowserExpanded, tabs.showsNewAgent,
               let request = tabs.launcherChat, request.taskID == tabs.presentedTaskID,
               tabs.presentedSheet == nil, !tabs.isAPIProvidersPresented, state?.approvalGateBlocksInteraction == false
         else { return nil }
@@ -498,7 +526,10 @@ private final class WindowConfiguredWebView: WKWebView {
             return button.convert(button.bounds, to: nil)
         }
         // Reserve the window controls and their outer margin only in the browser toolbar.
-        let clearance = (frames.map(\.maxX).max() ?? 0) + (frames.map(\.minX).min() ?? 0)
+        let lights = (frames.map(\.maxX).max() ?? 0) + (frames.map(\.minX).min() ?? 0)
+        let leadingEdge = titlebarControls.filter { $0.layoutAttribute == .left && $0.view.window === window }
+            .map { $0.view.convert($0.view.bounds, to: nil).maxX }.max() ?? 0
+        let clearance = max(lights, leadingEdge)
         guard clearance != lastTrafficLightClearance else { return }
         lastTrafficLightClearance = clearance
         // AppKit can lay out the title bar during a SwiftUI update.
@@ -515,20 +546,27 @@ private final class WindowConfiguredWebView: WKWebView {
     private weak var state: AppState?
     private let compose = NSButton()
 
-    func configureTitlebarControls(state: AppState) {
+    func configureTitlebarControls(state: AppState, tabs: WorkspaceTabs) {
         self.state = state
         if !state.mixesBrowserTabsInSidebar {
-            titlebarControls = [accessory(.left, SidebarTitlebarToggle(state: state))]
+            titlebarControls = [accessory(.left, LeadingTitlebarControls(
+                state: state,
+                tabs: tabs,
+                showsNewChat: state.workspaceLayout.allowsBrowserSidePane,
+                onNewChat: { [weak self] in self?.createChat() }
+            ))]
         }
         guard state.workspaceLayout.allowsBrowserSidePane else { return }
-        titlebarControls.append(accessory(.right, BrowserTitlebarToggle(state: state)))
-        compose.image = NSImage(systemSymbolName: "square.and.pencil", accessibilityDescription: nil)
+        titlebarControls.append(accessory(.right, BrowserTitlebarToggle(state: state, tabs: tabs)))
+        guard state.mixesBrowserTabsInSidebar else { return }
+        compose.image = NSImage(systemSymbolName: "square.and.pencil", accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: NSFont.systemFontSize * BrowserChromeMetrics.topBarScale, weight: .regular))
         compose.imagePosition = .imageOnly
         compose.bezelStyle = .accessoryBarAction
         compose.showsBorderOnlyWhileMouseInside = true
-        compose.setAccessibilityLabel("New chat")
+        compose.setAccessibilityLabel("New agent")
         compose.identifier = .init("chat-new")
-        compose.toolTip = "New chat (⇧⌘N)"
+        compose.toolTip = "New agent (⇧⌘N)"
         compose.target = self
         compose.action = #selector(createChat)
         compose.isHidden = true
@@ -559,22 +597,23 @@ private final class WindowConfiguredWebView: WKWebView {
     override func layout() {
         super.layout()
         updateTrafficLightClearance()
-        guard let window, let state, compose.superview != nil else { return }
-        compose.isHidden = !window.styleMask.contains(.titled) || state.presentedSheet != nil
-            || (state.primaryBrowserID != nil && state.shouldPresentBrowserPane)
+        guard let window, let state, let windowTabs, compose.superview != nil else { return }
+        compose.isHidden = !window.styleMask.contains(.titled) || windowTabs.presentedSheet != nil || windowTabs.showsPrimaryBrowser || windowTabs.isBrowserExpanded
         compose.isEnabled = !state.approvalGateBlocksInteraction
         guard !compose.isHidden else { return }
         let height = window.frame.height - window.contentLayoutRect.maxY
-        let top = (height > 0 ? height : 32) / 2 - 11
-        let trailing = state.shouldPresentBrowserPane ? 6 : BrowserTitlebarToggle.width + 4
-        compose.frame = NSRect(x: bounds.maxX - trailing - 28,
-                               y: isFlipped ? bounds.minY + top : bounds.maxY - top - 22,
-                               width: 28, height: 22)
+        let buttonWidth: CGFloat = 31
+        let buttonHeight: CGFloat = 24
+        let top = BrowserChromeMetrics.headerHeight(nativeInset: height, scaled: state.workspaceLayout.allowsBrowserSidePane) / 2 - buttonHeight / 2
+        let trailing = windowTabs.browserSidePaneOpen ? 6 : BrowserTitlebarToggle.width + 4
+        compose.frame = NSRect(x: bounds.maxX - trailing - buttonWidth,
+                               y: isFlipped ? bounds.minY + top : bounds.maxY - top - buttonHeight,
+                               width: buttonWidth, height: buttonHeight)
     }
 
     @objc private func createChat() {
-        guard let state, !state.approvalGateBlocksInteraction, state.presentedSheet == nil else { return }
-        state.presentNewAgent()
+        guard let state, let windowTabs, !state.approvalGateBlocksInteraction, windowTabs.presentedSheet == nil else { return }
+        _ = state.workspaceWindows.withWindow(windowTabs) { state.presentNewAgent() }
         guard WebUIResourceLocator.contains(url) else { return }
         evaluateJavaScript("document.dispatchEvent(new Event('kolmogor-clear-chat-search'))")
     }
@@ -599,6 +638,8 @@ private final class WindowConfiguredWebView: WKWebView {
 
     @objc private func handleBrowserAddressRequest(_ notification: Notification) { openBrowserAddress?() }
 
+    @objc private func handleBrowserTabSearchRequest(_ notification: Notification) { openBrowserTabSearch?() }
+
     @objc private func handleTabLauncherRequest(_ notification: Notification) {
         openTabLauncher?()
     }
@@ -613,6 +654,7 @@ private final class WindowConfiguredWebView: WKWebView {
             NotificationCenter.default.removeObserver(self, name: NSWindow.didResignKeyNotification, object: window)
             NotificationCenter.default.removeObserver(self, name: WorkspaceTabLauncher.requestNotification, object: window)
             NotificationCenter.default.removeObserver(self, name: BrowserAddressPalette.requestNotification, object: window)
+            NotificationCenter.default.removeObserver(self, name: WorkspaceWindowHosting.browserTabSearchRequestNotification, object: window)
         }
         if let window, window !== newWindow, window.styleMask.contains(.titled) {
             for control in titlebarControls {
@@ -630,12 +672,20 @@ private final class WindowConfiguredWebView: WKWebView {
         NotificationCenter.default.addObserver(self, selector: #selector(windowResignedKey(_:)), name: NSWindow.didResignKeyNotification, object: window)
         NotificationCenter.default.addObserver(self, selector: #selector(handleBrowserAddressRequest(_:)),
                                                name: BrowserAddressPalette.requestNotification, object: window)
+        NotificationCenter.default.addObserver(self, selector: #selector(handleBrowserTabSearchRequest(_:)),
+                                               name: WorkspaceWindowHosting.browserTabSearchRequestNotification, object: window)
         NotificationCenter.default.addObserver(self, selector: #selector(handleTabLauncherRequest(_:)),
                                                name: WorkspaceTabLauncher.requestNotification, object: window)
         NotificationCenter.default.addObserver(self, selector: #selector(titlebarDidChange(_:)),
                                                name: NSWindow.didUpdateNotification, object: window)
         if let state, let windowTabs {
-            state.windowHosting.attach(window, tabs: windowTabs, sidebar: self, width: { [weak self] in self?.sidebarWidth ?? 0 })
+            state.windowHosting.attach(
+                window,
+                tabs: windowTabs,
+                sidebar: self,
+                width: { [weak self] in self?.sidebarWidth ?? 0 },
+                browserCommandsAllowed: { [weak self] in self?.browserCommandsAllowed ?? false }
+            )
         }
         window.title = "Kolmogor"
         window.titleVisibility = .hidden
@@ -643,6 +693,14 @@ private final class WindowConfiguredWebView: WKWebView {
         window.styleMask.insert(.fullSizeContentView)
         window.minSize = NSSize(width: 980, height: 640)
         guard window.styleMask.contains(.titled) else { return }
+        if state?.workspaceLayout.allowsBrowserSidePane == true {
+            if window.toolbar == nil {
+                let toolbar = NSToolbar(identifier: "KolmogorWindowTitlebar")
+                toolbar.displayMode = .iconOnly
+                window.toolbar = toolbar
+            }
+            window.toolbarStyle = .unifiedCompact
+        }
         for kind in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] {
             guard let button = window.standardWindowButton(kind) else { continue }
             button.postsFrameChangedNotifications = true
@@ -656,7 +714,7 @@ private final class WindowConfiguredWebView: WKWebView {
 }
 
 private struct BrowserTitlebarToggle: View {
-    static let width: CGFloat = 34
+    static let width: CGFloat = 71
     #if SWIFT_PACKAGE
     // Command-line SwiftPM copies the SVG without compiling the asset catalog.
     private static let globe: Image = {
@@ -667,26 +725,48 @@ private struct BrowserTitlebarToggle: View {
     #else
     private static let globe = Image(decorative: "BrowserGlobe")
     #endif
-    @Bindable var state: AppState
+    let state: AppState
+    let tabs: WorkspaceTabs
 
     var body: some View {
-        Toggle(isOn: Binding(get: { state.isBrowserPresented && state.primaryBrowserID == nil },
-                             set: { _ in state.toggleWorkspaceBrowser() })) {
+        HStack(spacing: 2) {
+            Button {
+                state.workspaceWindows.withWindow(tabs) { state.toggleBrowserExpansion() }
+            } label: {
+                Image(systemName: tabs.isBrowserExpanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(tabs.isBrowserExpanded ? Color.accentColor : .secondary)
+                    .frame(width: 31, height: 24)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.borderless)
+            .accessibilityIdentifier("browser-expand-toggle")
+            .accessibilityLabel(tabs.isBrowserExpanded ? "Restore previous layout" : "Expand browser")
+            .help(tabs.isBrowserExpanded ? "Restore previous layout" : "Expand browser to fill the window")
+            browserToggle
+        }
+        .disabled(tabs.presentedSheet != nil || tabs.isAPIProvidersPresented || state.approvalGateBlocksInteraction)
+        .frame(width: Self.width, alignment: .leading)
+    }
+
+    private var browserToggle: some View {
+        let showing = tabs.isBrowserExpanded || (tabs.browserSidePaneOpen && !tabs.showsPrimaryBrowser)
+        return Toggle(isOn: Binding(get: { showing }, set: { _ in
+            state.workspaceWindows.withWindow(tabs) { state.toggleWorkspaceBrowser() }
+        })) {
             Self.globe
                 .renderingMode(.template)
                 .resizable()
-                .frame(width: 16, height: 16)
-                .foregroundStyle(state.shouldPresentBrowserPane ? Color.accentColor : .secondary)
-                .frame(width: 28, height: 22)
+                .frame(width: 18, height: 18)
+                .foregroundStyle(showing ? Color.accentColor : .secondary)
+                .frame(width: 31, height: 24)
                 .contentShape(Rectangle())
         }
         .toggleStyle(.button)
         .buttonStyle(.borderless)
         .accessibilityLabel("Browser")
         .accessibilityIdentifier("browser-toggle")
-        .help(state.primaryBrowserID != nil && state.selectedTaskID != nil ? "Show chat beside browser" : state.shouldPresentBrowserPane ? "Hide browser" : "Show browser")
-        .disabled(state.presentedSheet != nil || state.approvalGateBlocksInteraction)
-        .frame(width: Self.width, alignment: .leading)
+        .help(showing ? "Hide browser" : "Show browser")
     }
 }
 
@@ -745,7 +825,37 @@ enum WebUIResourceLocator {
 
 @MainActor
 private final class WebUIResourceSchemeHandler: NSObject, WKURLSchemeHandler {
+    private let avatarStore: AgentAvatarStore
+
+    init(avatarStore: AgentAvatarStore = .shared) {
+        self.avatarStore = avatarStore
+    }
+
     func webView(_ webView: WKWebView, start urlSchemeTask: WKURLSchemeTask) {
+        if let url = urlSchemeTask.request.url,
+           url.scheme == WebUIResourceLocator.scheme,
+           url.host == WebUIResourceLocator.host {
+            let relativePath = String(url.path.drop(while: { $0 == "/" }))
+            if relativePath.hasPrefix(AgentAvatarStore.webPathPrefix) {
+                let filename = String(relativePath.dropFirst(AgentAvatarStore.webPathPrefix.count))
+                if let data = avatarStore.data(forFilename: filename) {
+                    let response = URLResponse(
+                        url: url,
+                        mimeType: "image/png",
+                        expectedContentLength: data.count,
+                        textEncodingName: nil
+                    )
+                    urlSchemeTask.didReceive(response)
+                    urlSchemeTask.didReceive(data)
+                    urlSchemeTask.didFinish()
+                    return
+                }
+                urlSchemeTask.didFailWithError(
+                    CocoaError(.fileNoSuchFile, userInfo: [NSURLErrorKey: url])
+                )
+                return
+            }
+        }
         guard let url = urlSchemeTask.request.url,
               let fileURL = WebUIResourceLocator.fileURL(for: url),
               let data = try? Data(contentsOf: fileURL)

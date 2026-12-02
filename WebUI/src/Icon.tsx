@@ -1,5 +1,6 @@
 import ArrowUp from '@octanejs/lucide/icons/arrow-up';
 import ArrowDown from '@octanejs/lucide/icons/arrow-down';
+import Bot from '@octanejs/lucide/icons/bot';
 import Check from '@octanejs/lucide/icons/check';
 import ChevronLeft from '@octanejs/lucide/icons/chevron-left';
 import ChevronRight from '@octanejs/lucide/icons/chevron-right';
@@ -30,6 +31,7 @@ import X from '@octanejs/lucide/icons/x';
 
 // Import only the icons we use, through the same native Octane port as shadcn.
 const icons = {
+  bot: Bot,
   browser: Globe,
   check: Check,
   back: ChevronLeft,

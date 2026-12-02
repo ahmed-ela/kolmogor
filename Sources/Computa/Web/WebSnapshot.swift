@@ -55,10 +55,13 @@ struct WebUISnapshot: Codable, Equatable, Sendable {
     let workspacePinnedCount: Int
     let workspaceBrowsers: [WorkspaceBrowserSnapshot]
     let primaryBrowserID: String?
+    let isBrowserExpanded: Bool
     let selectedTaskID: String?
     let selectedEntryID: String?
     let selectedAgentProfile: SavedWorkspace.Agent?
+    let priorAgentConversationIDs: [String]
     let agentNames: [String: String]
+    let agentAvatars: [String: String]
     let canStartFresh: Bool
     let savedChats: [SavedChatSummary]
     let savedChatSelection: AppState.SavedChatSelection?
@@ -101,7 +104,7 @@ struct WebUISnapshot: Codable, Equatable, Sendable {
         sidebarDropTarget = state.workspaceTabs.isDropTarget ? true : nil
         workspaceOrder = state.openWorkspaceTabs
         let open = Set(workspaceOrder)
-        workspacePinnedCount = state.workspaceTabs.pinnedTabs.filter(open.contains).count
+        workspacePinnedCount = mixesBrowserTabsInSidebar ? state.workspaceTabs.pinnedTabs.filter(open.contains).count : 0
         workspaceBrowsers = mixesBrowserTabsInSidebar ? state.browserSession.workspaceBrowserTabs.filter { open.contains(.browser($0.workspaceID)) }.map {
             WorkspaceBrowserSnapshot(id: $0.workspaceID.uuidString, title: $0.title, host: $0.url?.host,
                                      favicon: $0.favicon, isFaviconLoading: $0.isFaviconLoading, pinIsTemporary: $0.pinIsTemporary,
@@ -109,16 +112,40 @@ struct WebUISnapshot: Codable, Equatable, Sendable {
                                      canReload: $0.url != nil, isLoading: $0.isLoading)
         } : []
         primaryBrowserID = state.primaryBrowserID?.uuidString
+        isBrowserExpanded = state.workspaceTabs.isBrowserExpanded
         selectedTaskID = state.selectedTaskID
         newAgentDraft = state.workspaceTabs.showsNewAgent ? state.workspaceTabs.newAgentDraft.map { WebTaskSnapshot($0.task, modelSelectable: state.canChangeModel(for: $0.task.id)) } : nil
         selectedEntryID = newAgentDraft == nil ? state.selectedEntryID : nil
         selectedAgentProfile = state.selectedTask.flatMap { state.workspaceTabs.agent(for: $0) }
         canStartFresh = state.selectedTask.map(state.canStartFresh) ?? false
         var names = state.workspaceTabs.agents.mapValues(\.name)
-        for task in state.tasks {
-            if let agent = state.workspaceTabs.agent(for: task) { names[task.id] = agent.name }
+        var avatars: [String: String] = [:]
+        for (key, profile) in state.workspaceTabs.agents {
+            if let file = profile.avatarFile, let url = AgentAvatarStore.webURL(forFilename: file) {
+                avatars[key] = url
+            }
         }
+        for task in state.tasks {
+            if let agent = state.workspaceTabs.agent(for: task) {
+                names[task.id] = agent.name
+                if let file = agent.avatarFile, let url = AgentAvatarStore.webURL(forFilename: file) {
+                    avatars[task.id] = url
+                }
+            }
+        }
+        if let draft = state.workspaceTabs.newAgentDraft, let profile = draft.profile {
+            names[draft.task.id] = profile.name
+            if let file = profile.avatarFile, let url = AgentAvatarStore.webURL(forFilename: file) {
+                avatars[draft.task.id] = url
+            }
+        }
+        let prior = Set(state.workspaceTabs.agents.values.flatMap { $0.history.map { $0.id.lowercased() } })
+        let priorLocalIDs = state.tasks.compactMap { task in
+            prior.contains((task.runtimeThreadID ?? task.id).lowercased()) ? task.id.lowercased() : nil
+        }
+        priorAgentConversationIDs = prior.union(priorLocalIDs).sorted()
         agentNames = names
+        agentAvatars = avatars
         savedChats = state.savedChats
         savedChatSelection = state.savedChatSelection
         tasks = state.tasks.map { task in

@@ -32,6 +32,9 @@ final class EmbeddedBrowserTab: Identifiable {
     fileprivate(set) var error: String?
     fileprivate(set) var isWebInspectorEnabled = false
     fileprivate(set) var isWebInspectorAvailable = false
+    fileprivate(set) var savedLoginOrigin: String?
+    fileprivate(set) var savedLoginAccounts: [String] = []
+    fileprivate(set) var hasLoginForm = false
 
     fileprivate init(id: UUID = UUID(), workspaceID: UUID = UUID(), isPopup: Bool = false, kimiProfileID: UUID? = nil, requestsMobileSite: Bool = false) {
         self.workspaceID = workspaceID
@@ -75,6 +78,189 @@ final class EmbeddedBrowserSession {
         }
     }
 
+    struct PendingLoginSave: Identifiable {
+        let id = UUID()
+        let tabID: UUID
+        let origin: String
+        let username: String
+        let password: String
+        let isUpdate: Bool
+    }
+
+    private(set) var autofillPromptTabID: UUID?
+    private(set) var pendingLoginSave: PendingLoginSave?
+    @ObservationIgnored var savedLoginsVaultOverrideForTesting: BrowserSavedLogins?
+    @ObservationIgnored private var dismissedAutofillDocuments: [UUID: UUID] = [:]
+    @ObservationIgnored private var rememberedLoginUsernames: [UUID: (origin: String, username: String)] = [:]
+    @ObservationIgnored private var neverSaveOriginsInMemory: Set<String> = []
+
+    var savedLoginsVault: BrowserSavedLogins? {
+        savedLoginsVaultOverrideForTesting ?? workspaceProfileID.map(BrowserSavedLogins.forProfile)
+    }
+
+    private var neverSaveOriginsKey: String? {
+        guard let profile = workspaceProfileID ?? profileID else { return nil }
+        return "Computa.BrowserSavedLogins.NeverSave.v1." + profile.uuidString
+    }
+
+    func isNeverSaveOrigin(_ origin: String) -> Bool {
+        if neverSaveOriginsInMemory.contains(origin) { return true }
+        guard let key = neverSaveOriginsKey else { return false }
+        let saved = defaults.stringArray(forKey: key) ?? []
+        return saved.contains(origin)
+    }
+
+    private func addNeverSaveOrigin(_ origin: String) {
+        neverSaveOriginsInMemory.insert(origin)
+        guard let key = neverSaveOriginsKey else { return }
+        var saved = defaults.stringArray(forKey: key) ?? []
+        if !saved.contains(origin) {
+            saved.append(origin)
+            defaults.set(saved, forKey: key)
+        }
+    }
+
+    func refreshSavedLogins(for tabID: UUID) {
+        guard let entry = entries[tabID], !entry.isModelOwned, !entry.isToolOwned else { return }
+        guard entry.view.hasOnlySecureContent,
+              let origin = BrowserSavedLogins.origin(for: entry.view.url),
+              let vault = savedLoginsVault else {
+            entry.tab.savedLoginOrigin = nil
+            entry.tab.savedLoginAccounts = []
+            if autofillPromptTabID == tabID { autofillPromptTabID = nil }
+            return
+        }
+        let accounts = (try? vault.accounts(for: origin)) ?? []
+        entry.tab.savedLoginOrigin = origin
+        entry.tab.savedLoginAccounts = accounts
+        if accounts.isEmpty && autofillPromptTabID == tabID {
+            autofillPromptTabID = nil
+        }
+    }
+
+    func refreshSavedLogins(forOrigin origin: String) {
+        for (id, entry) in entries where !entry.isModelOwned && !entry.isToolOwned {
+            if BrowserSavedLogins.origin(for: entry.view.url) == origin || entry.tab.savedLoginOrigin == origin {
+                refreshSavedLogins(for: id)
+            }
+        }
+    }
+
+    func requestAutofillPrompt(for tabID: UUID) {
+        guard let entry = entries[tabID], !entry.isModelOwned, !entry.isToolOwned else { return }
+        refreshSavedLogins(for: tabID)
+        guard !entry.tab.savedLoginAccounts.isEmpty else { return }
+        dismissedAutofillDocuments.removeValue(forKey: tabID)
+        autofillPromptTabID = tabID
+    }
+
+    func dismissAutofillPrompt(for tabID: UUID, suppressForDocument: Bool = true) {
+        if autofillPromptTabID == tabID { autofillPromptTabID = nil }
+        if suppressForDocument, let docID = entries[tabID]?.tab.documentID {
+            dismissedAutofillDocuments[tabID] = docID
+        }
+    }
+
+    @discardableResult
+    func fillSavedLogin(account: String, in tabID: UUID) async -> String? {
+        guard let entry = entries[tabID], !entry.isModelOwned, !entry.isToolOwned,
+              let vault = savedLoginsVault,
+              entry.view.hasOnlySecureContent,
+              let origin = BrowserSavedLogins.origin(for: entry.view.url) else {
+            return BrowserSavedLogins.Failure.changed.localizedDescription
+        }
+        let page = BrowserLoginControls.Page(tabID: tabID, document: entry.tab.documentID, origin: origin, view: entry.view)
+        do {
+            try await BrowserLoginControls.fillAccount(account, on: page, vault: vault)
+            dismissAutofillPrompt(for: tabID, suppressForDocument: true)
+            focusPageAfterEditing(tabID)
+            return nil
+        } catch {
+            return (error as? BrowserSavedLogins.Failure)?.localizedDescription ?? "Couldn’t fill saved login on this page."
+        }
+    }
+
+    @discardableResult
+    func savePendingLogin(username: String) -> String? {
+        guard let pending = pendingLoginSave, let vault = savedLoginsVault else { return nil }
+        let trimmed = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        do {
+            _ = try vault.saveLogin(username: trimmed, password: pending.password, for: pending.origin)
+            pendingLoginSave = nil
+            refreshSavedLogins(forOrigin: pending.origin)
+            return nil
+        } catch {
+            return (error as? BrowserSavedLogins.Failure)?.localizedDescription ?? "Couldn’t save login to Keychain."
+        }
+    }
+
+    func dismissPendingLoginSave() {
+        pendingLoginSave = nil
+    }
+
+    func neverSavePendingLoginOrigin() {
+        guard let pending = pendingLoginSave else { return }
+        addNeverSaveOrigin(pending.origin)
+        pendingLoginSave = nil
+    }
+
+    fileprivate func receivedLoginMonitorMessage(_ message: WKScriptMessage) {
+        guard message.frameInfo.isMainFrame,
+              let webView = message.webView,
+              let entry = entries.values.first(where: { $0.view === webView }),
+              !entry.isModelOwned, !entry.isToolOwned,
+              webView.hasOnlySecureContent,
+              let body = message.body as? [String: Any],
+              let kind = body["kind"] as? String,
+              let rawOrigin = body["origin"] as? String,
+              let origin = BrowserSavedLogins.origin(for: URL(string: rawOrigin)),
+              BrowserSavedLogins.origin(for: webView.url) == origin
+        else { return }
+
+        let tabID = entry.tab.id
+        switch kind {
+        case "formState":
+            let hasLoginForm = body["hasLoginForm"] as? Bool == true
+            let focusedLoginField = body["focusedLoginField"] as? Bool == true
+            entry.tab.hasLoginForm = hasLoginForm
+            refreshSavedLogins(for: tabID)
+            if focusedLoginField && hasLoginForm && !entry.tab.savedLoginAccounts.isEmpty
+                && dismissedAutofillDocuments[tabID] != entry.tab.documentID
+                && pendingLoginSave?.tabID != tabID {
+                autofillPromptTabID = tabID
+            } else if !hasLoginForm && autofillPromptTabID == tabID {
+                autofillPromptTabID = nil
+            }
+        case "usernameEntered":
+            let username = (body["username"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !username.isEmpty {
+                rememberedLoginUsernames[tabID] = (origin: origin, username: username)
+            }
+        case "credentialSubmitted":
+            guard let password = body["password"] as? String, !password.isEmpty,
+                  !isNeverSaveOrigin(origin),
+                  let vault = savedLoginsVault else { return }
+            var username = (body["username"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if username.isEmpty, let remembered = rememberedLoginUsernames[tabID], remembered.origin == origin {
+                username = remembered.username
+            }
+            rememberedLoginUsernames.removeValue(forKey: tabID)
+            guard let change = try? vault.classify(username: username, password: password, for: origin) else { return }
+            switch change {
+            case .unchanged:
+                return
+            case .new:
+                if autofillPromptTabID == tabID { autofillPromptTabID = nil }
+                pendingLoginSave = PendingLoginSave(tabID: tabID, origin: origin, username: username, password: password, isUpdate: false)
+            case .updated:
+                if autofillPromptTabID == tabID { autofillPromptTabID = nil }
+                pendingLoginSave = PendingLoginSave(tabID: tabID, origin: origin, username: username, password: password, isUpdate: true)
+            }
+        default:
+            break
+        }
+    }
+
     private(set) var tabs: [EmbeddedBrowserTab] = []
     /// The human browser never exposes an inference page, including a retained
     /// session whose website cleanup could not be confirmed.
@@ -101,6 +287,14 @@ final class EmbeddedBrowserSession {
         return tabs.compactMap { restorablePage(for: $0, pinned: pins.contains(.browser($0.workspaceID))) }
     }
 
+    static func sanitizedRestorableTitle(_ title: String?, for url: URL?) -> String? {
+        guard let url = EmbeddedBrowserURLPolicy.workspaceAddress(url),
+              !EmbeddedBrowserURLPolicy.isSignInAddress(url),
+              let raw = title?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty, raw != "New tab", raw != url.host else { return nil }
+        return String(raw.prefix(200))
+    }
+
     func restorablePage(for tab: EmbeddedBrowserTab, pinned: Bool = false) -> SavedWorkspace.Page? {
         if let provider = tab.setupProvider {
             guard pinned, !tab.isPopup else { return nil }
@@ -112,11 +306,16 @@ final class EmbeddedBrowserSession {
             // A pinned tab keeps its captured address. Ordinary child tabs reopen at
             // their current verified document, just like a directly opened tab.
             guard let url = pinned ? entries[tab.id]?.restoreURL : tab.popupDocumentURL else { return nil }
-            return SavedWorkspace.Page(id: tab.workspaceID, url: url, mobile: tab.requestsMobileSite)
+            let title = tab.url == url ? Self.sanitizedRestorableTitle(tab.title, for: url) : nil
+            return SavedWorkspace.Page(id: tab.workspaceID, url: url, mobile: tab.requestsMobileSite, title: title)
         }
-        if tab.isDormant { return SavedWorkspace.Page(id: tab.workspaceID, url: tab.url, mobile: tab.requestsMobileSite) }
+        if tab.isDormant {
+            return SavedWorkspace.Page(id: tab.workspaceID, url: tab.url, mobile: tab.requestsMobileSite,
+                title: Self.sanitizedRestorableTitle(tab.title, for: tab.url))
+        }
         guard let entry = entries[tab.id], entry.isRestorable else { return nil }
-        return SavedWorkspace.Page(id: tab.workspaceID, url: entry.restoreURL, mobile: tab.requestsMobileSite)
+        let title = tab.url == entry.restoreURL ? Self.sanitizedRestorableTitle(tab.title, for: entry.restoreURL) : nil
+        return SavedWorkspace.Page(id: tab.workspaceID, url: entry.restoreURL, mobile: tab.requestsMobileSite, title: title)
     }
 
     /// A live tab can always join Pinned. Only a verified, standalone destination may be saved.
@@ -179,7 +378,11 @@ final class EmbeddedBrowserSession {
         } else {
             tab.url = EmbeddedBrowserURLPolicy.workspaceAddress(page.url)
         }
-        tab.title = tab.url?.host ?? "New tab"
+        let restoredTitle = page.signIn == nil ? Self.sanitizedRestorableTitle(page.title, for: tab.url) : nil
+        tab.title = restoredTitle ?? tab.url?.host ?? "New tab"
+        if let url = tab.url, tab.kimiProfileID == nil {
+            tab.favicon = persistentFaviconCache()?.load(for: url)
+        }
         return tab
     }
 
@@ -272,6 +475,11 @@ final class EmbeddedBrowserSession {
     @ObservationIgnored private let profileID: UUID?
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private let cookieRetirementDirectory: URL?
+    @ObservationIgnored private let faviconCacheDirectory: URL?
+    @ObservationIgnored private var faviconCache: BrowserFaviconCache?
+    @ObservationIgnored private let placesDatabaseURL: URL?
+    @ObservationIgnored private var placesLibrary: ChromeProfileLibrary?
+    private static let historyWriteQueue = DispatchQueue(label: "com.ahmedelamin.Kolmogor.BrowserHistoryWrite", qos: .utility)
     @ObservationIgnored private var temporaryCookieRetirement: ChatGPTTemporaryCookieRetirement?
     @ObservationIgnored private var inferenceCookieSeeds: [UUID: ChatGPTInferenceCookieSeed] = [:]
     @ObservationIgnored private var inferenceCookieValidations: [UUID: ChatGPTInferenceCookieValidation] = [:]
@@ -353,6 +561,7 @@ final class EmbeddedBrowserSession {
         let usesIsolatedChatGPTProfile: Bool
         let navigationChanges = EmbeddedModelChangeChannel(ownerToken: UUID().uuidString)
         let popupOpenerTabID: UUID?
+        let ownsLoginMonitor: Bool
         var awaitingPopupPinAddress = false
         var popupPinNavigation = PopupPinNavigation.pending
         var restoreURL: URL?
@@ -393,6 +602,8 @@ final class EmbeddedBrowserSession {
         var shouldMountInBackground: Bool { needsBackgroundRendering && (presentationHost == nil || !toolRenderLeases.isEmpty) }
         var observations: [NSKeyValueObservation] = []
         var faviconRequestedGeneration: UUID?
+        var pendingTypedNavigationURL: URL?
+        var lastRecordedHistoryURL: URL?
         var navigation: WKNavigation?
         var geminiPostBlockObservation: (lease: GeminiPostBlockNativeLease, callback: @MainActor (GeminiPostBlockNativeEvent) -> Void)?
         var geminiResponseObservationGeneration: UUID?
@@ -475,7 +686,7 @@ final class EmbeddedBrowserSession {
         var humanCheckpointURL: URL?
 
         init(tab: EmbeddedBrowserTab, view: WKWebView, delegate: EmbeddedBrowserDelegate, isModelOwned: Bool, isToolOwned: Bool = false,
-             popupOpenerTabID: UUID? = nil, usesIsolatedChatGPTProfile: Bool = false) {
+             popupOpenerTabID: UUID? = nil, usesIsolatedChatGPTProfile: Bool = false, ownsLoginMonitor: Bool = false) {
             self.tab = tab
             self.view = view
             self.defaultSchedulingPolicy = view.configuration.preferences.inactiveSchedulingPolicy
@@ -484,19 +695,23 @@ final class EmbeddedBrowserSession {
             self.isToolOwned = isToolOwned
             self.usesIsolatedChatGPTProfile = usesIsolatedChatGPTProfile
             self.popupOpenerTabID = popupOpenerTabID
+            self.ownsLoginMonitor = ownsLoginMonitor
         }
     }
 
     /// `persistent: false` makes an isolated, nonpersistent test/private session.
     /// An explicit profile ID avoids reading or writing the production preference in tests.
     init(persistent: Bool = true, maximumAgentTabs: Int = 8, maximumPopups: Int = 4, profileID: UUID? = nil, defaults: UserDefaults = .standard,
-         cookieRetirementDirectory: URL? = nil, geminiDiagnosticDirectory: URL? = nil) {
+         cookieRetirementDirectory: URL? = nil, geminiDiagnosticDirectory: URL? = nil, faviconCacheDirectory: URL? = nil,
+         placesDatabaseURL: URL? = nil) {
         self.maximumAgentTabs = max(1, maximumAgentTabs)
         self.maximumPopups = max(1, maximumPopups)
         self.persistent = persistent
         self.profileID = profileID
         self.defaults = defaults
         self.cookieRetirementDirectory = cookieRetirementDirectory
+        self.faviconCacheDirectory = faviconCacheDirectory
+        self.placesDatabaseURL = placesDatabaseURL
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
         self.geminiDiagnosticDirectory = geminiDiagnosticDirectory ?? (persistent ? support.appendingPathComponent(
@@ -535,6 +750,48 @@ final class EmbeddedBrowserSession {
         }
         resolvedProfileID = identifier
         return identifier
+    }
+
+    private func persistentFaviconCache() -> BrowserFaviconCache? {
+        guard persistent else { return nil }
+        if let faviconCache { return faviconCache }
+        let profile = persistentProfileIdentifier()
+        let directory: URL
+        if let faviconCacheDirectory {
+            directory = faviconCacheDirectory.appendingPathComponent(profile.uuidString.lowercased(), isDirectory: true)
+        } else {
+            let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+                ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Caches", isDirectory: true)
+            directory = caches.appendingPathComponent("Computa/FaviconCache-v1/" + profile.uuidString.lowercased(), isDirectory: true)
+        }
+        let cache = BrowserFaviconCache(directory: directory)
+        faviconCache = cache
+        return cache
+    }
+
+    var historyLibrary: ChromeProfileLibrary? { persistentPlacesLibrary() }
+
+    func cachedFavicon(for url: URL) -> Data? {
+        persistentFaviconCache()?.load(for: url)
+    }
+
+    func flushHistoryWrites() async {
+        await withCheckedContinuation { continuation in
+            Self.historyWriteQueue.async { continuation.resume() }
+        }
+    }
+
+    private func persistentPlacesLibrary() -> ChromeProfileLibrary? {
+        guard persistent else { return nil }
+        if let placesLibrary { return placesLibrary }
+        let library: ChromeProfileLibrary?
+        if let placesDatabaseURL {
+            library = ChromeProfileLibrary(database: placesDatabaseURL)
+        } else {
+            library = ChromeProfileLibrary(profile: persistentProfileIdentifier())
+        }
+        placesLibrary = library
+        return library
     }
 
     func isKimiProfileTab(_ id: UUID) -> Bool { entries[id]?.tab.kimiProfileID != nil }
@@ -1004,6 +1261,20 @@ final class EmbeddedBrowserSession {
         // Apply before construction/initial navigation for human, tool, model
         // and popup tabs. Keep WebKit's own platform/engine user-agent prefix.
         configuration.applicationNameForUserAgent = EmbeddedBrowserIdentity.currentApplicationName
+        let ownsLoginMonitor = !modelOwned && !toolOwned && popupOpenerTabID == nil
+        if ownsLoginMonitor {
+            configuration.userContentController.addUserScript(WKUserScript(
+                source: BrowserLoginControls.loginMonitorScript,
+                injectionTime: .atDocumentEnd,
+                forMainFrameOnly: true,
+                in: .defaultClient
+            ))
+            configuration.userContentController.add(
+                EmbeddedLoginMonitorHandler(session: self),
+                contentWorld: .defaultClient,
+                name: BrowserLoginControls.loginMonitorHandlerName
+            )
+        }
         let tab = waking ?? EmbeddedBrowserTab(workspaceID: workspaceID, isPopup: popupOpenerTabID != nil, kimiProfileID: kimiProfileID, requestsMobileSite: requestsMobileSite)
         let view: WKWebView
         #if DEBUG
@@ -1030,7 +1301,8 @@ final class EmbeddedBrowserSession {
         view.uiDelegate = delegate
         view.allowsBackForwardNavigationGestures = true
         let entry = Entry(tab: tab, view: view, delegate: delegate, isModelOwned: modelOwned, isToolOwned: toolOwned,
-                          popupOpenerTabID: popupOpenerTabID, usesIsolatedChatGPTProfile: usesIsolatedChatGPTProfile)
+                          popupOpenerTabID: popupOpenerTabID, usesIsolatedChatGPTProfile: usesIsolatedChatGPTProfile,
+                          ownsLoginMonitor: ownsLoginMonitor)
         entries[tab.id] = entry
         tab.isDormant = false
         if waking == nil { tabs.append(tab) }
@@ -1141,6 +1413,16 @@ final class EmbeddedBrowserSession {
         entry.modelChanges?.close()
         entry.navigationChanges.close()
         cancelModelClocks(entry)
+        if entry.ownsLoginMonitor {
+            entry.view.configuration.userContentController.removeScriptMessageHandler(
+                forName: BrowserLoginControls.loginMonitorHandlerName,
+                contentWorld: .defaultClient
+            )
+        }
+        dismissedAutofillDocuments.removeValue(forKey: id)
+        rememberedLoginUsernames.removeValue(forKey: id)
+        if autofillPromptTabID == id { autofillPromptTabID = nil }
+        if pendingLoginSave?.tabID == id { pendingLoginSave = nil }
         if let world = entry.modelSignalWorld {
             entry.view.configuration.userContentController.removeScriptMessageHandler(forName: Self.modelSignalName, contentWorld: world)
             entry.view.configuration.userContentController.removeScriptMessageHandler(forName: Self.modelDiagnosticName, contentWorld: world)
@@ -1187,6 +1469,9 @@ final class EmbeddedBrowserSession {
 
     func navigate(tabID: UUID, to url: URL, fromAddressBar: Bool = false) throws {
         let entry = try entry(tabID)
+        if fromAddressBar {
+            entry.pendingTypedNavigationURL = url
+        }
         if fromAddressBar, entry.tab.isPopup, entry.tab.setupProvider == nil {
             try EmbeddedBrowserURLPolicy.validate(url)
             // Explicitly leaving a sign-in flow starts an independent human navigation in the same tab.
@@ -2637,8 +2922,17 @@ final class EmbeddedBrowserSession {
     }
 
     func protectCommandField(_ field: NSTextField, on tabID: UUID, active: Bool) {
+        if !active {
+            for entry in entries.values {
+                (entry.view as? EmbeddedModelWebView)?.protectCommandField(field, active: false)
+            }
+            return
+        }
+        for (id, other) in entries where id != tabID {
+            (other.view as? EmbeddedModelWebView)?.protectCommandField(field, active: false)
+        }
         guard let entry = entries[tabID], !entry.isModelOwned, !entry.isToolOwned else { return }
-        (entry.view as? EmbeddedModelWebView)?.protectCommandField(field, active: active)
+        (entry.view as? EmbeddedModelWebView)?.protectCommandField(field, active: true)
     }
 
     func focusPageAfterEditing(_ tabID: UUID) {
@@ -3411,7 +3705,7 @@ final class EmbeddedBrowserSession {
         let validation = ChatGPTInferenceCookieValidation(source: reader)
         warm.resumeValidation = validation
         inferenceCookieValidations[reservation] = validation
-        warm.resumeTask = Task { @MainActor [weak self, weak warm] in
+        warm.resumeTask = Task { @MainActor [weak self, weak warm, validation] in
             guard let self, let warm else { validation.cancel(); return }
             defer {
                 if warm.resumeValidation === validation {
@@ -3421,14 +3715,14 @@ final class EmbeddedBrowserSession {
                     if self.inferenceCookieValidations[reservation] !== validation { warm.resumeValidation = nil }
                 }
             }
-            let isCurrent: @MainActor @Sendable () -> Bool = { [weak self, weak warm, weak validation] in
+            let isCurrent: @MainActor @Sendable () -> Bool = { [weak self, weak warm, weak validation = validation] in
                 guard let self, let warm, let validation else { return false }
                 return !warm.claimed && warm.resumeValidation === validation && self.inferencePrewarmIsCurrent(warm)
             }
             let matches: Bool
             do {
                 matches = try await validation.run(expected: cookies, until: min(warm.deadline, .now + .seconds(2)),
-                    isCurrent: isCurrent, onDrained: { [weak self, weak warm, weak validation] in
+                    isCurrent: isCurrent, onDrained: { [weak self, weak warm, weak validation = validation] in
                         guard let self, let validation, self.inferenceCookieValidations[reservation] === validation else { return }
                         self.inferenceCookieValidations.removeValue(forKey: reservation)
                         if let warm, warm.resumeValidation === validation, warm.resumeTask == nil { warm.resumeValidation = nil }
@@ -3842,6 +4136,10 @@ final class EmbeddedBrowserSession {
         cancelModelNativeFocusDiagnostic()
         #endif
         isShutdown = true
+        autofillPromptTabID = nil
+        pendingLoginSave = nil
+        dismissedAutofillDocuments.removeAll()
+        rememberedLoginUsernames.removeAll()
         pressureSource?.cancel()
         pressureSource = nil
         geminiCookieTimeline?.stop()
@@ -4015,7 +4313,9 @@ final class EmbeddedBrowserSession {
         if entry.inspectorDiagnostic != nil, !Self.inspectorOriginAllowed(view.url) { revokeModelInspector(entry, reason: .origin) }
         if entry.groqFixtureInspectorDiagnostic != nil, !Self.groqFixtureInspectorURLAllowed(view.url) { revokeGroqFixtureInspector(entry, reason: .origin) }
         let title = view.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        entry.tab.title = title.isEmpty ? (view.url?.host ?? "New tab") : String(title.prefix(512))
+        let nextTitle = title.isEmpty ? (view.url?.host ?? "New tab") : String(title.prefix(512))
+        let titleChanged = entry.tab.title != nextTitle
+        entry.tab.title = nextTitle
         // Includes history.pushState/fragment navigation. This is intentionally conservative;
         // a document identity is not proof that arbitrary DOM content has remained unchanged.
         if entry.tab.url?.host != view.url?.host || committedNavigation { entry.tab.favicon = nil }
@@ -4035,10 +4335,20 @@ final class EmbeddedBrowserSession {
         if changedLocation && !committedNavigation { checkSetupLanding(tabID: id) }
         // A provisional load can still expose the old page URL. Observe the
         // committed document or settled native URL without inspecting its DOM.
-        if entry.isRestorable, committedNavigation || !view.isLoading,
-           let url = view.url, entry.restoreURL != url {
-            entry.restoreURL = EmbeddedBrowserURLPolicy.workspaceAddress(url)
-            if persistent { onWorkspacePageChanged?() }
+        if entry.isRestorable, committedNavigation || !view.isLoading, let url = view.url {
+            let nextRestoreURL = EmbeddedBrowserURLPolicy.workspaceAddress(url)
+            if entry.restoreURL != nextRestoreURL || (titleChanged && nextRestoreURL != nil) {
+                entry.restoreURL = nextRestoreURL
+                if persistent { onWorkspacePageChanged?() }
+            }
+            if titleChanged, !view.isLoading, entry.lastRecordedHistoryURL == url,
+               entry.tab.kimiProfileID == nil, entry.tab.setupProvider == nil,
+               let library = persistentPlacesLibrary() {
+                let updatedTitle = entry.tab.title
+                Self.historyWriteQueue.async {
+                    try? library.updateTitle(updatedTitle, for: url)
+                }
+            }
         }
         if entry.isRegularBrowserTab, committedNavigation || !view.isLoading {
             observeHumanVerificationCheckpoint(entry)
@@ -4377,13 +4687,33 @@ final class EmbeddedBrowserSession {
         let generation = entry.tab.documentGeneration
         entry.faviconRequestedGeneration = generation
         entry.tab.pendingFaviconGeneration = generation
-        Task { @MainActor [weak entry, weak view = entry.view] in
+        Task { @MainActor [weak self, weak entry, weak view = entry.view] in
             guard let view else { return }
             let data = await BrowserFavicon.read(in: view)
             guard let entry, entry.tab.documentGeneration == generation else { return }
             entry.tab.pendingFaviconGeneration = nil
             guard view.url?.host == url.host else { return }
             entry.tab.favicon = data
+            if let self, self.persistent, entry.tab.kimiProfileID == nil, !EmbeddedBrowserURLPolicy.isSignInAddress(url) {
+                if let data { self.persistentFaviconCache()?.store(data, for: url) }
+                else { self.persistentFaviconCache()?.remove(for: url) }
+            }
+        }
+    }
+
+    private func recordHistoryVisitIfEligible(_ entry: Entry, view: WKWebView) {
+        let pendingTyped = entry.pendingTypedNavigationURL
+        entry.pendingTypedNavigationURL = nil
+        guard persistent, !entry.isModelOwned, !entry.isToolOwned,
+              entry.tab.kimiProfileID == nil, entry.tab.setupProvider == nil,
+              let url = view.url, EmbeddedBrowserURLPolicy.workspaceAddress(url) != nil,
+              !EmbeddedBrowserURLPolicy.isSignInAddress(url),
+              let library = persistentPlacesLibrary() else { return }
+        let wasTyped = pendingTyped != nil && pendingTyped?.host?.lowercased() == url.host?.lowercased()
+        let title = (view.title?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? entry.tab.title
+        entry.lastRecordedHistoryURL = url
+        Self.historyWriteQueue.async {
+            try? library.recordVisit(url: url, title: title, typed: wasTyped)
         }
     }
 
@@ -4400,6 +4730,9 @@ final class EmbeddedBrowserSession {
         if error == nil {
             entry.fitPresentedPage()
             readFaviconIfNeeded(entry)
+            recordHistoryVisitIfEligible(entry, view: view)
+        } else {
+            entry.pendingTypedNavigationURL = nil
         }
         entry.navigation = nil
         if error != nil { entry.geminiRecoveryNavigationStart = nil }
@@ -4408,6 +4741,9 @@ final class EmbeddedBrowserSession {
         entry.preparedDocumentNavigation = false
         refresh(tabID, view: view)
         entry.tab.isLoading = false
+        if !entry.isModelOwned && !entry.isToolOwned {
+            refreshSavedLogins(for: tabID)
+        }
         if let error, (error as NSError).code != NSURLErrorCancelled {
             report("The page could not load. \(error.localizedDescription)", tabID: tabID)
         }
@@ -4454,6 +4790,18 @@ final class EmbeddedBrowserSession {
         }
         entry.fitPresentedPage(newDocument: true)
         refresh(tabID, view: view, committedNavigation: true)
+        if !entry.isModelOwned && !entry.isToolOwned {
+            entry.tab.hasLoginForm = false
+            if autofillPromptTabID == tabID { autofillPromptTabID = nil }
+            let newOrigin = BrowserSavedLogins.origin(for: view.url)
+            if let pending = pendingLoginSave, pending.tabID == tabID, pending.origin != newOrigin {
+                pendingLoginSave = nil
+            }
+            if let remembered = rememberedLoginUsernames[tabID], remembered.origin != newOrigin {
+                rememberedLoginUsernames.removeValue(forKey: tabID)
+            }
+            refreshSavedLogins(for: tabID)
+        }
         emitGeminiPostBlockNativeEvent(entry, .committed)
     }
 
@@ -4497,6 +4845,7 @@ private final class EmbeddedModelWebView: WKWebView {
     // Use the same responder and selection preservation as a background render lease.
     func protectCommandField(_ field: NSTextField, active: Bool) {
         if active {
+            guard !restoringFocus else { return }
             guard let target = field.window, let editor = field.currentEditor(), editor === target.firstResponder else { return }
             commandField = field
             captureNativeFocus(in: target)
@@ -4653,6 +5002,16 @@ private final class EmbeddedModelWebView: WKWebView {
             let length = editor.textStorage?.length ?? 0
             let location = min(selection.location, length)
             editor.setSelectedRange(NSRange(location: location, length: min(selection.length, length - location)))
+            if focusFieldEditor !== editor {
+                NotificationCenter.default.removeObserver(self, name: NSText.didChangeNotification, object: nil)
+                NotificationCenter.default.removeObserver(self, name: NSTextView.didChangeSelectionNotification, object: nil)
+                focusFieldEditor = editor
+                for name in [NSText.didChangeNotification, NSTextView.didChangeSelectionNotification] {
+                    NotificationCenter.default.addObserver(self, selector: #selector(fieldEditingChanged(_:)),
+                                                           name: name, object: editor)
+                }
+            }
+            rememberFieldEditing()
             return
         }
         guard let responder = focusResponder, !ownsResponder(responder) else { return }
@@ -4717,6 +5076,16 @@ private final class EmbeddedModelWebView: WKWebView {
 
     private func ownsResponder(_ responder: NSResponder) -> Bool {
         responder === self || (responder as? NSView)?.isDescendant(of: self) == true
+    }
+}
+
+@MainActor
+private final class EmbeddedLoginMonitorHandler: NSObject, WKScriptMessageHandler {
+    private weak var session: EmbeddedBrowserSession?
+
+    init(session: EmbeddedBrowserSession) { self.session = session }
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        session?.receivedLoginMonitorMessage(message)
     }
 }
 

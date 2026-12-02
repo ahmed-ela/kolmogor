@@ -64,3 +64,18 @@ test('the trigger distinguishes empty, full and unavailable without a permanent 
   expect(trigger()).not.toContain('% left');
   expect(trigger(50)).not.toContain('>Usage<');
 });
+
+test('all six CLI routes have a meter and website models do not', async () => {
+  const { quotaProvider, codexModelBuckets } = await import('../src/CodexCLIUsage');
+  for (const provider of ['claude', 'antigravity', 'kimi', 'opencode', 'qwen']) {
+    expect(quotaProvider(`cli/${provider}/default`)).toBe(provider);
+    expect(quotaProvider(`cli/${provider}/model/route/model`)).toBe(provider);
+  }
+  expect(quotaProvider('cli/codex/model/gpt-6')).toBe('codex');
+  expect(quotaProvider('cli/kimi/model/')).toBeUndefined();
+  expect(quotaProvider('browser/chatgpt/choice/instant')).toBeUndefined();
+  const account = {id:'codex', primary:{usedPercent:20}};
+  const special = {id:'special', primary:{usedPercent:98}};
+  expect(codexModelBuckets('cli/codex/model/gpt-6', [account, special])).toEqual([account]);
+  expect(codexModelBuckets('cli/codex/model/special', [account, special])).toEqual([special]);
+});

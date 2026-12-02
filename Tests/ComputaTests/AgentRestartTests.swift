@@ -60,6 +60,45 @@ final class AgentRestartTests: XCTestCase {
         XCTAssertNil(AgentRestartStore.continuation(for: [entry][...]))
     }
 
+    func testRestoredFollowUpQueueOnlyRearmsForItsAcknowledgedContinuation() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let receipts = AgentRestartStore(directory: root.appendingPathComponent("receipts"))
+        let queues = QueuedPromptStore(fileURL: root.appendingPathComponent("queues.json"))
+        var rows = [AgentTask]()
+        var records = [String: QueuedPromptStore.TaskQueue]()
+        for name in ["eligible", "manually paused", "delivery uncertain", "running without receipt"] {
+            let id = UUID().uuidString.lowercased()
+            var row = AgentTask(id: id, runtimeThreadID: id, title: name, summary: "",
+                status: name == "running without receipt" ? .running : .waiting, workspace: "/synthetic", model: "model",
+                entries: [.init(kind: .user, title: "You", body: "original request", turnID: "turn")])
+            if name != "running without receipt" {
+                row.restartInterruptedTurnID = "turn"
+                try receipts.save(.init(threadID: id, turnID: "turn", model: row.model, accessMode: .askEveryTime,
+                    requestDigest: AgentRestartStore.digest("original request")))
+            }
+            rows.append(row)
+            var item = QueuedPrompt(id: UUID().uuidString, text: "follow-up")
+            if name == "delivery uncertain" { item.status = .sending }
+            records[id] = .init(prompts: [item], paused: name == "manually paused", updatedAtMs: 1)
+        }
+        try queues.save(records)
+        let runtime = RestartTestRuntime(store: receipts, rows: rows)
+        let preferences = isolatedTestPreferences()
+        preferences.set("askEveryTime", forKey: "HeyDash.accessMode")
+        let state = AppState(tasks: [], runtime: runtime, preferences: preferences, queuedPromptStore: queues)
+        await state.startRuntime()
+        for row in rows {
+            XCTAssertEqual(state.pausedQueueTaskIDs.contains(row.id), row.title != "eligible", row.title)
+            XCTAssertEqual(state.queuedPrompts[row.id]?.count, 1, row.title)
+        }
+        let submissions = await runtime.submissions
+        XCTAssertEqual(Set(submissions.map(\.id)), Set(rows.prefix(3).map(\.id)))
+        XCTAssertEqual(submissions.count, 3)
+        XCTAssertTrue(submissions.allSatisfy { $0.authority == "original request" })
+        _ = await state.shutdownRuntime()
+    }
+
     func testColdStartupResumesIndependentChatsOnceAndLeavesUncertainOrStaleWorkAlone() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

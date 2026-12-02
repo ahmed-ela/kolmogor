@@ -8,7 +8,7 @@ export function unreadCompletionID(task: Pick<TaskSnapshot, 'status' | 'isBusy' 
 
 /** The chat actually on screen. A selected task can sit behind a browser, draft or modal. */
 export function displayedConversationID(snapshot: AppSnapshot | null): string | undefined {
-  if (!snapshot || snapshot.canViewConversation === false || snapshot.primaryBrowserID
+  if (!snapshot || snapshot.canViewConversation === false || snapshot.primaryBrowserID || snapshot.isBrowserExpanded
     || snapshot.savedChatSelection || snapshot.newAgentDraft || snapshot.isSettingsPresented
     || snapshot.isReviewPresented || snapshot.pendingApprovalCount > 0) return;
   return snapshot.selectedTaskID;

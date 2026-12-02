@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'octane';
+import { useEffect, useRef, useState } from 'octane';
 import { Popover, PopoverContent, PopoverTrigger } from '@octanejs/shadcn/Popover';
 import { Button } from '@octanejs/shadcn/Button';
 import type { CodexCLIUsageBucket, CodexCLIUsageWindow } from './types';
@@ -66,7 +66,12 @@ function QuotaWindow({ window, slot, now }: {
   );
 }
 
-export function CodexCLIUsage({ buckets, refreshing, blocked, onRefresh }: {
+export function CodexCLIUsage({ buckets, refreshing, blocked, onRefresh, onManualRefresh = onRefresh, onInspect, name = 'Codex', unavailable, supported = true }: {
+  onManualRefresh?: () => void;
+  onInspect?: () => void;
+  name?: string;
+  unavailable?: string;
+  supported?: boolean;
   buckets?: CodexCLIUsageBucket[];
   refreshing: boolean;
   blocked: boolean;
@@ -76,7 +81,7 @@ export function CodexCLIUsage({ buckets, refreshing, blocked, onRefresh }: {
   const now = Date.now();
   const { remaining, nextReset } = quotaSummary(buckets, now);
   const hint = remaining !== undefined ? `${remaining}% left` : refreshing ? 'Checking usage…' : 'Usage unavailable';
-  const needsQuota = remaining === undefined && !blocked;
+  const needsQuota = remaining === undefined && !blocked && supported;
   function refreshMissing() {
     if (needsQuota && !refreshing) onRefresh();
   }
@@ -90,10 +95,10 @@ export function CodexCLIUsage({ buckets, refreshing, blocked, onRefresh }: {
   }, [nextReset, now]);
 
   return (
-    <Popover onOpenChange={(open: boolean) => { if (open && !blocked && !refreshing) onRefresh(); }}>
+    <Popover onOpenChange={(open: boolean) => { if (open && supported && !blocked && !refreshing) onRefresh(); }}>
       <PopoverTrigger className="codex-usage-trigger" disabled={blocked} data-hint={hint}
         data-warning={remaining !== undefined && remaining <= 10 ? 'true' : undefined}
-        aria-label={`Codex usage, ${hint}`} onPointerEnter={refreshMissing} onFocus={refreshMissing}>
+        aria-label={`${name} usage, ${hint}`} onPointerEnter={onInspect ?? refreshMissing} onFocus={onInspect ?? refreshMissing}>
         <svg className="codex-usage-ring" width="16" height="16" viewBox="0 0 16 16" fill="none"
           stroke="currentColor" strokeWidth="2" aria-hidden="true" focusable="false">
           <circle className="codex-usage-track" cx="8" cy="8" r="6"
@@ -102,15 +107,15 @@ export function CodexCLIUsage({ buckets, refreshing, blocked, onRefresh }: {
             strokeDasharray={`${remaining} 100`} strokeLinecap="round" transform="rotate(-90 8 8)" /> : null}
         </svg>
       </PopoverTrigger>
-      <PopoverContent className="codex-usage-popover" side="top" align="start" sideOffset={8} aria-label="Codex usage">
+      <PopoverContent className="codex-usage-popover" side="top" align="start" sideOffset={8} aria-label={`${name} usage`}>
         <header className="codex-quota-row">
-          <h2>Codex usage</h2>
-          <Button variant="ghost" size="sm" disabled={blocked || refreshing} onClick={onRefresh}>Refresh</Button>
+          <h2>{name} usage</h2>
+          {supported && <Button variant="ghost" size="sm" disabled={blocked || refreshing} onClick={onManualRefresh}>Refresh</Button>}
         </header>
         <div aria-live="polite" aria-busy={refreshing}>
-          {refreshing ? <p className="codex-quota-detail">Checking Codex quota…</p>
-            : !buckets ? <p className="codex-quota-detail">Quota is unavailable. Check your Codex CLI account in the model picker and try again.</p>
-            : buckets.length === 0 ? <p className="codex-quota-detail">Codex CLI did not report any quota windows.</p>
+          {refreshing ? <p className="codex-quota-detail">Checking {name} quota…</p>
+            : !buckets ? <p className="codex-quota-detail">Quota is unavailable. Check your {name} account in the model picker and try again.</p>
+            : buckets.length === 0 ? <p className="codex-quota-detail">{unavailable ?? 'Codex CLI did not report any quota windows.'}</p>
             : buckets.map(bucket => (
               <section className="codex-quota-bucket" key={bucket.id}>
                 <h3>{bucket.label?.trim() || (bucket.id === 'codex' ? 'Codex' : bucket.id)}</h3>
@@ -124,4 +129,86 @@ export function CodexCLIUsage({ buckets, refreshing, blocked, onRefresh }: {
       </PopoverContent>
     </Popover>
   );
+}
+
+const providerNames: Record<string, string> = {
+  codex: 'Codex', claude: 'Claude Code', antigravity: 'Antigravity', kimi: 'Kimi Code', opencode: 'OpenCode', qwen: 'Qwen Code',
+};
+
+export function quotaProvider(model: string): string | undefined {
+  if (isCodexCLIModel(model)) return 'codex';
+  const match = /^cli\/(claude|antigravity|kimi|opencode|qwen)\/(?:default|model\/(.+))$/u.exec(model);
+  if (!match || /[\u0000-\u001f\u007f]/u.test(model)) return;
+  return match[1];
+}
+
+// Codex may return other products' buckets alongside the default Codex allowance.
+export function codexModelBuckets(model: string, buckets?: CodexCLIUsageBucket[]) {
+  if (!buckets) return;
+  const slug = model.slice('cli/codex/model/'.length);
+  const dedicated = buckets.find(bucket => bucket.id === slug);
+  return dedicated ? [dedicated] : buckets.filter(bucket => bucket.id === 'codex');
+}
+
+type Selection = {taskID?: string};
+
+export function SelectedCLIUsage({model, selection, blocked, busy = false}: {
+  model: string; selection: Selection; blocked: boolean; busy?: boolean;
+}) {
+  const provider = quotaProvider(model);
+  if (!provider) return null;
+  const name = providerNames[provider];
+  if (provider === 'qwen') return <CodexCLIUsage name={name} buckets={[]} supported={false} refreshing={false}
+    blocked={blocked} onRefresh={() => {}} unavailable="Qwen Code reports token usage without a remaining plan percentage." />;
+  return <LiveUsage key={JSON.stringify([model, selection.taskID])}
+    model={model} selection={selection} name={name} blocked={blocked} busy={busy} />;
+}
+
+function LiveUsage({model, selection, name, blocked, busy}: {
+  model: string; selection: Selection; name: string; blocked: boolean; busy: boolean;
+}) {
+  const [buckets, setBuckets] = useState<CodexCLIUsageBucket[] | undefined>(undefined);
+  const [reading, setReading] = useState(false);
+  const alive = useRef(true);
+  const pending = useRef(false);
+  const lastRead = useRef(0);
+  const wasBusy = useRef(busy);
+  async function refresh(force = false) {
+    if (blocked || pending.current || (!force && Date.now() - lastRead.current < 15000)) return;
+    const bridge = window.webkit?.messageHandlers?.agentCLIUsage;
+    if (!bridge) return;
+    pending.current = true;
+    lastRead.current = Date.now();
+    setReading(true);
+    try {
+      const result = await bridge.postMessage({action: 'readCLIUsage', model, ...selection});
+      if (alive.current) setBuckets(Array.isArray(result) ? isCodexCLIModel(model) ? codexModelBuckets(model, result) : result : undefined);
+    } catch { if (alive.current) setBuckets(undefined); }
+    finally { pending.current = false; if (alive.current) setReading(false); }
+  }
+  useEffect(() => {
+    alive.current = true;
+    function onFocus() { if (document.visibilityState === 'visible') void refresh(); }
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onFocus);
+
+    return () => {
+      alive.current = false;
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onFocus);
+
+    };
+  }, [blocked]);
+  useEffect(() => {
+    if (!buckets?.length) return;
+    const expiry = setTimeout(() => setBuckets(undefined), 300000);
+    return () => clearTimeout(expiry);
+  }, [buckets]);
+  useEffect(() => {
+    if (!busy && wasBusy.current) void refresh(true);
+    wasBusy.current = busy;
+  }, [busy, blocked]);
+  return <CodexCLIUsage name={name} buckets={buckets} refreshing={reading} blocked={blocked}
+    onInspect={() => { void refresh(); }} onManualRefresh={() => { void refresh(true); }}
+    unavailable={`${name} did not report a quota window for this model and account.`} onRefresh={() => { void refresh(); }} />;
 }

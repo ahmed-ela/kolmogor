@@ -24,7 +24,7 @@ protocol AgentRuntimeClient: Sendable {
     func installedCLIModels() async throws -> [LocalModelOption]
     func readCodexCLIUsage() async -> CodexCLIUsage.Report
     func loadTasks() async throws -> [AgentTask]
-    func loadWorkspaceHistory(including threadIDs: Set<String>) async throws -> WorkspaceHistory
+    func loadWorkspaceHistory(including threadIDs: Set<String>, excluding deletedIDs: Set<String>) async throws -> WorkspaceHistory
     func readSavedChat(_ id: String) async throws -> AgentTask
     func events() -> AsyncStream<AgentRuntimeEvent>
     func submit(prompt: String, toTaskID taskID: AgentTask.ID, modelID: String) async throws
@@ -34,10 +34,13 @@ protocol AgentRuntimeClient: Sendable {
     func steer(prompt: String, toTaskID taskID: AgentTask.ID) async throws
     func compact(taskID: AgentTask.ID) async throws
     func interrupt(taskID: AgentTask.ID) async throws
+    func deleteTask(id: AgentTask.ID, preserveInFlightTurn: Bool) async
     func retryWebsiteSessionCleanup(taskID: AgentTask.ID) async -> WebsiteSessionCleanupReceipt
     func resolveApproval(requestID: String, approved: Bool) async throws
     func configureEmbeddedWebModelTransport(_ transport: any WebModelTransport) async
     func configureEmbeddedBrowserTools(_ controller: EmbeddedBrowserToolController) async
+    func configureWorkspaceBrowserTools(_ controller: WorkspaceBrowserToolController) async
+    func configureAgentManagementTools(_ controller: AgentManagementToolController) async
     func configureAPIProviders(_ providers: [APIProviderDefinition],
                                credentialMutation: @escaping @Sendable () throws -> Void) async throws
     func shutdown() async -> RuntimeShutdownReport
@@ -53,7 +56,7 @@ struct RuntimeShutdownReport: Equatable, Sendable {
 extension AgentRuntimeClient {
     var firstMessageStore: FirstMessageStore? { nil }
     var restartStore: AgentRestartStore? { nil }
-    func loadWorkspaceHistory(including threadIDs: Set<String>) async throws -> WorkspaceHistory {
+    func loadWorkspaceHistory(including threadIDs: Set<String>, excluding deletedIDs: Set<String>) async throws -> WorkspaceHistory {
         try await WorkspaceHistory(tasks: loadTasks())
     }
     func readSavedChat(_ id: String) async throws -> AgentTask { throw CocoaError(.fileNoSuchFile) }
@@ -87,8 +90,12 @@ extension AgentRuntimeClient {
         throw AgentRuntimeCapabilityError.compactionUnsupported
     }
 
+    func deleteTask(id _: AgentTask.ID, preserveInFlightTurn _: Bool) async {}
+
     func configureEmbeddedWebModelTransport(_ transport: any WebModelTransport) async {}
     func configureEmbeddedBrowserTools(_ controller: EmbeddedBrowserToolController) async {}
+    func configureWorkspaceBrowserTools(_ controller: WorkspaceBrowserToolController) async {}
+    func configureAgentManagementTools(_ controller: AgentManagementToolController) async {}
 
     func configureAPIProviders(_ providers: [APIProviderDefinition]) async throws {
         try await configureAPIProviders(providers, credentialMutation: {})
@@ -169,6 +176,52 @@ extension AgentRuntimeEvent {
              .contextUsageUpdated(let id, _), .contextCompactionChanged(let id, _): id
         case .approvalRequested(let request): request.taskID
         case .tasksSnapshot, .codexCLIUsageUpdated, .approvalResolved, .connectionChanged: nil
+        }
+    }
+
+    func remappingTaskID(_ transform: (String) -> String) -> AgentRuntimeEvent {
+        switch self {
+        case .websiteSessionCleanupUpdated, .tasksSnapshot, .codexCLIUsageUpdated,
+             .approvalResolved, .connectionChanged:
+            return self
+        case .taskUpserted(let task):
+            return .taskUpserted(task.withID(transform(task.id)))
+        case .taskThreadBound(let id, let threadID):
+            return .taskThreadBound(taskID: transform(id), threadID: threadID)
+        case .taskCompletionObserved(let id, let threadID, let turnID):
+            return .taskCompletionObserved(taskID: transform(id), threadID: threadID, turnID: turnID)
+        case .timelineEntryAppended(let id, let entry):
+            return .timelineEntryAppended(taskID: transform(id), entry: entry)
+        case .turnDiffUpdated(let id, let turnID, let diff):
+            return .turnDiffUpdated(taskID: transform(id), turnID: turnID, diff: diff)
+        case .assistantMessageDelta(let id, let itemID, let delta):
+            return .assistantMessageDelta(taskID: transform(id), itemID: itemID, delta: delta)
+        case .assistantMessagePhaseUpdated(let id, let itemID, let phase):
+            return .assistantMessagePhaseUpdated(taskID: transform(id), itemID: itemID, phase: phase)
+        case .assistantMessagesDiscarded(let id):
+            return .assistantMessagesDiscarded(taskID: transform(id))
+        case .reasoningMessageUpdated(let id, let itemID, let text):
+            return .reasoningMessageUpdated(taskID: transform(id), itemID: itemID, text: text)
+        case .reasoningMessagesDiscarded(let id):
+            return .reasoningMessagesDiscarded(taskID: transform(id))
+        case .taskStatusChanged(let id, let status):
+            return .taskStatusChanged(taskID: transform(id), status: status)
+        case .contextUsageUpdated(let id, let usage):
+            return .contextUsageUpdated(taskID: transform(id), usage: usage)
+        case .contextCompactionChanged(let id, let state):
+            return .contextCompactionChanged(taskID: transform(id), state: state)
+        case .approvalRequested(let request):
+            guard let taskID = request.taskID else { return self }
+            let mapped = transform(taskID)
+            guard mapped != taskID else { return self }
+            return .approvalRequested(ActionApprovalRequest(
+                id: request.id,
+                taskID: mapped,
+                kind: request.kind,
+                title: request.title,
+                summary: request.summary,
+                details: request.details
+            ))
         }
     }
 }

@@ -430,12 +430,39 @@ enum ComputaAgentInstructions {
     \(browserFormSubmission)
     """
 
+    static let workspaceBrowserUI = """
+    Visible built-in browser UI tab tools (browser_tab_list, browser_tab_create,
+    browser_tab_select, browser_tab_close, browser_tab_navigate, browser_tab_pin,
+    browser_tab_reopen, browser_tab_reorder, browser_pane) control Kolmogor's
+    visible browser tabs and side pane directly in real time.
+    Use browser_tab_create to open a persistent visible tab that stays open for
+    the user after the turn ends (unlike browser_open, which creates a temporary
+    background tab cleaned up at turn end). Returned tab_id values match
+    browser_tabs and browser_bind for reading or interacting with webpage DOM
+    content. Tabs with busy=true are actively leased by another agent task and
+    cannot be closed or navigated until released. When ready_timed_out=true is
+    returned, the page was still loading at the deadline.
+    """
+
+    static let agentManagement = """
+    Kolmogor agent management tools (agent_list, agent_create, agent_select,
+    agent_start_fresh, agent_rename, agent_delete, agent_set_avatar,
+    agent_delete_avatar) manage Kolmogor agents and update the UI immediately.
+    agent_create creates a new draft agent (and focuses it when select=true).
+    agent_select switches the active UI view to an existing live or saved agent.
+    agent_start_fresh starts a new conversation thread inside an existing agent
+    while preserving its name, instructions, custom avatar, and prior history.
+    """
+
     static func developerInstructions(referenceTools: Bool = true, embeddedBrowserTools: Bool = false,
+                                      workspaceBrowserTools: Bool = false, agentManagementTools: Bool = false,
                                       compiledPatchInput: String? = nil) -> String {
         let computer = referenceTools ? nativeScope : nativeLegacyScope
         let edit = compiledPatchInput.map { codeEditing(patchInput: $0) } ?? codeEditing
         return computer + "\n\n" + ordinaryRequests + "\n\n" + capabilityEvidence + "\n\n" + finalResponse + "\n\n" + taskCompletion + "\n\n" + diagnosticEvidence + "\n\n" + edit + "\n\n" + codeRepairProgress + "\n\n" + patchExecutionChecks + "\n\n" + commandLine
             + (embeddedBrowserTools ? "\n\n" + builtInBrowser : "")
+            + (workspaceBrowserTools ? "\n\n" + workspaceBrowserUI : "")
+            + (agentManagementTools ? "\n\n" + agentManagement : "")
     }
 
     /// Groq's constrained website presentation may replace only a complete,

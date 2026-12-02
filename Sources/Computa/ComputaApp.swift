@@ -23,11 +23,30 @@ enum ComputaLaunchMode: Equatable {
             ? .testHost : .application
     }
 
+    static func applyPlatformWorkarounds(
+        osVersion: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion,
+        defaults: UserDefaults = .standard
+    ) {
+        // macOS 27 ViewBridge can raise an uncaught NSInternalInconsistencyException in
+        // -[NSRemoteView containingWindowWillOrderOnScreen:] when WebKit presents AppKit's
+        // floating NSCorrectionPanel. Disabling automatic correction bubbles prevents the
+        // crash while keeping continuous spell-check underlines intact.
+        if osVersion.majorVersion >= 27 {
+            defaults.set(false, forKey: "WebAutomaticSpellingCorrectionEnabled")
+        }
+    }
+
     @MainActor
     func makeState(
         runtimeFactory: () -> any AgentRuntimeClient = { SelectableCodexRuntime() },
         preferencesFactory: () -> UserDefaults = { .standard },
-        unreadCompletionStoreFactory: () -> ChatUnreadCompletionStore? = { .applicationDefault }
+        unreadCompletionStoreFactory: () -> ChatUnreadCompletionStore? = { .applicationDefault },
+        queuedPromptStoreFactory: () -> QueuedPromptStore? = { .applicationDefault },
+        queueSyncTransportFactory: () -> (any WorkspaceQueueSyncTransport)? = {
+            RemoteWorkspaceQueueTransport(origin: WorkspaceAccountWindow.defaultOrigin) {
+                await WorkspaceAccountWindow.sessionCookieHeader()
+            }
+        }
     ) -> AppState {
         switch self {
         case .application:
@@ -37,7 +56,9 @@ enum ComputaLaunchMode: Equatable {
             let browser = EmbeddedBrowserSession(defaults: preferences)
             return AppState(tasks: [], runtime: runtimeFactory(), preferences: preferences,
                             unreadCompletionStore: unreadCompletionStoreFactory(),
-                            browserSession: browser, workspaceLayout: .mixedTabs)
+                            queuedPromptStore: queuedPromptStoreFactory(),
+                            queueSyncTransport: queueSyncTransportFactory(),
+                            browserSession: browser)
         case .testHost:
             // A unique suite prevents even incidental test-host state changes
             // from reading or writing the application's saved access choice.
@@ -57,9 +78,15 @@ private struct InertTestHostPermissions: AutomationPermissionClient {
     func requestScreenRecording() -> AutomationPermissionSnapshot { current() }
 }
 
+private struct FocusBrowserAddressKey: FocusedValueKey {
+    typealias Value = () -> Void
+}
+
 extension FocusedValues {
-    @Entry var focusBrowserAddress: (() -> Void)?
-    @Entry var browserPaneFocused: Bool?
+    var focusBrowserAddress: (() -> Void)? {
+        get { self[FocusBrowserAddressKey.self] }
+        set { self[FocusBrowserAddressKey.self] = newValue }
+    }
     @Entry var browserPageCommandsAllowed: Bool?
     @Entry var browserZoomTabID: UUID?
     @Entry var workspaceSidebarCollapsed: Binding<Bool>?
@@ -74,15 +101,21 @@ struct WorkspaceCommands: Commands {
     @FocusedValue(\.tabWorkspace) private var tabWorkspace
     @FocusedBinding(\.workspaceSidebarCollapsed) private var sidebarCollapsed
 
-    @FocusedValue(\.browserPaneFocused) private var browserPaneFocused
-
     @FocusedValue(\.browserPageCommandsAllowed) private var browserPageCommandsAllowed
 
     @FocusedValue(\.browserZoomTabID) private var browserZoomTabID
 
+    private var reservesBrowserShortcuts: Bool {
+        state.tabNavigationTargetsBrowserPane
+    }
+
+    private var browserPaneVisible: Bool {
+        reservesBrowserShortcuts && state.shouldPresentBrowserPane
+    }
+
     private var zoomTabID: UUID? {
         guard !workspaceUnavailable, browserPageCommandsAllowed == true,
-              tabWorkspace?.mixesBrowserTabsInSidebar == true || usesBrowserShortcuts else { return nil }
+              tabWorkspace?.mixesBrowserTabsInSidebar == true || browserPaneVisible else { return nil }
         return browserZoomTabID
     }
 
@@ -92,12 +125,7 @@ struct WorkspaceCommands: Commands {
 
     private var reloadTabID: UUID? {
         guard !workspaceUnavailable, browserPageCommandsAllowed == true else { return nil }
-        return tabWorkspace?.reloadableBrowserTabID(inBrowserPane: usesBrowserShortcuts)
-    }
-
-    private var usesBrowserShortcuts: Bool {
-        !state.mixesBrowserTabsInSidebar && state.shouldPresentBrowserPane
-            && (browserPaneFocused == true || state.selectedWorkspaceTab == nil)
+        return tabWorkspace?.reloadableBrowserTabID(inBrowserPane: browserPaneVisible)
     }
 
     private var workspaceUnavailable: Bool {
@@ -112,7 +140,8 @@ struct WorkspaceCommands: Commands {
     }
 
     var body: some Commands {
-        let tabs = state.commandTabs(inBrowserPane: usesBrowserShortcuts)
+        let tabNavigationInBrowserPane = reservesBrowserShortcuts
+        let navigationTabs = state.commandTabs(inBrowserPane: tabNavigationInBrowserPane)
         CommandGroup(replacing: .newItem) {
             Button("New Window") { open(.window) }
                 .keyboardShortcut("n", modifiers: .command)
@@ -126,14 +155,21 @@ struct WorkspaceCommands: Commands {
         }
         CommandGroup(replacing: .saveItem) {
             if let tabWorkspace {
-                Button("Close Tab") {
-                    tabWorkspace.windowHosting.closeTabOrWindow(NSApp.keyWindow, inBrowserPane: usesBrowserShortcuts)
+                let canCloseTab: Bool = if tabNavigationInBrowserPane {
+                    (tabWorkspace.shouldPresentBrowserPane && tabWorkspace.commandTab(inBrowserPane: true) != nil)
+                        || tabWorkspace.workspaceTabs.order.isEmpty
+                } else {
+                    tabWorkspace.workspaceTabs.order.isEmpty
+                        || tabWorkspace.workspaceTabs.showsNewAgent
+                        || tabWorkspace.commandTab(inBrowserPane: false) != nil
+                }
+                Button(tabNavigationInBrowserPane ? "Close Browser Tab" : "Close Tab") {
+                    tabWorkspace.windowHosting.closeTabOrWindow(NSApp.keyWindow, inBrowserPane: tabNavigationInBrowserPane)
                 }
                 .keyboardShortcut("w", modifiers: .command)
-                .disabled(workspaceUnavailable || (!tabWorkspace.workspaceTabs.order.isEmpty
-                    && !tabWorkspace.workspaceTabs.showsNewAgent && tabWorkspace.commandTab(inBrowserPane: usesBrowserShortcuts) == nil))
+                .disabled(workspaceUnavailable || !canCloseTab)
             }
-            Button("Reopen Closed Tab") { state.reopenClosedTab() }
+            Button(tabNavigationInBrowserPane ? "Reopen Closed Browser Tab" : "Reopen Closed Tab") { state.reopenClosedTab() }
                 .keyboardShortcut("t", modifiers: [.command, .shift])
                 .disabled(isTestHost || !state.canReopenClosedTab)
             Button("Close Window") {
@@ -150,9 +186,29 @@ struct WorkspaceCommands: Commands {
 
             Button("Fill Saved Login…") {
                 guard let tabWorkspace, let window = NSApp.keyWindow else { return }
-                Task { @MainActor in await BrowserLoginControls.fill(in: tabWorkspace, window: window) }
+                if tabNavigationInBrowserPane,
+                   let page = BrowserLoginControls.selectedPage(in: tabWorkspace) {
+                    tabWorkspace.browserSession.requestAutofillPrompt(for: page.tabID)
+                    if tabWorkspace.browserSession.workspaceBrowserTabs.first(where: { $0.id == page.tabID })?.savedLoginAccounts.isEmpty != false {
+                        Task { @MainActor in await BrowserLoginControls.fill(in: tabWorkspace, window: window) }
+                    }
+                } else {
+                    Task { @MainActor in await BrowserLoginControls.fill(in: tabWorkspace, window: window) }
+                }
             }
             .disabled(workspaceUnavailable || tabWorkspace.flatMap { BrowserLoginControls.selectedPage(in: $0) } == nil)
+            let historyTab: EmbeddedBrowserTab? = (!workspaceUnavailable && browserPageCommandsAllowed == true && (tabNavigationInBrowserPane ? browserPaneVisible : tabWorkspace?.primaryBrowserID != nil))
+                ? tabWorkspace?.displayedBrowserTab : nil
+            Button("Back") {
+                if let tab = historyTab, tab.canGoBack { tabWorkspace?.browserSession.goBack(tabID: tab.id) }
+            }
+            .keyboardShortcut("[", modifiers: .command)
+            .disabled(historyTab?.canGoBack != true)
+            Button("Forward") {
+                if let tab = historyTab, tab.canGoForward { tabWorkspace?.browserSession.goForward(tabID: tab.id) }
+            }
+            .keyboardShortcut("]", modifiers: .command)
+            .disabled(historyTab?.canGoForward != true)
             Button("Reload Page") {
                 if let id = reloadTabID { tabWorkspace?.browserSession.reload(tabID: id) }
             }
@@ -168,28 +224,59 @@ struct WorkspaceCommands: Commands {
             }
             .disabled(zoomTabID == nil)
             Button("Focus Browser Address") {
-                if tabWorkspace?.primaryBrowserID != nil { BrowserAddressPalette.request(in: NSApp.keyWindow) }
-                else { focusBrowserAddress?() }
-            }
-                .keyboardShortcut("l", modifiers: .command)
-                .disabled(workspaceUnavailable || (tabWorkspace?.primaryBrowserID == nil && focusBrowserAddress == nil))
-            Group {
-                Button("Select Previous Workspace Tab") { state.selectAdjacentWorkspaceTab(.previous, inBrowserPane: usesBrowserShortcuts) }
-                    .keyboardShortcut("[", modifiers: [.command, .shift])
-                Button("Select Next Workspace Tab") { state.selectAdjacentWorkspaceTab(.next, inBrowserPane: usesBrowserShortcuts) }
-                    .keyboardShortcut("]", modifiers: [.command, .shift])
-            }
-            .disabled(workspaceUnavailable || tabs.isEmpty)
-            Menu("Select Tab") {
-                ForEach(1...9, id: \.self) { number in
-                    Button(number == 9 ? "Last Tab" : "Tab \(number)") {
-                        tabWorkspace?.selectNumberedWorkspaceTab(number, inBrowserPane: usesBrowserShortcuts)
-                    }
-                    .keyboardShortcut(KeyEquivalent(Character(String(number))), modifiers: .command)
-                    .disabled(number != 9 && number > tabs.count)
+                if let tabWorkspace, tabNavigationInBrowserPane {
+                    tabWorkspace.windowHosting.focusBrowserAddress(in: NSApp.keyWindow)
+                } else if tabWorkspace?.primaryBrowserID != nil {
+                    BrowserAddressPalette.request(in: NSApp.keyWindow)
+                } else {
+                    focusBrowserAddress?()
                 }
             }
-            .disabled(workspaceUnavailable || tabWorkspace == nil || browserPageCommandsAllowed != true || tabs.isEmpty)
+                .keyboardShortcut("l", modifiers: .command)
+                .disabled(workspaceUnavailable || (
+                    tabNavigationInBrowserPane
+                        ? state.displayedBrowserTab == nil
+                        : (tabWorkspace?.primaryBrowserID == nil && focusBrowserAddress == nil)
+                ))
+            if tabNavigationInBrowserPane {
+                Button("Search Browser Tabs") {
+                    tabWorkspace?.windowHosting.openBrowserTabSearch(in: NSApp.keyWindow)
+                }
+                .keyboardShortcut("l", modifiers: [.command, .shift])
+                .disabled(workspaceUnavailable || tabWorkspace == nil || browserPageCommandsAllowed != true || navigationTabs.isEmpty)
+            }
+            Group {
+                Button(tabNavigationInBrowserPane ? "Select Previous Browser Tab" : "Select Previous Workspace Tab") {
+                    tabWorkspace?.selectAdjacentWorkspaceTab(.previous, inBrowserPane: tabNavigationInBrowserPane)
+                }
+                    .keyboardShortcut("[", modifiers: [.command, .shift])
+                Button(tabNavigationInBrowserPane ? "Select Next Browser Tab" : "Select Next Workspace Tab") {
+                    tabWorkspace?.selectAdjacentWorkspaceTab(.next, inBrowserPane: tabNavigationInBrowserPane)
+                }
+                    .keyboardShortcut("]", modifiers: [.command, .shift])
+            }
+            .disabled(workspaceUnavailable || tabWorkspace == nil || browserPageCommandsAllowed != true || navigationTabs.isEmpty)
+            Group {
+                Button(tabNavigationInBrowserPane ? "Move Browser Tab Backward" : "Move Tab Backward") {
+                    tabWorkspace?.moveSelectedWorkspaceTab(.previous, inBrowserPane: tabNavigationInBrowserPane)
+                }
+                    .keyboardShortcut("[", modifiers: [.command, .control, .shift])
+                Button(tabNavigationInBrowserPane ? "Move Browser Tab Forward" : "Move Tab Forward") {
+                    tabWorkspace?.moveSelectedWorkspaceTab(.next, inBrowserPane: tabNavigationInBrowserPane)
+                }
+                    .keyboardShortcut("]", modifiers: [.command, .control, .shift])
+            }
+            .disabled(workspaceUnavailable || tabWorkspace == nil || browserPageCommandsAllowed != true || navigationTabs.count < 2)
+            Menu(tabNavigationInBrowserPane ? "Select Browser Tab" : "Select Tab") {
+                ForEach(1...9, id: \.self) { number in
+                    Button(number == 9 ? "Last Tab" : "Tab \(number)") {
+                        tabWorkspace?.selectNumberedWorkspaceTab(number, inBrowserPane: tabNavigationInBrowserPane)
+                    }
+                    .keyboardShortcut(KeyEquivalent(Character(String(number))), modifiers: .command)
+                    .disabled(number != 9 && number > navigationTabs.count)
+                }
+            }
+            .disabled(workspaceUnavailable || tabWorkspace == nil || browserPageCommandsAllowed != true || navigationTabs.isEmpty)
         }
     }
 }
@@ -207,6 +294,9 @@ struct ComputaApp: App {
     init() {
         let launchMode = ComputaLaunchMode.current
         self.launchMode = launchMode
+        if launchMode == .application {
+            ComputaLaunchMode.applyPlatformWorkarounds()
+        }
         #if !SWIFT_PACKAGE
         updates = launchMode == .application && Bundle.main.bundleIdentifier == "com.ahmedelamin.LocalCodex"
             ? ComputaUpdates() : nil
