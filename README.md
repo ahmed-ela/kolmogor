@@ -10,7 +10,7 @@ Drag **Kolmogor** from the disk image into **Applications**. Open the app and us
 
 In a regular agent chat, choose another connected model to continue the same conversation across providers. Kolmogor keeps its Codex CLI chats in a private profile while reusing your existing Codex CLI sign-in (`~/.codex/auth.json`) so you stay signed in without syncing chats.
 
-You can keep an agent tab for each project. Choose **Agent menu → Start fresh** to begin a new conversation with the same model, folder, and saved instructions. Earlier conversations are available in **History**.
+You can keep an agent tab for each project. Use **+** below the chats in the left sidebar (or **⇧⌘N**) to create an agent. Choose **Agent menu → Start fresh** to begin a new conversation with the same agent, model, folder, and saved instructions. Earlier conversations are available in **History**.
 
 **Agent memory.** Send a standalone `Remember that …` or `/remember …` to save a short note for just this agent, without starting a model turn. It follows the agent across model changes, fresh conversations and app restarts. Use `/remember-all …` only for preferences you want every agent on this Mac to receive. **Agent menu → Memory** lets you review, add or forget notes. Nothing is learned automatically. Notes are stored locally and included as background context for the selected provider on future turns; forgetting stops future recall, not copies already in a provider’s chat history. Saved preferences do not override permissions or authorize new actions.
 

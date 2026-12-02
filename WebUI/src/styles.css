@@ -170,6 +170,44 @@ pre, code, .mono { font-family: ui-monospace, "SFMono-Regular", Menlo, monospace
 }
 .task-row-spinner-badge > .task-row-spinner { display: block; width: 100%; height: 100%; }
 
+/* The dedicated chat rail mirrors the native vertical browser rail. Its first
+   grid column never flexes, even while the host animates the available width. */
+.sidebar[data-agent-list] {
+  --sidebar-width: var(--rail-expanded); --sidebar-icon-track: var(--rail-tile);
+  --sidebar-inset: calc(var(--rail-center) - var(--rail-tile) / 2); --sidebar-end-inset: var(--sidebar-inset);
+  --sidebar: var(--rail-light); --rail-divider: var(--rail-light-divider);
+  box-shadow: inset -1px 0 var(--rail-divider);
+}
+:root[data-appearance="dark"] .sidebar[data-agent-list] { --sidebar: var(--rail-dark); --rail-divider: var(--rail-dark-divider); }
+@media (prefers-color-scheme: dark) {
+  :root[data-appearance="system"] .sidebar[data-agent-list] { --sidebar: var(--rail-dark); --rail-divider: var(--rail-dark-divider); }
+}
+.app-shell[data-sidebar-peeked] .sidebar[data-agent-list] { --sidebar-width: var(--rail-expanded); }
+.app-shell[data-sidebar-collapsed] .sidebar[data-agent-list] { --sidebar-width: var(--rail-width); }
+.sidebar[data-agent-list] .sidebar-search-row { grid-template-rows: var(--rail-tile); padding-block: var(--rail-gap); box-shadow: none; }
+.sidebar[data-agent-list] .task-search { height: 100%; border: 0; box-shadow: none; border-radius: var(--rail-radius); }
+.sidebar[data-agent-list] .task-search:is(:hover, :focus-within) { background: var(--surface-hover); }
+.sidebar[data-agent-list] .sidebar-search-icon { border-radius: var(--rail-radius); }
+.sidebar[data-agent-list] .task-list { flex: 0 1 auto; padding-block: 0; }
+.sidebar[data-agent-list] .task-row-chat, .agent-rail-add {
+  display: grid; grid-template-columns: var(--rail-tile) minmax(0, 1fr) auto; gap: 0;
+  align-items: center; justify-content: start; justify-items: start; text-align: start;
+  height: var(--rail-tile); border: 0; border-radius: var(--rail-radius); margin: 0; padding: 0;
+  transition: none; /* Match the native rail: selection/appearance changes paint immediately. */
+}
+.sidebar[data-agent-list] .task-row-chat:not(.agent-rail-button) { padding-inline: 0 var(--rail-gap); }
+.sidebar[data-agent-list] .task-row-chat > .agent-avatar, .agent-rail-add > .icon { justify-self: center; }
+.sidebar[data-agent-list] .agent-avatar-default { background: transparent; border-radius: 0; }
+.sidebar[data-agent-list] .agent-avatar-img { object-fit: contain; border-radius: 0; }
+.agent-rail-add {
+  flex: none; margin: 0 var(--sidebar-inset) auto;
+  background: transparent; color: var(--text-secondary); font-size: var(--ui-text-size); cursor: pointer;
+}
+.agent-rail-add:where(:hover, :focus-visible) { background: var(--surface-hover); }
+.agent-rail-add:active { translate: none; }
+.sidebar[data-agent-list] .task-row.selected { color: var(--text); }
+.app-shell[data-native-host] .sidebar[data-agent-list]::after { margin-top: var(--rail-gap); }
+
 /* Keep the work itself visually primary. */
 .workspace {
   --conversation-max-width: 760px; --conversation-inline-padding: 28px;

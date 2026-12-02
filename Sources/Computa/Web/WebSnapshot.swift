@@ -41,6 +41,7 @@ struct LauncherChat: Codable, Equatable, Sendable {
 struct WebUISnapshot: Codable, Equatable, Sendable {
     var revision: UInt64 = 0
     var sidebarRail = SidebarRailGeometry.compact
+    let sidebarRailPaint: SidebarRailPaint?
     var trafficLightClearance: CGFloat = 0
     var isTaskSidebarPeeked = false
     var nativeSidebarControls = false
@@ -102,6 +103,8 @@ struct WebUISnapshot: Codable, Equatable, Sendable {
         self.titlebarHeight = titlebarHeight
         allowsBrowserSidePane = state.workspaceLayout.allowsBrowserSidePane
         mixesBrowserTabsInSidebar = state.mixesBrowserTabsInSidebar
+        sidebarRail = mixesBrowserTabsInSidebar ? .compact : .agents
+        sidebarRailPaint = mixesBrowserTabsInSidebar ? nil : .system
         launcherChat = state.workspaceTabs.launcherChat
         draftHandoff = state.workspaceTabs.draftHandoff
         sidebarDropTarget = state.workspaceTabs.isDropTarget ? true : nil

@@ -191,8 +191,8 @@ struct WebWorkspaceView: View {
         let windowAddress = titlebarAddress && !state.workspaceLayout.allowsBrowserSidePane
         let compact = state.isTaskSidebarCollapsed && !sidebarPeeked
         let selectedPageID = state.displayedBrowserTab?.id
-        let sidebarWidth = compact ? SidebarRailGeometry.compact.width : SidebarRail.expandedWidth
         var snapshot = WebUISnapshot(state: state, titlebarHeight: rowHeight)
+        let sidebarWidth = compact ? snapshot.sidebarRail.width : snapshot.sidebarRail.expandedWidth
         snapshot.trafficLightClearance = trafficLightClearance
         snapshot.isTaskSidebarPeeked = sidebarPeeked
         snapshot.canViewConversation = !sidebarOnly && controlActiveState == .key && launcherAllowed && !commandPanelPresented
@@ -300,8 +300,8 @@ struct WebWorkspaceView: View {
             // WebKit reserves this part of the task sidebar. Keep its native
             // controls above the approval shield and outside the web bridge.
             if state.presentedSheet == nil {
-                NativeRuntimeStatusBar(state: state, compact: compact)
-                    .frame(maxWidth: compact ? SidebarRailGeometry.compact.width : 190, alignment: .leading)
+                NativeRuntimeStatusBar(state: state, compact: compact, iconCenter: snapshot.sidebarRail.iconCenter)
+                    .frame(maxWidth: compact ? snapshot.sidebarRail.width : 190, alignment: .leading)
                     .frame(height: 34)
             }
         }
@@ -428,7 +428,7 @@ private struct CodexWebView: NSViewRepresentable {
     func updateNSView(_ webView: WKWebView, context: Context) {
         let shell = webView as? WindowConfiguredWebView
         let compact = snapshot.isTaskSidebarCollapsed && !snapshot.isTaskSidebarPeeked
-        let railWidth = compact ? snapshot.sidebarRail.width : SidebarRail.expandedWidth
+        let railWidth = compact ? snapshot.sidebarRail.width : snapshot.sidebarRail.expandedWidth
         shell?.discardStaleComposerInput()
         shell?.sidebarWidth = railWidth
         shell?.browserCommandsAllowed = sidebarControlsEnabled
@@ -629,12 +629,7 @@ private final class WindowConfiguredWebView: WKWebView, ChatPasteboardSource {
     func configureTitlebarControls(state: AppState, tabs: WorkspaceTabs) {
         self.state = state
         if !state.mixesBrowserTabsInSidebar {
-            titlebarControls = [accessory(.left, LeadingTitlebarControls(
-                state: state,
-                tabs: tabs,
-                showsNewChat: state.workspaceLayout.allowsBrowserSidePane,
-                onNewChat: { [weak self] in self?.createChat() }
-            ))]
+            titlebarControls = [accessory(.left, SidebarTitlebarToggle(state: state, tabs: tabs))]
         }
         guard state.workspaceLayout.allowsBrowserSidePane else { return }
         titlebarControls.append(accessory(.right, BrowserTitlebarToggle(state: state, tabs: tabs)))
@@ -668,7 +663,7 @@ private final class WindowConfiguredWebView: WKWebView, ChatPasteboardSource {
         if let railArea { removeTrackingArea(railArea); self.railArea = nil }
         guard !rect.isEmpty else { return }
         var options: NSTrackingArea.Options = [.mouseEnteredAndExited, .activeInKeyWindow]
-        if trackedWidth == SidebarRail.expandedWidth { options.insert(.assumeInside) }
+        if trackedWidth == (state?.mixesBrowserTabsInSidebar == false ? SidebarRailGeometry.agents.expandedWidth : SidebarRail.expandedWidth) { options.insert(.assumeInside) }
         let area = NSTrackingArea(rect: rect, options: options, owner: rail, userInfo: nil)
         addTrackingArea(area)
         railArea = area

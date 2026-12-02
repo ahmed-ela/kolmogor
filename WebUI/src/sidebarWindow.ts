@@ -1,11 +1,10 @@
 import { useLayoutEffect, useState } from 'octane';
 
-export const sidebarRowHeight = 28;
 const overscan = 8;
 
 // Keep short lists mounted. For long lists the spacers preserve the native scrollbar
 // and each row's position, including rows far beyond the mounted window.
-export function useSidebarWindow(list: { current: HTMLElement | null }, count: number) {
+export function useSidebarWindow(list: { current: HTMLElement | null }, count: number, sidebarRowHeight: number) {
   const windowed = count > 80;
   const [viewport, setViewport] = useState({ first: 0, rows: 24 });
   useLayoutEffect(() => {
@@ -24,7 +23,7 @@ export function useSidebarWindow(list: { current: HTMLElement | null }, count: n
       node.removeEventListener('scroll', measure);
       observer.disconnect();
     };
-  }, [windowed]);
+  }, [windowed, sidebarRowHeight]);
   const first = Math.min(viewport.first, Math.max(0, count - viewport.rows));
   return windowed
     ? { start: Math.max(0, first - overscan), end: Math.min(count, first + viewport.rows + overscan) }

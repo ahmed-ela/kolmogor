@@ -205,7 +205,8 @@ export interface AppSnapshot {
   isBrowserExpanded?: boolean;
   canViewConversation?: boolean;
   titlebarHeight?: number;
-  sidebarRail?: { width: number; iconCenter: number };
+  sidebarRail?: { width: number; iconCenter: number; expandedWidth: number; tile: number; spacing: number; iconSize: number; radius: number };
+  sidebarRailPaint?: { light: string; dark: string; lightDivider: string; darkDivider: string };
   trafficLightClearance?: number;
   selectedTaskID?: string;
   selectedEntryID?: string;

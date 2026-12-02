@@ -15,6 +15,8 @@ enum BrowserChromeMetrics {
 
     static let verticalTabHeight: CGFloat = 34
     static let tabScale = verticalTabHeight / 26
+    static let railIconSize = 14 * tabScale
+    static let railRadius = 7 * tabScale
     static let tabWidth = 160 * tabScale
     static let railInset: CGFloat = 4
     static let railWidth = verticalTabHeight + 2 * railInset
@@ -1928,7 +1930,8 @@ private struct EmbeddedBrowserTabButton: View {
         HStack(spacing: 4 * scale) {
             Button(action: onSelect) {
                 HStack(spacing: 6 * scale) {
-                    favicon.frame(width: 14 * scale, height: 14 * scale)
+                    favicon.frame(width: vertical ? BrowserChromeMetrics.railIconSize : 14 * scale,
+                                  height: vertical ? BrowserChromeMetrics.railIconSize : 14 * scale)
                     if !compact {
                         if pinned { Image(systemName: "pin.fill").font(.system(size: 10 * scale)).accessibilityLabel("Pinned") }
                         FadingSingleLineText(
@@ -1959,7 +1962,7 @@ private struct EmbeddedBrowserTabButton: View {
         .frame(width: tabWidth, height: tabHeight)
         .background(
             BrowserChromeMetrics.tabFill(selected: selected, hovered: hovered, colorScheme: colorScheme),
-            in: RoundedRectangle(cornerRadius: 7 * scale)
+            in: RoundedRectangle(cornerRadius: vertical ? BrowserChromeMetrics.railRadius : 7 * scale)
         )
         .contentShape(RoundedRectangle(cornerRadius: 7 * scale))
         .onHover { hovered = $0 }
