@@ -1,5 +1,6 @@
 import SwiftUI
 import WebKit
+import ImageIO
 
 @MainActor
 struct WebWorkspaceView: View {
@@ -458,7 +459,14 @@ private struct CodexWebView: NSViewRepresentable {
 }
 
 @MainActor
-private final class WindowConfiguredWebView: WKWebView {
+protocol ChatPasteboardSource: AnyObject {
+    var pasteboardForImagePaste: () -> NSPasteboard { get set }
+}
+
+@MainActor
+private final class WindowConfiguredWebView: WKWebView, ChatPasteboardSource {
+    // Only read on the user's paste gesture. Tests supply a private pasteboard.
+    var pasteboardForImagePaste: () -> NSPasteboard = { .general }
     weak var windowTabs: WorkspaceTabs?
     var sidebarWidth = SidebarRail.expandedWidth
     var browserCommandsAllowed = true
@@ -487,6 +495,78 @@ private final class WindowConfiguredWebView: WKWebView {
             pendingComposerInput.removeAll()
             pendingComposerRequest = nil
         }
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        guard event.type == .keyDown, event.charactersIgnoringModifiers?.lowercased() == "v",
+              event.modifierFlags.intersection([.command, .control, .option, .shift]) == .command,
+              let responder = window?.firstResponder as? NSView,
+              responder === self || responder.isDescendant(of: self),
+              let tabs = windowTabs, !tabs.isClosed, !tabs.isBrowserExpanded, !tabs.showsPrimaryBrowser,
+              !tabs.isReviewPresented, tabs.presentedSheet == nil, !tabs.isAPIProvidersPresented,
+              state?.approvalGateBlocksInteraction == false, let taskID = tabs.presentedTaskID,
+              WebUIResourceLocator.contains(url) else { return super.performKeyEquivalent(with: event) }
+        let board = pasteboardForImagePaste()
+        let jpeg = NSPasteboard.PasteboardType("public.jpeg")
+        // Finder copies file URLs, not pixels. Read only a single, explicitly
+        // pasted image file; never treat clipboard prose or a web URL as a path.
+        if board.availableType(from: [.png, jpeg, .tiff]) == nil,
+           board.types?.contains(.fileURL) == true,
+           let urls = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+           urls.count == 1, let file = urls.first, file.isFileURL,
+           ["png", "jpeg", "jpg"].contains(file.pathExtension.lowercased()) {
+            let pasteID = UUID().uuidString
+            notifyImagePaste(taskID: taskID, url: nil, pasteID: pasteID, reading: true)
+            Task { [weak self] in
+                let image = await Task.detached(priority: .userInitiated) { Self.readCopiedImage(file) }.value
+                guard let self, WebUIResourceLocator.contains(self.url) else { return }
+                self.notifyImagePaste(taskID: taskID, url: image?.dataURL, pasteID: pasteID)
+            }
+            return true
+        }
+        guard let type = board.availableType(from: [.png, jpeg, .tiff]), let raw = board.data(forType: type),
+              let bytes = type == .tiff ? Self.clipboardPNG(fromTIFF: raw) : raw,
+              !bytes.isEmpty, bytes.count <= ChatInputImage.maximumBytes else {
+            // Let WebKit handle text, file URLs and formats it can normalize.
+            return super.performKeyEquivalent(with: event)
+        }
+        let url = "data:" + (type == jpeg ? "image/jpeg" : "image/png") + ";base64," + bytes.base64EncodedString()
+        notifyImagePaste(taskID: taskID, url: url)
+        return true
+    }
+
+    private func notifyImagePaste(taskID: String, url: String?, pasteID: String = "", reading: Bool = false) {
+        callAsyncJavaScript("window.dispatchEvent(new CustomEvent('chat-image-paste', {detail}));",
+                            arguments: ["detail": ["taskID": taskID, "url": url ?? "", "id": pasteID, "reading": reading] as [String: Any]],
+                            in: nil, in: .page) { _ in }
+    }
+
+    private nonisolated static func readCopiedImage(_ file: URL) -> ChatInputImage? {
+        let fd = open(file.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+              (1...Int64(ChatInputImage.maximumBytes)).contains(info.st_size),
+              let bytes = try? handle.read(upToCount: ChatInputImage.maximumBytes + 1) else { return nil }
+        return ChatInputImage(mime: file.pathExtension.lowercased() == "png" ? "image/png" : "image/jpeg", bytes: bytes)
+    }
+
+    // Some AppKit applications put only TIFF on the clipboard. Bound both the
+    // source and decoded bitmap, then give the model a broadly supported PNG.
+    private static func clipboardPNG(fromTIFF bytes: Data) -> Data? {
+        guard bytes.count <= 32 * 1024 * 1024,
+              let source = CGImageSourceCreateWithData(bytes as CFData, nil),
+              CGImageSourceGetType(source) as String? == "public.tiff",
+              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceThumbnailMaxPixelSize: 2048,
+                kCGImageSourceCreateThumbnailWithTransform: true
+              ] as CFDictionary) else { return nil }
+        let data = NSMutableData()
+        guard let output = CGImageDestinationCreateWithData(data, "public.png" as CFString, 1, nil) else { return nil }
+        CGImageDestinationAddImage(output, image, nil)
+        guard CGImageDestinationFinalize(output) else { return nil }
+        return data as Data
     }
 
     override func keyDown(with event: NSEvent) {

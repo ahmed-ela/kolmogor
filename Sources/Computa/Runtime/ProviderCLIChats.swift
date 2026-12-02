@@ -269,7 +269,7 @@ actor ProviderCLIChats {
 
     /// A fresh ACP session gets only the messages from the selected thread.
     /// Client capabilities and approval scope belong to this connection.
-    func submit(_ prompt: String, id: String, provider: ProviderCLI, modelID: String, thinkingEffort: String? = nil) async throws {
+    func submit(_ prompt: String, image: ChatInputImage? = nil, id: String, provider: ProviderCLI, modelID: String, thinkingEffort: String? = nil) async throws {
         guard UUID(uuidString: id) != nil, !shuttingDown else { throw AgentCLIError.cancelled }
         guard active[id] == nil else { throw InstalledCodexCLI.Failure.busy }
         deletedTaskIDs.remove(id)
@@ -294,6 +294,9 @@ actor ProviderCLIChats {
             var params: [String: Any] = ["cwd": directory.path, "mcpServers": [Any]()]
             let hasKolmogorTools = browserController != nil || workspaceBrowserController != nil || agentManagementController != nil
             let capabilities = initResult["agentCapabilities"] as? [String: Any]
+            if image != nil && (capabilities?["promptCapabilities"] as? [String: Any])?["image"] as? Bool != true {
+                throw AgentRuntimeCapabilityError.imageUnsupported
+            }
             let supportsHTTPMCP = (capabilities?["mcpCapabilities"] as? [String: Any])?["http"] as? Bool == true
             if provider == .opencode, hasKolmogorTools, !supportsHTTPMCP {
                 throw AgentCLIError.unavailable("Update OpenCode to a version with HTTP MCP support to use Kolmogor’s built-in tools.")
@@ -356,13 +359,13 @@ actor ProviderCLIChats {
             task.model = modelID
             task.status = .running
             task.updatedAt = .now
-            task.entries.append(.init(kind: .user, title: "You", body: prompt, turnID: turnID))
+            task.entries.append(.init(kind: .user, title: "You", body: image == nil ? prompt : prompt + "\n[Image]", turnID: turnID))
             try save(Record(task: task, session: session, defaultThinkingEffort: observedDefault, appliedThinkingEffort: thinkingEffort))
             active[id]?.session = session
             active[id]?.acceptingUpdates = true
             publish(.taskThreadBound(taskID: id, threadID: id))
             publish(.taskStatusChanged(taskID: id, status: .running))
-            Task { await self.run(prompt, id: id, turn: turnID, session: session, conn: conn) }
+            Task { await self.run(prompt, image: image, id: id, turn: turnID, session: session, conn: conn) }
         } catch {
             if let current = active[id], current.id == turnID, !current.ending {
                 active[id]?.ending = true
@@ -374,11 +377,12 @@ actor ProviderCLIChats {
         }
     }
 
-    private func run(_ prompt: String, id: String, turn: String, session: String, conn: AgentCLIConnection) async {
+    private func run(_ prompt: String, image: ChatInputImage?, id: String, turn: String, session: String, conn: AgentCLIConnection) async {
         do {
             // Unlike setup RPCs, this reply spans the entire interactive turn, including
             // quiet builds and human approvals. Stop, shutdown, and EOF still end the wait.
-            let response = try await rpc(conn, "session/prompt", ["sessionId": session, "prompt": [["type": "text", "text": prompt]]], timeout: nil)
+            let blocks = [["type": "text", "text": prompt]] + (image.map { [$0.acpInput] } ?? [])
+            let response = try await rpc(conn, "session/prompt", ["sessionId": session, "prompt": blocks], timeout: nil)
             guard let owner = active[id], owner.id == turn, !owner.ending else { throw AgentCLIError.cancelled }
             if response["stopReason"] as? String == "cancelled", owner.restartCancellation != nil, canResume(owner, task: id) {
                 await finish(id, turn: turn, entry: .init(kind: .system, title: "Paused for restart",

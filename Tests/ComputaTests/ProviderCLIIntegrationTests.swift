@@ -502,6 +502,46 @@ final class ProviderCLIIntegrationTests: XCTestCase {
     }
 
     @MainActor
+    func testImageInputACPRequiresAdvertisedCapabilityAndDeliversBytes() async throws {
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jH1sAAAAASUVORK5CYII="
+        let image = try XCTUnwrap(ChatInputImage(dataURL: "data:image/png;base64," + png))
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let exe = root.appendingPathComponent("agy")
+        let script = #"""
+        #!/usr/bin/python3
+        import json,sys,pathlib
+        root=pathlib.Path(__file__).parent
+        for line in sys.stdin:
+            m=json.loads(line); method=m["method"]
+            if method=="initialize":
+                result={"protocolVersion":1,"agentCapabilities":{"promptCapabilities":{"image":(root/"support").exists()}}}
+            elif method=="session/new": result={"sessionId":"fixture"}
+            elif method=="session/prompt":
+                blocks=m["params"]["prompt"]; (root/"blocks").write_text(json.dumps(blocks))
+                result={"stopReason":"end_turn"}
+            else: raise Exception(method)
+            print(json.dumps({"jsonrpc":"2.0","id":m["id"],"result":result}),flush=True)
+        """#
+        try Data(script.utf8).write(to: exe)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: exe.path)
+        let chats = ProviderCLIChats(root: root.appendingPathComponent("store"), searchDirectories: [root.path]) { _ in }
+        let recorded = root.appendingPathComponent("blocks")
+        do {
+            try await chats.submit("caption", image: image, id: UUID().uuidString, provider: .antigravity, modelID: ProviderCLI.antigravity.modelID)
+            XCTFail("Never send a caption without the attachment")
+        } catch AgentRuntimeCapabilityError.imageUnsupported { }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: recorded.path))
+        try Data().write(to: root.appendingPathComponent("support"))
+        try await chats.submit("caption", image: image, id: UUID().uuidString, provider: .antigravity, modelID: ProviderCLI.antigravity.modelID)
+        for _ in 0..<100 where !FileManager.default.fileExists(atPath: recorded.path) { try await Task.sleep(for: .milliseconds(40)) }
+        let blocks = try JSONDecoder().decode([[String:String]].self, from: Data(contentsOf: recorded))
+        XCTAssertEqual(blocks, [["type":"text", "text":"caption"], ["type":"image", "mimeType":"image/png", "data":png]])
+        _ = await chats.shutdown()
+    }
+
+    @MainActor
     func testOpenCodeBrowserIsPrivateToTurnAndUsesNativeApproval() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

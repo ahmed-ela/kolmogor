@@ -249,6 +249,7 @@ struct PromptReceipt: Equatable, Codable, Sendable {
     let taskID: String
     let accepted: Bool
     let revision: UInt64
+    var error: String? = nil
 }
 
 enum AppAppearance: String, CaseIterable, Identifiable, Sendable {

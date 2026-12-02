@@ -147,6 +147,10 @@ actor SelectableCodexRuntime: AgentRuntimeClient {
     }
 
     func submit(prompt: String, toTaskID taskID: String, modelID: String, accessMode: AccessMode, thinkingEffort: String?) async throws {
+        try await submit(prompt: prompt, image: nil, toTaskID: taskID, modelID: modelID, accessMode: accessMode, thinkingEffort: thinkingEffort)
+    }
+
+    func submit(prompt: String, image: ChatInputImage?, toTaskID taskID: String, modelID: String, accessMode: AccessMode, thinkingEffort: String?) async throws {
         if thinkingEffort != nil, InstalledCodexCLI.slug(modelID) == nil, ProviderCLI.slug(modelID) == nil {
             throw AgentRuntimeCapabilityError.thinkingEffortUnsupported
         }
@@ -157,7 +161,7 @@ actor SelectableCodexRuntime: AgentRuntimeClient {
             defer { submitting.remove(taskID) }
             let previous = providerOwners[taskID]
             providerOwners[taskID] = provider
-            do { try await providerChats.submit(prompt, id: taskID, provider: provider, modelID: modelID, thinkingEffort: thinkingEffort) }
+            do { try await providerChats.submit(prompt, image: image, id: taskID, provider: provider, modelID: modelID, thinkingEffort: thinkingEffort) }
             catch { providerOwners[taskID] = previous; throw error }
             return
         }
@@ -168,7 +172,7 @@ actor SelectableCodexRuntime: AgentRuntimeClient {
         defer { submitting.remove(taskID) }
         owners[taskID] = isCLI
         let target = runtime(for: taskID)
-        do { try await target.submit(prompt: prompt, toTaskID: taskID, modelID: modelID, accessMode: accessMode, thinkingEffort: thinkingEffort) }
+        do { try await target.submit(prompt: prompt, image: image, toTaskID: taskID, modelID: modelID, accessMode: accessMode, thinkingEffort: thinkingEffort) }
         catch {
             if !(await target.hasBoundThread(taskID: taskID)) { owners.removeValue(forKey: taskID) }
             throw error

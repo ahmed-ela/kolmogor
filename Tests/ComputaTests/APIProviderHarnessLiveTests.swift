@@ -24,6 +24,69 @@ private struct UnboundRuntime: AgentRuntimeClient {
 /// tools; provider inference and credentials are isolated loopback fixtures.
 @MainActor
 final class APIProviderHarnessLiveTests: XCTestCase {
+    func testImageInputReachesLoopbackProviderThroughBundledEngine() async throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["COMPUTA_API_ENGINE_TEST"] == "1")
+        let url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAQAAAADCAIAAAA7ljmRAAAAEElEQVR4nGP4zWYHRww4OQAsqA719r2PRgAAAABJRU5ErkJggg=="
+        let image = try XCTUnwrap(ChatInputImage(dataURL: url))
+        let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: root) }
+        let receipt = root.appendingPathComponent("provider-request")
+        let upstream = try APIHarnessHTTPFixture { request in
+            do { try request.body.write(to: receipt, options: .withoutOverwriting) }
+            catch { return .init(status: "400 Bad Request", body: Data()) }
+            let frames = [
+                #"{"id":"chatcmpl-img","object":"chat.completion.chunk","model":"vision","choices":[{"index":0,"delta":{"role":"assistant","content":"Received."},"finish_reason":null}]}"#,
+                #"{"id":"chatcmpl-img","object":"chat.completion.chunk","model":"vision","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
+                "[DONE]"
+            ]
+            return .init(status: "200 OK", body: Data(frames.map { "data: " + $0 + "\n\n" }.joined().utf8))
+        }
+        let model = APIModelDefinition(id: "vision", name: "Fixture", supportsImages: true)
+        let provider = APIProviderDefinition(id: "fixture-image", name: "Loopback", baseURL: try await upstream.start(),
+                                             wireAPI: .chatCompletions, models: [model])
+        let id = APIProviderCatalog.appModelID(providerID: provider.id, modelID: model.id)
+        var config = CodexAppServerRuntime.Configuration.externalLocalQwen
+        config.executable = .bundled
+        config.model = id
+        config.codexHomePath = root.appendingPathComponent("Home").path
+        config.workspacePath = root.path
+        config.apiModelServerForTesting = APIModelServer(credentials: APIHarnessCredentials(providerID: provider.id, value: "synthetic"),
+            capsules: try APIReasoningCapsules(key: Data(repeating: 0x71, count: 32)))
+        let runtime = CodexAppServerRuntime(configuration: config, visualGrounder: APIHarnessNoVisualGrounder())
+        let task = UUID().uuidString, audit = APIHarnessEventAudit(taskID: task)
+        let pump = Task { for await event in runtime.events() { audit.receive(event) } }
+        defer { pump.cancel() }
+        do {
+            try await runtime.configureAPIProviders([provider])
+            try await runtime.submit(prompt: "Describe the colored rectangle.", image: image, toTaskID: task, modelID: id,
+                                     accessMode: .askEveryTime, thinkingEffort: nil)
+            try await waitForTerminal(audit)
+            XCTAssertEqual(audit.status, .completed, audit.errors.joined(separator: "; "))
+            XCTAssertEqual(audit.finalTexts, ["Received."])
+            let request = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(contentsOf: receipt)) as? [String: Any])
+            let messages = try XCTUnwrap(request["messages"] as? [[String: Any]])
+            let parts = messages.filter { $0["role"] as? String == "user" }.flatMap { $0["content"] as? [[String: Any]] ?? [] }
+            let urls = parts.compactMap { ($0["image_url"] as? [String: Any])?["url"] as? String }
+            XCTAssertEqual(urls.count, 1)
+            let encoded = try XCTUnwrap(urls.first?.split(separator: ",").last)
+            let bitmap = try XCTUnwrap(NSBitmapImageRep(data: try XCTUnwrap(Data(base64Encoded: String(encoded)))))
+            XCTAssertEqual(bitmap.pixelsWide, 4); XCTAssertEqual(bitmap.pixelsHigh, 3)
+            let rgb = try XCTUnwrap(bitmap.colorAt(x: 1, y: 1)?.usingColorSpace(.deviceRGB))
+            let original = try XCTUnwrap(NSBitmapImageRep(data: image.data)?.colorAt(x: 1, y: 1)?.usingColorSpace(.deviceRGB))
+            for (got, expected) in zip([rgb.redComponent, rgb.greenComponent, rgb.blueComponent],
+                                       [original.redComponent, original.greenComponent, original.blueComponent]) {
+                XCTAssertEqual(got, expected, accuracy: 0.01)
+            }
+            let report = await runtime.shutdown()
+            XCTAssertTrue(report.succeeded, report.issues.description)
+            await upstream.stop()
+        } catch {
+            _ = await runtime.shutdown(); await upstream.stop()
+            throw error
+        }
+    }
+
     /// Each phase runs in a new host process with its own provider connection,
     /// sharing the isolated task directory and workspace preference suite.
     func testAgentContinuesAcrossColdProcesses() async throws {
