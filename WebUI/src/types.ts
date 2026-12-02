@@ -218,6 +218,8 @@ export interface AppSnapshot {
   permissions: PermissionSnapshot;
   appearance: 'system' | 'light' | 'dark';
   browserAddressPlacement: 'titleBar' | 'sidebar';
+  browserTabLayout: 'horizontal' | 'vertical';
+  browserRailBehavior: 'hover' | 'pinned';
   accessMode: 'askEveryTime' | 'fullAccess';
   defaultModel: string;
   defaultThinkingEffort?: string;
@@ -293,6 +295,8 @@ export type NativeAction =
   | { action: 'dismissSettings' }
   | { action: 'setAppearance'; value: 'system' | 'light' | 'dark' }
   | { action: 'setBrowserAddressPlacement'; value: AppSnapshot['browserAddressPlacement'] }
+  | { action: 'setBrowserTabLayout'; value: AppSnapshot['browserTabLayout'] }
+  | { action: 'setBrowserRailBehavior'; value: AppSnapshot['browserRailBehavior'] }
   | { action: 'setDefaultModel'; modelID: string; thinkingEffort?: string }
   | { action: 'setTaskModel'; taskID: string; modelID: string; thinkingEffort?: string }
   | { action: 'refreshWebsiteModels'; provider?: WebsiteModelProvider }

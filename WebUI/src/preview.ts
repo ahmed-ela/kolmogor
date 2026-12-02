@@ -263,6 +263,8 @@ return {
   permissions: { accessibility: 'Not granted', screenRecording: 'Not granted' },
   appearance: 'system',
   browserAddressPlacement: 'titleBar',
+  browserTabLayout: 'horizontal',
+  browserRailBehavior: 'hover',
   accessMode: 'askEveryTime',
   defaultModel: modelChatGPT,
   providerSetups: ['ChatGPT', 'Gemini', 'Claude', 'Grok', 'Kimi', 'Qwen', 'DeepSeek'].map((name) => ({
@@ -730,7 +732,11 @@ export function installPreviewBridge(receive: (snapshot: AppSnapshot) => void): 
         publish({ ...snapshot, appearance: action.value });
         return;
       case 'setBrowserAddressPlacement':
-        publish({ ...snapshot, browserAddressPlacement: action.value });
+      case 'setBrowserTabLayout':
+      case 'setBrowserRailBehavior':
+        if (action.action === 'setBrowserAddressPlacement') publish({ ...snapshot, browserAddressPlacement: action.value });
+        else if (action.action === 'setBrowserTabLayout') publish({ ...snapshot, browserTabLayout: action.value });
+        else publish({ ...snapshot, browserRailBehavior: action.value });
         return;
       case 'setDefaultModel':
         if (!isSelectableModel(action.modelID, action.thinkingEffort)) return;

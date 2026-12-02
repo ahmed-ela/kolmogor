@@ -967,6 +967,22 @@ function SettingsModal({ snapshot, nativeHost }: { snapshot: AppSnapshot; native
           {nativeHost && <section>
             <h2>Browser</h2>
             <label className="setting-row">
+              <span><strong>Browser pane tabs</strong></span>
+              <NativeSelect aria-label="Browser pane tabs" value={snapshot.browserTabLayout}
+                onChange={(event: Event) => post({ action: 'setBrowserTabLayout', value: (event.currentTarget as HTMLSelectElement).value as AppSnapshot['browserTabLayout'] })}>
+                <NativeSelectOption value="horizontal">Horizontal</NativeSelectOption>
+                <NativeSelectOption value="vertical">Vertical</NativeSelectOption>
+              </NativeSelect>
+            </label>
+            {snapshot.browserTabLayout === 'vertical' && <label className="setting-row">
+              <span><strong>Vertical tab bar</strong></span>
+              <NativeSelect aria-label="Vertical tab bar" value={snapshot.browserRailBehavior}
+                onChange={(event: Event) => post({ action: 'setBrowserRailBehavior', value: (event.currentTarget as HTMLSelectElement).value as AppSnapshot['browserRailBehavior'] })}>
+                <NativeSelectOption value="hover">Expand on hover</NativeSelectOption>
+                <NativeSelectOption value="pinned">Keep expanded</NativeSelectOption>
+              </NativeSelect>
+            </label>}
+            <label className="setting-row">
               <span><strong>Address bar location</strong></span>
               <NativeSelect aria-label="Address bar location" value={snapshot.browserAddressPlacement}
                 onChange={(event: Event) => post({ action: 'setBrowserAddressPlacement',

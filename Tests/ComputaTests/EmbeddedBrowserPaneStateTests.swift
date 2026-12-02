@@ -5,6 +5,148 @@ import XCTest
 @testable import Computa
 
 final class EmbeddedBrowserPaneStateTests: XCTestCase {
+    func testBrowserSitePreviewPreservesTheActualAddressAndTrustSignals() throws {
+        for (url, preview) in [
+            ("https://example.com/", "example.com"),
+            ("https://xn--bcher-kva.example:8443/a%2Fb?q=x%20y#here", "xn--bcher-kva.example:8443/a%2Fb?q=x%20y#here"),
+            ("http://example.com/path", "http://example.com/path"),
+            ("https://user@example.com/", "https://user@example.com/"),
+            ("about:blank", "about:blank"), ("not a URL", "not a URL")
+        ] { XCTAssertEqual(BrowserAddressPreview.text(url), preview) }
+        let url = try XCTUnwrap(URL(string: "https://docs.example.com:8443/"))
+        XCTAssertEqual(BrowserSiteConnection.classify(url: url, settled: false, trusted: true, onlySecureContent: true), .unknown)
+        XCTAssertEqual(BrowserSiteConnection.classify(url: url, settled: true, trusted: false, onlySecureContent: true), .unknown)
+        XCTAssertEqual(BrowserSiteConnection.classify(url: url, settled: true, trusted: true, onlySecureContent: false), .mixed)
+        XCTAssertEqual(BrowserSiteConnection.classify(url: url, settled: true, trusted: true, onlySecureContent: true), .secure)
+        let site = try XCTUnwrap(BrowserSiteDocument(tabID: UUID(), documentID: UUID(), url: url))
+        XCTAssertEqual(site.authority, "docs.example.com:8443")
+        XCTAssertTrue(site.includesDataGroup("example.com"))
+        for other in ["", "com", "ample.com", "other.example.com", "example.com.evil"] {
+            XCTAssertFalse(site.includesDataGroup(other))
+        }
+    }
+
+    @MainActor
+    func testBrowserSiteSettingsAndWebsiteDataOffscreen() async throws {
+        let prefs = isolatedTestPreferences()
+        let session = EmbeddedBrowserSession(persistent: false, defaults: prefs)
+        defer { session.shutdown() }
+        let state = AppState(tasks: [], preferences: prefs, browserSession: session)
+        let fixture = try InitialRequestHTTPFixture(finalStatus: 200, finalHTML: "<title>Site control test</title>")
+        let url = try await fixture.start().appendingPathComponent("human/final")
+        defer { fixture.stop() }
+        let id = try session.createTab(url: url)
+        let page = try XCTUnwrap(session.webView(for: id))
+        let tab = try XCTUnwrap(session.humanTab(id: id))
+        state.isBrowserPresented = true
+        let hosting = NSHostingView(rootView: WebWorkspaceView(state: state))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1200, height: 700), styleMask: [.titled, .fullSizeContentView], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = hosting
+        defer { window.close() }
+        await settleLayout(hosting)
+        let shell = try XCTUnwrap(nativeViews(in: hosting).compactMap { $0 as? WKWebView }.first {
+            $0.configuration.urlSchemeHandler(forURLScheme: WebUIResourceLocator.scheme) != nil
+        })
+        for _ in 0..<100 where session.siteDocument(tabID: id) == nil { try await Task.sleep(for: .milliseconds(30)) }
+        let current = try XCTUnwrap(session.siteDocument(tabID: id))
+        XCTAssertEqual(tab.siteConnection, .http)
+        XCTAssertEqual(current.url, url)
+        _ = try await page.evaluateJavaScript("localStorage.setItem('fixture', 'test-only'); true")
+        let data = await session.siteDataSummary(for: current)
+        XCTAssertTrue(data?.contains(where: { $0.contains("Local storage") }) == true, String(describing: data))
+        let info = NSHostingView(rootView: BrowserSitePanel(session: session, tab: tab, site: current))
+        let panel = NSWindow(contentRect: .init(x: 0, y: 0, width: 280, height: 155), styleMask: [.borderless], backing: .buffered, defer: false)
+        panel.isReleasedWhenClosed = false
+        panel.contentView = info
+        defer { panel.close() }
+        await settleLayout(info)
+        if let path = ProcessInfo.processInfo.environment["KOLMOGOR_SITE_PANEL_PNG"] { try writeWorkspacePNG(info, path: path) }
+
+        // Compare the real button at rest and on hover without moving the system pointer.
+        func iconInk(hovered: Bool) async throws -> Int {
+            let icon = NSHostingView(rootView: BrowserSiteButton(session: session, tab: tab, hovered: hovered)
+                .frame(width: 48, height: 32).background(Color.white).environment(\.colorScheme, .light))
+            let canvas = NSWindow(contentRect: .init(x: 0, y: 0, width: 48, height: 32), styleMask: [.borderless], backing: .buffered, defer: false)
+            canvas.isReleasedWhenClosed = false
+            canvas.contentView = icon
+            defer { canvas.close() }
+            await settleLayout(icon)
+            let bitmap = try XCTUnwrap(icon.bitmapImageRepForCachingDisplay(in: icon.bounds))
+            icon.cacheDisplay(in: icon.bounds, to: bitmap)
+            var count = 0
+            for y in 0..<bitmap.pixelsHigh {
+                for x in 0..<bitmap.pixelsWide {
+                    if let c = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB),
+                       c.alphaComponent > 0.5 && c.redComponent < 0.85 { count += 1 }
+                }
+            }
+            return count
+        }
+        let idle = try await iconInk(hovered: false)
+        let hover = try await iconInk(hovered: true)
+        XCTAssertLessThanOrEqual(idle, 2, "The idle leading slot should be empty.")
+        XCTAssertGreaterThan(hover, idle + 5, "Hover should reveal the site controls glyph.")
+
+        state.presentSettings()
+        func choose(_ label: String, _ value: String) async throws {
+            let q = "document.querySelector('select[aria-label=\"\(label)\"]')"
+            let ready = await waitForScriptBool(on: shell, script: "!!\(q)")
+            XCTAssertTrue(ready)
+            _ = try await shell.evaluateJavaScript("\(q).value = '\(value)'; \(q).dispatchEvent(new Event('change', {bubbles:true})); true")
+            await settleLayout(hosting)
+        }
+        try await choose("Browser pane tabs", "vertical")
+        XCTAssertTrue(state.usesVerticalBrowserTabs)
+        try await choose("Vertical tab bar", "pinned")
+        XCTAssertTrue(state.keepsVerticalBrowserTabsExpanded)
+        let other = EmbeddedBrowserSession(persistent: false)
+        defer { other.shutdown() }
+        let reopened = AppState(tasks: [], preferences: prefs, browserSession: other)
+        XCTAssertTrue(reopened.usesVerticalBrowserTabs && reopened.keepsVerticalBrowserTabsExpanded)
+        try await choose("Vertical tab bar", "hover")
+        try await choose("Browser pane tabs", "horizontal")
+        XCTAssertFalse(state.usesVerticalBrowserTabs || state.keepsVerticalBrowserTabsExpanded)
+        try session.navigate(tabID: id, to: url.appendingPathComponent("other"))
+        let stale = await session.siteDataSummary(for: current)
+        XCTAssertNil(stale, "A menu for the previous document must not read the next document's data.")
+    }
+
+    @MainActor
+    func testLiveHTTPSAddressSelectionAndSiteInfoOffscreen() async throws {
+        guard let raw = ProcessInfo.processInfo.environment["KOLMOGOR_TEST_SITE_INFO_HTTPS_URL"],
+              let url = URL(string: raw), url.scheme == "https" else { throw XCTSkip("Opt in with a public HTTPS test URL") }
+        let session = EmbeddedBrowserSession(persistent: false, defaults: isolatedTestPreferences())
+        defer { session.shutdown() }
+        let id = try session.createTab(url: url)
+        let tab = try XCTUnwrap(session.humanTab(id: id))
+        let host = NSHostingView(rootView: EmbeddedBrowserPane(session: session, onCloseTab: { _ in }, onClose: {}))
+        let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 700, height: 440), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer { window.close() }
+        for _ in 0..<300 where session.siteDocument(tabID: id) == nil { try await Task.sleep(for: .milliseconds(100)) }
+        let site = try XCTUnwrap(session.siteDocument(tabID: id), "No committed site: host=\(tab.url?.host ?? "-"), loading=\(tab.isLoading), error=\(tab.error ?? "-")")
+        XCTAssertEqual(tab.siteConnection, .secure)
+        let origin = try XCTUnwrap(BrowserSavedLogins.origin(for: site.url))
+        session.setSitePasswordPrompts(false, for: site)
+        XCTAssertTrue(session.isNeverSaveOrigin(origin))
+        session.setSitePasswordPrompts(true, for: site)
+        XCTAssertFalse(session.isNeverSaveOrigin(origin))
+        await settleLayout(host)
+        let field = try XCTUnwrap(nativeViews(in: host).compactMap { $0 as? NSTextField }.first { $0.identifier?.rawValue == "browser-address" })
+        window.makeFirstResponder(nil)
+        await settleLayout(host)
+        XCTAssertEqual(field.stringValue, BrowserAddressPreview.text(site.url.absoluteString))
+        field.selectText(nil) // Only the private, never-ordered test window's editor.
+        let editor = try XCTUnwrap(field.currentEditor())
+        XCTAssertEqual(editor.string, site.url.absoluteString)
+        XCTAssertEqual(editor.selectedRange, NSRange(location: 0, length: site.url.absoluteString.utf16.count))
+        session.closeTab(id)
+        session.setSitePasswordPrompts(false, for: site)
+        XCTAssertFalse(session.isNeverSaveOrigin(origin))
+    }
+
     @MainActor
     func testBrowserExpansionRestoresEachWindowsLayoutAndHonorsGates() throws {
         let session = EmbeddedBrowserSession(persistent: false)
@@ -4294,7 +4436,6 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
             ("middle", NSPoint(x: unfocusedFrame.midX, y: unfocusedFrame.midY)),
             ("far-right", NSPoint(x: unfocusedFrame.maxX - 8, y: unfocusedFrame.midY)),
             ("capsule-top-padding", NSPoint(x: unfocusedFrame.midX, y: unfocusedFrame.maxY + 5)),
-            ("leading-icon", NSPoint(x: unfocusedFrame.minX - 10, y: unfocusedFrame.midY)),
         ]
         for (name, point) in targets {
             window.makeFirstResponder(web)
@@ -4580,18 +4721,17 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
             accuracy: 2
         )
 
-        // Clicking the top-right expand toggle pins the right vertical tab bar expanded and shrinks page content on the right; clicking again undoes it.
+        // The pin preference (edited in Settings) reserves the right rail's expanded width.
         XCTAssertFalse(state.keepsVerticalBrowserTabsExpanded)
-        let expandButtonPoint = NSPoint(x: paneRect.maxX - 38 - 9 - 13, y: trafficLight.midY)
         let selectedWebView = try XCTUnwrap(session.webView(for: try XCTUnwrap(session.selectedTabID)))
         let collapsedWebRect = selectedWebView.convert(selectedWebView.bounds, to: nil)
         XCTAssertEqual(collapsedWebRect.minX, paneRect.minX, accuracy: 2, "Web content should start at the browser pane's leading edge")
         XCTAssertEqual(paneRect.maxX - collapsedWebRect.maxX, BrowserChromeMetrics.railWidth, accuracy: 2, "Collapsed vertical tab rail should reserve space on the right")
 
-        try await clickInWindow(at: expandButtonPoint, window: window, throughApplication: true)
+        state.keepsVerticalBrowserTabsExpanded = true
         try await Task.sleep(for: .milliseconds(220))
         await settleLayout(hosting)
-        XCTAssertTrue(state.keepsVerticalBrowserTabsExpanded, "Clicking the top-right toggle should lock the vertical tab rail expanded")
+        XCTAssertTrue(state.keepsVerticalBrowserTabsExpanded)
         let restoredExpandedSession = EmbeddedBrowserSession(persistent: false, defaults: prefs)
         defer { restoredExpandedSession.shutdown() }
         let restoredExpanded = AppState(tasks: [], preferences: prefs, browserSession: restoredExpandedSession)
@@ -4637,10 +4777,10 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
         XCTAssertEqual(expandedWebRect.minX, paneRect.minX, accuracy: 2)
         XCTAssertEqual(paneRect.maxX - expandedWebRect.maxX, BrowserChromeMetrics.expandedRailWidth, accuracy: 2, "Web content should make room on the right beside the fixed expanded tab bar")
 
-        try await clickInWindow(at: expandButtonPoint, window: window, throughApplication: true)
+        state.keepsVerticalBrowserTabsExpanded = false
         try await Task.sleep(for: .milliseconds(220))
         await settleLayout(hosting)
-        XCTAssertFalse(state.keepsVerticalBrowserTabsExpanded, "Clicking the top-right toggle again should unpin and collapse the vertical tab rail")
+        XCTAssertFalse(state.keepsVerticalBrowserTabsExpanded)
         let recollapsedTabRect = expandedTabAnchor.convert(expandedTabAnchor.bounds, to: nil)
         XCTAssertEqual(recollapsedTabRect.width, BrowserChromeMetrics.verticalTabHeight, accuracy: 2)
         let recollapsedWebRect = selectedWebView.convert(selectedWebView.bounds, to: nil)

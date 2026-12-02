@@ -542,6 +542,17 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKScriptMessageHandlerW
         case "dismissSettings":
             state.presentedSheet = nil
 
+        case "setBrowserTabLayout", "setBrowserRailBehavior":
+            guard Set(body.keys) == ["action", "value"], state.presentedSheet == .settings,
+                  !state.approvalGateBlocksInteraction, let value = body["value"] as? String else { return }
+            switch (action, value) {
+            case ("setBrowserTabLayout", "vertical"): state.usesVerticalBrowserTabs = true
+            case ("setBrowserTabLayout", "horizontal"): state.usesVerticalBrowserTabs = false
+            case ("setBrowserRailBehavior", "pinned"): state.keepsVerticalBrowserTabsExpanded = true
+            case ("setBrowserRailBehavior", "hover"): state.keepsVerticalBrowserTabsExpanded = false
+            default: return
+            }
+
         case "setBrowserAddressPlacement":
             guard state.presentedSheet == .settings, !state.approvalGateBlocksInteraction,
                   let raw = body["value"] as? String, let placement = BrowserAddressPlacement(rawValue: raw) else { return }

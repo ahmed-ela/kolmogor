@@ -13,21 +13,27 @@ struct BrowserTitlebarAddressControls: View {
     let tab: EmbeddedBrowserTab
     let rowHeight: CGFloat
     let edit: () -> Void
+    var allowSiteInfo: () -> Bool = { true }
+    @State private var hovered = false
 
     var body: some View {
         let scale: CGFloat = rowHeight > 36 ? BrowserChromeMetrics.topBarScale : 1
         HStack(spacing: 4) {
             BrowserHistoryButtons(session: session, selectedTab: tab, scale: scale)
-            Button(action: edit) {
-                BrowserAddressPill(height: min(BrowserChromeMetrics.addressHeight, max(24, rowHeight - 4)), editing: false) {
-                    Text(tab.url?.absoluteString ?? "Search or enter a website address")
-                        .lineLimit(1).truncationMode(.middle)
+            BrowserAddressPill(height: min(BrowserChromeMetrics.addressHeight, max(24, rowHeight - 4)), editing: false) {
+                BrowserSiteButton(session: session, tab: tab, hovered: hovered, allowed: allowSiteInfo).id(tab.documentID)
+                Button(action: edit) {
+                    Text(tab.url.map { BrowserAddressPreview.text($0.absoluteString) } ?? "Search or enter a website address")
+                        .lineLimit(1).truncationMode(.tail)
                         .frame(maxWidth: .infinity, alignment: .leading)
+                        .frame(maxHeight: .infinity)
+                        .contentShape(Rectangle())
                 }
+                .accessibilityLabel("Website address")
+                .accessibilityValue(tab.url?.absoluteString ?? "")
+                .help("Edit website address (⌘L)")
             }
-            .accessibilityLabel("Website address")
-            .accessibilityValue(tab.url?.absoluteString ?? "")
-            .help("Edit website address (⌘L)")
+            .onHover { hovered = $0 }
             .anchorPreference(key: BrowserAddressBounds.self, value: .bounds) { $0 }
         }
     }
@@ -42,7 +48,6 @@ struct BrowserAddressPill<Content: View>: View {
 
     var body: some View {
         HStack(spacing: (7 * scale).rounded()) {
-            Image(systemName: editing ? "magnifyingglass" : "globe").foregroundStyle(.secondary).accessibilityHidden(true)
             content()
         }
         .font(.system(size: height > BrowserChromeMetrics.verticalTabHeight ? BrowserChromeMetrics.textSize : NSFont.systemFontSize))

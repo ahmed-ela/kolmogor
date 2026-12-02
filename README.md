@@ -8,6 +8,8 @@ Kolmogor lets the AI you already use browse websites, edit files, and run comman
 
 Drag **Kolmogor** from the disk image into **Applications**. Open the app and use the model picker to sign in to a chat service like ChatGPT or connect an installed tool like Codex CLI.
 
+Under **Settings → Browser**, choose horizontal or vertical browser pane tabs. The address bar shortens HTTPS addresses at rest; select it to edit or copy the full URL. Hover over the address and choose the sliders button for connection details, the types of data WebKit stores for the site, and site-specific password prompt settings.
+
 In a regular agent chat, choose another connected model to continue the same conversation across providers. Kolmogor keeps its Codex CLI chats in a private profile while reusing your existing Codex CLI sign-in (`~/.codex/auth.json`) so you stay signed in without syncing chats.
 
 You can keep an agent tab for each project. Use **+** below the chats in the left sidebar (or **⇧⌘N**) to create an agent. Choose **Agent menu → Start fresh** to begin a new conversation with the same agent, model, folder, and saved instructions. Earlier conversations are available in **History**.
