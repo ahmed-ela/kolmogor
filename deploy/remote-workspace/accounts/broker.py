@@ -432,7 +432,7 @@ def dispatch(ns, action, provider=None, code=None, turn=None, on_delta=lambda _t
         raise ValueError("Invalid workspace.")
     if (action == "switch" and provider not in ("codex", "claude")) or (action == "authorize" and provider not in DEPLOYMENTS):
         raise ValueError("Unknown workspace operation.")
-    if action not in ("ensure", "status", "start", "switch", "code", "authorize", "display", "chat", "chat-models", "chat-usage", "identity", "tool", "browser-sign-in", "browser-sign-in-status", "browser-view-size") or (
+    if action not in ("ensure", "status", "start", "switch", "code", "authorize", "display", "chat", "chat-models", "chat-usage", "identity", "tool", "browser-sign-in", "browser-sign-in-status", "browser-view-size", "saved-login-status", "saved-login-prepare", "saved-login-submit") or (
             action in ("start", "code") and provider not in (*DEPLOYMENTS, "chrome")):
         raise ValueError("Unknown workspace operation.")
     ready = allocation(ns, ensure=action == "ensure")
@@ -447,6 +447,25 @@ c.setTimeout(1800,()=>c.destroy());c.on('error',()=>{});c.on('connect',()=>c.end
 c.on('data',b=>process.stdout.write(b));"""
         proc = run(container(ns,"chrome","node","-e",resize,turn["view"],str(turn["width"])+"x"+str(turn["height"])),timeout=5)
         return {"ready":proc.stdout == "1"}
+    if action in ("saved-login-status", "saved-login-prepare", "saved-login-submit"):
+        shape = {"tab", "url"}
+        if action != "saved-login-status":
+            shape.add("ticket")
+        if action == "saved-login-submit":
+            shape.update(("document", "account"))
+        if not ready or not isinstance(turn, dict) or set(turn) != shape or any(not isinstance(v, str) for v in turn.values()):
+            return {"ready": False}
+        if (not re.fullmatch(r"[A-F0-9]{32}", turn["tab"]) or len(turn["url"]) > 2048
+                or ("ticket" in turn and not re.fullmatch(r"[a-f0-9]{64}", turn["ticket"]))
+                or ("document" in turn and not re.fullmatch(r"[A-F0-9]{32}", turn["document"]))
+                or ("account" in turn and len(turn["account"]) > 254)):
+            return {"ready": False}
+        operation = {"saved-login-status": "inspect_saved_login", "saved-login-prepare": "prepare_saved_login",
+                     "saved-login-submit": "submit_saved_login"}[action]
+        proc = run(container(ns, "chrome", "node", "-e", tool_runner.BROWSER_RUNNER, interactive=True),
+                   data=json.dumps({"tool":operation, **turn}), timeout=25)
+        reply = json.loads(proc.stdout)
+        return {"ready": reply.get("ok") is True, "status": reply.get("status")}
     if action in ("browser-sign-in", "browser-sign-in-status"):
         if not ready or not isinstance(turn, dict) or set(turn) != {"tab", "url"}:
             return {"ready": False}

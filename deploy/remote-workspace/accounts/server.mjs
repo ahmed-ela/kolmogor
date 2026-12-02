@@ -6,6 +6,7 @@ import { WebSocketServer, createWebSocketStream } from 'ws';
 import { digest, linkMarker, verifiedIdentity, workspaceFor } from './identity.mjs';
 import { ProfileError, primaryProfile, chatProviders, modelProvider } from './profiles.mjs';
 import { WorkspaceChats, ChatError, chatRoute } from './chats.mjs';
+import { SavedLoginApprovals } from './saved-login.mjs';
 import { workspaceUsage } from './usage.mjs';
 import { WorkspaceError } from './broker-client.mjs';
 
@@ -44,6 +45,7 @@ export function accountServer({ origin, accounts, google, broker, admit = () => 
   const chats = new WorkspaceChats(accounts.db, (...args) => broker.chat(...args),
     (owner, action) => broker.tool(owner, action));
   const readUsage = workspaceUsage(broker);
+  const savedLogins = new SavedLoginApprovals(accounts.db);
   const base = new URL(origin),
     local = base.protocol === 'http:' && base.hostname === '127.0.0.1';
   if (base.origin !== origin || (!local && base.protocol !== 'https:'))
@@ -236,6 +238,25 @@ export function accountServer({ origin, accounts, google, broker, admit = () => 
           return json(outcome.ready ? 200 : 409,{ready:outcome.ready});
         } finally { view.busy=false; }
       }
+      const saved = /^\/api\/chats\/([a-f0-9-]{36})\/turns\/([a-f0-9-]{36})\/actions\/([a-f0-9-]{36})\/sign-in\/saved-login\/(prepare|confirm)$/.exec(path);
+      if (post && saved) {
+        const [,chat,request,id,operation]=saved, binding=signInTarget(workspace,chat,request,id);
+        if (!binding || !savedLogins.enrolled(workspace)) return fail(404,'No paired sign-in phone for this action.');
+        const {tab,url}=binding, route=path.slice(0,path.lastIndexOf('/'));
+        const common={owner:workspace,session:digest(token),route,binding};
+        if (operation==='prepare') {
+          const challenge=await savedLogins.issue({...common,inspect:async ticket=>{
+            const r=await broker.call(binding.workspace,'saved-login-prepare',undefined,undefined,{tab,url,ticket});
+            return r.ready ? r.status : undefined;
+          }});
+          return challenge ? json(200,challenge) : fail(409,'Choose your saved login in the original Chrome tab first.');
+        }
+        const form=await body(req);
+        const approved=savedLogins.take({...common,ticket:form.ticket,signature:form.signature});
+        if (!approved) return fail(409,'Approval expired or did not match this tab. Check the original tab.');
+        const r=await broker.call(binding.workspace,'saved-login-submit',undefined,undefined,{tab,url,...approved});
+        return r.ready ? json(200,{submitted:true}) : fail(409,'The form changed. Check the original tab before trying again.');
+      }
       const signIn = /^\/api\/chats\/([a-f0-9-]{36})\/turns\/([a-f0-9-]{36})\/actions\/([a-f0-9-]{36})\/sign-in(\/status)?$/.exec(path);
       if (post && signIn) {
         const [,chat,request,id,statusOnly] = signIn;
@@ -244,6 +265,11 @@ export function accountServer({ origin, accounts, google, broker, admit = () => 
         const {profile,workspace:target,tab,url} = binding;
         const result = await broker.call(target,statusOnly ? 'browser-sign-in-status' : 'browser-sign-in',undefined,undefined,{tab,url});
         if (!result.ready) return fail(409,'That sign-in tab is no longer available. Ask the agent to check the website.');
+        if (statusOnly && result.status?.host==='login.microsoftonline.com' && savedLogins.enrolled(workspace) &&
+            /(?:^|\s)KolmogorSavedLogin\/1(?:\s|$)/.test(req.headers['user-agent']||'')) {
+          const saved=await broker.call(target,'saved-login-status',undefined,undefined,{tab,url});
+          if (saved.ready) return json(200,{...result.status,step:saved.status.ready?'outlook-saved-login':'outlook-choose-login'});
+        }
         return json(200,statusOnly ? result.status : {profile,password:result.password,inset:result.inset});
       }
       const decision = /^\/api\/chats\/([a-f0-9-]{36})\/turns\/([a-f0-9-]{36})\/actions\/([a-f0-9-]{36})$/.exec(path);

@@ -82,3 +82,11 @@ From this directory run `npm ci`, `npm test`, `python3 -m unittest discover -s t
 ## Paired Apple Contacts and Messages
 
 See the [Messages worker setup](../messages-guest/README.md) to pair one Mac, enable read-only contact lookup and verify iMessage submission from a workspace model.
+
+## Face ID approval for a Chrome-saved Outlook login
+
+The iPhone sign-in card offers **Approve with Face ID** after Chrome fills the displayed Microsoft account’s password on the original Outlook tab. The worker checks Chrome’s AutoFill state and the form destination without reading the password. A signed receipt authorizes one submission. Microsoft may then require a code or approval. If the submission is uncertain, check the original tab before trying again.
+
+The pilot pairs one iPhone with a workspace. The development iOS client puts its 65-byte uncompressed P-256 public key in its app container at `tmp/workspace-login-public-key`. Enroll it over an independently trusted physical pairing, verify the workspace owner and store the base64 point in `workspace_login_phones(owner, public_key)`. HTTP callers cannot enroll a key. Remove the row to revoke pairing. Challenges expire after 90 seconds and are lost on service restart. Using the private key requires the current Face ID enrollment.
+
+Run `npm test` and `node tests/saved-login-browser.mjs`. The browser test saves a generated dummy login through Chrome Password Manager in a new profile and intercepts requests before they reach Microsoft. For the physical iPhone path, enable the mobile SavedLoginDeviceFixtureTests, set KOLMOGOR_FIXTURE_DEVICE to the paired device identifier and start the browser test alongside it.

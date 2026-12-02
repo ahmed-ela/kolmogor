@@ -360,8 +360,18 @@ export function openChats(account) {
           if (showingGitHub && host === 'github.com' && login) { finishGitHub(login); return; }
           title.textContent = 'Signed in to ' + host;
           signInStatus.textContent = 'The original tab is signed in as ' + login + '.';
+        } else if (host === 'login.microsoftonline.com' && step === 'outlook-saved-login') {
+          title.textContent = 'Use your saved Microsoft login';
+          signInStatus.textContent = 'Approve on your iPhone to use the login filled by workspace Chrome.';
+          handoff.href = '/api/chats' + route + '/saved-login/review';
+          handoff.textContent = 'Approve with Face ID';
+          handoff.hidden = false;
+        } else if (host === 'login.microsoftonline.com' && step === 'outlook-choose-login') {
+          signInStatus.textContent = 'Choose your saved Microsoft login in workspace Chrome, or add it in Chrome Password Manager. Then tap Check again.';
+          browser.textContent = 'Open Microsoft sign-in';
         } else if (step === 'codex-device' && ['auth.openai.com','chatgpt.com'].includes(host)) {
           signInStatus.textContent = 'Open the provider’s form on this device and enter your device code there.';
+          handoff.textContent = 'Continue on this device';
           handoff.href = 'https://' + host + '/codex/device';
           handoff.hidden = false;
         } else if (host === 'github.com' && step === 'github-sms') {
