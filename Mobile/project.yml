@@ -19,6 +19,7 @@ targets:
     info:
       path: Kolmogor/Info.plist
       properties:
+        NSFaceIDUsageDescription: Approve one use of your saved login in the original workspace Chrome tab.
         CFBundleDisplayName: Kolmogor
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)

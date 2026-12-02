@@ -4,6 +4,30 @@ import XCTest
 @testable import Kolmogor
 
 final class WorkspaceSignInTests: XCTestCase {
+    func testSavedLoginReviewAcceptsOnlyAnExactWorkspaceAction() throws {
+        let id = UUID().uuidString.lowercased()
+        let path = "/api/chats/\(id)/turns/\(id)/actions/\(id)/sign-in/saved-login/"
+        let url = try XCTUnwrap(URL(string: "https://accounts.kolmogor.com" + path + "review"))
+        XCTAssertEqual(ChromeLoginChallenge.actionPath(url), path)
+        for invalid in [url.absoluteString+"?other=1",url.absoluteString+"#other",url.absoluteString.replacingOccurrences(of: "accounts.kolmogor.com", with: "accounts.kolmogor.com.example.com"),
+                        url.absoluteString.replacingOccurrences(of: "/turns/", with: "/history/")] {
+            XCTAssertNil(ChromeLoginChallenge.actionPath(try XCTUnwrap(URL(string:invalid))))
+        }
+    }
+
+    func testSavedLoginReviewChecksDestinationAndExpiry() throws {
+        let ticket=String(repeating:"b",count:64), doc=String(repeating:"A",count:32)
+        let date=Date(timeIntervalSince1970:1000)
+        let challenge=ChromeLoginChallenge(purpose:"approve-chrome-saved-login-v1",origin:"https://login.microsoftonline.com",account:"demo@example.invalid",
+            workspace:"workspace",tab:doc,document:doc,ticket:ticket,expires:1_060_000)
+        XCTAssertNoThrow(try challenge.validate(ticket:ticket,now:date))
+        XCTAssertThrowsError(try challenge.validate(ticket:"other",now:date))
+        XCTAssertThrowsError(try challenge.validate(ticket:ticket,now:date.addingTimeInterval(60)))
+        let other=ChromeLoginChallenge(purpose:challenge.purpose,origin:"https://example.invalid",account:challenge.account,
+            workspace:challenge.workspace,tab:doc,document:doc,ticket:ticket,expires:challenge.expires)
+        XCTAssertThrowsError(try other.validate(ticket:ticket,now:date))
+    }
+
     @MainActor
     func testOnlyIPhoneRequestsThePhonePresentation() async throws {
         for idiom: UIUserInterfaceIdiom in [.phone, .pad] {

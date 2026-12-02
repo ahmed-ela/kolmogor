@@ -8,6 +8,8 @@
 
 /* Begin PBXBuildFile section */
 		1A1136388FD86C04BBD9F21B /* WorkspaceSignInTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BF601E0FCD9372AC1AFB6734 /* WorkspaceSignInTests.swift */; };
+		5ECD4016843549AE8DCCDEDA /* SavedLoginDeviceFixtureTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5FD9545A6853E312905E7D30 /* SavedLoginDeviceFixtureTests.swift */; };
+		660F99C058CE4F69B7DE2CAD /* ChromeLoginApproval.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8FC77951D17E72484AA3795 /* ChromeLoginApproval.swift */; };
 		6714F0715C626C46094B04A5 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = CB7B8B8864AA46BEB8A5230F /* Assets.xcassets */; };
 		B2E27FEEA3A49B120A71077F /* KolmogorApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9F7A94A4ACCE5E73D4353ABE /* KolmogorApp.swift */; };
 		E8E121F2401B3A90FA9EBB8B /* WorkspaceSignIn.swift in Sources */ = {isa = PBXBuildFile; fileRef = 010EBBE86BDB3A7C1E81D030 /* WorkspaceSignIn.swift */; };
@@ -34,6 +36,7 @@
 /* Begin PBXFileReference section */
 		010EBBE86BDB3A7C1E81D030 /* WorkspaceSignIn.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceSignIn.swift; sourceTree = "<group>"; };
 		383603E64FEBE85C29DE1272 /* Kolmogor.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = Kolmogor.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		5FD9545A6853E312905E7D30 /* SavedLoginDeviceFixtureTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SavedLoginDeviceFixtureTests.swift; sourceTree = "<group>"; };
 		7A47C9D935362A6E32D7C865 /* WorkspaceUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceUITests.swift; sourceTree = "<group>"; };
 		8CDE43FF3DADA8D02C8ECD4E /* Version.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Version.xcconfig; sourceTree = "<group>"; };
 		8D0A17FEBC775DB852F13EDA /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
@@ -42,6 +45,7 @@
 		BF601E0FCD9372AC1AFB6734 /* WorkspaceSignInTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceSignInTests.swift; sourceTree = "<group>"; };
 		C49E2EE3C3DFDFB94D9AA178 /* KolmogorTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = KolmogorTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		CB7B8B8864AA46BEB8A5230F /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		E8FC77951D17E72484AA3795 /* ChromeLoginApproval.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChromeLoginApproval.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXGroup section */
@@ -66,6 +70,7 @@
 		82EA71C46F532D3EF791CC73 /* Tests */ = {
 			isa = PBXGroup;
 			children = (
+				5FD9545A6853E312905E7D30 /* SavedLoginDeviceFixtureTests.swift */,
 				BF601E0FCD9372AC1AFB6734 /* WorkspaceSignInTests.swift */,
 			);
 			path = Tests;
@@ -75,6 +80,7 @@
 			isa = PBXGroup;
 			children = (
 				CB7B8B8864AA46BEB8A5230F /* Assets.xcassets */,
+				E8FC77951D17E72484AA3795 /* ChromeLoginApproval.swift */,
 				8D0A17FEBC775DB852F13EDA /* Info.plist */,
 				9F7A94A4ACCE5E73D4353ABE /* KolmogorApp.swift */,
 				010EBBE86BDB3A7C1E81D030 /* WorkspaceSignIn.swift */,
@@ -228,6 +234,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				660F99C058CE4F69B7DE2CAD /* ChromeLoginApproval.swift in Sources */,
 				B2E27FEEA3A49B120A71077F /* KolmogorApp.swift in Sources */,
 				E8E121F2401B3A90FA9EBB8B /* WorkspaceSignIn.swift in Sources */,
 			);
@@ -237,6 +244,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				5ECD4016843549AE8DCCDEDA /* SavedLoginDeviceFixtureTests.swift in Sources */,
 				1A1136388FD86C04BBD9F21B /* WorkspaceSignInTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
