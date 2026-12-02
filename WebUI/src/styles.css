@@ -161,14 +161,14 @@ pre, code, .mono { font-family: ui-monospace, "SFMono-Regular", Menlo, monospace
 .app-shell[data-allows-side-pane][data-native-sidebar-controls][data-sidebar-collapsed] .task-toolbar { --toolbar-min-start: 132px; }
 .agent-rail-button { position: relative; color: var(--text-secondary); grid-template-columns: var(--sidebar-icon-track); justify-items: center; padding: 0; }
 .agent-rail-button > .task-row-unread { position: absolute; top: 3px; right: 5px; box-shadow: 0 0 0 1.5px var(--sidebar); }
-.agent-rail-button > .task-row-spinner { position: absolute; right: 3px; bottom: 2px; width: 11px; height: 11px; background: var(--blue); }
+.agent-rail-button > .task-row-spinner { position: absolute; right: 3px; bottom: 2px; width: 11px; height: 11px; }
 /* The glyph is masked and rotates. Its tab-colored backing must do neither. */
 .agent-rail-button > .task-row-spinner-badge {
   position: absolute; right: 3px; bottom: 2px; width: 11px; height: 11px; border-radius: 50%;
   background: var(--task-row-fill, var(--sidebar)); box-shadow: 0 0 0 1.5px var(--task-row-fill, var(--sidebar));
   pointer-events: none;
 }
-.task-row-spinner-badge > .task-row-spinner { display: block; width: 100%; height: 100%; background: var(--blue); }
+.task-row-spinner-badge > .task-row-spinner { display: block; width: 100%; height: 100%; }
 
 /* Keep the work itself visually primary. */
 .workspace {

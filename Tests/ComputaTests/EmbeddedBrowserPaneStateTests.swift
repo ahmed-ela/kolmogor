@@ -125,6 +125,37 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
     }
 
     @MainActor
+    func testAvatarSpinnerUsesNeutralColorInBothAppearances() async throws {
+        let session = EmbeddedBrowserSession(persistent: false)
+        defer { session.shutdown() }
+        let task = AgentTask(title: "Working", summary: "", status: .running, workspace: "", model: "local")
+        let state = AppState(tasks: [task], preferences: isolatedTestPreferences(), browserSession: session)
+        state.workspaceTabs.open(.agent(task.id))
+        state.isTaskSidebarCollapsed = true
+        let host = NSHostingView(rootView: WebWorkspaceView(state: state))
+        let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 980, height: 640),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer { window.close() }
+        await settleLayout(host)
+        let web = try XCTUnwrap(nativeViews(in: host).compactMap { $0 as? WKWebView }.first {
+            $0.configuration.urlSchemeHandler(forURLScheme: WebUIResourceLocator.scheme) != nil
+        })
+        for (appearance, expected) in [("light", "rgb(113, 113, 122)"), ("dark", "rgb(161, 161, 170)")] {
+            state.appearance = appearance == "light" ? .light : .dark
+            let matches = await waitForScriptBool(on: web, script: """
+                (() => {
+                    const glyph = document.querySelector('.agent-rail .task-row-spinner-badge > .task-row-spinner');
+                    return document.documentElement.dataset.appearance === '\(appearance)' && glyph
+                        && getComputedStyle(glyph).backgroundColor === '\(expected)';
+                })()
+                """)
+            XCTAssertTrue(matches, "The avatar must show the neutral spinner in \(appearance) mode")
+        }
+    }
+
+    @MainActor
     func testNewWorkspaceTabOpensGoogleAndExplicitLinkOpensItsDestination() throws {
         let prefs = isolatedTestPreferences()
         let session = EmbeddedBrowserSession(profileID: UUID(), defaults: prefs)
