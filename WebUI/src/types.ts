@@ -182,6 +182,8 @@ export interface CodexCLIUsageBucket {
 export interface AppSnapshot {
   selectedAgentProfile?: AgentProfile;
   agentNames?: Record<string, string>;
+  agentAvatars?: Record<string, string>;
+  priorAgentConversationIDs?: string[];
   canStartFresh?: boolean;
   launcherChat?: { id: string; taskID: string; unsentDraft?: string };
   nativeSidebarControls?: boolean;
@@ -196,9 +198,11 @@ export interface AppSnapshot {
   savedChatSelection?: { id: string; error?: string };
   workspaceBrowsers?: WorkspaceBrowser[];
   primaryBrowserID?: string;
+  isBrowserExpanded?: boolean;
   canViewConversation?: boolean;
   titlebarHeight?: number;
   sidebarRail?: { width: number; iconCenter: number };
+  trafficLightClearance?: number;
   selectedTaskID?: string;
   selectedEntryID?: string;
   newAgentDraft?: TaskSnapshot;
@@ -235,6 +239,7 @@ export interface AppSnapshot {
 export type NativeAction =
   | {action: 'startFresh'; taskID: string}
   | {action: 'saveAgentSettings'; taskID: string; name: string; instructions: string}
+  | {action: 'pickAgentAvatar' | 'deleteAgentAvatar' | 'deleteAgent'; taskID: string}
   | {action: 'openAgentHistory'; taskID: string; conversationID: string}
   | { action: 'ready' }
   | { action: 'selectTask'; id: string }
@@ -254,6 +259,7 @@ export type NativeAction =
   | { action: 'refreshCodexCLIUsage'; taskID: string }
   | { action: 'launcherChatReady'; taskID: string; requestID: string }
   | { action: 'submitPrompt'; requestID: string; taskID: string; prompt: string }
+  | { action: 'steerPrompt'; requestID: string; taskID: string; prompt: string; activityGroupID: string }
   | { action: 'interruptTask'; taskID: string }
   | { action: 'retryWebsiteSessionCleanup'; taskID: string }
   | { action: 'beginQueueEdit'; taskID: string; id: string }
@@ -275,6 +281,7 @@ export type NativeAction =
   | { action: 'reviewMutation'; taskID: string; snapshotID: string; operation: ReviewOperation; fileID?: string; hunkID?: string }
   | { action: 'openReviewFile'; taskID: string; snapshotID: string; fileID: string }
   | { action: 'showSettings' }
+  | { action: 'openWorkspaceAccount' }
   | { action: 'importChromeProfile' }
   | { action: 'dismissSettings' }
   | { action: 'setAppearance'; value: 'system' | 'light' | 'dark' }
@@ -296,6 +303,7 @@ declare global {
   interface Window {
     webkit?: {
       messageHandlers?: {
+        agentCLIUsage?: { postMessage(message: Record<string, string>): Promise<unknown> };
         localCodex?: {
           postMessage(message: NativeAction): void;
         };

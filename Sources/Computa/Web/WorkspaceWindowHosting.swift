@@ -1,5 +1,6 @@
 import AppKit
 import WebKit
+import SwiftUI
 
 /// The app owns this drag. Browser documents and the system pasteboard never receive
 /// a tab handle. Coordinates are converted in each window's own point space.
@@ -10,11 +11,14 @@ final class WorkspaceWindowHosting: NSObject {
         weak var sidebar: WKWebView?
         let tabs: WorkspaceTabs
         let width: () -> CGFloat
-        init(_ window: NSWindow, _ sidebar: WKWebView, _ tabs: WorkspaceTabs, width: @escaping () -> CGFloat) {
+        let browserCommandsAllowed: () -> Bool
+        init(_ window: NSWindow, _ sidebar: WKWebView, _ tabs: WorkspaceTabs,
+             width: @escaping () -> CGFloat, browserCommandsAllowed: @escaping () -> Bool) {
             self.window = window
             self.sidebar = sidebar
             self.tabs = tabs
             self.width = width
+            self.browserCommandsAllowed = browserCommandsAllowed
         }
 
         var sidebarFrame: CGRect? {
@@ -41,6 +45,21 @@ final class WorkspaceWindowHosting: NSObject {
         }
     }
 
+    fileprivate let browserAnchors = NSHashTable<BrowserTabAnchorView>.weakObjects()
+
+    private func browserAnchor(in host: Host, at point: CGPoint) -> BrowserTabAnchorView? {
+        browserAnchors.allObjects.first { view in
+            guard view.tabs === host.tabs, let window = view.window, window === host.window,
+                  !view.isHiddenOrHasHiddenAncestor else { return false }
+            return view.bounds.intersection(view.visibleRect).contains(view.convert(window.convertPoint(fromScreen: point), from: nil))
+        }
+    }
+
+    func beginBrowserTabDrag(_ tab: WorkspaceTabID, from tabs: WorkspaceTabs) {
+        guard drag == nil, tab.kind == .browser, let sidebar = hosts[tabs.id]?.sidebar else { return }
+        beginTabDrag(tab, from: tabs, sidebar: sidebar)
+    }
+
     private enum Drag {
         case tab(WorkspaceTabID)
         case window(origin: CGPoint)
@@ -61,6 +80,7 @@ final class WorkspaceWindowHosting: NSObject {
     private var drag: Drag?
     private var highlighted: Host?
     private var monitor: Any?
+    private var shortcutMonitor: Any?
     private var releaseTimer: Timer?
     private var badge: NSPanel?
 
@@ -72,11 +92,14 @@ final class WorkspaceWindowHosting: NSObject {
         NotificationCenter.default.addObserver(self, selector: #selector(resignedActive(_:)), name: NSApplication.didResignActiveNotification, object: nil)
     }
 
-    func attach(_ window: NSWindow, tabs: WorkspaceTabs, sidebar: WKWebView, width: @escaping () -> CGFloat) {
+    func attach(_ window: NSWindow, tabs: WorkspaceTabs, sidebar: WKWebView,
+                width: @escaping () -> CGFloat,
+                browserCommandsAllowed: @escaping () -> Bool = { true }) {
         guard let state, !tabs.isClosed else { return }
         if hosts[tabs.id]?.sidebar === sidebar && hosts[tabs.id]?.window === window { return }
-        let host = Host(window, sidebar, tabs, width: width)
+        let host = Host(window, sidebar, tabs, width: width, browserCommandsAllowed: browserCommandsAllowed)
         hosts[tabs.id] = host
+        installShortcutMonitorIfNeeded()
         let center = NotificationCenter.default
         for (selector, name) in [(#selector(focused(_:)), NSWindow.didBecomeKeyNotification),
                                  (#selector(closed(_:)), NSWindow.willCloseNotification),
@@ -189,14 +212,203 @@ final class WorkspaceWindowHosting: NSObject {
 
     func bringForward(_ tabs: WorkspaceTabs) { hosts[tabs.id]?.window?.makeKeyAndOrderFront(nil) }
 
+    static let browserTabSearchRequestNotification = Notification.Name("Computa.BrowserTabSearch.Request")
+
+    enum ReservedBrowserShortcut: Equatable {
+        case previousTab
+        case nextTab
+        case moveTabPrevious
+        case moveTabNext
+        case navigateBack
+        case navigateForward
+        case selectTab(Int)
+        case closeTab
+        case reopenClosedTab
+        case reloadPage
+        case zoom(BrowserPageZoomCommand)
+        case focusAddress
+        case searchTabs
+
+        static func match(_ event: NSEvent) -> Self? {
+            guard event.type == .keyDown else { return nil }
+            let mods = event.modifierFlags
+                .intersection(.deviceIndependentFlagsMask)
+                .subtracting([.capsLock, .numericPad, .function])
+            guard mods.contains(.command), !mods.contains(.option) else { return nil }
+
+            let chars = event.charactersIgnoringModifiers ?? ""
+            if mods == [.command, .control, .shift] {
+                switch chars {
+                case "[", "{": return .moveTabPrevious
+                case "]", "}": return .moveTabNext
+                default: return nil
+                }
+            }
+            guard !mods.contains(.control) else { return nil }
+            if mods == [.command, .shift] {
+                switch chars.lowercased() {
+                case "[", "{": return .previousTab
+                case "]", "}": return .nextTab
+                case "t": return .reopenClosedTab
+                case "l": return .searchTabs
+                case "+", "=": return .zoom(.zoomIn)
+                default: return nil
+                }
+            }
+            guard mods == .command else { return nil }
+            if chars.count == 1, let scalar = chars.unicodeScalars.first,
+               scalar.value >= UnicodeScalar("1").value, scalar.value <= UnicodeScalar("9").value {
+                return .selectTab(Int(scalar.value - UnicodeScalar("0").value))
+            }
+            switch chars.lowercased() {
+            case "[": return .navigateBack
+            case "]": return .navigateForward
+            case "w": return .closeTab
+            case "r": return .reloadPage
+            case "+", "=": return .zoom(.zoomIn)
+            case "-": return .zoom(.zoomOut)
+            case "0": return .zoom(.actualSize)
+            case "l": return .focusAddress
+            default: return nil
+            }
+        }
+    }
+
+    private func installShortcutMonitorIfNeeded() {
+        guard shortcutMonitor == nil, state?.tabNavigationTargetsBrowserPane == true else { return }
+        shortcutMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self else { return event }
+            return self.handleReservedBrowserShortcut(event) ? nil : event
+        }
+    }
+
+    private func removeShortcutMonitorIfUnused() {
+        guard hosts.isEmpty, let shortcutMonitor else { return }
+        NSEvent.removeMonitor(shortcutMonitor)
+        self.shortcutMonitor = nil
+    }
+
+    /// Reserve browser tab/page shortcuts exclusively for the built-in browser in
+    /// the agent-sidebar + browser-pane layout, intercepting before chat/webpage
+    /// WebViews and bypassing SwiftUI's stale dynamic menu-item enabling.
+    @discardableResult
+    func handleReservedBrowserShortcut(_ event: NSEvent) -> Bool {
+        guard let state, !state.isShuttingDown, state.tabNavigationTargetsBrowserPane,
+              NSApp.modalWindow == nil,
+              let shortcut = ReservedBrowserShortcut.match(event),
+              let window = event.window ?? NSApp.keyWindow,
+              let host = host(for: window),
+              window.attachedSheet == nil, window.sheetParent == nil,
+              !state.approvalGateBlocksInteraction,
+              host.tabs.presentedSheet == nil, !host.tabs.isAPIProvidersPresented,
+              host.browserCommandsAllowed()
+        else { return false }
+
+        return state.workspaceWindows.withWindow(host.tabs) {
+            switch shortcut {
+            case .previousTab:
+                state.selectAdjacentWorkspaceTab(.previous, inBrowserPane: true)
+                return true
+            case .nextTab:
+                state.selectAdjacentWorkspaceTab(.next, inBrowserPane: true)
+                return true
+            case .moveTabPrevious:
+                state.moveSelectedWorkspaceTab(.previous, inBrowserPane: true)
+                return true
+            case .moveTabNext:
+                state.moveSelectedWorkspaceTab(.next, inBrowserPane: true)
+                return true
+            case .navigateBack:
+                guard state.shouldPresentBrowserPane, let tab = state.displayedBrowserTab else { return false }
+                if tab.canGoBack { state.browserSession.goBack(tabID: tab.id) }
+                return true
+            case .navigateForward:
+                guard state.shouldPresentBrowserPane, let tab = state.displayedBrowserTab else { return false }
+                if tab.canGoForward { state.browserSession.goForward(tabID: tab.id) }
+                return true
+            case .selectTab(let number):
+                state.selectNumberedWorkspaceTab(number, inBrowserPane: true)
+                return true
+            case .closeTab:
+                closeTabOrWindow(window, inBrowserPane: true)
+                return true
+            case .reopenClosedTab:
+                if state.canReopenClosedTab { state.reopenClosedTab() }
+                return true
+            case .reloadPage:
+                if state.shouldPresentBrowserPane,
+                   let id = state.reloadableBrowserTabID(inBrowserPane: true) {
+                    state.browserSession.reload(tabID: id)
+                }
+                return true
+            case .zoom(let command):
+                guard state.shouldPresentBrowserPane, let tab = state.displayedBrowserTab else { return false }
+                state.browserSession.changePageZoom(command, tabID: tab.id)
+                return true
+            case .focusAddress:
+                _ = focusBrowserAddress(in: window)
+                return true
+            case .searchTabs:
+                _ = openBrowserTabSearch(in: window)
+                return true
+            }
+        }
+    }
+
+    @discardableResult
+    func openBrowserTabSearch(in window: NSWindow?) -> Bool {
+        guard let state, let window, let host = host(for: window),
+              window.attachedSheet == nil, window.sheetParent == nil,
+              !state.approvalGateBlocksInteraction,
+              host.tabs.presentedSheet == nil, !host.tabs.isAPIProvidersPresented,
+              host.browserCommandsAllowed()
+        else { return false }
+        let hasTabs = state.workspaceWindows.withWindow(host.tabs) { () -> Bool in
+            guard !state.windowBrowserTabs.isEmpty else { return false }
+            if !state.isBrowserPresented { state.isBrowserPresented = true }
+            return true
+        }
+        guard hasTabs else { return false }
+        NotificationCenter.default.post(name: Self.browserTabSearchRequestNotification, object: window)
+        return true
+    }
+
+    @discardableResult
+    func focusBrowserAddress(in window: NSWindow?) -> Bool {
+        guard let state, let window, let host = host(for: window),
+              window.attachedSheet == nil, window.sheetParent == nil,
+              !state.approvalGateBlocksInteraction,
+              host.tabs.presentedSheet == nil, !host.tabs.isAPIProvidersPresented,
+              host.browserCommandsAllowed()
+        else { return false }
+        let hasTab = state.workspaceWindows.withWindow(host.tabs) { () -> Bool in
+            guard state.displayedBrowserTab != nil else { return false }
+            if !state.isBrowserPresented { state.isBrowserPresented = true }
+            return true
+        }
+        guard hasTab else { return false }
+        BrowserAddressPalette.request(in: window)
+        return true
+    }
+
     func closeTabOrWindow(_ window: NSWindow?, inBrowserPane: Bool) {
         guard let state, let window, let host = host(for: window), window.attachedSheet == nil,
               !state.approvalGateBlocksInteraction, host.tabs.presentedSheet == nil, !host.tabs.isAPIProvidersPresented else { return }
+        var closedBrowserTab = false
         state.workspaceWindows.withWindow(host.tabs) {
             if host.tabs.showsNewAgent && !inBrowserPane { host.tabs.showsNewAgent = false }
-            else if let tab = state.commandTab(inBrowserPane: inBrowserPane) { state.closeWorkspaceTab(tab) }
+            else if inBrowserPane {
+                if state.shouldPresentBrowserPane, let tab = state.commandTab(inBrowserPane: true) {
+                    state.closeWorkspaceTab(tab)
+                    closedBrowserTab = true
+                }
+            } else if let tab = state.commandTab(inBrowserPane: false) {
+                state.closeWorkspaceTab(tab)
+            }
         }
-        if host.tabs.order.isEmpty { window.performClose(nil) }
+        if host.tabs.order.isEmpty && (!inBrowserPane || !closedBrowserTab) {
+            window.performClose(nil)
+        }
     }
 
     private func host(for window: NSWindow) -> Host? {
@@ -218,6 +430,7 @@ final class WorkspaceWindowHosting: NSObject {
         guard let host = host(note), let window = host.window else { return }
         if source === host || highlighted === host { cancelDrag() }
         hosts.removeValue(forKey: host.tabs.id)
+        removeShortcutMonitorIfUnused()
         NotificationCenter.default.removeObserver(self, name: nil, object: window)
         guard let state, !state.isShuttingDown else { return }
         if restoringFocus != nil { restoringFocus = nil }
@@ -303,7 +516,7 @@ final class WorkspaceWindowHosting: NSObject {
         for window in NSApp.orderedWindows where window.isVisible && !window.isMiniaturized && !window.ignoresMouseEvents && window.frame.contains(point) {
             if case .window = drag, window === source?.window { continue }
             guard window.attachedSheet == nil, let host = host(for: window),
-                  host.sidebarFrame?.contains(point) == true, let source, let state,
+                  (host.sidebarFrame?.contains(point) == true || browserAnchor(in: host, at: point) != nil), let source, let state,
                   state.canTransferTabs(from: source.tabs, to: host.tabs) else { return nil }
             return host
         }
@@ -329,7 +542,13 @@ final class WorkspaceWindowHosting: NSObject {
         }
         if let target {
             Task { @MainActor in
-                let before = await target.row(at: point)
+                let before: WorkspaceTabID?
+                if let anchor = browserAnchor(in: target, at: point), let tab = anchor.tab, let window = anchor.window {
+                    let local = anchor.convert(window.convertPoint(fromScreen: point), from: nil)
+                    if anchor.isAfterMidpoint(local), let index = target.tabs.order.firstIndex(of: tab) {
+                        before = target.tabs.order.dropFirst(index + 1).first
+                    } else { before = tab }
+                } else { before = await target.row(at: point) }
                 guard self.hosts[source.tabs.id] === source, self.hosts[target.tabs.id] === target else { return }
                 let tabs: [WorkspaceTabID]
                 switch drag {
@@ -376,5 +595,31 @@ final class WorkspaceWindowHosting: NSObject {
         let area = screen.visibleFrame
         window.setFrameTopLeftPoint(.init(x: max(area.minX, min(point.x - 64, area.maxX - window.frame.width)),
                                           y: min(area.maxY, max(point.y + 12, area.minY + window.frame.height))))
+    }
+}
+
+/// App-owned geometry for dropping onto native browser tabs. No drag payload is exposed to webpages.
+final class BrowserTabAnchorView: NSView {
+    weak var tabs: WorkspaceTabs?
+    var tab: WorkspaceTabID?
+    var vertical = false
+    override var isFlipped: Bool { true }
+    func isAfterMidpoint(_ point: CGPoint) -> Bool {
+        vertical ? point.y >= bounds.midY : point.x >= bounds.midX
+    }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+struct BrowserTabDropAnchor: NSViewRepresentable {
+    let hosting: WorkspaceWindowHosting
+    let tabs: WorkspaceTabs
+    let tab: WorkspaceTabID
+    let vertical: Bool
+    func makeNSView(context: Context) -> BrowserTabAnchorView { BrowserTabAnchorView() }
+    func updateNSView(_ view: BrowserTabAnchorView, context: Context) {
+        view.tabs = tabs
+        view.tab = tab
+        view.vertical = vertical
+        hosting.browserAnchors.add(view)
     }
 }

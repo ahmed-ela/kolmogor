@@ -70,6 +70,7 @@ enum ProviderCLI: String, CaseIterable, Sendable, Codable {
 /// Supports both ACP's current config controls and the earlier session model list.
 struct AgentCLIModels {
     let configID: String?
+    let currentValue: String?
     let entries: [(id: String, label: String)]
 
     init(session: [String: Any]) {
@@ -86,14 +87,55 @@ struct AgentCLIModels {
         let modern = flatten(config?["options"] as? [[String: Any]] ?? [])
         if !modern.isEmpty, let id = config?["id"] as? String {
             configID = id
+            currentValue = config?["currentValue"] as? String
             entries = modern
         } else {
             configID = nil
             let legacy = session["models"] as? [String: Any]
+            currentValue = legacy?["currentModelId"] as? String
             entries = (legacy?["availableModels"] as? [[String: Any]] ?? []).compactMap { row in
                 guard let id = row["modelId"] as? String else { return nil }
                 return (id, row["name"] as? String ?? id)
             }
         }
+    }
+}
+
+/// Parses ACP's standardized `thought_level` config option (used by Antigravity CLI, Claude Code, etc.).
+struct AgentCLIThinkingEffort: Equatable, Sendable {
+    let configID: String
+    let values: [String]
+    let defaultValue: String?
+    let currentValue: String?
+    let providerDefaultValue: String?
+
+    init?(configOptions: [[String: Any]]) {
+        let control = configOptions.first { $0["category"] as? String == "thought_level" }
+            ?? configOptions.first { ["thought_level", "effort"].contains($0["id"] as? String ?? "") }
+        guard let control, let id = control["id"] as? String, !id.isEmpty else { return nil }
+        func flatten(_ rows: [[String: Any]]) -> [String] {
+            rows.flatMap { row -> [String] in
+                if let group = row["options"] as? [[String: Any]] { return flatten(group) }
+                guard let value = row["value"] as? String, !value.isEmpty, value.utf8.count <= 128,
+                      !value.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else { return [] }
+                return [value]
+            }
+        }
+        var seen = Set<String>()
+        let raw = flatten(control["options"] as? [[String: Any]] ?? []).filter { seen.insert($0).inserted }
+        let sentinel = raw.first { $0 == "default" }
+        let explicit = raw.filter { $0 != "default" }
+        guard !explicit.isEmpty else { return nil }
+        let current = control["currentValue"] as? String
+        configID = id
+        values = explicit
+        providerDefaultValue = sentinel
+        currentValue = current
+        defaultValue = current.flatMap { explicit.contains($0) ? $0 : nil }
+    }
+
+    init?(session: [String: Any]) {
+        guard let options = session["configOptions"] as? [[String: Any]] else { return nil }
+        self.init(configOptions: options)
     }
 }

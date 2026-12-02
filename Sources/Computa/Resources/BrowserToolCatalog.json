@@ -236,7 +236,7 @@
               "text": {
                 "description": "Nonblank visible text to wait for, at most 512 UTF-8 bytes. Omit text to wait for readable text or controls outside the footer after document readiness; never send an empty or whitespace-only string.",
                 "minLength": 1,
-                "pattern": "[^\\u0009-\\u000D\\u0020\\u0085\\u00A0\\u1680\\u2000-\\u200B\\u2028\\u2029\\u202F\\u205F\\u3000]",
+                "pattern": "[^\t-\r    -​    　]",
                 "type": "string"
               },
               "timeout_ms": {
@@ -279,7 +279,7 @@
           "text": {
             "description": "Nonblank visible text to wait for, at most 512 UTF-8 bytes. Omit text to wait for readable text or controls outside the footer after document readiness; never send an empty or whitespace-only string.",
             "minLength": 1,
-            "pattern": "[^\\u0009-\\u000D\\u0020\\u0085\\u00A0\\u1680\\u2000-\\u200B\\u2028\\u2029\\u202F\\u205F\\u3000]",
+            "pattern": "[^\t-\r    -​    　]",
             "type": "string"
           },
           "timeout_ms": {

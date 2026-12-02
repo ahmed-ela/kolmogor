@@ -90,4 +90,101 @@ final class ChromeProfileLibraryTests: XCTestCase {
         XCTAssertThrowsError(try other.importPlaces(from: selected, categories: .init()))
         XCTAssertEqual(try reopened.matches("Favorite").count, 2)
     }
+
+    func testFrecencyRecordingPrefixRankingTopSitesInlineCompletionAndPruning() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let dbURL = root.appendingPathComponent("places.sqlite")
+
+        // Seed a legacy schema (pre-frecency columns) to verify seamless migration.
+        var rawDB: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(dbURL.path, &rawDB), SQLITE_OK)
+        let legacySQL = """
+            CREATE TABLE places(url TEXT PRIMARY KEY, title TEXT NOT NULL, bookmark TEXT, term TEXT NOT NULL DEFAULT '', visited INTEGER NOT NULL DEFAULT 0);
+            CREATE TABLE bookmark_locations(url TEXT NOT NULL, folder TEXT NOT NULL, title TEXT NOT NULL, PRIMARY KEY(url,folder,title));
+            INSERT INTO places VALUES('https://saved.example/guide', 'Saved Guide', 'Saved Guide', '', 0);
+            """
+        XCTAssertEqual(sqlite3_exec(rawDB, legacySQL, nil, nil, nil), SQLITE_OK)
+        sqlite3_close(rawDB)
+
+        let library = ChromeProfileLibrary(database: dbURL)
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let ninetyDaysAgo = now.addingTimeInterval(-90 * 86_400)
+
+        let githubRoot = URL(string: "https://github.com/")!
+        let githubRepo = URL(string: "https://github.com/ahmed-ela/kolmogor")!
+        let gitGuide = URL(string: "https://docs.example.com/git-guide")!
+        let linearApp = URL(string: "https://linear.app/team/inbox")!
+        let staleSite = URL(string: "https://stale.example.com/old")!
+
+        // Unsafe / sign-in / credential URLs are ignored.
+        try library.recordVisit(url: URL(string: "file:///etc/hosts")!, title: "Hosts", at: now)
+        try library.recordVisit(url: URL(string: "about:blank")!, title: "Blank", at: now)
+        try library.recordVisit(url: URL(string: "https://user:secret@example.com/")!, title: "Creds", at: now)
+        try library.recordVisit(url: URL(string: "https://auth.example.com/login?code=abc&state=123")!, title: "OAuth", at: now)
+        XCTAssertTrue(try library.matches("hosts").isEmpty)
+        XCTAssertTrue(try library.matches("OAuth").isEmpty)
+
+        // Record visits: stale site (5 old visits), gitGuide (8 recent link clicks), githubRepo (2 typed visits), githubRoot (1 typed visit), linearApp (1 typed visit).
+        for _ in 0..<5 { try library.recordVisit(url: staleSite, title: "Stale Site", typed: false, at: ninetyDaysAgo) }
+        for _ in 0..<8 { try library.recordVisit(url: gitGuide, title: "Git Guide", typed: false, at: now) }
+        try library.recordVisit(url: githubRepo, title: "Kolmogor Repo", typed: true, at: now)
+        try library.recordVisit(url: githubRepo, title: "Kolmogor Repo", typed: true, at: now)
+        try library.recordVisit(url: githubRoot, title: "GitHub", typed: true, at: now)
+        try library.recordVisit(url: linearApp, title: "Linear Inbox", typed: true, at: now)
+
+        // Updating a title does not clobber with empty/host and refreshes stored title.
+        try library.updateTitle("Kolmogor on GitHub", for: githubRepo)
+        try library.recordVisit(url: githubRepo, title: "github.com", typed: false, at: now)
+        let repoMatch = try XCTUnwrap(library.matches("ahmed-ela", now: now).first)
+        XCTAssertEqual(repoMatch.title, "Kolmogor on GitHub")
+
+        // Prefix-first ranking: typing "git" ranks github.com host prefix above docs.example.com/git-guide despite more raw visits.
+        let gitMatches = try library.matches("git", limit: 5, now: now)
+        XCTAssertEqual(gitMatches.first?.url.host, "github.com")
+        XCTAssertEqual(gitMatches.first?.url, githubRepo)
+        XCTAssertTrue(gitMatches.contains { $0.url == gitGuide })
+
+        // Typed + recent outranks stale visits.
+        let recentVsStale = try library.matches("example.com", limit: 5, now: now)
+        XCTAssertEqual(recentVsStale.first?.url, gitGuide)
+
+        // Inline autofill completes host prefix, path prefix, and scheme prefix, and skips whitespace queries.
+        XCTAssertEqual(ChromeProfileLibrary.inlineCompletion(for: "git", from: gitMatches), "github.com")
+        XCTAssertEqual(ChromeProfileLibrary.inlineCompletion(for: "Git", from: gitMatches), "Github.com")
+        XCTAssertEqual(ChromeProfileLibrary.inlineCompletion(for: "github.com/ah", from: gitMatches), "github.com/ahmed-ela/kolmogor")
+        XCTAssertEqual(ChromeProfileLibrary.inlineCompletion(for: "https://git", from: gitMatches), "https://github.com")
+        XCTAssertNil(ChromeProfileLibrary.inlineCompletion(for: "git guide", from: gitMatches))
+        XCTAssertEqual(ChromeProfileLibrary.inlineCompletionMatch(for: "git", from: gitMatches)?.suggestion.url, githubRepo)
+        XCTAssertEqual(ChromeProfileLibrary.filterCached(gitMatches, for: "git").first?.url, githubRepo)
+        XCTAssertFalse(try library.recentPlaces(limit: 6).isEmpty)
+
+        // Top sites aggregates by distinct origin (no duplicate github.com tiles) and orders by combined origin frecency.
+        let sites = try library.topSites(limit: 8, now: now)
+        XCTAssertEqual(sites.filter { $0.url.host == "github.com" }.count, 1)
+        XCTAssertEqual(sites.first?.url.host, "github.com")
+        XCTAssertTrue(sites.contains { $0.url == linearApp })
+
+        // Removing a single URL removes it from history; removing a bookmark preserves the bookmark while clearing visits.
+        try library.remove(url: linearApp)
+        XCTAssertTrue(try library.matches("linear", now: now).isEmpty)
+        try library.recordVisit(url: URL(string: "https://saved.example/guide")!, title: "Saved Guide", typed: true, at: now)
+        try library.remove(url: URL(string: "https://saved.example/guide")!)
+        XCTAssertEqual(try library.matches("Saved Guide", now: now).first?.bookmark, true)
+
+        // Pruning respects maxHistoryRows for non-bookmarked rows while keeping bookmarks forever.
+        for i in 0..<5 {
+            try library.recordVisit(url: URL(string: "https://prune-\(i).example/")!, title: "Prune \(i)",
+                                    at: now.addingTimeInterval(Double(i + 10)), maxHistoryRows: 3)
+        }
+        XCTAssertEqual(try library.matches("Saved Guide", now: now).count, 1)
+        XCTAssertTrue(try library.matches("prune-0", now: now).isEmpty)
+        XCTAssertEqual(try library.matches("prune-4", now: now).count, 1)
+
+        // clearHistory removes non-bookmarked visits while keeping bookmarks.
+        try library.clearHistory()
+        XCTAssertTrue(try library.topSites(limit: 8, now: now).isEmpty)
+        XCTAssertEqual(try library.matches("Saved Guide", now: now).count, 1)
+    }
 }

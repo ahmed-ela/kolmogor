@@ -15,6 +15,7 @@ export interface QueueItemIdentity {
 export interface PendingPromptSubmission {
   requestID: string;
   draft: string;
+  steering?: boolean;
 }
 
 export interface PromptReceiptIdentity {
@@ -42,7 +43,9 @@ export function resolvePromptReceipt(
   const receipt = receipts.find((candidate) => candidate.id === pending.requestID);
   if (!receipt) return null;
   if (!receipt.accepted) {
-    return { accepted: false, draft: currentDraft, error: 'Message was not accepted. Try again.' };
+    return { accepted: false, draft: currentDraft, error: pending.steering
+      ? 'The turn could not take this message. Your draft was not queued.'
+      : 'Message was not accepted. Try again.' };
   }
   return {
     accepted: true,
@@ -50,13 +53,18 @@ export function resolvePromptReceipt(
   };
 }
 
-/** Plain Enter and Cmd/Ctrl+Enter submit. Shift+Enter remains a newline. */
+/** Shared Enter guard for composers and queue editors. Shift+Enter remains a newline. */
 export function shouldSubmitPromptKey(event: PromptKeyEvent): boolean {
   return event.key === 'Enter'
     && !event.shiftKey
     && !event.isComposing
     && event.keyCode !== 229
     && !event.repeat;
+}
+
+export function composerKeyAction(event: PromptKeyEvent, willQueue: boolean): 'submit' | 'steer' | null {
+  if (!shouldSubmitPromptKey(event)) return null;
+  return event.metaKey && willQueue ? 'steer' : 'submit';
 }
 
 /** Apply the native queue contract: null appends, otherwise insert before the ID. */

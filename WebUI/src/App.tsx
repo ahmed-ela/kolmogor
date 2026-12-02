@@ -11,13 +11,14 @@ import {
   DropdownMenuTrigger,
 } from '@octanejs/shadcn/DropdownMenu';
 import { Icon } from './Icon';
+import { agentAvatarURL } from './AgentAvatar';
 import { AgentMenu } from './AgentMenu';
 import { useConversationDrafts } from './conversationDrafts';
 import { WorkspaceSidebar, sidebarIsCompact } from './WorkspaceSidebar';
 import { copyText } from './clipboard';
 import { ReviewPanel } from './ReviewPanel';
 import { ModelLabel, ModelSelector } from './ModelSelector';
-import { CodexCLIUsage, isCodexCLIModel } from './CodexCLIUsage';
+import { CodexCLIUsage, SelectedCLIUsage, codexModelBuckets, isCodexCLIModel } from './CodexCLIUsage';
 import { WebsiteSessionCleanupControl } from './WebsiteSessionCleanupControl';
 import { fileChangeSummary } from './reviewDiff';
 import { ResponseMarkdown } from './ResponseMarkdown';
@@ -28,6 +29,7 @@ import { formatWorkedFor } from './duration';
 import { displayedConversationID, observeDisplayedCompletion } from './completionAcknowledgment';
 import { previewSnapshot, installPreviewBridge } from './preview';
 import {
+  composerKeyAction,
   composerPrimaryAction,
   dropQueuedPrompt,
   isValidPrompt,
@@ -89,14 +91,28 @@ const toolNames: Record<string, string> = {
   computer_v2_ax: 'Interact with interface', computer_v2_set_text: 'Enter text',
   computer_v2_click: 'Click target', computer_v2_pointer: 'Move pointer',
   computer_v2_keypress: 'Press keys', computer_v2_type: 'Type text',
+  agent_list: 'List agents', agent_create: 'Create agent',
+  agent_select: 'Switch agent', agent_start_fresh: 'Start fresh conversation',
+  agent_rename: 'Rename agent', agent_delete: 'Delete agent',
+  agent_set_avatar: 'Update agent avatar', agent_delete_avatar: 'Remove agent avatar',
+  browser_tab_list: 'List browser tabs', browser_tab_create: 'Open browser tab',
+  browser_tab_select: 'Switch browser tab', browser_tab_close: 'Close browser tab',
+  browser_tab_navigate: 'Navigate browser tab', browser_tab_pin: 'Pin browser tab',
+  browser_tab_reopen: 'Reopen closed tab', browser_tab_reorder: 'Reorder browser tab',
+  browser_pane: 'Toggle browser pane',
+  browser_tabs: 'Inspect browser tabs', browser_open: 'Open background tab',
+  browser_bind: 'Bind browser tab', browser_navigate: 'Navigate page',
+  browser_read: 'Read webpage', browser_continue: 'Continue reading webpage',
+  browser_click: 'Click webpage control', browser_fill: 'Fill webpage field',
+  browser_wait: 'Wait for webpage', browser_close: 'Release browser tab',
 };
 
-function TaskToolbar({ task, snapshot, allowFresh, rowHeight, onNewChat }: { snapshot: AppSnapshot; allowFresh: boolean; task?: TaskSnapshot; rowHeight?: number; onNewChat?: () => void }) {
+function TaskToolbar({ task, snapshot, allowFresh, rowHeight }: { snapshot: AppSnapshot; allowFresh: boolean; task?: TaskSnapshot; rowHeight?: number }) {
+  const avatar = task ? agentAvatarURL(snapshot, task.id) : undefined;
   return (
     <header className="task-toolbar" style={rowHeight ? { height: `${rowHeight}px` } : undefined}>
       <div className="toolbar-title-block">
-        {task ? <strong>{snapshot.agentNames?.[task.id] || (task.title === 'Untitled task' ? 'New agent' : task.title)}</strong> : null}
-        {task?.workspace && task.workspace !== 'No workspace selected' ? <span className="toolbar-workspace" title={task.workspace}>{task.workspace.split('/').filter(Boolean).at(-1) ?? task.workspace}</span> : null}
+        {task && <strong>{snapshot.agentNames?.[task.id] || (task.title === 'Untitled task' ? 'New agent' : task.title)}</strong>}
       </div>
       <div className="toolbar-actions">
         {showProjectFolderPicker && task?.status === 'Draft' && task.entries.length === 0 && !task.isBusy ? <Button variant="ghost" size="sm" onClick={() => post({ action: 'chooseTaskWorkspace', taskID: task.id })}>Choose folder</Button> : null}
@@ -116,10 +132,8 @@ function TaskToolbar({ task, snapshot, allowFresh, rowHeight, onNewChat }: { sna
         </Button>
         */}
         {task && <AgentMenu key={task.id} taskID={task.id} name={task.title} profile={snapshot.selectedAgentProfile}
-          canStartFresh={Boolean(snapshot.canStartFresh && allowFresh)} post={post} />}
-        {onNewChat && <Button variant="ghost" size="icon-xs" aria-label="New agent" title="New agent (⇧⌘N)" onClick={onNewChat}>
-          <Icon name="compose" size={16} />
-        </Button>}
+          avatarURL={avatar} canStartFresh={Boolean(snapshot.canStartFresh && allowFresh)}
+          canDelete={!snapshot.mixesBrowserTabsInSidebar} post={post} />}
       </div>
     </header>
   );
@@ -486,7 +500,7 @@ function Composer({
   setValue: (value: string) => void;
   pending: boolean;
   submissionError?: string;
-  onSubmit: () => void;
+  onSubmit: (mode: 'submit' | 'steer') => void;
 }) {
   const textarea = useRef<HTMLTextAreaElement | null>(null);
   const websitePrepareDemand = useRef<{ taskID: string; model: string; at: number | null }>({ taskID: task.id, model: task.model, at: null });
@@ -515,7 +529,7 @@ function Composer({
 
   const submit = () => {
     if (!canSubmit) return;
-    onSubmit();
+    onSubmit('submit');
   };
 
   return (
@@ -528,7 +542,7 @@ function Composer({
           id="task-prompt"
           value={value}
           rows={2}
-          placeholder={task.isBusy ? 'Type your next message to queue it…' : 'Ask a question or describe a task…'}
+          placeholder={task.canSteer && task.activeActivityGroupID ? 'Enter to queue · ⌘Enter to steer this turn' : task.isBusy ? 'Type your next message to queue it…' : 'Ask a question or describe a task…'}
           aria-label="Task prompt"
           maxLength={200000}
           onFocus={prepareWebsiteModel}
@@ -537,9 +551,10 @@ function Composer({
             prepareWebsiteModel();
           }}
           onKeyDown={(event) => {
-            if (shouldSubmitPromptKey(event)) {
+            const action = composerKeyAction(event, willQueue);
+            if (action) {
               event.preventDefault();
-              submit();
+              if (canSubmit) onSubmit(action);
             }
           }}
         />
@@ -550,7 +565,6 @@ function Composer({
               className="model-picker"
               label="Task model"
               model={task.model} thinkingEffort={task.thinkingEffort}
-              boundToRuntime={task.hasBoundThread}
               options={snapshot.modelOptions}
               setups={snapshot.providerSetups}
               canConnect={snapshot.canRefreshWebsiteModels === true}
@@ -561,11 +575,11 @@ function Composer({
               onSelect={(modelID, thinkingEffort) => post({ action: 'setTaskModel', taskID: task.id, modelID, ...(thinkingEffort ? { thinkingEffort } : {}) })}
             />
             {isCodexCLIModel(task.model) ? (
-              <CodexCLIUsage key={task.id} buckets={snapshot.codexCLIUsage}
+              <CodexCLIUsage key={task.model} buckets={codexModelBuckets(task.model, snapshot.codexCLIUsage)}
                 refreshing={snapshot.codexCLIUsageRefreshing === true}
                 blocked={snapshot.pendingApprovalCount > 0}
                 onRefresh={() => post({ action: 'refreshCodexCLIUsage', taskID: task.id })} />
-            ) : null}
+            ) : <SelectedCLIUsage model={task.model} selection={{taskID: task.id}} busy={task.isBusy} blocked={snapshot.pendingApprovalCount > 0} />}
             {/* Model refresh controls are temporarily hidden; retain the component for later restoration.
             <WebsiteModelsRefresh model={task.model} canRefresh={snapshot.canRefreshWebsiteModels === true} refreshing={snapshot.websiteModelsRefreshing}
               onRefresh={post} />
@@ -618,8 +632,13 @@ function Conversation({ snapshot, task, draftState }: { snapshot: AppSnapshot; t
     const scroll = scrollRef.current;
     const content = contentRef.current;
     if (!scroll || !content) return;
+    const workspace = scroll.closest<HTMLElement>('.workspace');
     followingOutput.current = true;
     const follow = () => {
+      const gutter = (scroll.offsetWidth - scroll.clientWidth) + 'px';
+      if (workspace && workspace.style.getPropertyValue('--conversation-scrollbar') !== gutter) {
+        workspace.style.setProperty('--conversation-scrollbar', gutter);
+      }
       if (followingOutput.current) scroll.scrollTop = scroll.scrollHeight;
     };
     // A streaming reply grows without adding another entry. Observe its
@@ -628,7 +647,10 @@ function Conversation({ snapshot, task, draftState }: { snapshot: AppSnapshot; t
     observer.observe(content);
     observer.observe(scroll);
     follow();
-    return () => observer.disconnect();
+    return () => {
+      observer.disconnect();
+      workspace?.style.removeProperty('--conversation-scrollbar');
+    };
   }, [task.id]);
   const setDraft = (value: string) => {
     post({ action: 'setComposerDraft', taskID: task.id, text: value });
@@ -641,29 +663,39 @@ function Conversation({ snapshot, task, draftState }: { snapshot: AppSnapshot; t
     });
   };
 
-  const submitDraft = () => {
+  const submitDraft = (mode: 'submit' | 'steer') => {
     if (pendingSubmissions[task.id]) return;
     const draft = drafts[task.id] ?? '';
     const prompt = draft.trim();
     const canSubmit = task.modelSelectable && availableForNewPrompt(task.model, snapshot) || task.isBusy || task.queuePaused || task.queuedPrompts.length > 0;
     if (!canSubmit || !isValidPrompt(draft)) return;
 
-    followingOutput.current = true;
     const requestID = crypto.randomUUID();
-    setPendingSubmissions((current) => ({ ...current, [task.id]: { requestID, draft } }));
+    let action: NativeAction;
+    if (mode === 'steer') {
+      if (!task.canSteer || !task.activeActivityGroupID) {
+        setSubmissionErrors(current => ({ ...current, [task.id]: 'This turn cannot take a message right now. Press Enter to queue it instead.' }));
+        return;
+      }
+      action = { action: 'steerPrompt', requestID, taskID: task.id, prompt, activityGroupID: task.activeActivityGroupID };
+    } else {
+      action = { action: 'submitPrompt', requestID, taskID: task.id, prompt };
+    }
+    followingOutput.current = true;
+    setPendingSubmissions((current) => ({ ...current, [task.id]: { requestID, draft, steering: mode === 'steer' } }));
     setSubmissionErrors((current) => {
       if (!(task.id in current)) return current;
       const next = { ...current };
       delete next[task.id];
       return next;
     });
-    post({ action: 'submitPrompt', requestID, taskID: task.id, prompt });
+    post(action);
   };
   const handledLaunch = useRef<string>();
   useEffect(() => {
     const launch = snapshot.launcherChat;
     if (!launch || launch.taskID !== task.id || handledLaunch.current === launch.id ||
-        snapshot.pendingApprovalCount || snapshot.isSettingsPresented || snapshot.primaryBrowserID) return;
+        snapshot.pendingApprovalCount || snapshot.isSettingsPresented || snapshot.primaryBrowserID || snapshot.isBrowserExpanded) return;
     handledLaunch.current = launch.id;
     if (launch.unsentDraft) {
       setDraft(launch.unsentDraft);
@@ -672,7 +704,7 @@ function Conversation({ snapshot, task, draftState }: { snapshot: AppSnapshot; t
     }
     document.getElementById('task-prompt')?.focus();
     post({ action: 'launcherChatReady', taskID: task.id, requestID: launch.id });
-  }, [snapshot.launcherChat?.id, snapshot.launcherChat?.taskID, task.id, snapshot.pendingApprovalCount, snapshot.isSettingsPresented, snapshot.primaryBrowserID]);
+  }, [snapshot.launcherChat?.id, snapshot.launcherChat?.taskID, task.id, snapshot.pendingApprovalCount, snapshot.isSettingsPresented, snapshot.primaryBrowserID, snapshot.isBrowserExpanded]);
   const rows = activityTimeline(task);
   return (
     <div className={`conversation-column ${rows.length === 0 && !snapshot.isReviewPresented ? 'is-empty' : ''} ${snapshot.isReviewPresented ? 'is-reviewing' : ''}`}>
@@ -706,10 +738,11 @@ function Conversation({ snapshot, task, draftState }: { snapshot: AppSnapshot; t
                 manualOpen={activityOpenOverrides[key]}
                 onOpenChange={(open) => setActivityOpenOverrides((current) => ({ ...current, [key]: open }))}>
                 {group.entries.map((entry) => <div key={entry.id}
-                  className={`activity-step ${entry.kind === 'tool' ? 'activity-tool' : 'activity-reasoning'} ${snapshot.selectedEntryID === entry.id ? 'selected' : ''}`}
+                  className={`activity-step activity-${entry.kind} ${snapshot.selectedEntryID === entry.id ? 'selected' : ''}`}
                   onClick={() => post({ action: 'selectEntry', id: entry.id })}>
                   {entry.kind === 'tool'
                     ? <ToolDetails entry={entry} showPayload={snapshot.showToolPayloads} />
+                    : entry.kind === 'system' ? <div className="system-message"><div><strong>{entry.title}</strong><p>{entry.body}</p></div></div>
                     : <ResponseMarkdown text={entry.body} />}
                 </div>)}
               </ActivityDisclosure>;
@@ -776,12 +809,13 @@ function Inspector({ snapshot, task }: { snapshot: AppSnapshot; task: TaskSnapsh
 }
 
 function DefaultModelSelector({ snapshot }: { snapshot: AppSnapshot }) {
-  return <ModelSelector label="Default model for new tasks" model={snapshot.defaultModel} thinkingEffort={snapshot.defaultThinkingEffort}
+  return <div className="composer-left"><ModelSelector label="Default model for new tasks" model={snapshot.defaultModel} thinkingEffort={snapshot.defaultThinkingEffort}
     options={snapshot.modelOptions} setups={snapshot.providerSetups} canConnect={snapshot.canRefreshWebsiteModels === true}
     onConnect={(route) => post({ action: 'connectModelProvider', route })}
     onCLISetup={(route, operation) => post({ action: 'manageCLISetup', route, operation })}
     onRefresh={post}
-    onSelect={(modelID, thinkingEffort) => post({ action: 'setDefaultModel', modelID, ...(thinkingEffort ? { thinkingEffort } : {}) })} />;
+    onSelect={(modelID, thinkingEffort) => post({ action: 'setDefaultModel', modelID, ...(thinkingEffort ? { thinkingEffort } : {}) })} />
+    <SelectedCLIUsage model={snapshot.defaultModel} selection={{}} blocked={snapshot.pendingApprovalCount > 0} /></div>;
 }
 
 function SettingsModal({ snapshot, nativeHost }: { snapshot: AppSnapshot; nativeHost: boolean }) {
@@ -824,6 +858,12 @@ function SettingsModal({ snapshot, nativeHost }: { snapshot: AppSnapshot; native
           <Button variant="ghost" size="icon" className="icon-button" aria-label="Close settings" onClick={() => post({ action: 'dismissSettings' })}><Icon name="x" /></Button>
         </header>
         <div className="settings-content">
+          {nativeHost && <section>
+            <h2>Account</h2>
+            <div className="setting-row"><span><strong>Remote workspace</strong><small>Sign in with Google to connect Codex, Claude Code, and Chrome.</small></span>
+              <Button variant="outline" onClick={() => post({ action: 'openWorkspaceAccount' })}>Manage account</Button>
+            </div>
+          </section>}
           <section>
             <h2>Appearance</h2>
             <label className="setting-row">
@@ -1061,13 +1101,16 @@ export function App() {
   const task = selectedTask;
   return (
     <div className="app-shell" data-native-host={nativeHost ? 'true' : undefined} data-native-sidebar-controls={snapshot.nativeSidebarControls || undefined}
-      data-browser-primary={snapshot.primaryBrowserID && !snapshot.isSettingsPresented ? (nativeHost ? "native" : "preview") : undefined}
+      style={nativeHost && !snapshot.allowsBrowserSidePane ? {
+        '--window-controls-width': (snapshot.trafficLightClearance ?? 0) + 'px',
+      } : undefined}
+      data-browser-primary={(snapshot.primaryBrowserID || snapshot.isBrowserExpanded) && !snapshot.isSettingsPresented ? (nativeHost ? "native" : "preview") : undefined}
       data-sidebar-peeked={snapshot.isTaskSidebarCollapsed && snapshot.isTaskSidebarPeeked || undefined}
       data-sidebar-collapsed={sidebarIsCompact(snapshot) ? 'true' : undefined}
       data-allows-side-pane={snapshot.allowsBrowserSidePane || undefined}
       data-browser-pane={nativeHost && snapshot.isBrowserPresented && !snapshot.isSettingsPresented ? 'open' : undefined}>
       <div className="app-panels" inert={snapshot.isSettingsPresented || snapshot.pendingApprovalCount > 0}>
-      <WorkspaceSidebar post={post} snapshot={snapshot} search={search} setSearch={setSearch} nativeHost={nativeHost} />
+      <WorkspaceSidebar post={post} snapshot={snapshot} search={search} setSearch={setSearch} nativeHost={nativeHost} onNewChat={snapshot.allowsBrowserSidePane && !snapshot.nativeSidebarControls ? createChat : undefined} />
       {!nativeHost && snapshot.primaryBrowserID && <main className="preview-browser-content">
         <Icon name="browser" /><strong>{snapshot.workspaceBrowsers?.find(tab => tab.id === snapshot.primaryBrowserID)?.title}</strong>
         <span>Pages open in the desktop browser.</span></main>}
@@ -1078,7 +1121,7 @@ export function App() {
           onClick={() => post({ action: 'toggleBrowser' })}>
           <Icon name="browser" size={18} />
         </Button>}
-        <TaskToolbar task={task} snapshot={snapshot} allowFresh={Boolean(task && !draftState.drafts[task.id] && !draftState.pendingSubmissions[task.id])} rowHeight={snapshot.titlebarHeight} onNewChat={snapshot.allowsBrowserSidePane && !snapshot.nativeSidebarControls ? createChat : undefined} />
+        <TaskToolbar task={task} snapshot={snapshot} allowFresh={Boolean(task && !draftState.drafts[task.id] && !draftState.pendingSubmissions[task.id])} rowHeight={snapshot.titlebarHeight} />
         {snapshot.savedChatSelection ? (
           <div className="no-task-view" role={snapshot.savedChatSelection.error ? 'alert' : 'status'}>
             {snapshot.savedChatSelection.error ? <>

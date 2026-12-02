@@ -11,12 +11,24 @@ enum AgentCLIError: LocalizedError, Sendable {
     }
 }
 
+/// JSON-RPC rejected the method or arguments before dispatch. A transport
+/// failure or an arbitrary internal server error cannot establish that.
+struct AgentCLIInvalidRequest: LocalizedError, Sendable {
+    let message: String
+    var code: Int? = nil
+    var errorDescription: String? { message }
+}
+
 /// One private stdio connection per task. Only its own process group is stopped.
 actor AgentCLIConnection {
     typealias MessageHandler = @Sendable (Data) async -> Void
+    private let reportInvalidRequests: Bool
+    private let codexProtocol: Bool
+    nonisolated var processIdentifier: pid_t { process.processIdentifier }
     private let process: OwnedChildProcess
     private let input: FileHandle
     private let output: FileHandle
+    private let onClose: (@Sendable () -> Void)?
     private let handler: MessageHandler
     private var reader: Task<Void, Never>?
     private var sequence = 0
@@ -24,7 +36,10 @@ actor AgentCLIConnection {
     private var requests: [Int: CheckedContinuation<Data, Error>] = [:]
 
     init(executable: URL, arguments: [String], directory: URL, environment: [String: String],
-         handler: @escaping MessageHandler) throws {
+         codexProtocol: Bool = false, reportInvalidRequests: Bool = false, onClose: (@Sendable () -> Void)? = nil, handler: @escaping MessageHandler) throws {
+        self.onClose = onClose
+        self.codexProtocol = codexProtocol
+        self.reportInvalidRequests = reportInvalidRequests
         let stdin = Pipe(), stdout = Pipe()
         guard fcntl(stdin.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1) == 0 else { throw POSIXError(.EIO) }
         process = try OwnedChildProcess(executableURL: executable, arguments: arguments,
@@ -72,7 +87,12 @@ actor AgentCLIConnection {
 
     private func receive(_ data: Data) async throws {
         guard !stopped else { return }
-        guard let msg = try JSONSerialization.jsonObject(with: data) as? [String: Any], msg["jsonrpc"] as? String == "2.0" else {
+        guard let msg = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw AgentCLIError.protocolError("Invalid CLI protocol message.")
+        }
+        let hasVersion = msg["jsonrpc"] != nil
+        let version = msg["jsonrpc"] as? String
+        guard version == "2.0" || (codexProtocol && !hasVersion) else {
             throw AgentCLIError.protocolError("Invalid CLI protocol message.")
         }
         if msg["method"] != nil { await handler(data); return }
@@ -80,7 +100,12 @@ actor AgentCLIConnection {
         if let error = msg["error"] as? [String: Any] {
             let reason = error["message"] as? String ?? "CLI request failed."
             let detail = String(reason.prefix(1200))
-            waiting.resume(throwing: error["code"] as? Int == -32000 ? AgentCLIError.signInRequired(detail) : .protocolError(detail))
+            let code = error["code"] as? Int
+            if reportInvalidRequests && (code == -32601 || code == -32602) {
+                waiting.resume(throwing: AgentCLIInvalidRequest(message: detail, code: code))
+            } else {
+                waiting.resume(throwing: code == -32000 ? AgentCLIError.signInRequired(detail) : .protocolError(detail))
+            }
         } else if let result = msg["result"], JSONSerialization.isValidJSONObject(result) {
             do { waiting.resume(returning: try JSONSerialization.data(withJSONObject: result)) }
             catch { waiting.resume(throwing: error) }
@@ -92,19 +117,25 @@ actor AgentCLIConnection {
         try input.write(contentsOf: data + Data([10]))
     }
 
-    func request(_ method: String, params: Data, timeout: Duration) async throws -> Data {
+    func request(_ method: String, params: Data, timeout: Duration?) async throws -> Data {
         guard !stopped else { throw AgentCLIError.cancelled }
         startReading()
         sequence += 1
         let id = sequence
-        let message = try JSONSerialization.data(withJSONObject: ["jsonrpc": "2.0", "method": method, "id": id,
-            "params": try JSONSerialization.jsonObject(with: params)])
-        let timer = Task {
-            do { try await Task.sleep(for: timeout) } catch { return }
-            guard self.requests[id] != nil else { return }
-            await self.close(reason: .protocolError("The CLI timed out during " + method + "."))
+        var frame: [String: Any] = ["method": method, "id": id, "params": try JSONSerialization.jsonObject(with: params)]
+        if !codexProtocol { frame["jsonrpc"] = "2.0" }
+        let message = try JSONSerialization.data(withJSONObject: frame)
+        let timer: Task<Void, Never>?
+        if let timeout {
+            timer = Task {
+                do { try await Task.sleep(for: timeout) } catch { return }
+                guard self.requests[id] != nil else { return }
+                await self.close(reason: .protocolError("The CLI timed out during " + method + "."))
+            }
+        } else {
+            timer = nil
         }
-        defer { timer.cancel() }
+        defer { timer?.cancel() }
         return try await withTaskCancellationHandler {
             try Task.checkCancellation()
             return try await withCheckedThrowingContinuation { continuation in
@@ -118,6 +149,7 @@ actor AgentCLIConnection {
     func close(reason: AgentCLIError = .cancelled) async -> [String] {
         if !stopped {
             stopped = true
+            onClose?()
             let waiting = requests
             requests.removeAll()
             for continuation in waiting.values { continuation.resume(throwing: reason) }

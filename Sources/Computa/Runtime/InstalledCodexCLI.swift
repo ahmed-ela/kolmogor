@@ -36,12 +36,17 @@ enum CodexCLIUsage {
     }
 
     static func read(_ data: Data) throws -> [Bucket] {
+        return try readResultPayload(data, wrapped: true)
+    }
+
+    /// AgentCLIConnection unwraps the JSON-RPC result before returning it.
+    static func readResultPayload(_ data: Data, wrapped: Bool = false) throws -> [Bucket] {
         struct Result: Decodable {
             let rateLimits: WireBucket?
             let rateLimitsByLimitId: [String: WireBucket]?
         }
         struct Reply: Decodable { let result: Result }
-        let result = try JSONDecoder().decode(Reply.self, from: data).result
+        let result = try wrapped ? JSONDecoder().decode(Reply.self, from: data).result : JSONDecoder().decode(Result.self, from: data)
         let buckets = result.rateLimitsByLimitId?.compactMap { key, value in value.bucket(key: key) } ?? []
         if !buckets.isEmpty { return buckets }
         return result.rateLimits?.bucket().map { [$0] } ?? []
@@ -128,6 +133,18 @@ enum InstalledCodexCLI {
         "-c", "features.plugins=false", "-c", "features.apps=false",
     ]
 
+    static var userProfile: URL {
+        if let path = ProcessInfo.processInfo.environment["CODEX_HOME"], path.hasPrefix("/") {
+            return URL(fileURLWithPath: path, isDirectory: true)
+        }
+        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex", isDirectory: true)
+    }
+
+    static func privateProfile(appHome: String) -> URL {
+        URL(fileURLWithPath: appHome, isDirectory: true)
+            .appendingPathComponent("InstalledCLI/Profile", isDirectory: true)
+    }
+
     static var candidateURLs: [URL] {
         let home = FileManager.default.homeDirectoryForCurrentUser
         return [home.appendingPathComponent(".local/bin/codex").path,
@@ -185,14 +202,16 @@ enum InstalledCodexCLI {
     }
 
     static func unavailableTask(threadID: String, modelID: String, error: Error) -> AgentTask {
-        AgentTask(id: threadID, runtimeThreadID: threadID, title: "Codex CLI chat",
+        var task = AgentTask(id: threadID, runtimeThreadID: threadID, title: "Codex CLI chat",
                   summary: error.localizedDescription, status: .failed, updatedAt: .distantPast,
                   workspace: "", model: modelID,
                   entries: [TimelineEntry(kind: .system, title: "CLI history unavailable", body: error.localizedDescription)])
+        task.historyLoadError = error.localizedDescription
+        return task
     }
 
-    /// The installed CLI shares its login and history with Terminal. Only read
-    /// threads that were created by Kolmogor and recorded in its private index.
+    /// Old entries are bare model IDs. New entries identify a thread committed
+    /// to the private profile, including migrated threads with their original ID.
     struct Threads {
         let directory: URL
         init(home: String) {
@@ -201,13 +220,18 @@ enum InstalledCodexCLI {
         func save(threadID: String, modelID: String) throws {
             guard UUID(uuidString: threadID) != nil, InstalledCodexCLI.slug(modelID) != nil else { throw Failure.unavailable }
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            try Data(modelID.utf8).write(to: directory.appendingPathComponent(threadID), options: .atomic)
+            try Data(("private-v1\n" + modelID).utf8).write(to: directory.appendingPathComponent(threadID), options: .atomic)
         }
-        func model(threadID: String) throws -> String? {
+        func model(threadID: String) throws -> String? { try entry(threadID: threadID)?.model }
+
+        func entry(threadID: String) throws -> (model: String, isPrivate: Bool)? {
             guard UUID(uuidString: threadID) != nil else { return nil }
             do {
-                let model = try String(contentsOf: directory.appendingPathComponent(threadID), encoding: .utf8)
-                return InstalledCodexCLI.slug(model) == nil ? nil : model
+                let value = try String(contentsOf: directory.appendingPathComponent(threadID), encoding: .utf8)
+                let prefix = "private-v1\n"
+                let isPrivate = value.hasPrefix(prefix)
+                let model = isPrivate ? String(value.dropFirst(prefix.count)) : value
+                return InstalledCodexCLI.slug(model) == nil ? nil : (model, isPrivate)
             } catch let error as CocoaError where error.code == .fileReadNoSuchFile { return nil }
         }
         func entries() throws -> [String: String] {

@@ -1,11 +1,11 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'octane';
+import { useLayoutEffect, useMemo, useRef } from 'octane';
 import { Button } from '@octanejs/shadcn/Button';
-import { AgentStatusIcon } from './AgentStatusIcon';
+import { AgentAvatar, agentAvatarURL } from './AgentAvatar';
 import { Icon } from './Icon';
 import { sidebarRowHeight, useSidebarWindow } from './sidebarWindow';
 import { TaskActivityIndicator } from './TaskActivityIndicator';
 import { displayedConversationID } from './completionAcknowledgment';
-import { isTaskActive, sidebarAgentStatus, startSidebarClock } from './sidebarActivity';
+import { sidebarAgentStatus } from './sidebarActivity';
 import type { AppSnapshot, NativeAction, TaskSnapshot, WorkspaceBrowser, WorkspaceTab } from './types';
 
 type Item = {
@@ -13,7 +13,7 @@ type Item = {
   updatedAt: number; task?: TaskSnapshot; browser?: WorkspaceBrowser;
 };
 type Action = (action: NativeAction) => void;
-const keyOf = (ref: WorkspaceTab) => ref.kind + ':' + ref.id;
+const keyOf = (ref: WorkspaceTab) => ref.kind + ':' + ref.id.toLowerCase();
 
 export function sidebarIsCompact(snapshot: AppSnapshot): boolean {
   return Boolean(snapshot.isTaskSidebarCollapsed && !snapshot.isTaskSidebarPeeked);
@@ -28,7 +28,7 @@ export function workspaceItems(snapshot: AppSnapshot, search: string): Item[] {
     available.set(keyOf(ref), { ref, task, title, open: false, pinned: false, updatedAt: task.updatedAt,
       searchText: [title, task.title, task.summary, task.workspace].join(' ') });
   }
-  if (needle) {
+  if (needle || !snapshot.mixesBrowserTabsInSidebar) {
     for (const chat of snapshot.savedChats ?? []) {
       const ref: WorkspaceTab = { kind: 'agent', id: chat.id };
       const title = snapshot.agentNames?.[chat.id.toLowerCase()] || chat.title;
@@ -50,19 +50,27 @@ export function workspaceItems(snapshot: AppSnapshot, search: string): Item[] {
     const key = keyOf(ref), item = available.get(key);
     if (item) {
       item.open = true;
-      item.pinned = index < (snapshot.workspacePinnedCount ?? 0);
+      item.pinned = Boolean(snapshot.mixesBrowserTabsInSidebar) && index < (snapshot.workspacePinnedCount ?? 0);
       open.push(item);
       available.delete(key);
     }
   }
-  if (!needle) return open;
-  const closed = Array.from(available.values()).filter(item => item.ref.kind === 'agent');
+  if (!needle && snapshot.mixesBrowserTabsInSidebar) return open;
+  const prior = new Set(snapshot.priorAgentConversationIDs);
+  const closed = Array.from(available.values()).filter(item => {
+    if (item.ref.kind !== 'agent') return false;
+    if (needle) return true;
+    if (prior.has(item.ref.id.toLowerCase())) return false;
+    return !item.task || item.task.status !== 'Draft' || item.task.hasBoundThread || Boolean(snapshot.agentNames?.[item.ref.id]);
+  });
   const items = open.concat(closed.sort((a, b) => b.updatedAt - a.updatedAt));
   return items.filter(item => item.searchText.toLocaleLowerCase().includes(needle));
 }
 
 // Headings occupy one row so shortcuts, virtual scrolling and the compact rail share the same geometry.
-function sidebarRows(items: Item[]): (Item | 'pinned' | 'tabs')[] {
+function sidebarRows(items: Item[], showLibrary: boolean): (Item | 'pinned' | 'tabs' | 'saved')[] {
+  const firstSaved = showLibrary ? items.findIndex(item => !item.open) : -1;
+  if (firstSaved >= 0) return [...sidebarRows(items.slice(0, firstSaved), false), 'saved', ...items.slice(firstSaved)];
   if (!items[0]?.pinned) return items;
   const firstRegular = items.findIndex(item => !item.pinned);
   if (firstRegular === -1) return ['pinned', ...items];
@@ -76,27 +84,19 @@ function SiteIcon({ tab }: { tab: WorkspaceBrowser }) {
   return letter ? <span aria-hidden="true" className="site-initial">{letter}</span> : <Icon name="browser" size={16} />;
 }
 
-export function WorkspaceSidebar({ snapshot, search, setSearch, nativeHost, post }: {
-  snapshot: AppSnapshot; search: string; setSearch: (value: string) => void; nativeHost: boolean; post: Action;
+export function WorkspaceSidebar({ snapshot, search, setSearch, nativeHost, post, onNewChat }: {
+  snapshot: AppSnapshot; search: string; setSearch: (value: string) => void; nativeHost: boolean; post: Action; onNewChat?: () => void;
 }) {
-  const [now, setNow] = useState(() => Date.now() / 1000);
   const dragging = useRef<WorkspaceTab | null>(null);
   const tabList = useRef<HTMLElement | null>(null);
-  const active = snapshot.tasks.some(isTaskActive);
   const collapsed = sidebarIsCompact(snapshot);
   const viewedChat = displayedConversationID(snapshot);
-  useEffect(() => {
-    if (collapsed || !active) return;
-    return startSidebarClock(setNow, { now: () => Date.now() / 1000, everySecond: (tick) => {
-      const timer = window.setInterval(tick, 1000); return () => window.clearInterval(timer);
-    } });
-  }, [active, collapsed]);
   const items = useMemo(() => workspaceItems(snapshot, search), [snapshot, search]);
-  const rows = useMemo(() => sidebarRows(items), [items]);
+  const rows = useMemo(() => sidebarRows(items, !snapshot.mixesBrowserTabsInSidebar), [items, snapshot.mixesBrowserTabsInSidebar]);
   const { start, end } = useSidebarWindow(tabList, rows.length);
   const selectedTab = snapshot.primaryBrowserID
-    ? 'browser:' + snapshot.primaryBrowserID
-    : 'agent:' + (snapshot.savedChatSelection?.id ?? snapshot.selectedTaskID);
+    ? 'browser:' + snapshot.primaryBrowserID.toLowerCase()
+    : 'agent:' + (snapshot.savedChatSelection?.id ?? snapshot.selectedTaskID ?? '').toLowerCase();
   useLayoutEffect(() => {
     if (tabList.current) tabList.current.scrollTop = 0;
   }, [search]);
@@ -112,7 +112,7 @@ export function WorkspaceSidebar({ snapshot, search, setSearch, nativeHost, post
       if (index >= 0) list.scrollTop = index * sidebarRowHeight;
     }
   }, [selectedTab]);
-  const noun = snapshot.mixesBrowserTabsInSidebar ? 'tabs' : 'chats';
+  const noun = snapshot.mixesBrowserTabsInSidebar ? 'tabs' : 'agents';
   const searchLabel = 'Search ' + noun;
   const select = (item: Item) => {
     if (item.ref.kind === 'agent') post({ action: 'selectTask', id: item.ref.id });
@@ -135,6 +135,11 @@ export function WorkspaceSidebar({ snapshot, search, setSearch, nativeHost, post
     onMouseLeave={() => { if (!nativeHost && snapshot.isTaskSidebarCollapsed) post({ action: 'setTaskSidebarPeeked', peeked: false }); }}>
     <div className="window-drag-strip" style={snapshot.titlebarHeight ? { height: snapshot.titlebarHeight + 'px' } : undefined}>
       {!snapshot.mixesBrowserTabsInSidebar && !nativeControls && sidebarToggle}
+      {!snapshot.mixesBrowserTabsInSidebar && !nativeControls && onNewChat && (
+        <Button variant="ghost" size="icon-xs" aria-label="New agent" title="New agent (⇧⌘N)" onClick={onNewChat}>
+          <Icon name="compose" size={18} />
+        </Button>
+      )}
     </div>
     {snapshot.mixesBrowserTabsInSidebar && <div className="sidebar-controls-row">
       {sidebarToggle}
@@ -185,11 +190,11 @@ export function WorkspaceSidebar({ snapshot, search, setSearch, nativeHost, post
       {snapshot.pendingApprovalCount > 0 && <div className="nav-button approval-nav" role="status"><Icon name="info" size={17} />
         <span className={collapsed ? 'sr-only' : undefined}>Native approval</span><span className="count-pill">{snapshot.pendingApprovalCount}</span></div>}
     </nav>}
-    <nav ref={tabList} style={{ '--sidebar-row-height': sidebarRowHeight + 'px' }} className={'task-list' + (collapsed ? ' agent-rail' : '')} aria-label={snapshot.mixesBrowserTabsInSidebar ? 'Tabs' : 'Chats'}>
+    <nav ref={tabList} style={{ '--sidebar-row-height': sidebarRowHeight + 'px' }} className={'task-list' + (collapsed ? ' agent-rail' : '')} aria-label={snapshot.mixesBrowserTabsInSidebar ? 'Tabs' : 'Agents'}>
       {start > 0 && <div aria-hidden="true" style={{ height: start * sidebarRowHeight + 'px' }} />}
       {rows.slice(start, end).map((item,index) => {
         if (typeof item === 'string') {
-          const heading = item === 'pinned' ? 'Pinned' : snapshot.mixesBrowserTabsInSidebar ? 'Tabs' : 'Chats';
+          const heading = item === 'saved' ? 'Saved agents' : item === 'pinned' ? 'Pinned' : snapshot.mixesBrowserTabsInSidebar ? 'Tabs' : 'Agents';
           const dividerOnly = item === 'tabs' && snapshot.mixesBrowserTabsInSidebar;
           return <h2 key={item} className="sidebar-section-heading" data-section={item} title={dividerOnly ? undefined : heading}>
             {item === 'pinned' && <Icon name="pin" size={13} />}
@@ -200,10 +205,12 @@ export function WorkspaceSidebar({ snapshot, search, setSearch, nativeHost, post
         const selected = keyOf(item.ref) === selectedTab;
         const label = status ? item.title + (status === 'working' ? ' — Working' : ' — Ready to read') : item.title;
         const pinLabel = item.pinned ? 'Unpin tab' : item.browser?.pinIsTemporary ? 'Pin tab for this session' : 'Pin tab';
+        const showTabButtons = item.open && !collapsed && Boolean(snapshot.mixesBrowserTabsInSidebar);
+        const allowContextMenu = nativeHost && (item.open || (!snapshot.mixesBrowserTabsInSidebar && item.ref.kind === 'agent'));
         return <div key={keyOf(item.ref)} className="workspace-tab-row" data-pinned={item.pinned ? 'true' : undefined}
           data-drag-id={item.ref.id} data-drag-kind={item.ref.kind} draggable={item.open}
           onContextMenu={event => {
-            if (!nativeHost || !item.open) return;
+            if (!allowContextMenu) return;
             event.preventDefault();
             post({ action: 'showWorkspaceTabMenu', tab: item.ref });
           }}
@@ -220,7 +227,7 @@ export function WorkspaceSidebar({ snapshot, search, setSearch, nativeHost, post
           onDragEnd={() => { dragging.current = null; }}
           onDragOver={event => { if (item.open && dragging.current) event.preventDefault(); }}
           onDrop={event => { event.preventDefault(); if (item.open && dragging.current) post({ action: 'moveWorkspaceTab', tab: dragging.current, target: item.ref }); dragging.current = null; }}>
-          <Button variant="ghost" className={'task-row' + (collapsed ? ' agent-rail-button' : '') + (selected ? ' selected' : '')}
+          <Button variant="ghost" className={'task-row' + (item.browser ? '' : ' task-row-chat') + (collapsed ? ' agent-rail-button' : '') + (selected ? ' selected' : '')}
             aria-label={label} title={label} data-agent-status={status}
             data-tab-kind={item.ref.kind} aria-current={selected ? 'page' : undefined} onClick={() => select(item)}
             onKeyDown={event => {
@@ -228,15 +235,15 @@ export function WorkspaceSidebar({ snapshot, search, setSearch, nativeHost, post
               event.preventDefault(); const neighbor = rows[start + index + (event.key === 'ArrowUp' ? -1 : 1)];
               if (typeof neighbor !== 'string' && neighbor?.open) post({ action: 'moveWorkspaceTab', tab: item.ref, target: neighbor.ref });
             }}>
-            {item.browser ? <SiteIcon tab={item.browser} /> : <AgentStatusIcon taskID={item.ref.id} />}
+            {item.browser ? <SiteIcon tab={item.browser} /> : <AgentAvatar src={agentAvatarURL(snapshot, item.ref.id)} size={20} />}
             {!collapsed && <span className="task-row-title">{item.title}</span>}
-            {item.task && <TaskActivityIndicator task={item.task} status={status} compact={collapsed} now={now} />}
+            {item.task && <TaskActivityIndicator task={item.task} status={status} overAvatar={collapsed && !item.browser} />}
           </Button>
-          {item.open && !collapsed && <Button variant="ghost" size="icon-xs" className="workspace-pin"
+          {showTabButtons && <Button variant="ghost" size="icon-xs" className="workspace-pin"
             aria-label={pinLabel + ': ' + item.title} title={pinLabel}
             onClick={() => post({ action: 'setWorkspaceTabPinned', tab: item.ref, pinned: !item.pinned })}>
             <Icon name={item.pinned ? 'unpin' : 'pin'} size={13} /></Button>}
-          {item.open && !collapsed && <Button variant="ghost" size="icon-xs" className="workspace-close" aria-label={'Close tab: ' + item.title}
+          {showTabButtons && <Button variant="ghost" size="icon-xs" className="workspace-close" aria-label={'Close tab: ' + item.title}
             title="Close tab" onClick={() => post({ action: 'closeWorkspaceTab', tab: item.ref })}><Icon name="x" size={12} /></Button>}
         </div>;
       })}

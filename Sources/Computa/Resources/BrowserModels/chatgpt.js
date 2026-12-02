@@ -123,6 +123,14 @@ function websiteChatHeaderPresentation(value, negativeCompact = false) {
   const normalized = websiteModelNormalize(value);
   const canonical = websiteChatPowers.find(power => power.label === normalized);
   if (canonical) return { kind: 'canonical', power: canonical };
+  // The Chat picker also renders "6.2 Medium". Its version is a constraint on
+  // the checked family, never a substitute for reading the numbered radio.
+  const versioned = /^(?:(Thinking effort)( ?))?([0-9.]+) (.+)$/.exec(normalized);
+  const joined = versioned?.[1] && !versioned[2];
+  if (versioned && (!joined || negativeCompact) && websiteChatFamilyVersion('GPT-' + versioned[3])) {
+    const power = websiteChatPowers.find(item => item.label === versioned[4]);
+    if (power) return { kind: joined ? 'versioned_power_compact' : 'versioned_power', family: 'GPT-' + versioned[3], power };
+  }
   const composite = websiteChatPowers.find(power => 'Thinking effort ' + power.label === normalized);
   if (composite) return { kind: 'generic_power', power: composite };
   // Historical textContent reconstruction can lose rendered block separators.
@@ -130,9 +138,6 @@ function websiteChatHeaderPresentation(value, negativeCompact = false) {
   const compact = negativeCompact && websiteChatPowers.find(power => 'Thinking effort' + power.label === normalized);
   if (compact) return { kind: 'generic_power_compact', power: compact };
   return { kind: normalized === '' ? 'empty' : normalized === 'Thinking effort' ? 'generic' : 'unknown', power: null };
-}
-function websiteChatHeaderPower(trigger) {
-  return websiteChatHeaderPresentation(trigger?.innerText).power;
 }
 function websiteChatHeaderTextShape(value) {
   const present = typeof value === 'string';
@@ -151,6 +156,7 @@ function websiteChatHeaderTextShape(value) {
 // continuity after a full associated-menu proof on this exact owned header.
 function websiteChatClosedHeaderMatches(state, power, pin = globalThis.__computaChatPresetPin) {
   if (!state.closedPresentation || !websiteChatPowerValid(power)) return false;
+  if (state.headerFamily && state.headerFamily !== pin?.selection?.family?.key) return false;
   if (state.headerPower) return state.headerPower.key === power.key;
   return state.headerPresentation && pin?.genericHeaderVerified === state.trigger
     && pin.headerTrigger === state.trigger && pin.owner === globalThis.__computaModelOwner
@@ -158,15 +164,16 @@ function websiteChatClosedHeaderMatches(state, power, pin = globalThis.__computa
 }
 // The optional predecessor is private to one fresh Power-step rendering wait.
 // Established selections always pass only their single pinned expected power.
-function websiteChatHeaderMutationMismatch(records, trigger, expected, diagnostic = null, previous = null) {
+function websiteChatHeaderMutationMismatch(records, trigger, expected, diagnostic = null, previous = null, family = null) {
   if (!trigger || !expected) return false;
   const fail = (stage, rule) => {
     if (diagnostic && diagnostic.rule == null) { diagnostic.stage = stage; diagnostic.rule = rule; }
     return true;
   };
   const different = value => {
-    const power = websiteChatHeaderPresentation(value, true).power;
-    return !!power && power.key !== expected.key && power.key !== previous?.key;
+    const caption = websiteChatHeaderPresentation(value, true);
+    return !!(caption.family && family && caption.family !== family)
+      || !!caption.power && caption.power.key !== expected.key && caption.power.key !== previous?.key;
   };
   if (different(trigger.innerText)) return fail('current', 'current_power');
   // Current ancestry loses an attached header child that changed and detached
@@ -288,7 +295,7 @@ function websiteChatObservePinnedHeader(pin, trigger, records) {
   if (globalThis.__computaChatPresetPin !== pin || pin.owner !== globalThis.__computaModelOwner
     || pin.document !== document || window !== window.top || location.origin !== 'https://chatgpt.com') return;
   const diagnostic = {};
-  if (websiteChatHeaderMutationMismatch(records, trigger, pin.selection.power, diagnostic))
+  if (websiteChatHeaderMutationMismatch(records, trigger, pin.selection.power, diagnostic, null, pin.selection.family.key))
     websiteChatInvalidatePin(pin, 'header_mutation', Object.freeze(diagnostic), 'pinned_header');
 }
 function websiteChatDrainPinnedMutations(pin) {
@@ -363,6 +370,9 @@ function websiteChatPickerState() {
     if (lines.length < 1 || lines.length > 2 || lines.length === 2
       && !/^Leaving on [A-Z][a-z]+ [0-9]{1,2}$/.test(lines[1])) return null;
     const label = lines[0];
+    // The website offers Latest alongside numbered families. It is a real
+    // radio row, but never a verified version or an offered concrete model.
+    if (label === 'Latest' && lines.length === 1) return { key: label, label };
     if (label.length > 128 || !/^GPT-[0-9]+(?:\.[0-9]+)*(?: [A-Za-z][A-Za-z0-9-]*)?$/.test(label)) return null;
     return { key: label, label };
   };
@@ -416,7 +426,8 @@ function websiteChatPickerState() {
     || !['true', 'false'].includes(control.node.getAttribute('aria-checked'))
     || /^GPT-[0-9]+(?:\.[0-9]+)*$/.test(control.choice.label) && !websiteChatFamilyVersion(control.choice.label))
     || sliders.length > 1 || powerItems.length > 1 || !!slider && recognizedPowerIndex === null;
-  const headerPower = enabled(trigger) ? websiteChatHeaderPower(trigger) : null;
+  const caption = enabled(trigger) ? websiteChatHeaderPresentation(trigger.innerText) : null;
+  const headerPower = caption?.power ?? null;
   const closedPresentation = enabled(trigger) && !topMenu && allMenus.length === 0
     && [null, 'false'].includes(trigger.getAttribute('aria-expanded'))
     && [null, 'closed'].includes(trigger.getAttribute('data-state'));
@@ -425,7 +436,7 @@ function websiteChatPickerState() {
     && physicalSlider.closest('[role="menuitem"][aria-label="Power"]') === physicalPowerItem
     && physicalSlider.closest('[role="menu"]') === topMenu ? physicalSlider : null;
   return { provider: 'chatgpt', trigger, triggerCount: triggers.length, triggerCandidates, topMenu, secondary,
-    headerPower, headerPresentation, closedPresentation, semanticSlider,
+    headerPower, headerFamily: caption?.family ?? null, headerPresentation, closedPresentation, semanticSlider,
     nestedMenu: familyRows.length ? topMenu : null, menus: topMenu ? [topMenu] : [], allMenus, physicalMenus,
     controls: familyControls.filter(control => control.choice), choices: [], selected: null, evidence: null,
     familyControls, offered: plain.map(choice => choice.label), newest,
@@ -611,7 +622,7 @@ async function websiteChatObserveSelection(request, expected, freshGuard = null,
     && (!mutable || freshGuard(false) === true);
   let trigger = null, selectionChanged = false, dismissedPopup = null, readStage = 'initial_observation';
   let primaryOpened = false, secondaryOpened = false, closeAttempted = false, observedProof = false;
-  let headerExpected = null, proofLocked = false, headerObserved = false, finalPowerState = null;
+  let verifiedFamily = null, headerExpected = null, proofLocked = false, headerObserved = false, finalPowerState = null;
   let remount = null, remountClaimed = false;
   let prepareOpening = null, insertOpening = null, genericPowerRecheck = false;
   let firstVerificationOpeningDiagnostic = null;
@@ -674,7 +685,7 @@ async function websiteChatObserveSelection(request, expected, freshGuard = null,
   const tracked = new Map();
   const observeHeader = records => {
     const diagnostic = {};
-    if (websiteChatHeaderMutationMismatch(records, trigger, headerExpected, diagnostic, changingPowerHeader)) {
+    if (websiteChatHeaderMutationMismatch(records, trigger, headerExpected, diagnostic, changingPowerHeader, verifiedFamily || globalThis.__computaChatPresetPin?.selection?.family?.key)) {
       selectionChanged = true;
       if (remount && owned()) websiteChatInvalidatePin(remount.pin, 'header_mutation', Object.freeze(diagnostic), 'remount_header');
     }
@@ -755,6 +766,8 @@ async function websiteChatObserveSelection(request, expected, freshGuard = null,
       headerObserved = true;
       headerObserver.observe(trigger, { subtree: true, childList: true, characterData: true, characterDataOldValue: true });
     }
+    const expectedFamily = verifiedFamily || pin?.selection?.family?.key;
+    if (expectedFamily && current.headerFamily && current.headerFamily !== expectedFamily) throw failure('model_mismatch');
     if (headerExpected && current.headerPower && current.headerPower.key !== headerExpected.key
       && current.headerPower.key !== changingPowerHeader?.key) throw failure('model_mismatch');
     if (headerExpected && current.closedPresentation && !current.headerPower && !current.headerPresentation)
@@ -1499,6 +1512,7 @@ async function websiteChatObserveSelection(request, expected, freshGuard = null,
     }
     if (!familyState.checkedFamily || familyState.checkedFamily.key !== familyState.newest.key) return failure('model_mismatch');
     const family = familyState.checkedFamily, offered = familyState.offered;
+    verifiedFamily = family.key;
     const portalPath = websiteChatPopupPath(familyState.topMenu);
     if (genericHeader && mutable) { observer.takeRecords?.(); tracked.clear(); }
     proofLocked = true;
@@ -1715,7 +1729,7 @@ function websiteModelFamilyLabel(provider, value) {
 function websiteModelSafeTriggerLabel(value) {
   const label = websiteModelNormalize(value);
   if (!label || label.length > 160 || /[\u0000-\u001F\u007F]/.test(label)) return null;
-  if (label === 'Select ChatGPT model') return label;
+  if (label === 'Select ChatGPT model' || label === 'Open mode picker, currently Auto') return label;
   if (/^Open mode picker, currently (?:Gemini )?(?:(?:[0-9]+(?:\.[0-9]+)? )?(?:Pro|Flash|Flash-Lite|Argon|Hydrogen|Carbon))$/.test(label)) return label;
   if (/^Model: (?:Sonnet|Haiku|Opus|Fable) [0-9]+(?:\.[0-9]+)?(?: (?:Low|Medium|High|Extra|Extended|Max))?$/.test(label)) return label;
   return null;
@@ -1732,7 +1746,7 @@ function websiteModelPickerState(provider) {
   const isTrigger = node => {
     const label = websiteModelSafeTriggerLabel(node.getAttribute('aria-label')) || '';
     return provider === 'chatgpt' ? label === 'Select ChatGPT model'
-      : provider === 'gemini' ? /^Open mode picker, currently (?:Gemini )?(?:[0-9]+(?:\.[0-9]+)? )?(?:Pro|Flash|Flash-Lite|Argon|Hydrogen|Carbon)$/.test(label)
+      : provider === 'gemini' ? label.startsWith('Open mode picker, currently ')
         : /^Model: (?:Sonnet|Haiku|Opus|Fable) [0-9]+(?:\.[0-9]+)?(?: (?:Low|Medium|High|Extra|Extended|Max))?$/.test(label);
   };
   const triggerScan = nodes('button[aria-label], [role="button"][aria-label]');
@@ -1749,6 +1763,7 @@ function websiteModelPickerState(provider) {
   });
   const topMenus = trigger ? associated(trigger) : [];
   const topMenu = topMenus.length === 1 ? topMenus[0] : null;
+  const geminiAuto = provider === 'gemini' && trigger?.getAttribute('aria-label') === 'Open mode picker, currently Auto';
   const named = (node, value) => {
     if (provider === 'chatgpt') return websiteModelNormalize(node.getAttribute('aria-label') || node.innerText || node.textContent) === value;
     const aria = websiteModelNormalize(node.getAttribute('aria-label'));
@@ -1828,6 +1843,9 @@ function websiteModelPickerState(provider) {
       // Keep unknown selected rows subject to the ambiguity checks below.
       if (provider === 'gemini' && !choice && option.getAttribute('role') === 'menuitem'
           && ['Low', 'High'].some(label => named(option, label))) continue;
+      // Auto opens the family picker but never proves an explicit model. Any named
+      // selection reported while the trigger still says Auto is contradictory.
+      if (geminiAuto && !choice && option.getAttribute('role') === 'menuitem' && named(option, 'Auto')) continue;
       let indicatorSelected = false;
       if (provider === 'gemini' && option.getAttribute('role') === 'menuitem') {
         const markers = [...option.querySelectorAll('[aria-label="Selected"]')].slice(0, 128)
@@ -1847,7 +1865,7 @@ function websiteModelPickerState(provider) {
       ? control.node.getAttribute('aria-selected') === 'true' : control.node.getAttribute('aria-checked') === 'true');
   const header = trigger && visible(trigger) ? family(trigger) : null;
   const menuSelected = checked.length === 1 ? checked[0].choice : null;
-  const conflicting = !!header && !!menuSelected && !websiteModelChoiceEqual(header, menuSelected);
+  const conflicting = geminiAuto ? !!header || !!menuSelected : !!header && !!menuSelected && !websiteModelChoiceEqual(header, menuSelected);
   const selectionAmbiguous = checked.length > 1;
   const selected = !duplicate && !conflicting && !indicatorInvalid && !selectionAmbiguous
     ? menuSelected || (!indicatorScope ? header : null) : null;
@@ -1856,6 +1874,19 @@ function websiteModelPickerState(provider) {
   return { provider, trigger, triggerCount: triggers.length, triggerCandidates, topMenu, secondary, nestedMenu, menus, allMenus, physicalMenus, choices: duplicate ? [] : choices,
     controls: duplicate ? [] : controls, selected, evidence, duplicate, conflicting, indicatorInvalid, selectionAmbiguous,
     navigationAmbiguous: secondaries.length > 1, physical, visible, enabled, family, triggerScan, outside };
+}
+// Gemini can open a periodic-table picker from the same model button. Its
+// element tiles do not establish a versioned model. Switch only its scoped
+// view control, then require the ordinary associated menu and checked row.
+function websiteGeminiCompactControl(state) {
+  if (state.provider !== 'gemini') return null;
+  const grids = [...document.querySelectorAll('compact-periodic-picker')].filter(state.visible);
+  if (grids.length !== 1 || !state.outside(grids[0])) return null;
+  const grid = grids[0], popover = grid.closest('.periodic-compact'), pane = grid.closest('.cdk-overlay-pane');
+  if (!pane || !popover || !pane.contains(popover) || !popover.classList.contains('popover-menu')
+    || popover.getAttribute('data-test-id') === null) return null;
+  const buttons = [...grid.querySelectorAll('button')].filter(node => node.classList.contains('list-view-btn'));
+  return buttons.length === 1 && state.enabled(buttons[0]) && state.outside(buttons[0]) ? buttons[0] : null;
 }
 function websiteClaudeRememberModelTrigger(provider, trigger, owner, url) {
   if (provider !== 'claude') return;
@@ -2557,9 +2588,26 @@ async function websiteModelReadEvidence(provider, expected, openingRecovery = nu
           return failure('model_unverified');
         primaryOpened = true;
         readStage = 'primary_open_requested';
+        const mayOpenCompact = provider === 'gemini' && !document.querySelectorAll('compact-periodic-picker').length;
         trigger.click();
-        const acknowledged = await websiteModelWaitForChange(recovery ? Math.min(until, Date.now() + 900) : until,
-          () => !unchanged() || !!websiteModelPickerState(provider).topMenu);
+        const pickerMounted = () => {
+          if (!unchanged()) return true;
+          const current = websiteModelPickerState(provider);
+          return !!current.topMenu || mayOpenCompact && !!websiteGeminiCompactControl(current);
+        };
+        let acknowledged = await websiteModelWaitForChange(recovery ? Math.min(until, Date.now() + 900) : until, pickerMounted);
+        if (acknowledged && mayOpenCompact && unchanged()) {
+          const current = websiteModelPickerState(provider), list = websiteGeminiCompactControl(current);
+          if (list && !current.topMenu) {
+            if (current.trigger !== trigger || current.triggerCount !== 1 || current.triggerCandidates.length !== 1
+              || !current.enabled(trigger) || trigger.getAttribute('aria-expanded') !== 'true'
+              || current.physicalMenus.length || current.duplicate || current.conflicting || current.indicatorInvalid)
+              return failure('model_unverified');
+            readStage = 'compact_list_requested';
+            list.click();
+            acknowledged = await websiteModelWaitForChange(until, () => !unchanged() || !!websiteModelPickerState(provider).topMenu);
+          }
+        }
         if (!acknowledged) {
           const current = websiteModelPickerState(provider);
           if (recovery && unchanged() && Date.now() < until && current.evidence) continue;
@@ -3316,8 +3364,13 @@ function chatGPTPreparationResult(observed) {
 function websiteChatProvisionalHeaderRecords(pin, pending, records) {
   if (pending.completed || pin.invalidated === true) return;
   const proving = pending.proofLease != null && globalThis.__computaChatActiveInvocation === pending.proofLease;
-  const allowed = value => typeof value === 'string' && value.length <= 128
-    && ['', pending.power.label, ...(proving ? ['Thinking effort'] : [])].includes(websiteModelNormalize(value));
+  const allowed = value => {
+    if (typeof value !== 'string' || value.length > 128) return false;
+    const caption = websiteChatHeaderPresentation(value);
+    return caption.kind === 'empty' || proving && caption.kind === 'generic'
+      || caption.kind === 'canonical' && caption.power.key === pending.power.key
+      || caption.kind === 'versioned_power' && caption.family === pending.family && caption.power.key === pending.power.key;
+  };
   const diagnostic = {};
   const reject = (stage, rule, value) => {
     if (value && diagnostic.rule == null) { diagnostic.stage = stage; diagnostic.rule = rule; } return value;
@@ -3325,10 +3378,14 @@ function websiteChatProvisionalHeaderRecords(pin, pending, records) {
   // WebKit concatenates the two labels of the replacement span in textContent.
   // During this exact remount proof it is neutral history only when it names
   // the pinned power. The rendered picker still has to prove family and power.
-  const allowedChild = node => allowed(node.textContent || '') || proving && node.tagName === 'SPAN'
-    && websiteChatHeaderPresentation(node.textContent, true).power?.key === pending.power.key;
+  const allowedChild = node => {
+    if (allowed(node.textContent || '')) return true;
+    if (!proving || node.tagName !== 'SPAN') return false;
+    const caption = websiteChatHeaderPresentation(node.textContent, true);
+    return caption.power?.key === pending.power.key && (!caption.family || caption.family === pending.family);
+  };
   const changed = reject('records', 'record_limit', records.length > 512)
-    || websiteChatHeaderMutationMismatch(records, pending.header, pending.power, diagnostic)
+    || websiteChatHeaderMutationMismatch(records, pending.header, pending.power, diagnostic, null, pending.family)
     || records.some(record => record.type === 'characterData'
       ? reject('character_data', 'provisional_old', !allowed(record.oldValue))
         || reject('character_data', 'provisional_current', !allowed(record.target?.textContent))
@@ -3361,6 +3418,7 @@ function websiteChatDrainProvisionalHeader(pin) {
     || reject('trigger_identity', current.trigger !== pending.header)
     || reject('trigger_enabled', !current.enabled(pending.header))
     || reject('closed_presentation', !proving && !current.closedPresentation)
+    || reject('selection_family', current.headerFamily && current.headerFamily !== pending.family)
     || reject('header_power', current.headerPower && current.headerPower.key !== pending.power.key)
     || reject('header_presentation', !current.headerPower && !(proving && current.headerPresentation))
     || reject('duplicate', current.duplicate)
@@ -3391,6 +3449,7 @@ function websiteChatClaimProvisionalHeader(pin, current, diagnostic = null) {
     || reject('trigger_missing', !current.trigger)
     || reject('trigger_disabled', !current.enabled(current.trigger))
     || reject('closed_presentation', !current.closedPresentation)
+    || reject('selection_family', current.headerFamily && current.headerFamily !== pin.selection.family.key)
     || reject('header_power', current.headerPower?.key !== pin.selection.power.key)
     || reject('product', !chatGPTProductModeProof())
     || reject('temporary', !chatGPTTemporaryVerified())) return false;
@@ -4545,6 +4604,9 @@ function chatGPTSubmissionCanonical(text) {
 // general or parsed JSON equivalence. The complete original outbound digest
 // remains the authority. Pins last only for this invocation's awaited reads.
 const chatGPTSubmissionPresentationPins = new WeakMap();
+// A scoped Show more click may update the same body on a later render. The
+// old, still-clipped render may be read again before that mutation arrives.
+const chatGPTExpandingPresentation = new WeakMap();
 function chatGPTSubmissionExpectedBody(body) {
   const roots = chatGPTMessageRoots('user'), state = globalThis.__computaChatSubmissionState;
   for (const record of [state?.pending, state?.lastVerified]) {
@@ -4592,13 +4654,20 @@ function chatGPTSubmissionBodyText(body, expected = chatGPTSubmissionExpectedBod
     }
     const reconstructed = chatGPTSubmissionCanonical(prefix.textContent + '```\n' + text.textContent
       + (suffix ? '\n```' + suffix.textContent : ''));
-    // A clipped code block is only an exact prefix eligible for the existing
-    // one-click expansion. It has no marker and cannot bind a submission.
-    if (suffix ? reconstructed !== expected : !reconstructed || reconstructed.length >= expected.length
-      || !expected.startsWith(reconstructed)) return null;
+    // The website can clip inside the code block or in the text following it.
+    // Only a complete, exactly placed code block can have a rendered suffix.
+    // A proper prefix can request expansion but cannot satisfy the outbound digest.
+    if (prefix.textContent !== expected.slice(0, start + begin.length)
+      || suffix && text.textContent !== framed.slice(4, -4)
+      || !reconstructed || !expected.startsWith(reconstructed)
+      || !suffix && reconstructed.length >= expected.length) return null;
     const nodes = [prefix, pre, code, text, suffix || null];
     if (previous && (previous.expected !== expected || previous.nodes.some((node, index) => node !== nodes[index])
-      || previous.text !== reconstructed)) return null;
+      || previous.text !== reconstructed)) {
+      if (chatGPTExpandingPresentation.get(body) !== expected || previous.expected !== expected
+        || previous.text.length >= expected.length || reconstructed !== expected) return null;
+    }
+    if (reconstructed === expected) chatGPTExpandingPresentation.delete(body);
     chatGPTSubmissionPresentationPins.set(body, { expected, nodes, text: reconstructed });
     return reconstructed;
   } catch { return null; }
@@ -4732,7 +4801,7 @@ async function chatGPTExpandSubmission(state, record, root, body, rendered) {
     control.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
   }
   if (!intact() || !available() || !chatGPTControlExposed(control)) return false;
-  chatGPTSubmissionPresentationPins.delete(body);
+  chatGPTExpandingPresentation.set(body, record.canonical);
   control.click();
   await websiteModelWaitForChange(Date.now() + 1_800, () => !intact()
     || chatGPTSubmissionBodyText(body, record.canonical) !== rendered, 'submission_expansion');
@@ -4759,11 +4828,19 @@ function chatGPTPendingProductSubmission(state, record, roots, root, body, rende
   } catch { return false; }
 }
 function chatGPTOptimisticSubmissionPending(state, record, roots, root, body, rendered) {
-  // This observed direct-SPAN layout is an optimistic echo. React replaces it
-  // with the normal (possibly clipped) DIV body; do not pin either first-user
-  // lineage or a retained round to its temporary physical nodes. No positive
-  // proof, new deadline, expansion or Send comes from this negative receipt.
-  if (!body || body.tagName !== 'SPAN' || body.parentElement !== root) return null;
+  // The first clipped DIV on the temporary root/local route can be remounted
+  // twice while its full text is being hashed. Defer the display-only click
+  // until the durable route or this one-shot grace period, on the native
+  // observation deadline. A negative receipt cannot bind a body or answer.
+  const directSpan = body?.tagName === 'SPAN' && body.parentElement === root;
+  const transientClip = !directSpan && input.action === 'inspect' && record?.sequence === 1
+    && body?.tagName === 'DIV' && root?.getAttribute('data-user-message-bubble') === 'true'
+    && root.lastElementChild?.contains(body)
+    && typeof rendered === 'string' && rendered.length > 0 && rendered.length < record.canonical.length
+    && document.URL === input.expectedURL && new URL(document.URL).searchParams.get('temporary-chat') === 'true'
+    && /^\/(?:c\/local-chatgpt(?:%3[Aa]|:)[A-Za-z0-9-]+\/?)?$/.test(new URL(document.URL).pathname)
+    && chatGPTFirstUserExpandControls(root, roots, 3).length === 1;
+  if (!directSpan && !transientClip) return null;
   const parent = state?.lastVerified, first = globalThis.__computaModelFirstProof;
   const markerLine = `Computa session marker: ${record?.marker}`;
   if (!['inspect', 'verifyModel', 'verifyProductMode'].includes(input.action)
@@ -4772,7 +4849,7 @@ function chatGPTOptimisticSubmissionPending(state, record, roots, root, body, re
     || record.document !== document || record.owner !== state.owner || !chatGPTSubmissionContext(state)
     || input.submissionSequence !== record.sequence || input.submissionMarker !== record.marker
     || !chatGPTSubmissionPins(record) || roots.length !== record.sequence || roots[record.sequence - 1] !== root
-    || !root?.isConnected || !body.isConnected || body.parentElement !== root || chatGPTUserBody(root) !== body
+    || !root?.isConnected || !body.isConnected || chatGPTUserBody(root) !== body
     || root.getAttribute('data-user-message-bubble') !== 'true' || !body.classList.contains('whitespace-pre-wrap')
     || !chatGPTTemporaryOutlineForRoot(root, body)
     || typeof rendered !== 'string' || !rendered || (rendered !== record.canonical
@@ -4785,6 +4862,10 @@ function chatGPTOptimisticSubmissionPending(state, record, roots, root, body, re
         || first.fingerprint !== input.expectedFirstUserFingerprint
         || globalThis.__computaModelLastSubmissionCount !== record.sequence - 1))
     return chatGPTSubmissionFailure(state, 'observe_optimistic', record);
+  if (transientClip) {
+    record.firstClipDeadline ??= Date.now() + 1800;
+    if (Date.now() >= record.firstClipDeadline) return null;
+  }
   return { error: 'submission_observation_pending', detail: 'optimistic_user_body',
     submissionSequence: record.sequence, submissionFingerprint: record.fingerprint };
 }
@@ -8371,7 +8452,7 @@ async function chatGPTExpandFirstUser(candidate, resumeExposure = false) {
     candidate.clicked = true;
     if (!candidate.initialRoute && !candidate.pendingPrivate && !candidate.userRootGap)
       candidate.deadline = resumeExposure ? candidate.exposureDeadline : Date.now() + 1_800;
-    chatGPTSubmissionPresentationPins.delete(candidate.body);
+    chatGPTExpandingPresentation.set(candidate.body, candidate.canonical);
     control.click();
     return await chatGPTObserveFirstUserExpansion(candidate);
   } catch { return reject('failed'); }

@@ -30,11 +30,12 @@ struct SavedWorkspace: Codable, Equatable {
     /// A window owns references into it, never another copy of a chat or a WebKit session.
     struct Window: Codable, Equatable {
         let id: UUID
-        let order: [WorkspaceTabID]
-        let selectedAgent: String?
+        var order: [WorkspaceTabID]
+        var selectedAgent: String?
         let selectedPage: UUID?
         let browserIsPrimary: Bool
         let frame: CGRect?
+        var showsBrowserPane: Bool? = nil
         var temporaryDraftIDs: Set<String>?
     }
     var windows: [Window]? = nil
@@ -55,6 +56,7 @@ struct SavedWorkspace: Codable, Equatable {
         let id: UUID
         let url: URL?
         let mobile: Bool
+        var title: String? = nil
         var signIn: ProviderSignIn? = nil
     }
 
@@ -86,11 +88,13 @@ struct SavedWorkspace: Codable, Equatable {
         var id = UUID()
         var name: String
         var instructions: String = ""
+        var avatarFile: String? = nil
         var history: [Conversation] = []
     }
 
     // Keyed by the current conversation, initially the draft ID and then the bound thread ID.
     var agents: [String: Agent]? = nil
+    var deletedAgentIDs: [String]? = nil
     var order: [WorkspaceTabID]
     var pinnedCount: Int? = nil
     var selectedAgent: String?
@@ -100,6 +104,36 @@ struct SavedWorkspace: Codable, Equatable {
     var selectedPage: UUID?
     var browserIsPrimary: Bool
     var showsBrowserPane: Bool
+
+    /// Older snapshots can contain a deletion alongside the very tab it deleted.
+    /// Filter the two sections separately so a deleted pin never promotes a regular tab.
+    mutating func reconcileDeletedAgents(bindings: [FirstMessageStore.Record] = []) {
+        guard let ids = deletedAgentIDs, !ids.isEmpty else { return }
+        var deleted = Set(ids.map { $0.lowercased() })
+        for record in bindings where deleted.contains(record.localID.uuidString.lowercased()) || deleted.contains(record.id.lowercased()) {
+            deleted.insert(record.localID.uuidString.lowercased())
+            deleted.insert(record.id.lowercased())
+        }
+        deletedAgentIDs = deleted.sorted()
+        let boundary = min(max(0, pinnedCount ?? 0), order.count)
+        func keep(_ tab: WorkspaceTabID) -> Bool { tab.kind != .agent || !deleted.contains(tab.id.lowercased()) }
+        let pins = order.prefix(boundary).filter(keep)
+        order = pins + order.dropFirst(boundary).filter(keep)
+        pinnedCount = pins.isEmpty ? nil : pins.count
+        if let selectedAgent, deleted.contains(selectedAgent.lowercased()) { self.selectedAgent = nil }
+        windows = windows?.map { savedWindow in
+            var window = savedWindow
+            window.order = window.order.filter(keep)
+            if let id = window.selectedAgent, deleted.contains(id.lowercased()) {
+                window.selectedAgent = window.order.first { $0.kind == .agent }?.id
+            }
+            window.temporaryDraftIDs = window.temporaryDraftIDs?.filter { !deleted.contains($0.lowercased()) }
+            return window
+        }
+        drafts = drafts.filter { !deleted.contains($0.key.lowercased()) }
+        agents = agents?.filter { !deleted.contains($0.key.lowercased()) }
+        thinkingSelections = thinkingSelections?.filter { !deleted.contains($0.key.lowercased()) }
+    }
 }
 
 @MainActor @Observable
@@ -129,6 +163,11 @@ final class WorkspaceTabs {
     var requestedBrowserAddress: UUID?
     var savedChatSelection: AppState.SavedChatSelection?
     var isSidebarCollapsed = false
+    // nil outside browser expansion. Never store this window-local layout override in preferences.
+    var expandedBrowserRailCollapsed: Bool?
+    var isBrowserExpanded: Bool { expandedBrowserRailCollapsed != nil }
+    var effectiveSidebarCollapsed: Bool { expandedBrowserRailCollapsed ?? isSidebarCollapsed }
+    var presentsBrowserSidePane: Bool { isBrowserExpanded || browserSidePaneOpen }
     var presentedSheet: SheetDestination?
     var isAPIProvidersPresented = false
     var browserTabOpenError: String?
@@ -156,12 +195,20 @@ final class WorkspaceTabs {
     @MainActor @Observable
     final class AgentProfiles {
         var entries: [String: SavedWorkspace.Agent]
-        init(_ entries: [String: SavedWorkspace.Agent]) { self.entries = entries }
+        var deletedIDs: Set<String>
+        init(_ entries: [String: SavedWorkspace.Agent], deletedIDs: Set<String> = []) {
+            self.entries = entries
+            self.deletedIDs = deletedIDs
+        }
     }
     private let profiles: AgentProfiles
     private(set) var agents: [String: SavedWorkspace.Agent] {
         get { profiles.entries }
         set { profiles.entries = newValue }
+    }
+    var deletedAgentIDs: Set<String> {
+        get { profiles.deletedIDs }
+        set { profiles.deletedIDs = newValue }
     }
     enum ClosedTab {
         case agent(String)
@@ -178,16 +225,19 @@ final class WorkspaceTabs {
     // Session-only history of explicit user closes. Closed pages retain no WebKit or tool handles.
     private(set) var recentlyClosed: [(content: ClosedTab, sectionIndex: Int, pinned: Bool)] = []
     private var hasSavedAgents: Bool
+    var browserSidePaneOpen = false
     var browserIsPrimary = false {
         didSet { if oldValue != browserIsPrimary { onChange?() } }
     }
 
-    init(defaults: UserDefaults) {
+    init(defaults: UserDefaults, firstMessages: [FirstMessageStore.Record] = []) {
         family = UUID()
         self.defaults = defaults
-        let snapshot = defaults.data(forKey: Self.snapshotKey).flatMap { try? JSONDecoder().decode(SavedWorkspace.self, from: $0) }
-        saved = snapshot
-        profiles = AgentProfiles(snapshot?.agents ?? [:])
+        let original = defaults.data(forKey: Self.snapshotKey).flatMap { try? JSONDecoder().decode(SavedWorkspace.self, from: $0) }
+        var snapshot = original
+        snapshot?.reconcileDeletedAgents(bindings: firstMessages)
+        saved = original
+        profiles = AgentProfiles(snapshot?.agents ?? [:], deletedIDs: Set((snapshot?.deletedAgentIDs ?? []).map { $0.lowercased() }))
         let legacy = defaults.stringArray(forKey: Self.legacyKey)
         hasSavedAgents = snapshot != nil || legacy != nil
         var seen = Set<WorkspaceTabID>()
@@ -198,6 +248,7 @@ final class WorkspaceTabs {
         pinnedCount = pins.count
         order = pins + tabs.dropFirst(boundary).filter { seen.insert($0).inserted }
         if let layout = snapshot?.windows?.first { restore(layout, pins: Set(pins)) }
+        if let snapshot, snapshot != original { save(snapshot) }
     }
 
     init(temporaryFor primary: WorkspaceTabs, id: UUID = UUID()) {
@@ -218,6 +269,7 @@ final class WorkspaceTabs {
         selectedTaskID = layout.selectedAgent
         selectedPage = layout.selectedPage
         browserIsPrimary = layout.browserIsPrimary
+        browserSidePaneOpen = layout.showsBrowserPane ?? false
     }
 
     var selection: WorkspaceTabID? {
@@ -245,7 +297,10 @@ final class WorkspaceTabs {
     }
 
     func save(_ snapshot: SavedWorkspace) {
-        guard let defaults, saved != snapshot, let data = try? JSONEncoder().encode(snapshot) else { return }
+        guard let defaults else { return }
+        var snapshot = snapshot
+        snapshot.reconcileDeletedAgents()
+        guard saved != snapshot, let data = try? JSONEncoder().encode(snapshot) else { return }
         defaults.set(data, forKey: Self.snapshotKey)
         saved = snapshot
         hasSavedAgents = true
@@ -259,16 +314,29 @@ final class WorkspaceTabs {
         recentlyClosed.append((content, pinned ? index : index - pinnedCount, pinned))
     }
 
-    func open(_ tab: WorkspaceTabID) {
-        guard !order.contains(tab) else { return }
+    var lastClosedBrowserTab: (page: SavedWorkspace.Page, paneIndex: Int)? {
+        for record in recentlyClosed.reversed() {
+            if case .browser(let page, let paneIndex) = record.content {
+                return (page, paneIndex)
+            }
+        }
+        return nil
+    }
+
+    func open(_ tab: WorkspaceTabID, atEnd: Bool = false) {
+        guard !order.contains(tab), tab.kind != .agent || !deletedAgentIDs.contains(tab.id.lowercased()) else { return }
         // Both the explicit reopen command and opening a closed chat from Search consume its entry.
         let record = recentlyClosed.last { $0.content.tab == tab }
         recentlyClosed.removeAll { $0.content.tab == tab }
         if let record, record.pinned {
             order.insert(tab, at: min(record.sectionIndex, pinnedCount))
             pinnedCount += 1
+        } else if let record {
+            order.insert(tab, at: min(pinnedCount + record.sectionIndex, order.count))
+        } else if atEnd {
+            order.append(tab)
         } else {
-            order.insert(tab, at: min(pinnedCount + (record?.sectionIndex ?? 0), order.count))
+            order.insert(tab, at: min(pinnedCount, order.count))
         }
         onChange?()
     }
@@ -287,12 +355,47 @@ final class WorkspaceTabs {
         return agents[(task.runtimeThreadID ?? task.id).lowercased()] ?? agents[task.id.lowercased()]
     }
 
+    func agent(forKey key: String) -> SavedWorkspace.Agent? {
+        if newAgentDraft?.task.id.lowercased() == key.lowercased() { return newAgentDraft?.profile }
+        return agents[key.lowercased()]
+    }
+
     func setAgent(_ agent: SavedWorkspace.Agent, for task: AgentTask) {
         if newAgentDraft?.task.id == task.id {
             newAgentDraft?.profile = agent
             return
         }
         agents[(task.runtimeThreadID ?? task.id).lowercased()] = agent
+        onChange?()
+    }
+
+    func setAgent(_ agent: SavedWorkspace.Agent, forKey key: String) {
+        if newAgentDraft?.task.id.lowercased() == key.lowercased() {
+            newAgentDraft?.profile = agent
+            return
+        }
+        agents[key.lowercased()] = agent
+        onChange?()
+    }
+
+    func removeAgentProfiles(forKeys keys: [String]) {
+        var removed = false
+        for key in keys {
+            if agents.removeValue(forKey: key.lowercased()) != nil { removed = true }
+        }
+        if removed { onChange?() }
+    }
+
+    func markAgentsDeleted(_ ids: [String]) {
+        let normalized = ids.map { $0.lowercased() }.filter { !$0.isEmpty }
+        guard !normalized.isEmpty else { return }
+        deletedAgentIDs.formUnion(normalized)
+        for id in normalized {
+            recentlyClosed.removeAll { record in
+                if case .agent(let closedID) = record.content { return closedID.lowercased() == id }
+                return false
+            }
+        }
         onChange?()
     }
 
@@ -392,21 +495,61 @@ extension AppState {
         return primaryBrowserID.map(WorkspaceTabID.browser) ?? selectedTaskID.map(WorkspaceTabID.agent)
     }
 
+    /// Both sidebar layouts and the browser tab strip project the same saved order and pin boundary.
+    var windowBrowserTabs: [EmbeddedBrowserTab] {
+        let byID = Dictionary(uniqueKeysWithValues: browserSession.workspaceBrowserTabs.map { ($0.workspaceID.uuidString, $0) })
+        return workspaceTabs.order.compactMap { $0.kind == .browser ? byID[$0.id] : nil }
+    }
+
+    func setWorkspaceTabPinned(_ tab: WorkspaceTabID, pinned: Bool) {
+        guard !workspaceTabs.isClosed, !approvalGateBlocksInteraction, presentedSheet == nil,
+              workspaceTabs.order.contains(tab), workspaceTabs.pinnedTabs.contains(tab) != pinned else { return }
+        if tab.kind == .agent && !mixesBrowserTabsInSidebar { return }
+        if tab.kind == .browser {
+            guard let page = browserSession.workspaceBrowserTabs.first(where: { .browser($0.workspaceID) == tab }) else { return }
+            browserSession.setPopupPinned(page, pinned: pinned)
+        }
+        workspaceTabs.setPinned(tab, pinned: pinned)
+    }
+
     func commandTab(inBrowserPane: Bool) -> WorkspaceTabID? {
         guard inBrowserPane else { return selectedWorkspaceTab }
-        return browserSession.workspaceBrowserTabs.first { $0.id == browserSession.selectedTabID }.map { .browser($0.workspaceID) }
+        return displayedBrowserTab.map { .browser($0.workspaceID) }
     }
 
     func reloadableBrowserTabID(inBrowserPane: Bool) -> UUID? {
         guard shouldPresentBrowserPane, !approvalGateBlocksInteraction, presentedSheet == nil,
               inBrowserPane || primaryBrowserID != nil,
-              let tab = browserSession.workspaceBrowserTabs.first(where: { $0.id == browserSession.selectedTabID }),
+              let tab = displayedBrowserTab,
               tab.url != nil, !tab.isLoading else { return nil }
         return tab.id
     }
 
+    /// In the default agent-sidebar + browser-pane layout, tab-switching and reordering
+    /// shortcuts (`Cmd+Shift+[`/`]`, `Cmd+Ctrl+Shift+[`/`]`, and `Cmd+1..9`) always target browser tabs.
+    var tabNavigationTargetsBrowserPane: Bool { !mixesBrowserTabsInSidebar || workspaceTabs.isBrowserExpanded }
+
     func commandTabs(inBrowserPane: Bool) -> [WorkspaceTabID] {
-        inBrowserPane ? browserSession.workspaceBrowserTabs.map { .browser($0.workspaceID) } : openWorkspaceTabs
+        inBrowserPane ? windowBrowserTabs.map { .browser($0.workspaceID) } : openWorkspaceTabs
+    }
+
+    /// Moves the currently selected tab one slot backward (up/left) or forward (down/right),
+    /// clamping at the section ends and preserving the pinned/unpinned boundary.
+    @discardableResult
+    func moveSelectedWorkspaceTab(_ direction: TabDirection, inBrowserPane: Bool = false) -> Bool {
+        guard !workspaceTabs.isClosed, !approvalGateBlocksInteraction, presentedSheet == nil else { return false }
+        let tabs = commandTabs(inBrowserPane: inBrowserPane)
+        guard let current = commandTab(inBrowserPane: inBrowserPane),
+              let index = tabs.firstIndex(of: current) else { return false }
+        if inBrowserPane && !isBrowserPresented { isBrowserPresented = true }
+        let targetIndex = index + direction.rawValue
+        guard tabs.indices.contains(targetIndex) else { return false }
+        let target = tabs[targetIndex]
+        guard let from = workspaceTabs.order.firstIndex(of: current),
+              let to = workspaceTabs.order.firstIndex(of: target),
+              (from < workspaceTabs.pinnedCount) == (to < workspaceTabs.pinnedCount) else { return false }
+        workspaceTabs.move(current, to: target)
+        return true
     }
 
     func selectNumberedWorkspaceTab(_ number: Int, inBrowserPane: Bool = false) {
@@ -419,7 +562,9 @@ extension AppState {
             target = last
         default: return
         }
-        if target != commandTab(inBrowserPane: inBrowserPane) { selectWorkspaceTab(target) }
+        if target != commandTab(inBrowserPane: inBrowserPane) || (inBrowserPane && !isBrowserPresented) {
+            selectWorkspaceTab(target)
+        }
     }
 
     func selectAdjacentWorkspaceTab(_ direction: TabDirection, inBrowserPane: Bool = false) {
@@ -432,7 +577,9 @@ extension AppState {
         } else {
             target = direction == .next ? first : last
         }
-        if target != current { selectWorkspaceTab(target) }
+        if target != current || (inBrowserPane && !isBrowserPresented) {
+            selectWorkspaceTab(target)
+        }
     }
 
     func selectWorkspaceTab(_ tab: WorkspaceTabID) {
@@ -444,9 +591,10 @@ extension AppState {
         case .browser:
             guard workspaceTabs.order.contains(tab), let id = UUID(uuidString: tab.id),
                   let page = browserSession.workspaceBrowserTabs.first(where: { $0.workspaceID == id }) else { return }
-            workspaceTabs.showsNewAgent = false
             browserSession.selectTab(page.id)
+            if workspaceTabs.isBrowserExpanded { return } // Keep the chat selection to restore on exit.
             if mixesBrowserTabsInSidebar {
+                workspaceTabs.showsNewAgent = false
                 savedChatSelection = nil
                 workspaceTabs.browserIsPrimary = true
             } else { isBrowserPresented = true }
@@ -454,7 +602,7 @@ extension AppState {
     }
 
     func addressableBrowserPage(in window: WorkspaceTabs) -> UUID? {
-        window.showsPrimaryBrowser || (!mixesBrowserTabsInSidebar && isBrowserPresented) ? window.selectedPage : nil
+        window.showsPrimaryBrowser || window.isBrowserExpanded || (!mixesBrowserTabsInSidebar && window.browserSidePaneOpen) ? window.selectedPage : nil
     }
 
     @discardableResult
@@ -492,7 +640,7 @@ extension AppState {
     private var lastClosedTab: WorkspaceTabs.ClosedTab? {
         workspaceTabs.recentlyClosed.last { record in
             switch record.content {
-            case .agent(let id): tasks.contains { $0.id == id }
+            case .agent(let id): mixesBrowserTabsInSidebar && tasks.contains { $0.id == id }
             case .browser: true
             }
         }?.content
@@ -543,9 +691,18 @@ extension AppState {
         }
     }
 
+    func toggleBrowserExpansion() {
+        guard workspaceLayout.allowsBrowserSidePane, !workspaceTabs.isClosed, presentedSheet == nil,
+              !workspaceTabs.isAPIProvidersPresented, !approvalGateBlocksInteraction else { return }
+        workspaceTabs.expandedBrowserRailCollapsed = workspaceTabs.isBrowserExpanded ? nil : true
+    }
+
     func toggleWorkspaceBrowser() {
         guard workspaceLayout.allowsBrowserSidePane else { return }
-        if primaryBrowserID != nil {
+        if workspaceTabs.isBrowserExpanded {
+            workspaceTabs.browserIsPrimary = false
+            isBrowserPresented = false
+        } else if primaryBrowserID != nil {
             workspaceTabs.browserIsPrimary = false
             isBrowserPresented = selectedTaskID != nil
         } else {

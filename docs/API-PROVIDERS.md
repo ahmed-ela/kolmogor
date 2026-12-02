@@ -22,6 +22,8 @@ Qwen 3.8 27B uses the exact catalog ID `qwen-3.8-27b`. The official Cerebras end
 
 The adapter currently buffers a bounded provider response before forwarding Responses events. This allows complete tool-call validation before execution, but does not provide progressive first-token streaming. API support does not repair or qualify a blocked website provider session.
 
+The five-minute timeout belongs to one API inference, not to the chat or user turn. For a streaming Chat Completions request, each complete, nonempty `data:` event on a successful upstream SSE response renews that window. A silent stream, comments alone, or an unfinished event do not. Non-streaming requests keep their operation deadlines. A timeout does not replay the prompt, publish partial tools, or delete the thread.
+
 ## Validation
 
 ### Alibaba Model Studio / Qwen3.7 Flash (November 1, 2026)
@@ -183,7 +185,7 @@ The owned localhost server and Cerebras diagnostic tab were closed; Safari's tem
 
 The next candidate can request one new Chat Completions inference per native user turn after a fully received response fails only JSON argument or schema validation. It first validates the complete envelope, model, completion state, all tool identities and call IDs, reasoning bounds and present usage. No item from the rejected batch is published. History preparation errors, incomplete responses, unknown tools, transport failures and rate limits do not enter correction.
 
-The corrective request preserves the original model, catalog, valid history and options, adding only fixed trusted validation feedback. It cannot repair argument text, lower schema constraints, fall back to another model or repeat a completed action. The same native context and lane must remain current immediately before dispatch. Both requests share one 300-second deadline, and a second rejection stops the inference.
+The corrective request preserves the original model, catalog, valid history and options, adding only fixed trusted validation feedback. It cannot repair argument text, lower schema constraints, fall back to another model or repeat a completed action. The same native context and lane must remain current immediately before dispatch. Both requests share the same inference deadline: starting a correction does not reset the clock. A second rejection stops the inference.
 
 Known first-attempt usage is durably saved before another request can start in `CodexHome/APIModelCorrectionUsage-v1`. Records contain only finite usage, canonical context IDs and claimed/validated outcomes. Missing second-attempt usage remains unknown. Standard Responses usage describes the accepted response, preserving the native engine's context gauge; the separate journal and `x_computa_correction` extension record known billable totals and their completeness. Native token totals alone do not include rejected attempt usage. A corrected task is reported as recovered, even when its eventual native tool calls succeed. Installed qualification is pending.
 

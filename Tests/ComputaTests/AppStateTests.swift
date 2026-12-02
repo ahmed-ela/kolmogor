@@ -4,6 +4,68 @@ import XCTest
 
 final class AppStateTests: XCTestCase {
     @MainActor
+    func testDeletedAgentsStayDeletedAcrossWorkspaceAndRuntimeRecovery() async throws {
+        let prefs = isolatedTestPreferences()
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let store = FirstMessageStore(directory: folder)
+        let local = UUID(), thread = UUID().uuidString.lowercased()
+        let deleted = AgentTask(id: local.uuidString, runtimeThreadID: thread, title: "Deleted", summary: "",
+                                status: .waiting, workspace: "", model: "fixture")
+        let live = AgentTask(id: "keep", title: "Keep", summary: "", status: .completed, workspace: "", model: "fixture")
+        let draft = SavedWorkspace.Draft(deleted)
+        try store.save(.init(localID: local, threadID: thread, metadata: draft,
+                             entries: [.init(kind: .user, title: "You", body: "fixture")]))
+        let closed = "deleted-closed-draft"
+        let snapshot = SavedWorkspace(thinkingSelections: [thread: .init(model: "fixture", effort: "high")],
+            agents: [closed: .init(name: "Deleted draft")], deletedAgentIDs: [thread.uppercased(), closed],
+            order: [.agent(thread), .agent(live.id), .agent(local.uuidString)], pinnedCount: 2,
+            selectedAgent: thread, drafts: [closed: draft], pages: [], browserIsPrimary: false, showsBrowserPane: false)
+        let key = "Computa.Workspace.OpenTabs.v2"
+        prefs.set(try JSONEncoder().encode(snapshot), forKey: key)
+        let runtime = StubRuntime(tasks: [deleted, live], firstMessageStore: store)
+        let state = AppState(tasks: [], runtime: runtime, preferences: prefs)
+        XCTAssertTrue(state.tasks.isEmpty, "Recovery files and closed drafts cannot override deletion")
+        XCTAssertEqual(state.workspaceTabs.order, [.agent(live.id)])
+        XCTAssertEqual(state.workspaceTabs.pinnedCount, 1)
+        await state.startRuntime()
+        state.apply(.tasksSnapshot([deleted, live]))
+        XCTAssertEqual(state.listAgents().map(\.id), [live.id])
+        XCTAssertEqual(state.tasks.map(\.id), [live.id])
+        XCTAssertEqual(state.selectedTaskID, live.id)
+        let saved = try JSONDecoder().decode(SavedWorkspace.self, from: XCTUnwrap(prefs.data(forKey: key)))
+        XCTAssertEqual(saved.order, [.agent(live.id)])
+        XCTAssertEqual(saved.pinnedCount, 1)
+        XCTAssertNil(saved.drafts[closed])
+        XCTAssertNil(saved.agents?[closed])
+        XCTAssertNil(saved.thinkingSelections?[thread])
+        XCTAssertTrue(saved.deletedAgentIDs?.contains(thread) == true)
+        XCTAssertTrue(saved.deletedAgentIDs?.contains(local.uuidString.lowercased()) == true)
+    }
+
+    @MainActor
+    func testDeletingRecoveredAgentRetiresOnlyItsOwnHandoff() throws {
+        let prefs = isolatedTestPreferences()
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let store = FirstMessageStore(directory: folder)
+        let removed = UUID(), keep = UUID(), thread = UUID().uuidString.lowercased()
+        let draft = SavedWorkspace.Draft(AgentTask(title: "Untitled task", summary: "", status: .draft,
+                                                   workspace: "", model: "fixture"))
+        for id in [removed, keep] {
+            try store.save(.init(localID: id, threadID: id == removed ? thread : nil, metadata: draft,
+                                 entries: [.init(kind: .user, title: "You", body: "fixture")]))
+        }
+        let runtime = StubRuntime(tasks: [], firstMessageStore: store)
+        let state = AppState(tasks: [], runtime: runtime, preferences: prefs)
+        _ = try state.deleteAgent(id: thread)
+        XCTAssertEqual(try store.load().map(\.localID), [keep])
+        let reopened = AppState(tasks: [], runtime: runtime, preferences: prefs)
+        XCTAssertEqual(reopened.tasks.map(\.id), [keep.uuidString])
+        XCTAssertTrue(reopened.workspaceTabs.deletedAgentIDs.isSuperset(of: [thread, removed.uuidString.lowercased()]))
+    }
+
+    @MainActor
     func testFirstRejectedMessageSurvivesRelaunchWithItsAgentTab() async throws {
         let prefs = isolatedTestPreferences()
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

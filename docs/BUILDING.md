@@ -137,6 +137,8 @@ Starting with 0.21.0, quitting Kolmogor or choosing **Install and Relaunch** sav
 
 The app checks the saved turn and tool outcomes before continuing. Pending approvals, unconfirmed actions, broader permissions, and CLI sessions that cannot acknowledge cancellation and reload their conversation require manual continuation. The first update from an older build can only restore what that build saved.
 
+Queued follow-ups are separate from the interrupted turn. After relaunch they start paused. If the same chat accepts its continuation and its queue was running before quit, the queue can send its next message after that turn finishes. A manually paused queue, a queue with a failed or uncertain send, or a queue without a confirmed continuation stays paused for review. A “running” status by itself is not confirmation.
+
 Website and API models using the bundled engine also save a checkpoint while waiting for a model reply. Kolmogor removes it from disk before passing the reply to the engine for execution. After an unexpected exit, the app can resume at that checkpoint and tell the model which tool calls already finished, even if the engine summarized the conversation. A chat stays paused if a command or edit was still running or if its outcome is unclear. External CLI providers manage their own inference and require manual continuation after a crash.
 
 ## Test fixture portability

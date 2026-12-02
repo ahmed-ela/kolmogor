@@ -13,8 +13,8 @@ final class WorkspaceWindows {
     private(set) var focused: WorkspaceTabs
     @TaskLocal private static var scope: WorkspaceTabs?
 
-    init(defaults: UserDefaults) {
-        let primary = WorkspaceTabs(defaults: defaults)
+    init(defaults: UserDefaults, firstMessages: [FirstMessageStore.Record] = []) {
+        let primary = WorkspaceTabs(defaults: defaults, firstMessages: firstMessages)
         self.primary = primary
         focused = primary
         restoredWindowIDs = primary.saved?.windows?.map(\.id) ?? []
@@ -38,8 +38,14 @@ final class WorkspaceWindows {
 
     /// Bind snapshots, actions and their async continuations to the originating
     /// window. A key-window change must never retarget a pending UI operation.
+    @discardableResult
     func withWindow<T>(_ window: WorkspaceTabs, _ body: () throws -> T) rethrows -> T {
         try Self.$scope.withValue(window, operation: body)
+    }
+
+    @discardableResult
+    func withWindow<T>(_ window: WorkspaceTabs, _ body: @MainActor () async throws -> T) async rethrows -> T {
+        try await Self.$scope.withValue(window, operation: body)
     }
 
     func focus(_ window: WorkspaceTabs) {
@@ -75,7 +81,7 @@ extension AppState {
         guard !window.isClosed else { return }
         workspaceWindows.focus(window)
         if let page = window.selectedPage, let tab = browserSession.workspaceBrowserTabs.first(where: { $0.workspaceID == page }),
-           browserSession.selectedTabID != tab.id, window.showsPrimaryBrowser {
+           browserSession.selectedTabID != tab.id, window.showsPrimaryBrowser || window.presentsBrowserSidePane {
             browserSession.selectTab(tab.id)
         }
     }
@@ -86,7 +92,7 @@ extension AppState {
     }
 
     func canTransferTabs(from source: WorkspaceTabs, to destination: WorkspaceTabs) -> Bool {
-        !isShuttingDown && workspaceLayout == .mixedTabs && !approvalGateBlocksInteraction
+        !isShuttingDown && !approvalGateBlocksInteraction
             && !source.isClosed && !destination.isClosed && source.family == workspaceWindows.primary.family
             && destination.family == source.family && source.presentedSheet == nil && destination.presentedSheet == nil
             && !source.isAPIProvidersPresented && !destination.isAPIProvidersPresented

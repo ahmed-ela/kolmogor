@@ -95,7 +95,7 @@ struct ActionApprovalRequest: Identifiable, Hashable, Sendable {
 }
 
 struct TimelineEntry: Identifiable, Hashable, Codable, Sendable {
-    let id: String
+    var id: String
     var kind: TimelineEntryKind
     var title: String
     var body: String
@@ -151,12 +151,17 @@ struct AgentTask: Identifiable, Hashable, Codable, Sendable {
     /// Foundation and the runtime serialize the same UUID with different casing.
     static func identityKey(_ id: String) -> String { UUID(uuidString: id)?.uuidString ?? id }
 
+    func matchesAnyAgentID(in normalizedIDs: Set<String>) -> Bool {
+        normalizedIDs.contains(id.lowercased()) || runtimeThreadID.map { normalizedIDs.contains($0.lowercased()) } == true
+    }
+
     let id: String
     /// Engine thread identity survives restarts; the UI's initial task UUID does not.
     var runtimeThreadID: String?
     /// Latest turn for which the runtime can verify an interruption and settled tool state.
     var restartInterruptedTurnID: String?
     var restartModelFromReceipt: Bool?
+    var historyLoadError: String?
     var title: String
     var summary: String
     var status: TaskStatus
@@ -194,6 +199,28 @@ struct AgentTask: Identifiable, Hashable, Codable, Sendable {
         self.branch = branch
         self.entries = entries
         self.turnDiffs = turnDiffs
+    }
+
+    func withID(_ newID: String) -> AgentTask {
+        guard newID != id else { return self }
+        var copy = AgentTask(
+            id: newID,
+            runtimeThreadID: runtimeThreadID,
+            title: title,
+            summary: summary,
+            status: status,
+            updatedAt: updatedAt,
+            workspace: workspace,
+            model: model,
+            thinkingEffort: thinkingEffort,
+            branch: branch,
+            entries: entries,
+            turnDiffs: turnDiffs
+        )
+        copy.restartInterruptedTurnID = restartInterruptedTurnID
+        copy.restartModelFromReceipt = restartModelFromReceipt
+        copy.historyLoadError = historyLoadError
+        return copy
     }
 }
 

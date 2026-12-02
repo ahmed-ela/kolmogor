@@ -1836,16 +1836,17 @@ enum APIModelResponseCodec {
               let branches = items["oneOf"] as? [[String: Any]], branches.count == 3
         else { declined(.schemaShape); return nil }
         typealias Location = LocalPatchSchemaLocation
-        var nodes = 0, exhausted = false
-        func visit(_ value: Any, schema: [String: Any], operation: Location.Operation, field: Location.Field) -> Location? {
+        enum VisitOutcome { case violation(Location), exhausted, clean }
+        var nodes = 0
+        func visit(_ value: Any, schema: [String: Any], operation: Location.Operation, field: Location.Field) -> VisitOutcome {
             nodes += 1
-            guard nodes <= 256 else { declined(.traversalLimit); exhausted = true; return nil }
-            func failure(_ constraint: SchemaConstraint, _ field: Location.Field) -> Location {
-                .init(operation: operation, field: field, constraint: constraint)
+            guard nodes <= 256 else { declined(.traversalLimit); return .exhausted }
+            func failure(_ constraint: SchemaConstraint, _ field: Location.Field) -> VisitOutcome {
+                .violation(.init(operation: operation, field: field, constraint: constraint))
             }
             guard let type = schema["type"] as? String, typeMatches(value, type: type) else { return failure(.typeMismatch, field) }
             if let value = value as? [String: Any], let properties = schema["properties"] as? [String: [String: Any]] {
-                guard value.count <= 16 else { declined(.objectLimit); exhausted = true; return nil }
+                guard value.count <= 16 else { declined(.objectLimit); return .exhausted }
                 func childField(_ name: String) -> Location.Field? {
                     switch name {
                     case "add", "delete", "update": return .path
@@ -1858,32 +1859,38 @@ enum APIModelResponseCodec {
                     }
                 }
                 for name in (schema["required"] as? [String] ?? []).sorted() where value[name] == nil {
-                    guard let child = childField(name) else { declined(.unsupportedField); exhausted = true; return nil }
+                    guard let child = childField(name) else { declined(.unsupportedField); return .exhausted }
                     return failure(.missingRequired, child)
                 }
                 if value.keys.contains(where: { properties[$0] == nil }) { return failure(.unexpectedFields, field) }
                 for name in properties.keys.sorted() {
                     guard let child = value[name] else { continue }
-                    guard let target = childField(name) else { declined(.unsupportedField); exhausted = true; return nil }
-                    if let result = visit(child, schema: properties[name]!, operation: operation, field: target) { return result }
-                    if exhausted { return nil }
+                    guard let target = childField(name) else { declined(.unsupportedField); return .exhausted }
+                    switch visit(child, schema: properties[name]!, operation: operation, field: target) {
+                    case .violation(let result): return .violation(result)
+                    case .exhausted: return .exhausted
+                    case .clean: break
+                    }
                 }
             } else if let value = value as? [Any], let items = schema["items"] as? [String: Any] {
-                guard value.count <= 256 else { declined(.arrayLimit); exhausted = true; return nil }
+                guard value.count <= 256 else { declined(.arrayLimit); return .exhausted }
                 if value.isEmpty { return failure(.arrayBounds, field) }
                 let child: Location.Field
                 if field == .hunks { child = .hunk }
                 else if field == .lines { child = .line }
-                else { declined(.unsupportedField); exhausted = true; return nil }
+                else { declined(.unsupportedField); return .exhausted }
                 for item in value {
-                    if let result = visit(item, schema: items, operation: operation, field: child) { return result }
-                    if exhausted { return nil }
+                    switch visit(item, schema: items, operation: operation, field: child) {
+                    case .violation(let result): return .violation(result)
+                    case .exhausted: return .exhausted
+                    case .clean: break
+                    }
                 }
             } else if !matches(value, schema: schema, root: schema, depth: 0) {
                 // Exact known scalar pattern/enum constraints only, no value text.
                 return failure(.schemaMismatch, field)
             }
-            return nil
+            return .clean
         }
         for item in operations {
             guard let value = item as? [String: Any] else { return .init(operation: .notObject, field: .operation, constraint: .typeMismatch) }
@@ -1892,11 +1899,15 @@ enum APIModelResponseCodec {
             guard kinds.count == 1 else { return .init(operation: .ambiguous, field: .operation, constraint: .schemaMismatch) }
             let name = kinds[0], index = name == "add" ? 0 : name == "delete" ? 1 : 2
             guard let operation = Location.Operation(rawValue: name) else { declined(.unsupportedField); return nil }
-            if let result = visit(value, schema: branches[index], operation: operation, field: .operation) {
+            switch visit(value, schema: branches[index], operation: operation, field: .operation) {
+            case .violation(let result):
                 guard result.isConsistent else { declined(.inconsistentLocation); return nil }
                 return result
+            case .exhausted:
+                return nil
+            case .clean:
+                break
             }
-            if exhausted { return nil }
         }
         declined(.noBranchViolation); return nil
     }

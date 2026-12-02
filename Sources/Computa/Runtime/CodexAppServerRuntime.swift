@@ -941,7 +941,7 @@ final class CodexAppServerRuntime: AgentRuntimeClient, @unchecked Sendable {
 
         enum Executable: Sendable {
             case bundled
-            case installedCLI
+            case installedCLI(candidates: [URL] = InstalledCodexCLI.candidateURLs)
             #if DEBUG
             /// Only isolated tests replace the transport with a bounded fixture.
             case fixture(path: String)
@@ -949,8 +949,8 @@ final class CodexAppServerRuntime: AgentRuntimeClient, @unchecked Sendable {
 
             func resolve() async throws -> ResolvedExecutable {
                 switch self {
-                case .installedCLI:
-                    return ResolvedExecutable(url: try await InstalledCodexCLI.executable(),
+                case .installedCLI(let candidates):
+                    return ResolvedExecutable(url: try await InstalledCodexCLI.executable(candidates: candidates),
                                               arguments: InstalledCodexCLI.arguments, capabilities: [])
                 case .bundled:
                     let artifact = try ComputaRuntimeArtifact.resolve()
@@ -970,6 +970,11 @@ final class CodexAppServerRuntime: AgentRuntimeClient, @unchecked Sendable {
         }
 
         var executable: Executable = .bundled
+        var installedCLIProfile: URL?
+        var legacyCLIProfile = InstalledCodexCLI.userProfile
+        var cliProfile: URL {
+            installedCLIProfile ?? URL(fileURLWithPath: codexHomePath).appendingPathComponent("Profile", isDirectory: true)
+        }
         var backend: LocalInferenceBackend = .external
         var modelProvider: String
         var model: String
@@ -1053,7 +1058,7 @@ final class CodexAppServerRuntime: AgentRuntimeClient, @unchecked Sendable {
         /// Synthetic failure at the native boundary, only with an explicit
         /// fixture transport. Never enabled for a bundled production runtime.
         var fixtureActivationFailurePID: Int32? = nil
-        var fixtureDenyAppBindAccessibility = false
+        var fixtureAppBindError: (any Error & Sendable)?
         var fixtureBeforeNativeVerificationRead: (@Sendable () async throws -> Void)? = nil
         /// Metadata/read substitutes only for owned JSON-RPC fixtures. Neither
         /// is consulted by a bundled production runtime.
@@ -1097,6 +1102,7 @@ final class CodexAppServerRuntime: AgentRuntimeClient, @unchecked Sendable {
         core = Core(configuration: configuration, events: continuation!, visualGrounder: visualGrounder)
     }
 
+
     func installedCLIModels() async throws -> [LocalModelOption] {
         try await core.refreshInstalledCLIModels()
     }
@@ -1107,14 +1113,17 @@ final class CodexAppServerRuntime: AgentRuntimeClient, @unchecked Sendable {
 
     func hasBoundThread(taskID: String) async -> Bool { await core.hasBoundThread(taskID: taskID) }
 
-    func loadTasks() async throws -> [AgentTask] { try await loadWorkspaceHistory(including: []).tasks }
+    func loadTasks() async throws -> [AgentTask] { try await loadWorkspaceHistory(including: [], excluding: []).tasks }
 
-    func loadWorkspaceHistory(including threadIDs: Set<String>) async throws -> WorkspaceHistory {
+    func loadWorkspaceHistory(including threadIDs: Set<String>, excluding deletedIDs: Set<String>) async throws -> WorkspaceHistory {
         try await core.start()
-        return try await core.loadWorkspaceHistory(including: threadIDs)
+        return try await core.loadWorkspaceHistory(including: threadIDs, excluding: deletedIDs)
     }
 
-    func readSavedChat(_ id: String) async throws -> AgentTask { try await core.readSavedChat(id) }
+    func readSavedChat(_ id: String) async throws -> AgentTask {
+        try await core.start()
+        return try await core.readSavedChat(id)
+    }
 
     func events() -> AsyncStream<AgentRuntimeEvent> {
         eventStream
@@ -1175,6 +1184,14 @@ final class CodexAppServerRuntime: AgentRuntimeClient, @unchecked Sendable {
 
     func configureEmbeddedBrowserTools(_ controller: EmbeddedBrowserToolController) async {
         await core.configureEmbeddedBrowserTools(controller)
+    }
+
+    func configureWorkspaceBrowserTools(_ controller: WorkspaceBrowserToolController) async {
+        await core.configureWorkspaceBrowserTools(controller)
+    }
+
+    func configureAgentManagementTools(_ controller: AgentManagementToolController) async {
+        await core.configureAgentManagementTools(controller)
     }
 
     #if DEBUG
@@ -1381,6 +1398,8 @@ private extension CodexAppServerRuntime {
         private let configuration: Configuration
         private let events: AsyncStream<AgentRuntimeEvent>.Continuation
         private var embeddedBrowserTools: EmbeddedBrowserToolController?
+        private var workspaceBrowserTools: WorkspaceBrowserToolController?
+        private var agentManagementTools: AgentManagementToolController?
         private var embeddedBrowserAvailabilityInstallation: Task<Void, Never>?
         private struct EmbeddedBrowserTurnLease: Equatable {
             let key: String
@@ -1481,6 +1500,8 @@ private extension CodexAppServerRuntime {
         private var nativeStopOperationIDs: [AgentTask.ID: UUID] = [:]
         private var pendingCompactionRequests: Set<AgentTask.ID> = []
         private var compactionReservations: Set<AgentTask.ID> = []
+        // Official shared threads use the CLI's canonical history; they are never
+        // registered in Kolmogor's private chat index.
         private var turnSubmissionClaims: [AgentTask.ID: UUID] = [:]
         // Unlike an in-flight claim, this survives its removal so a delayed
         // prior terminal event cannot overwrite even a failed newer submit.
@@ -1658,10 +1679,9 @@ private extension CodexAppServerRuntime {
                 codexHomePath: configuration.codexHomePath
             )
             if configuration.usesInstalledCLI {
-                let userHome = FileManager.default.homeDirectoryForCurrentUser
-                let configured = ProcessInfo.processInfo.environment["CODEX_HOME"]
-                environment["CODEX_HOME"] = configured.flatMap { $0.hasPrefix("/") ? $0 : nil }
-                    ?? userHome.appendingPathComponent(".codex").path
+                try FileManager.default.createDirectory(at: configuration.cliProfile, withIntermediateDirectories: true,
+                                                        attributes: [.posixPermissions: 0o700])
+                environment["CODEX_HOME"] = configuration.cliProfile.path
             }
             // The explicitly opted-in external test/backend retains only its
             // endpoint controls, never ambient credentials or other Codex state.
@@ -1770,6 +1790,16 @@ private extension CodexAppServerRuntime {
         private func failInitializationIfPending(_ owner: OwnedChildProcess, error: Error) {
             guard process === owner, !isReady else { return }
             serverFailed(error)
+        }
+
+        func configureAgentManagementTools(_ controller: AgentManagementToolController) async {
+            guard !isShuttingDown, !isPreparingCommandShutdown else { return }
+            agentManagementTools = controller
+        }
+
+        func configureWorkspaceBrowserTools(_ controller: WorkspaceBrowserToolController) async {
+            guard !isShuttingDown, !isPreparingCommandShutdown else { return }
+            workspaceBrowserTools = controller
         }
 
         func configureEmbeddedBrowserTools(_ controller: EmbeddedBrowserToolController) async {
@@ -1992,9 +2022,14 @@ private extension CodexAppServerRuntime {
                 await self.prepareCommandShutdown()
                 self.isShuttingDown = true
                 self.serverFailed(RuntimeError.serverStopped)
-                var report = await self.finishShutdown()
-                if report.succeeded { report.interruptedTurns = candidates }
-                return report
+                let report = await self.finishShutdown()
+                // Construct a fresh value instead of conditionally mutating an indirect
+                // @out struct field; Swift 6.4 LLVM DSEPass can drop the initial field store
+                // before coro.end.async + unreachable under -O/-wmo.
+                return RuntimeShutdownReport(
+                    issues: report.issues,
+                    interruptedTurns: report.succeeded ? candidates : report.interruptedTurns
+                )
             }
             shutdownTask = task
             return await task.value
@@ -2340,7 +2375,7 @@ private extension CodexAppServerRuntime {
                     let resume = ResumingContext()
                     resumingContext[taskID] = resume
                     defer { clearResumingContext(taskID: taskID, operationID: resume.id) }
-                    let resumed = try await request(
+                    let resumed = try await requestBeforeUserTurn(
                         method: "thread/resume",
                         params: [
                             "threadId": threadID,
@@ -2350,7 +2385,12 @@ private extension CodexAppServerRuntime {
                             "sandbox": accessMode.sandboxMode,
                             "approvalPolicy": accessMode.approvalPolicy,
                             "baseInstructions": baseInstructions(for: modelID, referenceTools: usesReferenceToolThread(threadID)),
-                            "developerInstructions": ComputaAgentInstructions.developerInstructions(referenceTools: usesReferenceToolThread(threadID), embeddedBrowserTools: embeddedBrowserTools != nil),
+                            "developerInstructions": ComputaAgentInstructions.developerInstructions(
+                                referenceTools: usesReferenceToolThread(threadID),
+                                embeddedBrowserTools: embeddedBrowserTools != nil,
+                                workspaceBrowserTools: workspaceBrowserTools != nil,
+                                agentManagementTools: agentManagementTools != nil
+                            ),
                             "config": threadConfig(for: modelID, taskID: taskID),
                             "excludeTurns": true,
                             "initialTurnsPage": ["limit": 3, "sortDirection": "desc", "itemsView": "full"],
@@ -2389,7 +2429,11 @@ private extension CodexAppServerRuntime {
                         "ephemeral": false,
                         "threadSource": "local_codex",
                         "baseInstructions": baseInstructions(for: modelID),
-                        "developerInstructions": ComputaAgentInstructions.developerInstructions(embeddedBrowserTools: embeddedBrowserTools != nil),
+                        "developerInstructions": ComputaAgentInstructions.developerInstructions(
+                            embeddedBrowserTools: embeddedBrowserTools != nil,
+                            workspaceBrowserTools: workspaceBrowserTools != nil,
+                            agentManagementTools: agentManagementTools != nil
+                        ),
                         "config": threadConfig(for: modelID, taskID: taskID),
                         "dynamicTools": dynamicToolSpecs(for: modelID),
                     ]
@@ -3582,7 +3626,7 @@ private extension CodexAppServerRuntime {
             return codexCLIUsage.completeRead(id, buckets: buckets)
         }
 
-        private func installedCLIModels() async throws -> [LocalModelOption] {
+        private func installedCLIModels(provider: String? = nil) async throws -> [LocalModelOption] {
             guard configuration.usesInstalledCLI else { throw InstalledCodexCLI.Failure.missing }
             let bytes = try await request(method: "account/read", params: [:], timeout: .seconds(15))
             let object = try JSONSerialization.jsonObject(with: bytes) as? [String: Any]
@@ -3592,6 +3636,7 @@ private extension CodexAppServerRuntime {
             struct Reply: Decodable { let result: InstalledCodexCLI.Page }
             return try await InstalledCodexCLI.models { cursor in
                 var params: [String: Any] = ["limit": 100, "includeHidden": false]
+                if let provider { params["modelProvider"] = provider }
                 if let cursor { params["cursor"] = cursor }
                 let bytes = try await self.request(method: "model/list", params: params, timeout: .seconds(15))
                 do { return try JSONDecoder().decode(Reply.self, from: bytes).result }
@@ -3620,6 +3665,19 @@ private extension CodexAppServerRuntime {
             return (records, summaries)
         }
 
+        /// A failed resume RPC happens before the user turn can be sent.
+        private func requestBeforeUserTurn(method: String, params: [String: Any]) async throws -> Data {
+            do { return try await request(method: method, params: params) }
+            catch is CancellationError { throw CancellationError() }
+            catch {
+                if error.localizedDescription.contains("already has an active writer") {
+                    throw PromptNotDispatched(preparationError: AgentCLIError.unavailable(
+                        "Another client has this chat open for writing. Release it there, then retry your message."))
+                }
+                throw PromptNotDispatched(preparationError: error)
+            }
+        }
+
         private func readThread(_ threadID: String) async throws -> (record: [String: Any], history: Data) {
             let history = try await request(method: "thread/read", params: ["threadId": threadID, "includeTurns": true])
             let object = try JSONSerialization.jsonObject(with: history) as? [String: Any]
@@ -3630,29 +3688,53 @@ private extension CodexAppServerRuntime {
             return (record, history)
         }
 
+        private func migrationClient(candidates: [URL]) -> PrivateCodexCLIClient {
+            PrivateCodexCLIClient(candidates: candidates,
+                home: AgentRuntimeIsolation.processHomeURL(codexHomePath: configuration.codexHomePath),
+                codexHome: configuration.cliProfile)
+        }
+
+        private func readOwnedCLIThread(_ id: String, using client: PrivateCodexCLIClient) async throws -> (record: [String: Any], history: Data) {
+            guard let entry = try cliThreads.entry(threadID: id) else { throw CocoaError(.fileNoSuchFile) }
+            if !entry.isPrivate {
+                let file = try InstalledCLIHistoryMigration.copyIfNeeded(id: id, from: configuration.legacyCLIProfile, to: configuration.cliProfile)
+                try await client.indexPrivateRollout(file, id: id)
+            }
+            var result = try await readThread(id)
+            result.record["model"] = entry.model
+            if !entry.isPrivate { try cliThreads.save(threadID: id, modelID: entry.model) }
+            return result
+        }
+
         func readSavedChat(_ id: String) async throws -> AgentTask {
             let threadID = threadForTask[id] ?? id
-            let (record, history) = try await readThread(threadID)
+            let record: [String: Any], history: Data
+            if case .installedCLI(let candidates) = configuration.executable {
+                let client = migrationClient(candidates: candidates)
+                do { (record, history) = try await readOwnedCLIThread(threadID, using: client) }
+                catch { await client.close(); throw error }
+                await client.close()
+            } else { (record, history) = try await readThread(threadID) }
             let tasks = try await restoreTasks([record], histories: [threadID: history], requireHistory: true)
             guard let task = tasks.first, task.id == id else { throw CocoaError(.coderReadCorrupt) }
             return task
         }
 
-        func loadWorkspaceHistory(including openThreadIDs: Set<String>) async throws -> WorkspaceHistory {
+        func loadWorkspaceHistory(including openThreadIDs: Set<String>, excluding deletedIDs: Set<String>) async throws -> WorkspaceHistory {
             var records: [[String: Any]] = []
             var histories: [String: Data] = [:]
             var unavailable: [AgentTask] = []
             var savedChats: [SavedChatSummary] = []
-            if configuration.usesInstalledCLI {
-                for (id, model) in try cliThreads.entries() {
+            if case .installedCLI(let candidates) = configuration.executable {
+                let client = migrationClient(candidates: candidates)
+                for (id, model) in try cliThreads.entries() where !deletedIDs.contains(id.lowercased()) {
                     do {
-                        let thread = try await readThread(id)
-                        var record = thread.record
-                        record["model"] = model
-                        records.append(record)
+                        let thread = try await readOwnedCLIThread(id, using: client)
+                        records.append(thread.record)
                         histories[id] = thread.history
                     } catch { unavailable.append(InstalledCodexCLI.unavailableTask(threadID: id, modelID: model, error: error)) }
                 }
+                await client.close()
             } else { (records, savedChats) = try await bundledThreadRecords(including: openThreadIDs) }
             var tasks = try await restoreTasks(records, histories: histories)
             for receipt in await webModelServer.latestCleanupReceipts() {
@@ -3767,6 +3849,7 @@ private extension CodexAppServerRuntime {
                     }
                 } catch {
                     if requireHistory { throw error }
+                    if configuration.usesInstalledCLI { tasks[index].historyLoadError = error.localizedDescription }
                     tasks[index].entries.append(TimelineEntry(kind: .system, title: "Saved chat history unavailable",
                         body: "The local transcript could not be loaded. It has not been erased. " + error.localizedDescription))
                 }
@@ -4818,6 +4901,8 @@ private extension CodexAppServerRuntime {
                 }
                 + [ComputerOutcomeToolContract.spec]
                 + (embeddedBrowserTools == nil ? [] : EmbeddedBrowserTools.definitions())
+                + (workspaceBrowserTools == nil ? [] : WorkspaceBrowserTools.definitions())
+                + (agentManagementTools == nil ? [] : AgentManagementTools.definitions())
                 + (GroqToolCatalog.supports(modelID: modelID) ? [GroqToolCatalog.specification] : [])
                 + (GroqHistoryTool.supports(modelID: modelID) ? [GroqHistoryTool.specification] : [])
         }
@@ -5028,6 +5113,14 @@ private extension CodexAppServerRuntime {
                     try nativeFailureStore().append(record)
                     // The tool row was emitted at the failed bind. The separate
                     // final entry survives draft discard and is never a success receipt.
+                    events.yield(.timelineEntryAppended(taskID: taskID, entry: record.entry))
+                    return
+                }
+                if let inspection = NativeInspectionDiagnostic(ledger: computerEvidence[taskID], turnID: turnID,
+                    otherDiagnostic: computerSearchEvidence[taskID]?.completionDiagnostic ?? nativeMessageEvidence[taskID]?.completionDiagnostic) {
+                    let record = try inspection.record(threadID: threadForTask[taskID] ?? taskID, turnID: turnID)
+                    displayed = inspection.message
+                    try nativeFailureStore().append(record)
                     events.yield(.timelineEntryAppended(taskID: taskID, entry: record.entry))
                     return
                 }
@@ -5281,7 +5374,11 @@ private extension CodexAppServerRuntime {
                 } else if tool == GroqToolCatalog.name {
                     execution = try await executeGroqToolLoad(params: params, taskID: taskID,
                                                              generation: generation)
-                } else if tool.hasPrefix("browser_") {
+                } else if AgentManagementTools.names.contains(tool) {
+                    execution = try await executeAgentManagementTool(tool, arguments: arguments, taskID: taskID)
+                } else if WorkspaceBrowserTools.names.contains(tool) {
+                    execution = try await executeWorkspaceBrowserTool(tool, arguments: arguments, taskID: taskID)
+                } else if EmbeddedBrowserTools.names.contains(tool) {
                     execution = try await executeEmbeddedBrowserTool(tool, arguments: arguments,
                         taskID: taskID, prepared: browserMutation)
                 } else {
@@ -5435,7 +5532,12 @@ private extension CodexAppServerRuntime {
                                 targetWasUnbound: error is ComputerV2ToolContract.ValidationError
                                     && computerV2Sessions[taskID]?.application == nil)
                         } else {
-                            try? computerEvidence[taskID]?.recordFailure(operationID: callID, code: "tool_failed", message: message, dispatch: operation.dispatch)
+                            let failure = NativeInspectionFailure(tool: tool, error: error)
+                            try? computerEvidence[taskID]?.recordFailure(operationID: callID, code: failure?.rawValue ?? "tool_failed",
+                                message: message, dispatch: operation.dispatch)
+                            if failure != nil, operation.dispatch == .notDispatched, operation.foregroundEffect == nil {
+                                message += " If another authorized source is available, check it. Otherwise explain what prevented inspection."
+                            }
                         }
                     }
                     if computerActiveOperation[taskID] == callID { computerActiveOperation.removeValue(forKey: taskID) }
@@ -5910,7 +6012,8 @@ private extension CodexAppServerRuntime {
             do {
                 result = try await controller.executeResult(taskKey: key, tool: tool, arguments: input,
                     scope: scope, prepared: invocation,
-                    lifecycleObservationsEnabled: runtimeCapabilities.contains(.browserLifecycleObservationsV1))
+                    lifecycleObservationsEnabled: runtimeCapabilities.contains(.browserLifecycleObservationsV1),
+                    ownerTaskID: taskID)
             }
             catch let recovery as EmbeddedBrowserPreflightRecoveryFailure {
                 try observeReadScope(recovery.readFailureScope)
@@ -5926,6 +6029,77 @@ private extension CodexAppServerRuntime {
             return DynamicToolExecution(contentItems: marker + receipt + [textContent(result.response)], nativeRead: result.nativeRead)
         }
 
+        private func executeWorkspaceBrowserTool(
+            _ tool: String,
+            arguments: [String: Any],
+            taskID: AgentTask.ID?
+        ) async throws -> DynamicToolExecution {
+            guard let controller = workspaceBrowserTools, WorkspaceBrowserTools.names.contains(tool),
+                  !isShuttingDown, !isPreparingCommandShutdown else {
+                throw RuntimeError.serverError("Built-in browser tab tools are unavailable.")
+            }
+            if let taskID {
+                guard let turnID = turnIdentity.activeTurnID(for: taskID),
+                      commandStoppedTurns[taskID] != turnID,
+                      nativeStoppedTurns[taskID] != turnID,
+                      contextStoppedTurns[taskID] != turnID else {
+                    throw RuntimeError.serverError("Built-in browser tab tools require an active user turn.")
+                }
+            }
+            try WorkspaceBrowserTools.validate(tool: tool, arguments: arguments)
+            let scope = taskID.flatMap { computerTaskScopes[$0] }
+            if let violation = scope?.embeddedBrowserToolViolation() {
+                throw RuntimeError.serverError(violation)
+            }
+            if let rawURL = arguments["url"] as? String,
+               let url = URL(string: rawURL),
+               let violation = scope?.siteViolation(url: url) {
+                throw RuntimeError.serverError(violation)
+            }
+            let generation = serverGeneration
+            if WorkspaceBrowserTools.requiresApproval(tool: tool), let taskID {
+                guard await requestComputerUseApproval(
+                    taskID: taskID,
+                    title: "Allow built-in browser tab action?",
+                    summary: tool,
+                    details: prettyJSON(arguments)
+                ) else {
+                    throw RuntimeError.serverError("The user declined the built-in browser tab action.")
+                }
+            }
+            guard !Task.isCancelled, !isShuttingDown, !isPreparingCommandShutdown,
+                  generation == serverGeneration else { throw CancellationError() }
+            let argumentsData = try JSONSerialization.data(withJSONObject: arguments, options: [.sortedKeys])
+            let response = try await controller.execute(tool: tool, argumentsData: argumentsData, callingTaskID: taskID)
+            return DynamicToolExecution(contentItems: [textContent(response)], nativeRead: nil)
+        }
+
+        private func executeAgentManagementTool(
+            _ tool: String,
+            arguments: [String: Any],
+            taskID: AgentTask.ID?
+        ) async throws -> DynamicToolExecution {
+            guard let controller = agentManagementTools, AgentManagementTools.names.contains(tool),
+                  !isShuttingDown, !isPreparingCommandShutdown else {
+                throw RuntimeError.serverError("Agent management tools are unavailable.")
+            }
+            if let taskID {
+                guard let turnID = turnIdentity.activeTurnID(for: taskID),
+                      commandStoppedTurns[taskID] != turnID,
+                      nativeStoppedTurns[taskID] != turnID,
+                      contextStoppedTurns[taskID] != turnID else {
+                    throw RuntimeError.serverError("Agent management tools require an active user turn.")
+                }
+            }
+            try AgentManagementTools.validate(tool: tool, arguments: arguments)
+            let generation = serverGeneration
+            let argumentsData = try JSONSerialization.data(withJSONObject: arguments, options: [.sortedKeys])
+            let response = try await controller.execute(tool: tool, argumentsData: argumentsData, callingTaskID: taskID)
+            guard !Task.isCancelled, !isShuttingDown, !isPreparingCommandShutdown,
+                  generation == serverGeneration else { throw CancellationError() }
+            return DynamicToolExecution(contentItems: [textContent(response)], nativeRead: nil)
+        }
+
         private func executeDynamicTool(
             _ tool: String,
             arguments: [String: Any],
@@ -5935,7 +6109,13 @@ private extension CodexAppServerRuntime {
         ) async throws -> [[String: Any]] {
 
             if let legacyProcessIdentity { try await requireNativeToolProcessIdentity(legacyProcessIdentity) }
-            if tool.hasPrefix("browser_") {
+            if AgentManagementTools.names.contains(tool) {
+                return try await executeAgentManagementTool(tool, arguments: arguments, taskID: taskID).contentItems
+            }
+            if WorkspaceBrowserTools.names.contains(tool) {
+                return try await executeWorkspaceBrowserTool(tool, arguments: arguments, taskID: taskID).contentItems
+            }
+            if EmbeddedBrowserTools.names.contains(tool) {
                 return try await executeEmbeddedBrowserTool(tool, arguments: arguments, taskID: taskID, prepared: browserMutation).contentItems
             }
             if tool.hasPrefix("computer_v2_"), tool != ComputerOutcomeToolContract.name {
@@ -6844,8 +7024,8 @@ private extension CodexAppServerRuntime {
                 let bound: RunningApplicationBinding
                 do {
                     #if DEBUG
-                    if case .fixture = configuration.executable, configuration.fixtureDenyAppBindAccessibility {
-                        throw AutomationError.permissionNotGranted(.accessibility)
+                    if case .fixture = configuration.executable, let error = configuration.fixtureAppBindError {
+                        throw error
                     }
                     #endif
                     bound = try await RunningApplicationBinder().bindWhenReady(bundleIdentifier: bundleID)

@@ -4,6 +4,29 @@ Chrome connection support and its implementation have been removed. Browser work
 uses the built-in browser. Earlier Chrome comparisons below are historical records,
 not remaining feature requirements or instructions to reconnect Chrome.
 
+## Future: refactor abstraction from chat threads to persistent bots / agents
+
+- [ ] **Refactor core app abstraction from chat threads to long-lived bots / agents — [issue #205](https://github.com/ahmed-ela/kolmogor/issues/205).**
+  Future TODO (do not implement until scheduled). Shift sidebar entries and state
+  from ephemeral chat threads (`AgentTask` + layered `AgentProfile` workarounds)
+  to first-class persistent bots / agents with durable identity, instructions,
+  workspace/browser context, and continuous timelines.
+- [ ] **Make autocompact and context-window management rock-solid as a prerequisite — [issue #205](https://github.com/ahmed-ela/kolmogor/issues/205).**
+  Long-lived bots require exact, provider-aware token and byte budget accounting
+  across API, CLI, and website models (building on [website context capacity](docs/WEBSITE-CONTEXT-CAPACITY.md)),
+  high-fidelity crash-safe autocompact without silent truncation, stale-handle
+  revival, or action replay (building on [agent instructions](docs/AGENT-INSTRUCTIONS.md)),
+  layered memory vs. rolling conversation context to prevent multi-compaction
+  drift, and longitudinal multi-compaction qualification benchmarks.
+- [ ] **Support agent-created automations and decide whether to expose an automations UI — [issue #210](https://github.com/ahmed-ela/kolmogor/issues/210).**
+  Future TODO (do not implement until scheduled). Allow agents to create,
+  manage, run, and clean up automations (recurring schedules, one-shot timers,
+  watchers, and background workflows) with clear permission, restart, and
+  run-budget boundaries. Explicitly decide the UX question: keep automations
+  agent-managed / conversational, provide a minimal visibility & kill-switch
+  surface (e.g., per-agent settings/badges), or expose a dedicated Automations
+  interface.
+
 ## Reduce the Swift footprint
 
 - [x] Move the first portable slice, browser tool schema construction, into `computa-contracts`. See the [installed-app check and Release timings](docs/RUST-MIGRATION.md#shipping-app-built-in-browser-tool-catalog).

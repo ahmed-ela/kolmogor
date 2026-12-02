@@ -8,17 +8,45 @@ struct BrowserAddressBounds: PreferenceKey {
     }
 }
 
+struct BrowserTitlebarAddressControls: View {
+    let session: EmbeddedBrowserSession
+    let tab: EmbeddedBrowserTab
+    let rowHeight: CGFloat
+    let edit: () -> Void
+
+    var body: some View {
+        let scale: CGFloat = rowHeight > 36 ? BrowserChromeMetrics.topBarScale : 1
+        HStack(spacing: 4) {
+            BrowserHistoryButtons(session: session, selectedTab: tab, scale: scale)
+            Button(action: edit) {
+                BrowserAddressPill(height: min(BrowserChromeMetrics.addressHeight, max(24, rowHeight - 4)), editing: false) {
+                    Text(tab.url?.absoluteString ?? "Search or enter a website address")
+                        .lineLimit(1).truncationMode(.middle)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            .accessibilityLabel("Website address")
+            .accessibilityValue(tab.url?.absoluteString ?? "")
+            .help("Edit website address (⌘L)")
+            .anchorPreference(key: BrowserAddressBounds.self, value: .bounds) { $0 }
+        }
+    }
+}
+
 struct BrowserAddressPill<Content: View>: View {
     let height: CGFloat
     let editing: Bool
     @ViewBuilder let content: () -> Content
 
+    private var scale: CGFloat { height > BrowserChromeMetrics.verticalTabHeight ? BrowserChromeMetrics.topBarScale : 1 }
+
     var body: some View {
-        HStack(spacing: 7) {
+        HStack(spacing: (7 * scale).rounded()) {
             Image(systemName: editing ? "magnifyingglass" : "globe").foregroundStyle(.secondary).accessibilityHidden(true)
             content()
         }
-        .padding(.horizontal, 12)
+        .font(.system(size: height > BrowserChromeMetrics.verticalTabHeight ? BrowserChromeMetrics.textSize : NSFont.systemFontSize))
+        .padding(.horizontal, (12 * scale).rounded())
         .frame(height: height)
         .background(Color.primary.opacity(0.055), in: Capsule())
         .overlay { if editing { Capsule().strokeBorder(.secondary.opacity(0.7), lineWidth: 1.5).allowsHitTesting(false) } }
@@ -42,9 +70,13 @@ struct BrowserAddressPalette: View {
     let titlebarHeight: CGFloat?
     let close: () -> Void
     @State private var text: String
+    @State private var typedQuery = ""
+    @State private var edited = false
+    @State private var suppressInlineAutofill = false
     @State private var selectedIndex = 0
     @State private var error: String?
     @State private var imported = ChromeProfileLibrary.Results()
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     init(state: AppState, window: WorkspaceTabs, tab: EmbeddedBrowserTab, focusRequest: Int,
          titlebarHeight: CGFloat? = nil, close: @escaping () -> Void) {
@@ -67,6 +99,17 @@ struct BrowserAddressPalette: View {
         let symbol: String
     }
 
+    private var matchedPlaces: [ChromeProfileLibrary.Suggestion] {
+        guard !typedQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return [] }
+        if imported.query == typedQuery { return imported.entries }
+        return ChromeProfileLibrary.filterCached(imported.entries, for: typedQuery, limit: 6)
+    }
+
+    private var inlineCompletion: String? {
+        guard edited, !suppressInlineAutofill, selectedIndex == 0 else { return nil }
+        return ChromeProfileLibrary.inlineCompletion(for: typedQuery, from: matchedPlaces)
+    }
+
     private func rows(for text: String) -> [Row] {
         let query = text.trimmingCharacters(in: .whitespacesAndNewlines)
         var rows: [Row] = []
@@ -84,10 +127,9 @@ struct BrowserAddressPalette: View {
             }
             if rows.count >= 5 { break }
         }
-        if imported.query == text {
-            for place in imported.entries {
-                rows.append(Row(id: .importedPage(place.url), title: place.label, symbol: place.bookmark ? "bookmark" : "clock"))
-            }
+        let places = imported.query == text ? imported.entries : ChromeProfileLibrary.filterCached(imported.entries, for: text, limit: 6)
+        for place in places {
+            rows.append(Row(id: .importedPage(place.url), title: place.label, symbol: place.bookmark ? "bookmark" : "clock"))
         }
         if tab.canGoBack && matches("Back") { rows.append(Row(id: .back, title: "Back", symbol: "chevron.left")) }
         if tab.canGoForward && matches("Forward") { rows.append(Row(id: .forward, title: "Forward", symbol: "chevron.right")) }
@@ -104,9 +146,26 @@ struct BrowserAddressPalette: View {
                 error = nil
             }), placeholder: "Search or enter a website address",
                 label: "Website address", identifier: "browser-address", focusRequest: focusRequest,
+                typedPrefix: typedQuery,
+                inlineCompletion: inlineCompletion,
                 protectFocus: { state.browserSession.protectCommandField($0, on: tab.id, active: $1) },
+                onUserEdit: { value, isDeletion in
+                    edited = true
+                    suppressInlineAutofill = isDeletion
+                    typedQuery = value
+                },
+                onAcceptInlineCompletion: { accepted in
+                    edited = true
+                    suppressInlineAutofill = false
+                    typedQuery = accepted
+                    text = accepted
+                },
                 move: { selectedIndex = min(max(0, selectedIndex + $0), max(0, choices.count - 1)) },
                 submit: { value in
+                    if selectedIndex == 0, let completion = inlineCompletion, value == completion {
+                        perform(.navigate, value)
+                        return
+                    }
                     let current = rows(for: value)
                     if let row = current.dropFirst(value == text ? selectedIndex : 0).first { perform(row.id, value) }
                 }, cancel: close)
@@ -125,10 +184,17 @@ struct BrowserAddressPalette: View {
                         .background(Color(nsColor: .windowBackgroundColor), in: Capsule())
                     if !choices.isEmpty || error != nil {
                         suggestions.padding(6)
-                            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
-                            .shadow(color: .black.opacity(0.15), radius: 8, y: 3)
+                            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                    .strokeBorder(Color(nsColor: .separatorColor).opacity(0.6), lineWidth: 1)
+                                    .allowsHitTesting(false)
+                            }
+                            .shadow(color: .black.opacity(0.16), radius: 14, y: 6)
+                            .transition(.opacity.combined(with: .scale(scale: 0.985, anchor: .top)).combined(with: .offset(y: -4)))
                     }
                 }
+                .animation(reduceMotion ? nil : .spring(response: 0.22, dampingFraction: 0.88), value: !choices.isEmpty || error != nil)
             } else {
                 WorkspaceCommandPanel(width: 460) { field } choices: {
                     if !choices.isEmpty { Divider() }
@@ -137,7 +203,7 @@ struct BrowserAddressPalette: View {
             }
         }
         .task(id: text) {
-            let results = await ChromeProfileLibrary.Results.search(text, in: ChromeProfileLibrary(profile: state.browserSession.workspaceProfileID))
+            let results = await ChromeProfileLibrary.Results.search(text, in: state.browserSession.historyLibrary)
             if !Task.isCancelled { imported = results }
         }
         .onChange(of: choices.count) { _, count in selectedIndex = min(selectedIndex, max(0, count - 1)) }
