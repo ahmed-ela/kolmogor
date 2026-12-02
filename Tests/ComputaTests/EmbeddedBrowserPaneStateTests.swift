@@ -5,6 +5,109 @@ import XCTest
 @testable import Computa
 
 final class EmbeddedBrowserPaneStateTests: XCTestCase {
+    @MainActor
+    func testSpacesSidebarOffscreenMenuArrowsSwipeAndIsolation() async throws {
+        let prefs = isolatedTestPreferences()
+        let session = EmbeddedBrowserSession(persistent: false, defaults: prefs)
+        defer { session.shutdown() }
+        let state = AppState(tasks: [], preferences: prefs, browserSession: session)
+        let initial = state.workspaceTabs.activeSpace.id
+        let a = try state.createAgent(name: "Planner", select: true)
+        let research = try XCTUnwrap(state.createSpace(named: "Research"))
+        _ = try state.createAgent(name: "Reader", select: true)
+        _ = try XCTUnwrap(state.createSpace(named: "Personal"))
+        state.selectSpace(initial)
+        state.appearance = .light
+        state.isTaskSidebarCollapsed = false
+        let host = NSHostingView(rootView: WebWorkspaceView(state: state))
+        let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 1120, height: 700), styleMask: [.titled, .fullSizeContentView], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer { window.close() }
+        await settleLayout(host)
+        let ui = try XCTUnwrap(nativeViews(in: host).compactMap { $0 as? WKWebView }.first {
+            $0.configuration.urlSchemeHandler(forURLScheme: WebUIResourceLocator.scheme) != nil
+        })
+        func check(_ js: String, line: UInt = #line) async throws {
+            let ok = await waitForScriptBool(on: ui, script: js)
+            XCTAssertTrue(ok, js, line: line)
+            if !ok { throw CocoaError(.coderInvalidValue) }
+        }
+        let title = "document.querySelector('.space-current')?.getAttribute('aria-label')"
+        try await check("\(title) === 'Spaces: Main' && !!document.querySelector('[aria-label=Planner]')")
+        let bridge = try XCTUnwrap(ui.navigationDelegate as? WebBridge)
+        var menus = [[String]]()
+        bridge.presentTabMenu = { menu in menus.append(menu.items.map(\.title)) } // No system menu or pointer.
+        _ = try await ui.evaluateJavaScript("document.querySelector('.space-current').click(); true")
+        await settleLayout(host)
+        XCTAssertTrue(menus.last?.contains("Research") == true && menus.last?.contains("New Space…") == true)
+        func wheel(_ x: Int, _ y: Int) async throws {
+            _ = try await ui.evaluateJavaScript("document.querySelector('.sidebar').dispatchEvent(new WheelEvent('wheel',{bubbles:true,cancelable:true,deltaX:\(x),deltaY:\(y)})); true")
+        }
+        try await wheel(3, 80)
+        await settleLayout(host)
+        XCTAssertEqual(state.workspaceTabs.activeSpace.id, initial)
+        try await wheel(65, 2)
+        try await check("\(title) === 'Spaces: Research' && !!document.querySelector('[aria-label=Reader]') && !document.querySelector('[aria-label=Planner]')")
+        try await wheel(75, 0)
+        XCTAssertEqual(state.workspaceTabs.activeSpace.id, research, "Inertial tail must not skip a space")
+        _ = try await ui.evaluateJavaScript("document.querySelector('[aria-label=\"Previous space\"]').click(); true")
+        try await check("\(title) === 'Spaces: Main'")
+        XCTAssertEqual(state.selectedTaskID, a.id)
+        bridge.presentTabMenu = { menu in
+            guard let moves = menu.item(withTitle: "Move to Space")?.submenu, moves.indexOfItem(withTitle: "Research") >= 0 else {
+                return XCTFail("Missing Move to Space → Research")
+            }
+            moves.performActionForItem(at: moves.indexOfItem(withTitle: "Research"))
+        }
+        _ = try await ui.evaluateJavaScript("document.querySelector('[data-drag-id=\"\(a.id)\"]').dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,cancelable:true,button:2})); true")
+        try await check("!!document.querySelector('[aria-label=\"Space overview\"]') && !document.querySelector('[aria-label=Planner]')")
+        XCTAssertNil(state.selectedTaskID)
+        XCTAssertEqual(state.workspaceTabs.activeSpace.id, initial)
+        bridge.presentTabMenu = { menu in
+            let index = menu.indexOfItem(withTitle: "Research")
+            if index >= 0 { menu.performActionForItem(at: index) } else { XCTFail("Missing space in picker") }
+        }
+        _ = try await ui.evaluateJavaScript("document.querySelector('.space-current').click(); true")
+        try await check("\(title) === 'Spaces: Research' && !!document.querySelector('[data-drag-id=\"\(a.id)\"]')")
+        _ = try await ui.evaluateJavaScript("document.querySelector('[aria-label=\"Next space\"]').click(); true")
+        try await check("\(title) === 'Spaces: Personal' && !!document.querySelector('[aria-label=\"Space overview\"]')")
+        _ = try await ui.evaluateJavaScript("document.querySelector('[aria-label=\"Previous space\"]').click(); true")
+        try await check("\(title) === 'Spaces: Research'")
+        try await check("document.querySelector('.space-current').getBoundingClientRect().width > 40 && document.querySelector('.space-switcher').getBoundingClientRect().bottom <= innerHeight - 30")
+        if let path = ProcessInfo.processInfo.environment["KOLMOGOR_SPACES_RENDER"] {
+            try await writeWebSnapshot(ui, path: path)
+        }
+        state.isTaskSidebarCollapsed = true
+        try await check("!!document.querySelector('.agent-rail') && !document.querySelector('[aria-label=\"Next space\"]') && !!document.querySelector('.space-current')")
+        try await Task.sleep(for: .milliseconds(240))
+        try await wheel(-65, 1)
+        try await check("\(title) === 'Spaces: Main'")
+        // Exercise the real picker actions, field and completion without ordering a sheet on screen.
+        var menuCommand = "New Space…", enteredName = "Design"
+        bridge.presentTabMenu = { menu in
+            let i = menu.indexOfItem(withTitle: menuCommand)
+            if i >= 0 { menu.performActionForItem(at: i) } else { XCTFail("Missing \(menuCommand)") }
+        }
+        bridge.presentSpaceNameSheet = { alert, owner, finish in
+            XCTAssertTrue(owner === window)
+            let field = alert.accessoryView as? NSTextField
+            XCTAssertNotNil(field)
+            field?.stringValue = enteredName
+            finish(.alertFirstButtonReturn)
+        }
+        func openPicker() async throws { _ = try await ui.evaluateJavaScript("document.querySelector('.space-current').click(); true") }
+        try await openPicker()
+        try await check("\(title) === 'Spaces: Design'")
+        menuCommand = "Rename Space…"; enteredName = "Studio"
+        try await openPicker()
+        try await check("\(title) === 'Spaces: Studio'")
+        menuCommand = "Remove Empty Space"
+        try await openPicker()
+        try await check("\(title) === 'Spaces: Personal'")
+        XCTAssertFalse(state.workspaceTabs.spaces.contains { $0.name == "Studio" })
+    }
+
     func testBrowserSitePreviewPreservesTheActualAddressAndTrustSignals() throws {
         for (url, preview) in [
             ("https://example.com/", "example.com"),

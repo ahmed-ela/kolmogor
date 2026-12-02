@@ -25,6 +25,17 @@ struct WorkspaceTabID: Codable, Hashable, Sendable {
 }
 
 /// Relaunch metadata only. WebKit leases, runtime handles and message contents never cross launches.
+struct WorkspaceSpace: Identifiable, Codable, Equatable {
+    var id = UUID()
+    var name: String
+    // The first space owns unassigned tabs, including every pre-Spaces installation.
+    var members: Set<WorkspaceTabID> = []
+    var agent: String?
+    var page: UUID?
+    var primary = false
+    var sidePane = false
+}
+
 struct SavedWorkspace: Codable, Equatable {
     /// The flat tab list below remains the shared page/draft manifest for older builds.
     /// A window owns references into it, never another copy of a chat or a WebKit session.
@@ -37,6 +48,8 @@ struct SavedWorkspace: Codable, Equatable {
         let frame: CGRect?
         var showsBrowserPane: Bool? = nil
         var temporaryDraftIDs: Set<String>?
+        var spaces: [WorkspaceSpace]? = nil
+        var activeSpace: UUID? = nil
     }
     var windows: [Window]? = nil
     var focusedWindow: UUID? = nil
@@ -126,8 +139,20 @@ struct SavedWorkspace: Codable, Equatable {
         windows = windows?.map { savedWindow in
             var window = savedWindow
             window.order = window.order.filter(keep)
+            if let spaces = window.spaces {
+                window.spaces = spaces.map { space in
+                    var copy = space
+                    copy.members = Set(copy.members.filter(keep))
+                    if let id = copy.agent, deleted.contains(id.lowercased()) { copy.agent = nil }
+                    return copy
+                }
+            }
             if let id = window.selectedAgent, deleted.contains(id.lowercased()) {
-                window.selectedAgent = window.order.first { $0.kind == .agent }?.id
+                let spaces = window.spaces ?? []
+                let current = spaces.firstIndex { $0.id == window.activeSpace } ?? 0
+                window.selectedAgent = window.order.first { tab in
+                    tab.kind == .agent && (spaces.indices.dropFirst().first { spaces[$0].members.contains(tab) } ?? 0) == current
+                }?.id
             }
             window.temporaryDraftIDs = window.temporaryDraftIDs?.filter { !deleted.contains($0.lowercased()) }
             return window
@@ -191,6 +216,48 @@ final class WorkspaceTabs {
     @ObservationIgnored private(set) var saved: SavedWorkspace?
     @ObservationIgnored var onChange: (() -> Void)?
     private(set) var order: [WorkspaceTabID]
+    var spaces = [WorkspaceSpace(name: "Main")]
+    var activeIndex = 0
+    var activeSpace: WorkspaceSpace { spaces[activeIndex] }
+    @TaskLocal static var toolSpaceID: UUID?
+    var toolSpaceIndex: Int { Self.toolSpaceID.flatMap { id in spaces.firstIndex { $0.id == id } } ?? activeIndex }
+    var draftsBySpace: [UUID: NewAgentDraft] = [:]
+    var presentingDraftSpaces: Set<UUID> = []
+    func spaceIndex(for tab: WorkspaceTabID) -> Int {
+        spaces.indices.dropFirst().first { spaces[$0].members.contains(tab) } ?? 0
+    }
+    func register(_ tab: WorkspaceTabID, in index: Int) {
+        for i in spaces.indices.dropFirst() where spaces[i].members.contains(tab) { spaces[i].members.remove(tab) }
+        if index != 0 { spaces[index].members.insert(tab) }
+    }
+    var visibleOrder: [WorkspaceTabID] {
+        spaces.count == 1 ? order : order.filter { spaceIndex(for: $0) == activeIndex }
+    }
+    func rememberSpace() {
+        spaces[activeIndex].agent = selectedTaskID
+        spaces[activeIndex].page = selectedPage
+        spaces[activeIndex].sidePane = browserSidePaneOpen
+        spaces[activeIndex].primary = browserIsPrimary
+        draftsBySpace[activeSpace.id] = newAgentDraft
+        if showsNewAgent { presentingDraftSpaces.insert(activeSpace.id) }
+        else { presentingDraftSpaces.remove(activeSpace.id) }
+    }
+    func savedSpaces(_ references: [WorkspaceTabID: WorkspaceTabID]) -> [WorkspaceSpace]? {
+        if spaces.count == 1 && spaces[0].name == "Main" { return nil }
+        return spaces.map { space in
+            var copy = space
+            copy.members = Set(space.members.compactMap { references[$0] })
+            copy.agent = space.agent.flatMap { references[.agent($0)]?.id }
+            return copy
+        }
+    }
+    private func replaceSpaceReference(_ old: WorkspaceTabID, with new: WorkspaceTabID) {
+        guard old != new else { return }
+        for i in spaces.indices {
+            if spaces[i].members.remove(old) != nil { spaces[i].members.insert(new) }
+            if old.kind == .agent && spaces[i].agent == old.id { spaces[i].agent = new.id }
+        }
+    }
     // The prefix is the Pinned section. Shortcuts, selection and drag all use this same order.
     private(set) var pinnedCount = 0
     var pinnedTabs: ArraySlice<WorkspaceTabID> { order.prefix(pinnedCount) }
@@ -225,7 +292,7 @@ final class WorkspaceTabs {
     }
 
     // Session-only history of explicit user closes. Closed pages retain no WebKit or tool handles.
-    private(set) var recentlyClosed: [(content: ClosedTab, sectionIndex: Int, pinned: Bool)] = []
+    private(set) var recentlyClosed: [(content: ClosedTab, sectionIndex: Int, pinned: Bool, spaceID: UUID)] = []
     private(set) var hasSavedAgents: Bool
     var browserSidePaneOpen = false
     var browserIsPrimary = false {
@@ -265,6 +332,10 @@ final class WorkspaceTabs {
 
     func restore(_ layout: SavedWorkspace.Window, pins: Set<WorkspaceTabID>) {
         order = layout.order
+        if let saved = layout.spaces, !saved.isEmpty, Set(saved.map(\.id)).count == saved.count {
+            spaces = saved
+            activeIndex = saved.firstIndex { $0.id == layout.activeSpace } ?? 0
+        }
         pinnedCount = order.prefix(while: pins.contains).count
         frame = layout.frame
         temporaryDraftIDs = layout.temporaryDraftIDs ?? []
@@ -284,6 +355,7 @@ final class WorkspaceTabs {
         guard !tabs.isEmpty else { return }
         pinnedCount -= pinnedTabs.filter(tabs.contains).count
         order.removeAll(where: tabs.contains)
+        for i in spaces.indices { spaces[i].members.subtract(tabs) }
         recentlyClosed.removeAll { tabs.contains($0.content.tab) }
         selectionRevision &+= 1
     }
@@ -295,6 +367,7 @@ final class WorkspaceTabs {
         order.insert(contentsOf: pins, at: min(index, pinnedCount))
         pinnedCount += pins.count
         let moved = Set(tabs)
+        if activeIndex != 0 { spaces[activeIndex].members.formUnion(moved) }
         recentlyClosed.removeAll { moved.contains($0.content.tab) }
     }
 
@@ -313,11 +386,11 @@ final class WorkspaceTabs {
         recentlyClosed.removeAll { $0.content.tab == content.tab }
         if recentlyClosed.count == 32 { recentlyClosed.removeFirst() }
         let pinned = index < pinnedCount
-        recentlyClosed.append((content, pinned ? index : index - pinnedCount, pinned))
+        recentlyClosed.append((content, pinned ? index : index - pinnedCount, pinned, spaces[spaceIndex(for: content.tab)].id))
     }
 
     var lastClosedBrowserTab: (page: SavedWorkspace.Page, paneIndex: Int)? {
-        for record in recentlyClosed.reversed() {
+        for record in recentlyClosed.reversed() where record.spaceID == spaces[toolSpaceIndex].id {
             if case .browser(let page, let paneIndex) = record.content {
                 return (page, paneIndex)
             }
@@ -325,8 +398,9 @@ final class WorkspaceTabs {
         return nil
     }
 
-    func open(_ tab: WorkspaceTabID, atEnd: Bool = false) {
+    func open(_ tab: WorkspaceTabID, atEnd: Bool = false, in space: Int? = nil) {
         guard !order.contains(tab), tab.kind != .agent || !deletedAgentIDs.contains(tab.id.lowercased()) else { return }
+        register(tab, in: space ?? toolSpaceIndex)
         // Both the explicit reopen command and opening a closed chat from Search consume its entry.
         let record = recentlyClosed.last { $0.content.tab == tab }
         recentlyClosed.removeAll { $0.content.tab == tab }
@@ -405,6 +479,7 @@ final class WorkspaceTabs {
     func restoreBinding(draft: String, thread: String) {
         guard draft != thread else { return }
         if let index = order.firstIndex(of: .agent(draft)) { order[index] = .agent(thread) }
+        replaceSpaceReference(.agent(draft), with: .agent(thread))
         if selectedTaskID == draft { selectedTaskID = thread }
         if saved?.selectedAgent == draft { saved?.selectedAgent = thread }
         saved?.drafts.removeValue(forKey: draft)
@@ -425,11 +500,13 @@ final class WorkspaceTabs {
         agents.removeValue(forKey: task.id.lowercased())
         agents[newID.lowercased()] = agent
         order[index] = .agent(newID)
+        replaceSpaceReference(.agent(task.id), with: .agent(newID))
         // AppState publishes selection and saves the complete replacement together.
     }
 
     func close(_ tab: WorkspaceTabID) {
         guard let index = order.firstIndex(of: tab) else { return }
+        register(tab, in: 0)
         if index < pinnedCount { pinnedCount -= 1 }
         order.remove(at: index)
         onChange?()
@@ -459,24 +536,121 @@ final class WorkspaceTabs {
             let local = tab.kind == .browser || ids.contains(tab.id)
                 ? tab : localForThread[AgentTask.identityKey(tab.id)].map(WorkspaceTabID.agent)
             guard let local, seen.insert(local).inserted else { return nil }
+            replaceSpaceReference(tab, with: local)
             return local
         }
         let pins = pinnedTabs.compactMap(restored)
         order = pins + order.dropFirst(pinnedCount).compactMap(restored)
         pinnedCount = pins.count
-        if defaults != nil && (!hasSavedAgents || (hadOpenAgents && !order.contains { $0.kind == .agent })) {
+        if defaults != nil && spaces.count == 1 && (!hasSavedAgents || (hadOpenAgents && !order.contains { $0.kind == .agent })) {
             let seed = tasks.filter { $0.id == tasks.first?.id || $0.status == .running }
             order.insert(contentsOf: seed.map { .agent($0.id) }, at: pinnedCount)
         }
         if let selected = selectedTaskID ?? (saved?.windows == nil ? saved?.selectedAgent : nil) {
             let local = localForThread[AgentTask.identityKey(selected)] ?? selected
-            if order.contains(.agent(local)) { return local }
+            if visibleOrder.contains(.agent(local)) { return local }
         }
-        return order.first { $0.kind == .agent }?.id
+        return visibleOrder.first { $0.kind == .agent }?.id
     }
 }
 
 extension AppState {
+    var canChangeSpace: Bool {
+        !isShuttingDown && !workspaceTabs.isClosed && !approvalGateBlocksInteraction &&
+            presentedSheet == nil && !workspaceTabs.isAPIProvidersPresented && !transferringWorkspaceTabs
+    }
+
+    @discardableResult
+    func createSpace(named raw: String) -> UUID? {
+        guard canChangeSpace, let name = validSpaceName(raw, excluding: nil) else { return nil }
+        let space = WorkspaceSpace(name: name)
+        workspaceTabs.spaces.append(space)
+        selectSpace(space.id)
+        return space.id
+    }
+
+    func validSpaceName(_ raw: String, excluding: UUID?) -> String? {
+        let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, name.count <= 48, !name.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
+              !workspaceTabs.spaces.contains(where: { $0.id != excluding && $0.name.localizedCaseInsensitiveCompare(name) == .orderedSame })
+        else { return nil }
+        return name
+    }
+
+    func renameSpace(_ id: UUID, to raw: String) {
+        guard canChangeSpace, let i = workspaceTabs.spaces.firstIndex(where: { $0.id == id }),
+              let name = validSpaceName(raw, excluding: id) else { return }
+        workspaceTabs.spaces[i].name = name
+        saveWorkspace()
+    }
+
+    func selectAdjacentSpace(_ delta: Int) {
+        let w = workspaceTabs
+        guard delta == -1 || delta == 1, w.spaces.count > 1 else { return }
+        let index = w.activeIndex + delta
+        if w.spaces.indices.contains(index) { selectSpace(w.spaces[index].id) }
+    }
+
+    func selectSpace(_ id: UUID) {
+        let w = workspaceTabs
+        guard canChangeSpace, let index = w.spaces.firstIndex(where: { $0.id == id }), index != w.activeIndex else { return }
+        transferringWorkspaceTabs = true
+        defer { transferringWorkspaceTabs = false; saveWorkspace() }
+        w.rememberSpace()
+        w.activeIndex = index
+        let space = w.activeSpace
+        let visible = w.visibleOrder
+        let agent = space.agent.flatMap { visible.contains(.agent($0)) ? $0 : nil } ?? visible.first { $0.kind == .agent }?.id
+        let page = space.page.flatMap { visible.contains(.browser($0)) ? $0 : nil }
+            ?? visible.first { $0.kind == .browser }.flatMap { UUID(uuidString: $0.id) }
+        w.launcherChat = nil
+        w.requestedBrowserAddress = nil
+        w.isReviewPresented = false
+        updateSelectedConversation(agent, acknowledging: false)
+        w.selectedPage = page
+        w.browserIsPrimary = mixesBrowserTabsInSidebar && page != nil && (space.primary || agent == nil)
+        w.browserSidePaneOpen = workspaceLayout.allowsBrowserSidePane && space.sidePane
+        w.newAgentDraft = w.draftsBySpace.removeValue(forKey: id)
+        w.showsNewAgent = w.presentingDraftSpaces.remove(id) != nil && w.newAgentDraft != nil
+        if let tab = displayedBrowserTab { browserSession.selectTab(tab.id, notifyWorkspace: false) }
+    }
+
+    func moveTab(_ tab: WorkspaceTabID, toSpace id: UUID) {
+        let w = workspaceTabs
+        guard canChangeSpace, let i = w.spaces.firstIndex(where: { $0.id == id }), i != w.activeIndex else { return }
+        if !w.order.contains(tab), tab.kind == .agent, w.activeIndex == 0, workspaceWindows.owner(of: tab) == nil,
+           tasks.contains(where: { $0.id == tab.id }) {
+            w.open(tab)
+        }
+        guard w.visibleOrder.contains(tab) else { return }
+        transferringWorkspaceTabs = true
+        defer { transferringWorkspaceTabs = false; saveWorkspace() }
+        if tab.kind == .browser && !w.order.contains(where: { w.spaceIndex(for: $0) == i }) {
+            w.spaces[i].sidePane = workspaceLayout.allowsBrowserSidePane && !mixesBrowserTabsInSidebar
+        }
+        w.register(tab, in: i)
+        if tab.kind == .agent, w.selectedTaskID == tab.id {
+            updateSelectedConversation(w.visibleOrder.first { $0.kind == .agent }?.id, acknowledging: false)
+        }
+        if tab.kind == .browser, w.selectedPage?.uuidString == tab.id {
+            w.selectedPage = w.visibleOrder.first { $0.kind == .browser }.flatMap { UUID(uuidString: $0.id) }
+            if let next = displayedBrowserTab { browserSession.selectTab(next.id, notifyWorkspace: false) }
+            else { w.browserIsPrimary = false; w.browserSidePaneOpen = false }
+        }
+    }
+
+    func removeEmptySpace(_ id: UUID) {
+        let w = workspaceTabs
+        guard canChangeSpace, w.activeSpace.id == id, w.activeIndex > 0, w.visibleOrder.isEmpty,
+              w.newAgentDraft == nil else { return }
+        let i = w.activeIndex
+        selectSpace(w.spaces[i-1].id)
+        w.spaces.remove(at: i)
+        w.draftsBySpace[id] = nil
+        w.presentingDraftSpaces.remove(id)
+        saveWorkspace()
+    }
+
     var primaryBrowserID: UUID? {
         workspaceTabs.showsPrimaryBrowser ? displayedBrowserTab?.workspaceID : nil
     }
@@ -485,10 +659,10 @@ extension AppState {
         let agents = Set(tasks.map(\.id))
         let restoring = waitingForWorkspaceHistory
         if !mixesBrowserTabsInSidebar {
-            return workspaceTabs.order.filter { $0.kind == .agent && (restoring || agents.contains($0.id)) }
+            return workspaceTabs.visibleOrder.filter { $0.kind == .agent && (restoring || agents.contains($0.id)) }
         }
         let browsers = Set(browserSession.workspaceBrowserTabs.map { $0.workspaceID.uuidString })
-        return workspaceTabs.order.filter { $0.kind == .agent ? (restoring || agents.contains($0.id)) : browsers.contains($0.id) }
+        return workspaceTabs.visibleOrder.filter { $0.kind == .agent ? (restoring || agents.contains($0.id)) : browsers.contains($0.id) }
     }
 
     enum TabDirection: Int { case previous = -1, next = 1 }
@@ -501,7 +675,7 @@ extension AppState {
     /// Both sidebar layouts and the browser tab strip project the same saved order and pin boundary.
     var windowBrowserTabs: [EmbeddedBrowserTab] {
         let byID = Dictionary(uniqueKeysWithValues: browserSession.workspaceBrowserTabs.map { ($0.workspaceID.uuidString, $0) })
-        return workspaceTabs.order.compactMap { $0.kind == .browser ? byID[$0.id] : nil }
+        return workspaceTabs.visibleOrder.compactMap { $0.kind == .browser ? byID[$0.id] : nil }
     }
 
     func setWorkspaceTabPinned(_ tab: WorkspaceTabID, pinned: Bool) {
@@ -592,7 +766,7 @@ extension AppState {
             guard tasks.contains(where: { $0.id == tab.id }) || (waitingForWorkspaceHistory && workspaceTabs.order.contains(tab)) else { return }
             selectTask(tab.id)
         case .browser:
-            guard workspaceTabs.order.contains(tab), let id = UUID(uuidString: tab.id),
+            guard workspaceTabs.visibleOrder.contains(tab), let id = UUID(uuidString: tab.id),
                   let page = browserSession.workspaceBrowserTabs.first(where: { $0.workspaceID == id }) else { return }
             browserSession.selectTab(page.id)
             if workspaceTabs.isBrowserExpanded { return } // Keep the chat selection to restore on exit.
@@ -642,9 +816,10 @@ extension AppState {
 
     private var lastClosedTab: WorkspaceTabs.ClosedTab? {
         workspaceTabs.recentlyClosed.last { record in
+            guard record.spaceID == workspaceTabs.activeSpace.id else { return false }
             switch record.content {
-            case .agent(let id): mixesBrowserTabsInSidebar && tasks.contains { $0.id == id }
-            case .browser: true
+            case .agent(let id): return mixesBrowserTabsInSidebar && tasks.contains { $0.id == id }
+            case .browser: return true
             }
         }?.content
     }
@@ -668,7 +843,7 @@ extension AppState {
     }
 
     func removeWorkspaceTab(_ tab: WorkspaceTabID, wasSelected: Bool) {
-        let order = mixesBrowserTabsInSidebar ? workspaceTabs.order : openWorkspaceTabs
+        let order = mixesBrowserTabsInSidebar ? workspaceTabs.visibleOrder : openWorkspaceTabs
         let index = order.firstIndex(of: tab) ?? 0
         workspaceTabs.close(tab)
         let remaining = openWorkspaceTabs

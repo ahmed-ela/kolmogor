@@ -985,6 +985,17 @@ struct EmbeddedBrowserPane: View {
                                         workspace.state.setWorkspaceTabPinned(ref, pinned: !pinned)
                                     }
                                 }
+                                if workspace.tabs.spaces.count > 1 {
+                                    Menu("Move to Space") {
+                                        ForEach(workspace.tabs.spaces.filter { $0.id != workspace.tabs.activeSpace.id }) { space in
+                                            Button(space.name) {
+                                                workspace.state.workspaceWindows.withWindow(workspace.tabs) {
+                                                    workspace.state.moveTab(ref, toSpace: space.id)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                             if vertical { Button("Close Tab") { onCloseTab(ref) } }
                         }

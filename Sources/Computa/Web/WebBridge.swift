@@ -63,10 +63,93 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKScriptMessageHandlerW
     }
 
     var presentTabMenu: (NSMenu) -> Void = { $0.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil) }
+    var presentSpaceNameSheet: (NSAlert, NSWindow, @escaping (NSApplication.ModalResponse) -> Void) -> Void = {
+        $0.beginSheetModal(for: $1, completionHandler: $2)
+    }
+
+    private func spaceItem(_ title: String, _ payload: Any) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: #selector(chooseSpace(_:)), keyEquivalent: "")
+        item.target = self
+        item.representedObject = payload
+        return item
+    }
+
+    private func spacesMenu() -> NSMenu {
+        let menu = NSMenu(title: "Spaces")
+        for space in windowTabs.spaces {
+            let item = spaceItem(space.name, space.id)
+            item.state = space.id == windowTabs.activeSpace.id ? .on : .off
+            menu.addItem(item)
+        }
+        menu.addItem(.separator())
+        let current = windowTabs.activeSpace.id
+        menu.addItem(spaceItem("New Space…", ("new", current)))
+        menu.addItem(spaceItem("Rename Space…", ("rename", current)))
+        if windowTabs.activeIndex != 0 && windowTabs.visibleOrder.isEmpty && windowTabs.newAgentDraft == nil {
+            menu.addItem(spaceItem("Remove Empty Space", ("remove", current)))
+        }
+        return menu
+    }
+
+    @objc private func chooseSpace(_ item: NSMenuItem) {
+        guard let state else { return }
+        state.workspaceWindows.withWindow(windowTabs) {
+            guard state.canChangeSpace else { return }
+            if let id = item.representedObject as? UUID { state.selectSpace(id); return }
+            if let (tab, space) = item.representedObject as? (WorkspaceTabID, UUID) {
+                state.moveTab(tab, toSpace: space); return
+            }
+            let initial = windowTabs.activeSpace
+            guard let (operation, source) = item.representedObject as? (String, UUID), initial.id == source else { return }
+            if operation == "remove" { state.removeEmptySpace(initial.id); return }
+            let rename = operation == "rename"
+            guard let window = webView?.window, window.attachedSheet == nil else { return }
+            let alert = NSAlert()
+            alert.messageText = rename ? "Rename Space" : "New Space"
+            alert.informativeText = "A space keeps a set of agents and browser tabs together."
+            let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 240, height: 24))
+            field.placeholderString = "e.g. Research"
+            field.setAccessibilityLabel("Space name")
+            field.stringValue = rename ? initial.name : ""
+            alert.accessoryView = field
+            alert.addButton(withTitle: rename ? "Rename" : "Create")
+            alert.addButton(withTitle: "Cancel")
+            alert.window.initialFirstResponder = field
+            @MainActor func present() {
+                guard state.workspaceWindows.withWindow(windowTabs, { state.canChangeSpace && windowTabs.activeSpace.id == initial.id }),
+                      window.attachedSheet == nil else { return }
+                presentSpaceNameSheet(alert, window) { [weak self, weak state] response in
+                    guard response == .alertFirstButtonReturn, let self, let state else { return }
+                    state.workspaceWindows.withWindow(self.windowTabs) {
+                        guard state.canChangeSpace, self.windowTabs.activeSpace.id == initial.id else { return }
+                        guard let name = state.validSpaceName(field.stringValue, excluding: rename ? initial.id : nil) else {
+                            alert.informativeText = "Choose a unique name between 1 and 48 characters."
+                            DispatchQueue.main.async { present() }
+                            return
+                        }
+                        if rename { state.renameSpace(initial.id, to: name) }
+                        else { state.createSpace(named: name) }
+                    }
+                }
+            }
+            present()
+        }
+    }
 
     private func tabMenu(for tab: WorkspaceTabID) -> NSMenu {
         let menu = NSMenu()
         guard let state, let view = webView, view.window != nil else { return menu }
+        if windowTabs.spaces.count > 1 && (windowTabs.visibleOrder.contains(tab) ||
+            (windowTabs.activeIndex == 0 && tab.kind == .agent && state.workspaceWindows.owner(of: tab) == nil && state.tasks.contains(where: { $0.id == tab.id }))) {
+            let entry = NSMenuItem(title: "Move to Space", action: nil, keyEquivalent: "")
+            let destinations = NSMenu()
+            for space in windowTabs.spaces where space.id != windowTabs.activeSpace.id {
+                destinations.addItem(spaceItem(space.name, (tab, space.id)))
+            }
+            entry.submenu = destinations
+            menu.addItem(entry)
+            menu.addItem(.separator())
+        }
         if tab.kind == .agent && !state.mixesBrowserTabsInSidebar {
             let changeAvatar = menu.addItem(withTitle: "Change Avatar…", action: #selector(chooseChangeAvatarAction(_:)), keyEquivalent: "")
             changeAvatar.target = self
@@ -268,6 +351,16 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKScriptMessageHandlerW
 
         case "newWorkspaceBrowserTab":
             state.newWorkspaceBrowserTab()
+
+        case "showSpaces", "selectSpace":
+            guard state.canChangeSpace, webView?.window?.attachedSheet == nil,
+                  body["from"] as? String == windowTabs.activeSpace.id.uuidString else { return }
+            if action == "showSpaces", Set(body.keys) == ["action", "from"], webView?.window != nil {
+                presentTabMenu(spacesMenu())
+            } else if action == "selectSpace", Set(body.keys) == ["action", "from", "id"],
+                      let raw = body["id"] as? String, let id = UUID(uuidString: raw) {
+                state.selectSpace(id)
+            }
 
         case "selectWorkspaceTab", "closeWorkspaceTab", "moveWorkspaceTab", "setWorkspaceTabPinned", "showWorkspaceTabMenu":
             guard !state.approvalGateBlocksInteraction, state.presentedSheet == nil,

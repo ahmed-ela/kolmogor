@@ -443,7 +443,7 @@ final class AppState {
         for window in workspaceWindows.all {
             window.removeTransferred(Set(window.order.filter { $0.kind == .browser && !livePages.contains($0) }))
             if let page = window.selectedPage, !livePages.contains(.browser(page)) {
-                window.selectedPage = window.order.first { $0.kind == .browser }.flatMap { UUID(uuidString: $0.id) }
+                window.selectedPage = window.visibleOrder.first { $0.kind == .browser }.flatMap { UUID(uuidString: $0.id) }
                 if window.selectedPage == nil { window.browserIsPrimary = false }
             }
         }
@@ -464,10 +464,10 @@ final class AppState {
         self.browserSession.onWorkspaceTabOpened = { [weak self] page, opener in
             guard let self else { return }
             let owner = opener.flatMap { workspaceWindows.owner(of: .browser($0)) } ?? workspaceTabs
-            owner.open(.browser(page), atEnd: !mixesBrowserTabsInSidebar)
+            owner.open(.browser(page), atEnd: !mixesBrowserTabsInSidebar, in: opener.map { owner.spaceIndex(for: .browser($0)) })
         }
         self.browserSession.onWorkspacePageSelected = { [weak self] page in
-            guard let self, let owner = workspaceWindows.owner(of: .browser(page)), owner.selectedPage != page else { return }
+            guard let self, let owner = workspaceWindows.owner(of: .browser(page)), owner.visibleOrder.contains(.browser(page)), owner.selectedPage != page else { return }
             owner.selectedPage = page
             saveWorkspace()
         }
@@ -475,13 +475,13 @@ final class AppState {
             guard let self, let owner = workspaceWindows.owner(of: .browser(id)) else { return }
             workspaceWindows.withWindow(owner) {
                 let closingSelection = owner.selectedPage == id
-                let browserOrder = owner.order.compactMap { $0.kind == .browser ? UUID(uuidString: $0.id) : nil }
+                let browserOrder = owner.visibleOrder.compactMap { $0.kind == .browser ? UUID(uuidString: $0.id) : nil }
                 let closingBrowserIndex = browserOrder.firstIndex(of: id) ?? 0
-                let localOpener = opener.flatMap { owner.order.contains(.browser($0)) ? $0 : nil }
+                let localOpener = opener.flatMap { owner.visibleOrder.contains(.browser($0)) ? $0 : nil }
                 if closingSelection { owner.selectedPage = localOpener }
                 removeWorkspaceTab(.browser(id), wasSelected: closingSelection && owner.browserIsPrimary && localOpener == nil)
                 if owner.selectedPage == nil {
-                    let remainingBrowsers = owner.order.compactMap { $0.kind == .browser ? UUID(uuidString: $0.id) : nil }
+                    let remainingBrowsers = owner.visibleOrder.compactMap { $0.kind == .browser ? UUID(uuidString: $0.id) : nil }
                     if !remainingBrowsers.isEmpty {
                         owner.selectedPage = remainingBrowsers[min(closingBrowserIndex, remainingBrowsers.count - 1)]
                     }
@@ -526,7 +526,7 @@ final class AppState {
         // Attaching the first native window reports its frame before agent history arrives.
         // Preserve the fresh-profile history bootstrap until there is a real layout to save.
         if waitingForWorkspaceHistory, workspaceTabs.saved == nil, windows.count == 1,
-           windows[0].order.isEmpty { return }
+           windows[0].order.isEmpty, windows[0].spaces.count == 1, windows[0].activeSpace.name == "Main" { return }
         let regularTabs = windows.flatMap { $0.order.dropFirst($0.pinnedCount) }
         let pinnedTabs = windows.flatMap(\.pinnedTabs)
         let pinSet = Set(pinnedTabs)
@@ -560,16 +560,18 @@ final class AppState {
         let order = pins + regularTabs.compactMap { references[$0] }
         let layouts = windows.map { window in
             let order = window.order.compactMap { references[$0] }
+            let visible = window.visibleOrder.compactMap { references[$0] }
             let agent = window.selectedTaskID.flatMap { references[.agent($0)] }
-                .flatMap { order.contains($0) ? $0.id : nil }
-                ?? order.first { $0.kind == .agent }?.id
-            let page = window.selectedPage.flatMap { order.contains(.browser($0)) ? $0 : nil }
-                ?? order.first { $0.kind == .browser }.flatMap { UUID(uuidString: $0.id) }
+                .flatMap { visible.contains($0) ? $0.id : nil }
+                ?? visible.first { $0.kind == .agent }?.id
+            let page = window.selectedPage.flatMap { visible.contains(.browser($0)) ? $0 : nil }
+                ?? visible.first { $0.kind == .browser }.flatMap { UUID(uuidString: $0.id) }
             let temporaryIDs = window.temporaryDraftIDs.intersection(order.filter { $0.kind == .agent }.map(\.id))
             return SavedWorkspace.Window(id: window.id, order: order, selectedAgent: agent, selectedPage: page,
                                          browserIsPrimary: page != nil && (window.browserIsPrimary || agent == nil),
                                          frame: window.frame, showsBrowserPane: window.browserSidePaneOpen,
-                                         temporaryDraftIDs: temporaryIDs.isEmpty ? nil : temporaryIDs)
+                                         temporaryDraftIDs: temporaryIDs.isEmpty ? nil : temporaryIDs,
+                                         spaces: window.savedSpaces(references), activeSpace: window.spaces.count > 1 ? window.activeSpace.id : nil)
         }
         let active = layouts.first { $0.id == workspaceWindows.focused.id } ?? layouts.first
         let temporaryKeys = Set(temporaryDrafts.map { $0.lowercased() })
@@ -1475,6 +1477,13 @@ final class AppState {
 
     func selectTask(_ id: AgentTask.ID?) {
         guard !workspaceTabs.isClosed, id.flatMap({ workspaceWindows.owner(of: .agent($0)) }).map({ $0 === workspaceTabs }) != false else { return }
+        if let id, workspaceTabs.order.contains(.agent(id)) {
+            let index = workspaceTabs.spaceIndex(for: .agent(id))
+            if index != workspaceTabs.activeIndex {
+                guard canChangeSpace else { return }
+                selectSpace(workspaceTabs.spaces[index].id)
+            }
+        }
         workspaceTabs.browserIsPrimary = false
         if let id { workspaceTabs.open(.agent(id)) }
         updateSelectedConversation(id, acknowledging: true)

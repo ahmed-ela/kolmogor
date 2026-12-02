@@ -430,7 +430,9 @@ final class EmbeddedBrowserSession {
             if let tab = restoredTab(page) { tabs.append(tab) }
         }
         let selected = workspaceBrowserTabs.first { $0.workspaceID == snapshot.selectedPage }
-        if let tab = selected ?? workspaceBrowserTabs.first { selectTab(tab.id) }
+        // An empty space has no front page. Keep other spaces' restored pages dormant.
+        let savedWindow = snapshot.windows?.first { $0.id == snapshot.focusedWindow } ?? snapshot.windows?.first
+        if let tab = selected ?? (savedWindow?.activeSpace == nil ? workspaceBrowserTabs.first : nil) { selectTab(tab.id) }
     }
 
     private(set) var kimiModelProfileID: UUID?

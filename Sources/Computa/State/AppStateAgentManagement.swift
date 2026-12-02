@@ -180,7 +180,9 @@ extension AppState {
         }
         workspaceTabs.setAgent(profile, for: task)
         workspaceTabs.open(.agent(task.id))
-        if select {
+        if select && workspaceTabs.toolSpaceIndex != workspaceTabs.activeIndex {
+            workspaceTabs.spaces[workspaceTabs.toolSpaceIndex].agent = task.id
+        } else if select {
             workspaceTabs.showsNewAgent = false
             workspaceTabs.browserIsPrimary = false
             savedChatSelection = nil
@@ -494,7 +496,7 @@ extension AppState {
         markDeletedAgentsAndRetireHandoffs(allIDs)
 
         if selectedTaskID == nil && !workspaceTabs.showsNewAgent {
-            let nextID = openWorkspaceTabs.first(where: { $0.kind == .agent })?.id ?? tasks.first?.id
+            let nextID = openWorkspaceTabs.first(where: { $0.kind == .agent })?.id ?? (workspaceTabs.spaces.count == 1 ? tasks.first?.id : nil)
             updateSelectedConversation(nextID, acknowledging: false)
         }
         saveWorkspace()
@@ -529,8 +531,7 @@ extension AppState {
         argumentsData: Data,
         callingTaskID: AgentTask.ID?
     ) async throws -> String {
-        let targetWindow = toolTargetWindow(for: callingTaskID)
-        return try await workspaceWindows.withWindow(targetWindow) {
+        return try await withToolWorkspace(callingTaskID: callingTaskID) {
             guard let arguments = try JSONSerialization.jsonObject(with: argumentsData) as? [String: Any] else {
                 throw AgentManagementTools.ValidationError.invalidArguments("Arguments must be a JSON object.")
             }

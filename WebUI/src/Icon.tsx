@@ -9,6 +9,7 @@ import CircleAlert from '@octanejs/lucide/icons/circle-alert';
 import CornerUpLeft from '@octanejs/lucide/icons/corner-up-left';
 import Ellipsis from '@octanejs/lucide/icons/ellipsis';
 import Globe from '@octanejs/lucide/icons/globe';
+import Layers from '@octanejs/lucide/icons/layers';
 import GripVertical from '@octanejs/lucide/icons/grip-vertical';
 import Monitor from '@octanejs/lucide/icons/monitor';
 import PanelLeftClose from '@octanejs/lucide/icons/panel-left-close';
@@ -33,6 +34,7 @@ import X from '@octanejs/lucide/icons/x';
 const icons = {
   bot: Bot,
   browser: Globe,
+  spaces: Layers,
   check: Check,
   back: ChevronLeft,
   chevron: ChevronRight,

@@ -257,6 +257,15 @@ struct WorkspaceCommands: Commands {
             }
             .disabled(workspaceUnavailable || tabWorkspace == nil || browserPageCommandsAllowed != true || navigationTabs.isEmpty)
             Group {
+                Button("Previous Space") { tabWorkspace?.selectAdjacentSpace(-1) }
+                    .keyboardShortcut(.leftArrow, modifiers: [.command, .option])
+                    .disabled((tabWorkspace?.workspaceTabs.activeIndex ?? 0) == 0)
+                Button("Next Space") { tabWorkspace?.selectAdjacentSpace(1) }
+                    .keyboardShortcut(.rightArrow, modifiers: [.command, .option])
+                    .disabled((tabWorkspace?.workspaceTabs.activeIndex ?? 0) + 1 >= (tabWorkspace?.workspaceTabs.spaces.count ?? 0))
+            }
+            .disabled(workspaceUnavailable || tabWorkspace?.canChangeSpace != true)
+            Group {
                 Button(tabNavigationInBrowserPane ? "Move Browser Tab Backward" : "Move Tab Backward") {
                     tabWorkspace?.moveSelectedWorkspaceTab(.previous, inBrowserPane: tabNavigationInBrowserPane)
                 }

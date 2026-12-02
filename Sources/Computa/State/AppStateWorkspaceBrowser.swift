@@ -59,6 +59,24 @@ extension AppState {
         return workspaceWindows.focused
     }
 
+    func withToolWorkspace<T>(callingTaskID: String?, _ body: @MainActor () async throws -> T) async rethrows -> T {
+        let w = toolTargetWindow(for: callingTaskID)
+        let space = callingTaskID.flatMap { id in w.order.contains(.agent(id)) ? w.spaces[w.spaceIndex(for: .agent(id))].id : nil } ?? w.activeSpace.id
+        return try await workspaceWindows.withWindow(w) { try await WorkspaceTabs.$toolSpaceID.withValue(space, operation: body) }
+    }
+    private var spacePaneOpen: Bool {
+        let w = workspaceTabs
+        if w.toolSpaceIndex == w.activeIndex { return workspaceLayout.allowsBrowserSidePane ? isBrowserPresented : w.browserIsPrimary }
+        let space = w.spaces[w.toolSpaceIndex]
+        return workspaceLayout.allowsBrowserSidePane ? space.sidePane : space.primary
+    }
+
+    private func selectToolPage(_ page: EmbeddedBrowserTab, owner: WorkspaceTabs) {
+        let i = owner.spaceIndex(for: .browser(page.workspaceID))
+        if i == owner.activeIndex { browserSession.selectTab(page.id) }
+        else { owner.spaces[i].page = page.workspaceID }
+    }
+
     private func isTabLeasedByAnotherTask(
         _ tabID: UUID,
         callingTaskID: AgentTask.ID?,
@@ -79,6 +97,9 @@ extension AppState {
             browserSession.browserToolTab(id: tab.id) != nil
         }
         let byWorkspaceID = Dictionary(uniqueKeysWithValues: eligible.map { ($0.workspaceID, $0) })
+        if workspaceWindows.all.contains(where: { $0.spaces.count > 1 }) {
+            return accessibleBrowserTabs(in: workspaceTabs)
+        }
         var ordered: [EmbeddedBrowserTab] = []
         var seen = Set<UUID>()
         for window in workspaceWindows.all {
@@ -102,7 +123,8 @@ extension AppState {
         }
         let byWorkspaceID = Dictionary(uniqueKeysWithValues: eligible.map { ($0.workspaceID, $0) })
         return owner.order.compactMap { item in
-            guard item.kind == .browser, let workspaceID = UUID(uuidString: item.id) else { return nil }
+            guard item.kind == .browser, owner.spaceIndex(for: item) == owner.toolSpaceIndex,
+                  let workspaceID = UUID(uuidString: item.id) else { return nil }
             return byWorkspaceID[workspaceID]
         }
     }
@@ -113,7 +135,8 @@ extension AppState {
         busy: Bool = false
     ) -> WorkspaceBrowserTabSummary {
         let owner = workspaceWindows.owner(of: .browser(tab.workspaceID)) ?? workspaceTabs
-        let isSelected = browserSession.selectedTabID == tab.id || owner.selectedPage == tab.workspaceID
+        let isSelected = owner.spaces.count == 1 ? browserSession.selectedTabID == tab.id || owner.selectedPage == tab.workspaceID :
+            (owner.toolSpaceIndex == owner.activeIndex ? owner.selectedPage : owner.spaces[owner.toolSpaceIndex].page) == tab.workspaceID
         let isPinned = owner.pinnedTabs.contains(.browser(tab.workspaceID))
         return WorkspaceBrowserTabSummary(
             tabID: tab.id.uuidString,
@@ -142,10 +165,13 @@ extension AppState {
             guard browserSession.browserToolTab(id: page.id) != nil else {
                 throw WorkspaceBrowserError.privateTabProtected
             }
+            if workspaceWindows.all.contains(where: { $0.spaces.count > 1 }), !accessibleBrowserTabs(in: workspaceTabs).contains(where: { $0.id == page.id }) {
+                throw WorkspaceBrowserError.tabNotFound(trimmed)
+            }
             return page
         }
         let accessible = accessibleWorkspaceBrowserTabs()
-        if let selectedPage = workspaceTabs.selectedPage,
+        if let selectedPage = workspaceTabs.toolSpaceIndex == workspaceTabs.activeIndex ? workspaceTabs.selectedPage : workspaceTabs.spaces[workspaceTabs.toolSpaceIndex].page,
            let selected = accessible.first(where: { $0.workspaceID == selectedPage }) {
             return selected
         }
@@ -160,6 +186,14 @@ extension AppState {
     }
 
     private func revealWorkspaceBrowser(in owner: WorkspaceTabs, selecting page: EmbeddedBrowserTab?) {
+        let i = page.map { owner.spaceIndex(for: .browser($0.workspaceID)) } ?? owner.toolSpaceIndex
+        if i != owner.activeIndex {
+            if let page { owner.spaces[i].page = page.workspaceID }
+            if mixesBrowserTabsInSidebar { owner.spaces[i].primary = true }
+            else { owner.spaces[i].sidePane = true }
+            saveWorkspace()
+            return
+        }
         if mixesBrowserTabsInSidebar {
             owner.showsNewAgent = false
             if owner === workspaceTabs { savedChatSelection = nil }
@@ -209,11 +243,13 @@ extension AppState {
     ) async throws -> (tab: WorkspaceBrowserTabSummary, readyTimedOut: Bool) {
         guard !isShuttingDown, !workspaceTabs.isClosed else { throw WorkspaceBrowserError.unavailable }
         let targetURL = url ?? EmbeddedBrowserURLPolicy.newTabURL
-        let id = try browserSession.createTab(url: targetURL, select: select)
+        let background = workspaceTabs.toolSpaceIndex != workspaceTabs.activeIndex
+        let id = try browserSession.createTab(url: targetURL, select: select && !background)
         guard let page = browserSession.humanTab(id: id) else {
             throw WorkspaceBrowserError.unavailable
         }
         let owner = workspaceWindows.owner(of: .browser(page.workspaceID)) ?? workspaceTabs
+        if background && select { selectToolPage(page, owner: owner) }
         if pinned {
             browserSession.setPopupPinned(page, pinned: true)
             owner.setPinned(.browser(page.workspaceID), pinned: true)
@@ -241,7 +277,7 @@ extension AppState {
         guard !isShuttingDown, !workspaceTabs.isClosed else { throw WorkspaceBrowserError.unavailable }
         let page = try resolveWorkspaceBrowserTab(id: rawID)
         let owner = workspaceWindows.owner(of: .browser(page.workspaceID)) ?? workspaceTabs
-        browserSession.selectTab(page.id)
+        selectToolPage(page, owner: owner)
         if showBrowser {
             revealWorkspaceBrowser(in: owner, selecting: page)
         } else {
@@ -325,7 +361,7 @@ extension AppState {
             throw WorkspaceBrowserTools.ValidationError.invalidArguments("Unsupported navigation action '\(action)'.")
         }
         if select {
-            browserSession.selectTab(page.id)
+            selectToolPage(page, owner: owner)
         }
         if showBrowser {
             revealWorkspaceBrowser(in: owner, selecting: select ? page : nil)
@@ -372,11 +408,10 @@ extension AppState {
             throw WorkspaceBrowserError.unavailable
         }
         let owner = workspaceWindows.owner(of: .browser(page.workspaceID)) ?? workspaceTabs
-        browserSession.selectTab(page.id)
+        selectToolPage(page, owner: owner)
         if showBrowser {
             revealWorkspaceBrowser(in: owner, selecting: page)
         } else {
-            owner.selectedPage = page.workspaceID
             saveWorkspace()
         }
         var readyTimedOut = false
@@ -442,6 +477,15 @@ extension AppState {
 
     func setWorkspaceBrowserPaneVisibleForAgent(_ visible: Bool) throws -> (open: Bool, count: Int, activeTabID: String?) {
         guard !isShuttingDown, !workspaceTabs.isClosed else { throw WorkspaceBrowserError.unavailable }
+        if workspaceTabs.toolSpaceIndex != workspaceTabs.activeIndex {
+            let i = workspaceTabs.toolSpaceIndex
+            if workspaceLayout.allowsBrowserSidePane { workspaceTabs.spaces[i].sidePane = visible }
+            else { workspaceTabs.spaces[i].primary = visible && workspaceTabs.spaces[i].page != nil }
+            saveWorkspace()
+            let tabs = accessibleWorkspaceBrowserTabs()
+            let active = tabs.first { $0.workspaceID == workspaceTabs.spaces[i].page }
+            return (spacePaneOpen, tabs.count, active?.id.uuidString)
+        }
         if workspaceLayout.allowsBrowserSidePane {
             isBrowserPresented = visible
             if !visible && workspaceTabs.browserIsPrimary {
@@ -465,8 +509,7 @@ extension AppState {
         callingTaskID: AgentTask.ID?
     ) async throws -> String {
         let leaseOwners = await embeddedBrowserTools.activeLeaseOwners()
-        let targetWindow = toolTargetWindow(for: callingTaskID)
-        return try await workspaceWindows.withWindow(targetWindow) {
+        return try await withToolWorkspace(callingTaskID: callingTaskID) {
             guard let object = try JSONSerialization.jsonObject(with: argumentsData) as? [String: Any] else {
                 throw WorkspaceBrowserTools.ValidationError.invalidArguments("Arguments must be a JSON object.")
             }
@@ -476,7 +519,7 @@ extension AppState {
             func encodeJSON<T: Encodable>(_ payload: T) throws -> String {
                 String(decoding: try encoder.encode(payload), as: UTF8.self)
             }
-            let paneOpen = workspaceLayout.allowsBrowserSidePane ? isBrowserPresented : workspaceTabs.browserIsPrimary
+            let paneOpen = spacePaneOpen
 
             switch tool {
             case "browser_tab_list":
@@ -526,7 +569,7 @@ extension AppState {
                     showBrowser: showBrowser,
                     pinned: pinned
                 )
-                let updatedPaneOpen = workspaceLayout.allowsBrowserSidePane ? isBrowserPresented : workspaceTabs.browserIsPrimary
+                let updatedPaneOpen = spacePaneOpen
                 return try encodeJSON(Response(
                     success: true,
                     browserPaneOpen: updatedPaneOpen,
@@ -556,7 +599,7 @@ extension AppState {
                     callingTaskID: callingTaskID,
                     leaseOwners: leaseOwners
                 )
-                let updatedPaneOpen = workspaceLayout.allowsBrowserSidePane ? isBrowserPresented : workspaceTabs.browserIsPrimary
+                let updatedPaneOpen = spacePaneOpen
                 return try encodeJSON(Response(success: true, browserPaneOpen: updatedPaneOpen, tab: selected))
 
             case "browser_tab_close":
@@ -615,7 +658,7 @@ extension AppState {
                     callingTaskID: callingTaskID,
                     leaseOwners: leaseOwners
                 )
-                let updatedPaneOpen = workspaceLayout.allowsBrowserSidePane ? isBrowserPresented : workspaceTabs.browserIsPrimary
+                let updatedPaneOpen = spacePaneOpen
                 return try encodeJSON(Response(
                     success: true,
                     action: action,
@@ -660,7 +703,7 @@ extension AppState {
                     callingTaskID: callingTaskID,
                     leaseOwners: leaseOwners
                 )
-                let updatedPaneOpen = workspaceLayout.allowsBrowserSidePane ? isBrowserPresented : workspaceTabs.browserIsPrimary
+                let updatedPaneOpen = spacePaneOpen
                 return try encodeJSON(Response(
                     success: true,
                     browserPaneOpen: updatedPaneOpen,
