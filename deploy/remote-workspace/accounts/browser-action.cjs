@@ -6,7 +6,8 @@ function webURL(raw) {
   if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password ||
       url.port || !host.includes('.') || isIP(host) || host.startsWith('[') ||
       /(^|\.)(localhost|local|internal|kolmogor\.com)$/.test(host)) throw Error('Choose an ordinary website in workspace Chrome.');
-  if (['accounts.google.com','auth.openai.com','login.microsoftonline.com','appleid.apple.com'].includes(host) ||
+  if (['myaccount.google.com','accounts.google.com','auth.openai.com','login.microsoftonline.com','appleid.apple.com'].includes(host) ||
+      (host === 'chatgpt.com' && url.pathname === '/codex/device') ||
       /(?:^|[/_.-])(?:oauth2?|authorize|callback|deviceauth)(?:$|[/_.-])/i.test(url.pathname) ||
       /(?:[?&#])(?:access_token|id_token|refresh_token|ticket|code)=/i.test(url.search + url.hash))
     throw Error('Open account authorization in Connections.');

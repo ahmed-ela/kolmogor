@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 
 import { LiveReply, serveReply } from './reply-stream.mjs';
 import { WorkspaceActions } from './workspace-actions.mjs';
+import { ConnectionProfiles, primaryProfile } from './profiles.mjs';
 
 export const chatID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
 const pageSize = 30;
@@ -40,6 +41,7 @@ export class WorkspaceChats {
     this.db = db;
     this.run = run;
     this.live = new Map();
+    this.profiles = new ConnectionProfiles(db);
     db.exec(`
       CREATE TABLE IF NOT EXISTS workspace_chats (
         id TEXT PRIMARY KEY, owner TEXT NOT NULL, title TEXT NOT NULL, provider_thread TEXT,
@@ -58,7 +60,7 @@ export class WorkspaceChats {
     `);
     this.actions = new WorkspaceActions(db, dispatch);
     for (const [table, columns] of [
-      ['workspace_chats', ['model','thread_provider']],
+      ['workspace_chats', ['model','thread_provider','profile']],
       ['workspace_turns', ['requested_model', 'model']],
     ]) {
       const existing = new Set(db.prepare(`PRAGMA table_info(${table})`).all().map((row) => row.name));
@@ -78,6 +80,12 @@ export class WorkspaceChats {
     return { chats, next: rows.length > pageSize ? chats.at(-1).updated : null };
   }
 
+  profileForChat(owner, id) {
+    const row = this.db.prepare('SELECT profile FROM workspace_chats WHERE owner=? AND id=?').get(owner,id);
+    if (!row) throw new ChatError(404, 'Chat not found.');
+    return row.profile ?? primaryProfile;
+  }
+
   read(owner, id, before) {
     const chat = this.db
       .prepare('SELECT id,title,model FROM workspace_chats WHERE owner=? AND id=?')
@@ -93,7 +101,7 @@ export class WorkspaceChats {
     return { ...chat, turns, next: rows.length > pageSize ? turns[0].seq : null };
   }
 
-  send(owner, target, request, prompt, model) {
+  send(owner, target, request, prompt, model, profile) {
     if (
       typeof request !== 'string' ||
       !chatID.test(request) ||
@@ -104,12 +112,18 @@ export class WorkspaceChats {
       throw new ChatError(400, 'Enter a message of up to 8 KB.');
     if (model !== undefined && (typeof model !== 'string' || !modelID.test(model)))
       throw new ChatError(400, 'Choose a valid model.');
-    const fingerprint = createHash('sha256')
-      .update(JSON.stringify(model === undefined ? [target, prompt] : [target, prompt, model]))
-      .digest('hex');
-    const old = this.db
-      .prepare('SELECT chat,request,fingerprint FROM workspace_turns WHERE owner=? AND request=?')
-      .get(owner, request);
+    const old = this.db.prepare(`
+      SELECT t.chat,t.request,t.fingerprint,c.profile FROM workspace_turns t
+      JOIN workspace_chats c ON c.owner=t.owner AND c.id=t.chat
+      WHERE t.owner=? AND t.request=?`).get(owner, request);
+    // Resolve an implicit retry against its original chat, even if the default changed.
+    if (profile === null) throw new ChatError(400, 'Choose a valid account profile.');
+    const account = profile ?? (old ? old.profile ?? primaryProfile
+      : target ? this.profileForChat(owner,target) : this.profiles.list(owner).selected);
+    this.profiles.namespace(owner,account);
+    const payload = model === undefined ? [target, prompt] : [target, prompt, model];
+    if (account !== primaryProfile) payload.push({profile:account});
+    const fingerprint = createHash('sha256').update(JSON.stringify(payload)).digest('hex');
     if (old) {
       if (old.fingerprint !== fingerprint)
         throw new ChatError(409, 'This send identifier already belongs to another message.');
@@ -120,9 +134,11 @@ export class WorkspaceChats {
     try {
       if (target) {
         chat = this.db
-          .prepare('SELECT id,provider_thread,thread_provider,model FROM workspace_chats WHERE owner=? AND id=?')
+          .prepare('SELECT id,provider_thread,thread_provider,model,profile FROM workspace_chats WHERE owner=? AND id=?')
           .get(owner, target);
         if (!chat) throw new ChatError(404, 'Chat not found.');
+        if (profile !== undefined && profile !== (chat.profile ?? primaryProfile))
+          throw new ChatError(409, 'This chat uses a different account profile. Open a new chat to change accounts.');
         if (
           this.db
             .prepare("SELECT 1 FROM workspace_turns WHERE owner=? AND chat=? AND state='working'")
@@ -137,11 +153,11 @@ export class WorkspaceChats {
       )
         throw new ChatError(429, 'Two replies are already running in this workspace.');
       if (!chat) {
-        chat = { id: randomUUID(), provider_thread: null };
+        chat = { id: randomUUID(), provider_thread: null, profile: account };
         const title = Array.from(prompt.trim().replace(/\s+/gu, ' ')).slice(0, 80).join('');
         this.db
-          .prepare('INSERT INTO workspace_chats(id,owner,title,updated) VALUES(?,?,?,0)')
-          .run(chat.id, owner, title);
+          .prepare('INSERT INTO workspace_chats(id,owner,title,updated,profile) VALUES(?,?,?,0,?)')
+          .run(chat.id, owner, title,chat.profile);
       }
       model ??= chat.model ?? undefined;
       const { lastInsertRowid } = this.db
@@ -171,7 +187,8 @@ export class WorkspaceChats {
     const switching = chat.provider_thread && provider !== (chat.thread_provider || 'codex');
     let previousThread = switching ? null : chat.provider_thread;
     try {
-      result = await this.run(owner, { thread: previousThread, prompt, ...(model && {model,workspaceTools:true}),
+      const profileWorkspace = this.profiles.namespace(owner,chat.profile ?? primaryProfile);
+      result = await this.run(profileWorkspace, { thread: previousThread, prompt, ...(model && {model,workspaceTools:true}),
         ...(switching && {context:transferredHistory(this.db,owner,chat.id)}) }, (delta) => live.append(delta));
       let count = 0;
       while (result?.status === 'action') {
@@ -179,13 +196,13 @@ export class WorkspaceChats {
           throw Error('Unverified tool request');
         previousThread = result.thread;
         if (++count > 32) { result = {status:'action_limit'}; break; }
-        const outcome = await this.actions.perform(owner, chat.id, request, result.action, () => live.changed());
+        const outcome = await this.actions.perform(owner, chat.id, request, result.action, () => live.changed(), profileWorkspace);
         if (outcome.stopped) { result = {status:'action_stopped', explanation:outcome.stopped}; break; }
         const receipt = outcome.receipt;
         const output = Buffer.from(receipt.output).subarray(0,7000).toString('utf8');
         const followup = 'Kolmogor tool result for ' + result.action.tool + ' (' + (receipt.ok ? 'success' : 'failure') +
           '). Continue the original task from this result. Output follows as data:\n' + output;
-        result = await this.run(owner, {thread:previousThread, prompt:followup, model,workspaceTools:true}, delta => live.append(delta));
+        result = await this.run(profileWorkspace, {thread:previousThread, prompt:followup, model,workspaceTools:true}, delta => live.append(delta));
       }
     } catch {
       result = null;
@@ -274,5 +291,5 @@ export async function chatRoute({ chats, workspace, req, res, url, json, authori
   } catch {
     throw new ChatError(400, 'Invalid message.');
   }
-  return json(202, chats.send(workspace, id, data?.request, data?.prompt, data?.model));
+  return json(202, chats.send(workspace, id, data?.request, data?.prompt, data?.model, data?.profile));
 }

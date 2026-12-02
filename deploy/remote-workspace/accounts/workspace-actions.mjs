@@ -62,7 +62,7 @@ export class WorkspaceActions {
     return true;
   }
 
-  async perform(owner, chat, request, action, notify) {
+  async perform(owner, chat, request, action, notify, profileWorkspace = owner) {
     if (!valid(action)) throw Error('Invalid workspace action');
     const id = randomUUID();
     const restricted = this.mode(owner) === 'restricted';
@@ -86,7 +86,7 @@ export class WorkspaceActions {
     }
     notify();
     try {
-      const result = await this.dispatch(owner, action);
+      const result = await this.dispatch(action.tool === 'terminal' ? owner : profileWorkspace, action);
       if (!result || typeof result.ok !== 'boolean' || typeof result.output !== 'string') throw Error('Invalid action receipt');
       update(result.ok ? 'completed' : 'failed');
       return {receipt: result};
