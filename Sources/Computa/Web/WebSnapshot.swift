@@ -64,6 +64,7 @@ struct WebUISnapshot: Codable, Equatable, Sendable {
     let agentAvatars: [String: String]
     let canStartFresh: Bool
     let savedChats: [SavedChatSummary]
+    let restoringAgents: [String: String]?
     let savedChatSelection: AppState.SavedChatSelection?
     let newAgentDraft: WebTaskSnapshot?
     let tasks: [WebTaskSnapshot]
@@ -147,7 +148,24 @@ struct WebUISnapshot: Codable, Equatable, Sendable {
         agentNames = names
         agentAvatars = avatars
         savedChats = state.savedChats
-        savedChatSelection = state.savedChatSelection
+        // A window can paint its saved tabs before any backend has returned tasks.
+        // Keep these references presentation-only: no fake tasks, prompts or read receipts.
+        var pending: [String: String] = [:]
+        if state.waitingForWorkspaceHistory {
+            let loaded = Set(state.tasks.map(\.id))
+            let cached = state.workspaceWindows.primary.saved?.openAgentTitles
+            for tab in workspaceOrder where tab.kind == .agent && !loaded.contains(tab.id) {
+                pending[tab.id] = names[tab.id.lowercased()] ?? cached?[tab.id] ?? "Saved agent"
+            }
+        }
+        restoringAgents = pending.isEmpty ? nil : pending
+        if state.savedChatSelection == nil, newAgentDraft == nil, let id = selectedTaskID, let title = pending[id] {
+            var selection = AppState.SavedChatSelection(id: id, restoringTitle: title)
+            if case .failed(let message) = state.connectionState { selection.error = message }
+            savedChatSelection = selection
+        } else {
+            savedChatSelection = state.savedChatSelection
+        }
         tasks = state.tasks.map { task in
             WebTaskSnapshot(
                 task,

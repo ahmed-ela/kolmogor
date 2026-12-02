@@ -112,7 +112,8 @@ function TaskToolbar({ task, snapshot, allowFresh, rowHeight }: { snapshot: AppS
   return (
     <header className="task-toolbar" style={rowHeight ? { height: `${rowHeight}px` } : undefined}>
       <div className="toolbar-title-block">
-        {task && <strong>{snapshot.agentNames?.[task.id] || (task.title === 'Untitled task' ? 'New agent' : task.title)}</strong>}
+        {task ? <strong>{snapshot.agentNames?.[task.id] || (task.title === 'Untitled task' ? 'New agent' : task.title)}</strong>
+          : snapshot.savedChatSelection?.restoringTitle && <strong>{snapshot.savedChatSelection.restoringTitle}</strong>}
       </div>
       <div className="toolbar-actions">
         {showProjectFolderPicker && task?.status === 'Draft' && task.entries.length === 0 && !task.isBusy ? <Button variant="ghost" size="sm" onClick={() => post({ action: 'chooseTaskWorkspace', taskID: task.id })}>Choose folder</Button> : null}

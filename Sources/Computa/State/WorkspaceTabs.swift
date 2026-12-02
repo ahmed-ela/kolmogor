@@ -94,6 +94,8 @@ struct SavedWorkspace: Codable, Equatable {
 
     // Keyed by the current conversation, initially the draft ID and then the bound thread ID.
     var agents: [String: Agent]? = nil
+    // Open-tab labels only; conversations and runtime status are never cached here.
+    var openAgentTitles: [String: String]? = nil
     var deletedAgentIDs: [String]? = nil
     var order: [WorkspaceTabID]
     var pinnedCount: Int? = nil
@@ -481,11 +483,12 @@ extension AppState {
 
     var openWorkspaceTabs: [WorkspaceTabID] {
         let agents = Set(tasks.map(\.id))
+        let restoring = waitingForWorkspaceHistory
         if !mixesBrowserTabsInSidebar {
-            return workspaceTabs.order.filter { $0.kind == .agent && agents.contains($0.id) }
+            return workspaceTabs.order.filter { $0.kind == .agent && (restoring || agents.contains($0.id)) }
         }
         let browsers = Set(browserSession.workspaceBrowserTabs.map { $0.workspaceID.uuidString })
-        return workspaceTabs.order.filter { $0.kind == .agent ? agents.contains($0.id) : browsers.contains($0.id) }
+        return workspaceTabs.order.filter { $0.kind == .agent ? (restoring || agents.contains($0.id)) : browsers.contains($0.id) }
     }
 
     enum TabDirection: Int { case previous = -1, next = 1 }
@@ -586,7 +589,7 @@ extension AppState {
         guard !approvalGateBlocksInteraction, presentedSheet == nil else { return }
         switch tab.kind {
         case .agent:
-            guard tasks.contains(where: { $0.id == tab.id }) else { return }
+            guard tasks.contains(where: { $0.id == tab.id }) || (waitingForWorkspaceHistory && workspaceTabs.order.contains(tab)) else { return }
             selectTask(tab.id)
         case .browser:
             guard workspaceTabs.order.contains(tab), let id = UUID(uuidString: tab.id),
