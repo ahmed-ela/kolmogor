@@ -73,25 +73,48 @@ actor SelectableCodexRuntime: AgentRuntimeClient {
         channel.continuation.yield(event)
     }
 
-    func loadTasks() async throws -> [AgentTask] { try await loadWorkspaceHistory(including: [], excluding: []).tasks }
+    func loadTasks() async throws -> [AgentTask] { try await loadWorkspaceHistory(including: [], excluding: [], eagerFirstPage: true).tasks }
 
     func loadWorkspaceHistory(including openThreadIDs: Set<String>, excluding deletedIDs: Set<String>) async throws -> WorkspaceHistory {
+        try await loadWorkspaceHistory(including: openThreadIDs, excluding: deletedIDs, eagerFirstPage: true)
+    }
+
+    func loadWorkspaceHistory(including openThreadIDs: Set<String>, excluding deletedIDs: Set<String>, eagerFirstPage: Bool) async throws -> WorkspaceHistory {
         listen()
         let external = try await providerChats.load()
         for chat in external { providerOwners[chat.id] = ProviderCLI(modelID: chat.model) }
-        let saved = try cliThreads.entries().filter { !deletedIDs.contains($0.key.lowercased()) }
-        let bundledIDs = openThreadIDs.subtracting(saved.keys).subtracting(external.map(\.id))
-        var history = try await bundled.loadWorkspaceHistory(including: bundledIDs, excluding: deletedIDs)
+        let deletedKeys = Set(deletedIDs.map { $0.lowercased() })
+        let saved = try cliThreads.entries().filter { !deletedKeys.contains($0.key.lowercased()) }
+        let savedKeys = Set(saved.keys.map { $0.lowercased() })
+        let externalKeys = Set(external.map { $0.id.lowercased() })
+        let cliIDs = Set(openThreadIDs.filter { savedKeys.contains($0.lowercased()) })
+        let bundledIDs = Set(openThreadIDs.filter {
+            let key = $0.lowercased()
+            return !savedKeys.contains(key) && !externalKeys.contains(key)
+        })
+        async let bundledHistory = bundled.loadWorkspaceHistory(
+            including: bundledIDs, excluding: deletedIDs, eagerFirstPage: eagerFirstPage)
+        async let cliHistory: WorkspaceHistory? = { [cli] in
+            guard !saved.isEmpty else { return nil }
+            do {
+                return try await cli.loadWorkspaceHistory(
+                    including: cliIDs, excluding: deletedIDs, eagerFirstPage: eagerFirstPage)
+            } catch {
+                return WorkspaceHistory(tasks: saved.map {
+                    InstalledCodexCLI.unavailableTask(threadID: $0.key, modelID: $0.value, error: error)
+                })
+            }
+        }()
+        var history = try await bundledHistory
         for chat in history.tasks { owners[chat.id] = false }
         history.tasks += external
-        if !saved.isEmpty {
-            let native: [AgentTask]
-            do { native = try await cli.loadWorkspaceHistory(including: [], excluding: deletedIDs).tasks }
-            catch { native = saved.map { InstalledCodexCLI.unavailableTask(threadID: $0.key, modelID: $0.value, error: error) } }
-            for chat in native { owners[chat.id] = true }
-            history.tasks += native
+        if let native = await cliHistory {
+            for chat in native.tasks { owners[chat.id] = true }
+            history.tasks += native.tasks
+            history.savedChats += native.savedChats
         }
         history.tasks.sort { $0.updatedAt > $1.updatedAt }
+        history.savedChats.sort { $0.updatedAt > $1.updatedAt }
         return history
     }
 

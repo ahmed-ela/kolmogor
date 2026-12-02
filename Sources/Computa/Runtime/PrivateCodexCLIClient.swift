@@ -5,14 +5,16 @@ actor PrivateCodexCLIClient {
     private let candidates: [URL]
     private let home: URL
     private let codexHome: URL
+    private let authSourceProfile: URL?
     private var connection: AgentCLIConnection?
     private var opening: Task<AgentCLIConnection, Error>?
     private var generation = UUID()
 
-    init(candidates: [URL], home: URL, codexHome: URL) {
+    init(candidates: [URL], home: URL, codexHome: URL, authSourceProfile: URL? = nil) {
         self.candidates = candidates
         self.home = home
         self.codexHome = codexHome
+        self.authSourceProfile = authSourceProfile
     }
 
     private func session() async throws -> AgentCLIConnection {
@@ -23,7 +25,10 @@ actor PrivateCodexCLIClient {
             guard generation == token else { throw CancellationError() }
             return result
         }
-        let task = Task { [candidates, home, codexHome] () throws -> AgentCLIConnection in
+        let task = Task { [candidates, home, codexHome, authSourceProfile] () throws -> AgentCLIConnection in
+            if let authSourceProfile {
+                InstalledCodexCLI.linkUserAuthIfNeeded(from: authSourceProfile, to: codexHome)
+            }
             var environment = ProcessInfo.processInfo.environment.filter { ["PATH", "LANG", "TMPDIR", "USER", "LOGNAME"].contains($0.key) }
             environment["HOME"] = home.path
             environment["CODEX_HOME"] = codexHome.path

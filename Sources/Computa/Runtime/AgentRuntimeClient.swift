@@ -25,6 +25,7 @@ protocol AgentRuntimeClient: Sendable {
     func readCodexCLIUsage() async -> CodexCLIUsage.Report
     func loadTasks() async throws -> [AgentTask]
     func loadWorkspaceHistory(including threadIDs: Set<String>, excluding deletedIDs: Set<String>) async throws -> WorkspaceHistory
+    func loadWorkspaceHistory(including threadIDs: Set<String>, excluding deletedIDs: Set<String>, eagerFirstPage: Bool) async throws -> WorkspaceHistory
     func readSavedChat(_ id: String) async throws -> AgentTask
     func events() -> AsyncStream<AgentRuntimeEvent>
     func submit(prompt: String, toTaskID taskID: AgentTask.ID, modelID: String) async throws
@@ -58,6 +59,9 @@ extension AgentRuntimeClient {
     var restartStore: AgentRestartStore? { nil }
     func loadWorkspaceHistory(including threadIDs: Set<String>, excluding deletedIDs: Set<String>) async throws -> WorkspaceHistory {
         try await WorkspaceHistory(tasks: loadTasks())
+    }
+    func loadWorkspaceHistory(including threadIDs: Set<String>, excluding deletedIDs: Set<String>, eagerFirstPage: Bool) async throws -> WorkspaceHistory {
+        try await loadWorkspaceHistory(including: threadIDs, excluding: deletedIDs)
     }
     func readSavedChat(_ id: String) async throws -> AgentTask { throw CocoaError(.fileNoSuchFile) }
     func providerCLIModels(_ provider: ProviderCLI) async throws -> [LocalModelOption] { throw AgentCLIError.unavailable("CLI catalog unavailable.") }

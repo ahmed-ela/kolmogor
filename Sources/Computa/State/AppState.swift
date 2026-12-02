@@ -837,7 +837,8 @@ final class AppState {
                 // A passive meter must never restart the agent runtime or interrupt a turn.
                 let client = PrivateCodexCLIClient(candidates: InstalledCodexCLI.candidateURLs,
                     home: FileManager.default.homeDirectoryForCurrentUser,
-                    codexHome: InstalledCodexCLI.privateProfile(appHome: CodexAppServerRuntime.Configuration.localQwen.codexHomePath))
+                    codexHome: InstalledCodexCLI.privateProfile(appHome: CodexAppServerRuntime.Configuration.localQwen.codexHomePath),
+                    authSourceProfile: InstalledCodexCLI.userProfile)
                 do {
                     let buckets = try await client.usage()
                     await client.close()
@@ -2414,9 +2415,20 @@ final class AppState {
                 Self.unreadLog.error("Agent restart receipts could not be read")
                 restartReceipts = []
             }
-            let history = try await runtime.loadWorkspaceHistory(including:
-                Set(openThreads).union(unreadThreads).union(queuedThreads).union(restartReceipts.map(\.threadID)),
-                excluding: workspaceWindows.primary.deletedAgentIDs)
+            let savedSwitches = modelSwitchTranscriptStore.loadAll()
+            let committedSuperseded = Set(savedSwitches.filter { $0.pendingSourceThreadID == nil }
+                .flatMap(\.supersededThreadIDs).map { $0.lowercased() })
+            let openKeys = Set(openThreads.map { $0.lowercased() })
+            let activeSwitchedThreads = savedSwitches.compactMap { record -> String? in
+                let ids = [record.localID, record.activeThreadID] + record.supersededThreadIDs
+                return ids.contains(where: { openKeys.contains($0.lowercased()) }) ? record.activeThreadID : nil
+            }
+            let hasPendingModelSwitch = savedSwitches.contains { $0.pendingSourceThreadID != nil }
+            let eagerFirstPage = !workspaceWindows.primary.hasSavedAgents || hasPendingModelSwitch
+            let history = try await runtime.loadWorkspaceHistory(
+                including: Set(openThreads).union(activeSwitchedThreads).union(unreadThreads).union(queuedThreads).union(restartReceipts.map(\.threadID)),
+                excluding: workspaceWindows.primary.deletedAgentIDs.union(committedSuperseded),
+                eagerFirstPage: eagerFirstPage)
             guard !Task.isCancelled, !isShuttingDown else { return }
             if taskSnapshotRevision == snapshotRevisionBeforeLoading {
                 loadModelSwitchRecords(history: history.tasks)

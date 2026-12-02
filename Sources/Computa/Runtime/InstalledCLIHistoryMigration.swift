@@ -7,7 +7,52 @@ import Foundation
 enum InstalledCLIHistoryMigration {
     private static var manager: FileManager { .default }
 
-    static func copyIfNeeded(id: String, from desktop: URL, to profile: URL) throws -> URL {
+    /// Single-pass index of legacy desktop rollouts so batch migration scans
+    /// `sessions` and `archived_sessions` once instead of once per thread.
+    struct RolloutIndex: Sendable {
+        fileprivate let files: [String: URL]
+
+        init(desktop: URL) throws {
+            var found: [String: URL] = [:]
+            for subdir in ["sessions", "archived_sessions"] {
+                try Self.scan(under: desktop.appendingPathComponent(subdir, isDirectory: true), into: &found)
+            }
+            files = found
+        }
+
+        private static func scan(under root: URL, into found: inout [String: URL]) throws {
+            let manager = FileManager.default
+            guard manager.fileExists(atPath: root.path) else { return }
+            let canonicalRoot = root.resolvingSymlinksInPath().path + "/"
+            var failure: Error?
+            let enumerator = manager.enumerator(at: root, includingPropertiesForKeys: [.isRegularFileKey],
+                                                options: [.skipsHiddenFiles]) { _, error in
+                failure = error
+                return false
+            }
+            guard let enumerator else { throw CocoaError(.fileReadUnknown) }
+            for case let file as URL in enumerator {
+                let plain = InstalledCLIHistoryMigration.logicalPath(file)
+                let name = plain.lastPathComponent
+                guard name.hasPrefix("rollout-"), name.lowercased().hasSuffix(".jsonl") else { continue }
+                let stem = name.dropLast(".jsonl".count)
+                guard stem.count > 37 else { continue }
+                let idStart = stem.index(stem.endIndex, offsetBy: -36)
+                guard stem[stem.index(before: idStart)] == "-" else { continue }
+                let id = String(stem[idStart...]).lowercased()
+                guard UUID(uuidString: id) != nil else { continue }
+                if let existing = found[id], existing.pathExtension != "zst" { continue }
+                let source = manager.fileExists(atPath: plain.path) ? plain : file
+                let canonical = source.resolvingSymlinksInPath()
+                guard canonical.path.hasPrefix(canonicalRoot),
+                      (try? source.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { continue }
+                found[id] = canonical
+            }
+            if let failure { throw failure }
+        }
+    }
+
+    static func copyIfNeeded(id: String, from desktop: URL, to profile: URL, sourceIndex: RolloutIndex? = nil) throws -> URL {
         guard UUID(uuidString: id) != nil,
               desktop.resolvingSymlinksInPath() != profile.resolvingSymlinksInPath() else {
             throw CocoaError(.fileReadInvalidFileName)
@@ -15,8 +60,13 @@ enum InstalledCLIHistoryMigration {
         let privateSessions = profile.appendingPathComponent("sessions", isDirectory: true)
         // A crash may leave a committed copy before the ownership marker changes.
         if let existing = try rollout(id: id, under: privateSessions) { return logicalPath(existing) }
-        let source = try rollout(id: id, under: desktop.appendingPathComponent("sessions"))
-            ?? rollout(id: id, under: desktop.appendingPathComponent("archived_sessions"))
+        let source: URL?
+        if let sourceIndex {
+            source = sourceIndex.files[id.lowercased()]
+        } else {
+            source = try rollout(id: id, under: desktop.appendingPathComponent("sessions"))
+                ?? rollout(id: id, under: desktop.appendingPathComponent("archived_sessions"))
+        }
         guard let source else { throw CocoaError(.fileNoSuchFile) }
 
         let lock = desktop.appendingPathComponent("thread-writer-locks/\(id.lowercased()).lock")
