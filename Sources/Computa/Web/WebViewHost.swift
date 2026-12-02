@@ -4,6 +4,10 @@ import ImageIO
 
 @MainActor
 struct WebWorkspaceView: View {
+    // Shared by the scene and AppKit so a window manager sees the same floor.
+    static let minimumSize = CGSize(width: 480, height: 480)
+    private static let wideChatWidth: CGFloat = 600
+    private static let wideBrowserWidth: CGFloat = 360
     @Bindable var state: AppState
     let windowTabs: WorkspaceTabs
 
@@ -95,8 +99,9 @@ struct WebWorkspaceView: View {
 
     var body: some View {
         GeometryReader { geometry in
-            state.workspaceWindows.withWindow(windowTabs) { workspace(topInset: geometry.safeAreaInsets.top) }
+            state.workspaceWindows.withWindow(windowTabs) { workspace(size: geometry.size, topInset: geometry.safeAreaInsets.top) }
         }
+        .frame(minWidth: Self.minimumSize.width, minHeight: Self.minimumSize.height)
         .focusedSceneValue(\.tabWorkspace, state)
         .focusedSceneValue(\.workspaceSidebarCollapsed, launcherAllowed && !commandPanelPresented ? sidebarCollapseBinding : nil)
         .focusedSceneValue(\.browserPageCommandsAllowed, launcherAllowed && !commandPanelPresented)
@@ -187,7 +192,7 @@ struct WebWorkspaceView: View {
         }
     }
 
-    private func workspace(topInset: CGFloat) -> some View {
+    private func workspace(size: CGSize, topInset: CGFloat) -> some View {
         // Align the sidebar and any visible pane controls with the native title bar.
         let rowHeight = BrowserChromeMetrics.headerHeight(nativeInset: topInset, scaled: state.workspaceLayout.allowsBrowserSidePane)
         let browserPrimary = state.primaryBrowserID != nil && state.shouldPresentBrowserPane
@@ -198,46 +203,59 @@ struct WebWorkspaceView: View {
         let selectedPageID = state.displayedBrowserTab?.id
         var snapshot = WebUISnapshot(state: state, titlebarHeight: rowHeight)
         let sidebarWidth = compact ? snapshot.sidebarRail.width : snapshot.sidebarRail.expandedWidth
+        // Keep both panes usable in a narrow tile. The chat always stays in
+        // the same split item, so crossing the breakpoint cannot lose a draft.
+        let narrow = size.width < Self.wideChatWidth + Self.wideBrowserWidth + 1
+        let stacked = narrow && !sidebarOnly && state.shouldPresentBrowserPane && state.workspaceLayout.allowsBrowserSidePane
+        let lowerHeight = stacked ? floor(size.height / 2) : 0
         snapshot.trafficLightClearance = trafficLightClearance
         snapshot.isTaskSidebarPeeked = sidebarPeeked
         snapshot.canViewConversation = !sidebarOnly && controlActiveState == .key && launcherAllowed && !commandPanelPresented
         return ZStack(alignment: .center) {
-            workspacePanes {
-                CodexWebView(
-                    state: state, windowTabs: windowTabs,
-                    snapshot: snapshot,
-                    sidebarControlsEnabled: launcherAllowed && !commandPanelPresented,
-                    setTrafficLightClearance: { trafficLightClearance = $0 },
-                    setSidebarPeeked: { sidebarPeeked = $0 },
-                    openTabLauncher: openLauncher,
-                    openBrowserAddress: openBrowserAddress,
-                    openBrowserTabSearch: openBrowserTabSearch,
-                    consumeLauncherChat: { id, request in
-                        guard windowTabs.launcherChat?.taskID == id, windowTabs.launcherChat?.id == request else { return false }
-                        windowTabs.launcherChat = nil
-                        return windowTabs.presentedTaskID == id && !windowTabs.showsPrimaryBrowser && !windowTabs.isBrowserExpanded && launcherAllowed && !commandPanelPresented
-                    },
-                    showAccessModeSettings: { showsAccessModeSettings = true }
-                )
-                .modifier(WorkspaceShellWidth(browserPrimary: sidebarOnly, sidebarWidth: sidebarWidth))
-                .animation(
-                    sidebarOnly && !reduceMotion ? .timingCurve(SidebarRail.transitionCurve, duration: SidebarRail.transitionDuration) : nil,
-                    value: compact
-                )
-                // Each split item has its own safe area. Let the web sidebar
-                // paint behind the traffic lights using its actual width and theme.
-                .ignoresSafeArea(.container, edges: .top)
-
-                // External pages are sibling views, never children of the
-                // privileged Octane document or its script-message bridge.
-                // Hiding the pane preserves the session and every tab.
-                if state.shouldPresentBrowserPane {
-                    browserPane(rowHeight: rowHeight, topInset: topInset, browserPrimary: browserPrimary, titlebarAddress: titlebarAddress, windowAddress: windowAddress, sidebarWidth: sidebarWidth)
-                    .frame(minWidth: 360, idealWidth: 640, maxWidth: .infinity, maxHeight: .infinity)
+            VStack(spacing: 0) {
+                workspacePanes {
+                    CodexWebView(
+                        state: state, windowTabs: windowTabs,
+                        snapshot: snapshot,
+                        sidebarControlsEnabled: launcherAllowed && !commandPanelPresented,
+                        setTrafficLightClearance: { trafficLightClearance = $0 },
+                        setSidebarPeeked: { sidebarPeeked = $0 },
+                        openTabLauncher: openLauncher,
+                        openBrowserAddress: openBrowserAddress,
+                        openBrowserTabSearch: openBrowserTabSearch,
+                        consumeLauncherChat: { id, request in
+                            guard windowTabs.launcherChat?.taskID == id, windowTabs.launcherChat?.id == request else { return false }
+                            windowTabs.launcherChat = nil
+                            return windowTabs.presentedTaskID == id && !windowTabs.showsPrimaryBrowser && !windowTabs.isBrowserExpanded && launcherAllowed && !commandPanelPresented
+                        },
+                        showAccessModeSettings: { showsAccessModeSettings = true }
+                    )
+                    .modifier(WorkspaceShellWidth(browserPrimary: sidebarOnly, sidebarWidth: sidebarWidth,
+                                                  chatMinimum: narrow ? 0 : Self.wideChatWidth))
+                    .animation(
+                        sidebarOnly && !reduceMotion ? .timingCurve(SidebarRail.transitionCurve, duration: SidebarRail.transitionDuration) : nil,
+                        value: compact
+                    )
+                    // Each split item has its own safe area. Let the web sidebar
+                    // paint behind the traffic lights using its actual width and theme.
                     .ignoresSafeArea(.container, edges: .top)
-                    // When this pane opens, the chat already occupies the whole split.
-                    // Give the new pane room above its minimum before growing the chat.
-                    .layoutPriority(1)
+
+                    // External pages are sibling views, never children of the
+                    // privileged Octane document or its script-message bridge.
+                    // Hiding the pane preserves the session and every tab.
+                    if state.shouldPresentBrowserPane && !stacked {
+                        browserPane(rowHeight: rowHeight, topInset: topInset, browserPrimary: browserPrimary, titlebarAddress: titlebarAddress, windowAddress: windowAddress, sidebarWidth: sidebarWidth)
+                        .frame(minWidth: narrow ? 0 : Self.wideBrowserWidth, idealWidth: 640, maxWidth: .infinity, maxHeight: .infinity)
+                        .ignoresSafeArea(.container, edges: .top)
+                        // When this pane opens, the chat already occupies the whole split.
+                        // Give the new pane room above its minimum before growing the chat.
+                        .layoutPriority(1)
+                    }
+                }
+                if stacked {
+                    Divider()
+                    browserPane(rowHeight: rowHeight, topInset: 0, browserPrimary: false, titlebarAddress: false, windowAddress: false, sidebarWidth: sidebarWidth)
+                        .frame(height: lowerHeight)
                 }
             }
             .overlay(alignment: .top) {
@@ -311,6 +329,7 @@ struct WebWorkspaceView: View {
                 NativeRuntimeStatusBar(state: state, compact: compact, iconCenter: snapshot.sidebarRail.iconCenter)
                     .frame(maxWidth: compact ? snapshot.sidebarRail.width : 190, alignment: .leading)
                     .frame(height: 34)
+                    .padding(.bottom, lowerHeight)
             }
         }
         .ignoresSafeArea()
@@ -346,6 +365,7 @@ struct WebWorkspaceView: View {
 private nonisolated struct WorkspaceShellWidth: AnimatableModifier {
     let browserPrimary: Bool
     var sidebarWidth: CGFloat
+    let chatMinimum: CGFloat
 
     var animatableData: CGFloat {
         get { sidebarWidth }
@@ -354,7 +374,7 @@ private nonisolated struct WorkspaceShellWidth: AnimatableModifier {
 
     func body(content: Content) -> some View {
         content
-            .frame(minWidth: browserPrimary ? sidebarWidth : 600,
+            .frame(minWidth: browserPrimary ? sidebarWidth : chatMinimum,
                    idealWidth: browserPrimary ? sidebarWidth : 640,
                    maxWidth: browserPrimary ? sidebarWidth : .infinity,
                    maxHeight: .infinity, alignment: .leading)
@@ -774,7 +794,7 @@ private final class WindowConfiguredWebView: WKWebView, ChatPasteboardSource {
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
         window.styleMask.insert(.fullSizeContentView)
-        window.minSize = NSSize(width: 980, height: 640)
+        window.minSize = WebWorkspaceView.minimumSize
         guard window.styleMask.contains(.titled) else { return }
         if state?.workspaceLayout.allowsBrowserSidePane == true {
             if window.toolbar == nil {
