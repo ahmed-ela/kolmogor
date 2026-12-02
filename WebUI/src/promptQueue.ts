@@ -12,6 +12,49 @@ export interface QueueItemIdentity {
   id: string;
 }
 
+/** Pixels per tick. The middle stays still; nearer an edge scrolls faster. */
+export function queueEdgeStep(y: number, height: number): number {
+  if (!(height > 0 && y >= 0 && y <= height)) return 0;
+  const band = Math.min(44, height / 3);
+  const depth = band - Math.min(y, height - y);
+  if (depth <= 0) return 0;
+  return (y < height / 2 ? -1 : 1) * Math.ceil(14 * (depth / band) ** 2);
+}
+
+/** WebKit can leave the pointer stationary between native dragover events.
+ * Keep scrolling only this list; never reorder on a scroll tick. */
+export function queueDragScroll(list: HTMLElement, source: HTMLElement) {
+  let x = 0, y = 0, timer: number | undefined;
+  const stop = () => {
+    if (timer !== undefined) window.clearInterval(timer);
+    timer = undefined;
+  };
+  const step = () => {
+    if (!list.isConnected || list.hidden || source.parentElement !== list || !source.draggable) return 0;
+    const rect = list.getBoundingClientRect();
+    if (x < rect.left || x > rect.right) return 0;
+    const delta = queueEdgeStep(y - rect.top, rect.height);
+    const max = list.scrollHeight - list.clientHeight;
+    return (delta < 0 && list.scrollTop > 0) || (delta > 0 && list.scrollTop < max) ? delta : 0;
+  };
+  return {
+    stop,
+    update(clientX: number, clientY: number) {
+      x = clientX;
+      y = clientY;
+      if (!step()) { stop(); return; }
+      if (timer !== undefined) return;
+      timer = window.setInterval(() => {
+        const delta = step();
+        if (!delta) { stop(); return; }
+        const previous = list.scrollTop;
+        list.scrollTop += delta;
+        if (list.scrollTop === previous) stop(); // Fractional zoom can round at the limit.
+      }, 20);
+    },
+  };
+}
+
 export interface PendingPromptSubmission {
   requestID: string;
   draft: string;
