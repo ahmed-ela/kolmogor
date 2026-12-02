@@ -172,6 +172,52 @@ def package(state, tag, job):
     shutil.rmtree(stage)
 
 
+RELEASE_LIST_GRAPHQL = (
+    "query($owner: String!, $name: String!, $endCursor: String) {"
+    " repository(owner: $owner, name: $name) {"
+    " releases(first: 100, after: $endCursor, orderBy: {field: CREATED_AT, direction: DESC}) {"
+    " pageInfo { hasNextPage endCursor }"
+    " nodes { databaseId tagName }"
+    " } } }"
+)
+
+
+def release_info_graphql(tag):
+    owner, name = REPO.split("/", 1)
+    pages = json.loads(read(
+        "gh", "api", "graphql", "--paginate", "--slurp",
+        "-f", f"owner={owner}", "-f", f"name={name}", "-f", f"query={RELEASE_LIST_GRAPHQL}",
+    ))
+    if not isinstance(pages, list):
+        raise RuntimeError("GraphQL release listing is malformed")
+    matches = []
+    for page in pages:
+        if not isinstance(page, dict) or page.get("errors"):
+            raise RuntimeError("GraphQL release listing is malformed")
+        data = page.get("data")
+        repository = data.get("repository") if isinstance(data, dict) else None
+        releases = repository.get("releases") if isinstance(repository, dict) else None
+        nodes = releases.get("nodes") if isinstance(releases, dict) else None
+        if not isinstance(nodes, list):
+            raise RuntimeError("GraphQL release listing is malformed")
+        for node in nodes:
+            if not isinstance(node, dict) or not isinstance(node.get("tagName"), str):
+                raise RuntimeError("GraphQL release listing is malformed")
+            if node["tagName"] == tag:
+                matches.append(node)
+    if len(matches) > 1:
+        raise RuntimeError("Ambiguous release tag")
+    if not matches:
+        return None
+    release_id = matches[0].get("databaseId")
+    if isinstance(release_id, bool) or not isinstance(release_id, int) or release_id <= 0:
+        raise RuntimeError("GraphQL release listing returned an invalid release ID")
+    release = json.loads(read("gh", "api", f"repos/{REPO}/releases/{release_id}"))
+    if not isinstance(release, dict) or release.get("id") != release_id or release.get("tag_name") != tag:
+        raise RuntimeError("Release lookup did not match discovered GraphQL release")
+    return release
+
+
 def release_info(tag, has_remote_tag=True):
     page = json.loads(read("gh", "api", f"repos/{REPO}/releases?per_page=30"))
     matches = [r for r in page if r["tag_name"] == tag]
@@ -185,13 +231,14 @@ def release_info(tag, has_remote_tag=True):
                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
     if by_tag.returncode == 0:
         return json.loads(by_tag.stdout)
-    if len(page) < 30:
-        return None
-    pages = json.loads(read("gh", "api", "--paginate", "--slurp", f"repos/{REPO}/releases?per_page=100"))
-    matches = [r for p in pages for r in p if r["tag_name"] == tag]
-    if len(matches) > 1:
-        raise RuntimeError("Ambiguous release tag")
-    return matches[0] if matches else None
+    if len(page) >= 30:
+        pages = json.loads(read("gh", "api", "--paginate", "--slurp", f"repos/{REPO}/releases?per_page=100"))
+        matches = [r for p in pages for r in p if r["tag_name"] == tag]
+        if len(matches) > 1:
+            raise RuntimeError("Ambiguous release tag")
+        if matches:
+            return matches[0]
+    return release_info_graphql(tag)
 
 
 def main(state, tag):

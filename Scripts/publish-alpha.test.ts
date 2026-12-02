@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { checksumEntries, installerSources, parsePublishOptions, publishAlpha, verifyInstallerPayload, type PublishContext } from "./publish-alpha";
+import { checksumEntries, installerSources, parsePublishOptions, publishAlpha, releaseListGraphQL, verifyInstallerPayload, type PublishContext } from "./publish-alpha";
 
 const tag = "v0.1.2-alpha.3", repo = "owner/computa", source = "a".repeat(40);
 const stem = "Kolmogor-0.1.2-alpha.3-arm64-signed-test";
@@ -16,7 +16,7 @@ function fixture(anchorAhead?: number, anchorStatus = "ahead") {
     version: "0.1.2-alpha.3", appVersion: "0.1.2", appBuild: "3", architecture: "arm64",
     channel: "signed-test", notarizedAppVerified: false };
   const files = new Map<string, Buffer>();
-  let release: any, releasedReads = 0, listing: unknown;
+  let release: any, releasedReads = 0, listing: unknown, graphqlListing: unknown;
   const anchor = "c".repeat(40);
   const config = anchorAhead === undefined ? "MARKETING_VERSION = 0.1.2\nCURRENT_PROJECT_VERSION = 3\n"
     : "MARKETING_VERSION = 0.1.2\nCURRENT_PROJECT_VERSION = 1\nCOMPUTA_ALPHA_BUILD_ANCHOR = " + anchor + "\n";
@@ -37,6 +37,13 @@ function fixture(anchorAhead?: number, anchorStatus = "ahead") {
     run: async command => {
       calls.push(command);
       if (command[1] === "api") {
+        if (command[2] === "graphql") {
+          const [owner, name] = repo.split("/");
+          expect(command).toEqual(["gh", "api", "graphql", "--paginate", "--slurp",
+            "-f", `owner=${owner}`, "-f", `name=${name}`, "-f", `query=${releaseListGraphQL}`]);
+          return JSON.stringify(graphqlListing === undefined
+            ? [{ data: { repository: { releases: { nodes: [] } } } }] : graphqlListing);
+        }
         if (command.includes("--paginate")) {
           expect(command).toEqual(["gh", "api", "--paginate", "--slurp", `repos/${repo}/releases?per_page=100`]);
           return JSON.stringify(listing === undefined ? [[release]] : listing);
@@ -85,6 +92,7 @@ function fixture(anchorAhead?: number, anchorStatus = "ahead") {
     },
   };
   return { context, calls, manifest, prepare, release: () => release, list: (value: unknown) => { listing = value; },
+    graphqlList: (value: unknown) => { graphqlListing = value; },
     fail: (value: string) => { failure = value; }, change: (value: string) => { changed = value; } };
 }
 
@@ -146,6 +154,42 @@ test("release discovery rejects invalid IDs and malformed paginated responses", 
   }
   for (const pages of [null, {}, [{ id: 123, tag_name: tag }], [null], [[null]], [[{ id: 123 }]]]) {
     const f = fixture(); f.list(pages);
+    await expect(publishAlpha({ tag, repo, publish: true }, f.context)).rejects.toThrow("listing is malformed");
+    expect(f.calls.some(call => call.includes("download") || call.includes("PATCH"))).toBe(false);
+  }
+});
+
+test("release discovery falls back to GraphQL CREATED_AT listing when REST omits a draft", async () => {
+  const f = fixture();
+  f.list([[{ id: 999, tag_name: "v0.1.2-alpha.2", draft: false }]]);
+  f.graphqlList([
+    { data: { repository: { releases: { nodes: [{ databaseId: 999, tagName: "v0.1.2-alpha.2" }] } } } },
+    { data: { repository: { releases: { nodes: [{ databaseId: 123, tagName: tag }] } } } },
+  ]);
+  await publishAlpha({ tag, repo, publish: true }, f.context);
+  expect(f.calls.filter(call => call[1] === "api" && call[2] === "graphql")).toHaveLength(1);
+  expect(f.calls.find(call => call.includes("PATCH"))).toContain(`repos/${repo}/releases/123`);
+  expect(f.release().draft).toBe(false);
+});
+
+test("GraphQL fallback rejects ambiguous tags, invalid IDs and malformed responses before mutation", async () => {
+  const page = (nodes: unknown) => ({ data: { repository: { releases: { nodes } } } });
+  for (const pages of [
+    [page([{ databaseId: 123, tagName: tag }]), page([{ databaseId: 456, tagName: tag }])],
+    [page([{ databaseId: 123, tagName: tag }]), page([{ databaseId: 123, tagName: tag }])],
+  ]) {
+    const f = fixture(); f.list([[]]); f.graphqlList(pages);
+    await expect(publishAlpha({ tag, repo, publish: true }, f.context)).rejects.toThrow("exactly one");
+    expect(f.calls.some(call => call.includes("download") || call.includes("PATCH"))).toBe(false);
+  }
+  for (const id of [undefined, null, 0, -1, 1.5, "123", Number.MAX_SAFE_INTEGER + 1]) {
+    const f = fixture(); f.list([[]]); f.graphqlList([page([{ databaseId: id, tagName: tag }])]);
+    await expect(publishAlpha({ tag, repo, publish: true }, f.context)).rejects.toThrow("positive numeric ID");
+    expect(f.calls.some(call => call.includes("download") || call.includes("PATCH"))).toBe(false);
+  }
+  for (const pages of [null, {}, [null], [{ errors: [{ message: "outage" }], data: { repository: { releases: { nodes: [] } } } }],
+    [{ data: null }], [page([null])], [page([{ databaseId: 123 }])]]) {
+    const f = fixture(); f.list([[]]); f.graphqlList(pages);
     await expect(publishAlpha({ tag, repo, publish: true }, f.context)).rejects.toThrow("listing is malformed");
     expect(f.calls.some(call => call.includes("download") || call.includes("PATCH"))).toBe(false);
   }
