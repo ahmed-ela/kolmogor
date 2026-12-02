@@ -1,0 +1,104 @@
+/* The workspace supplies layout and behavior. Basecoat supplies shadcn/ui's Nova components. */
+@layer theme, base, workspace, components, utilities, phone;
+@import "./account.css" layer(workspace);
+@import "../node_modules/basecoat-css/dist/basecoat-nova.cdn.css";
+
+@layer phone {
+  :root {
+    --page: var(--background);
+    --ink: var(--foreground);
+    --line: var(--border);
+    --surface: var(--muted);
+    --tint: var(--secondary);
+    --pad: clamp(16px, 4.8vw, 28px);
+    font: -apple-system-body;
+    line-height: 1.48;
+  }
+  /* Each workspace screen owns its scroll area, including the list between chats. */
+  :root:has(#workspace:not([hidden])) { overflow: clip; overscroll-behavior-y: none; }
+  main:has(#workspace:not([hidden])) {
+    position: fixed; inset: 0; height: var(--visible-height, auto);
+  }
+  body { color: var(--foreground); background: var(--background); }
+  .btn, .input, select.select, #device-help summary { min-height: 44px; }
+  .btn { height: auto; white-space: normal; touch-action: manipulation; }
+  .btn[data-variant="ghost"] { background: transparent; color: var(--foreground); }
+  .btn:disabled { opacity: .5; }
+  .btn:focus-visible, select:focus-visible, summary:focus-visible { outline: 2px solid var(--ring); outline-offset: 1px; }
+  .btn.icon-button, #chat-send { width: 44px; height: 44px; padding: 0; }
+  .btn.icon-button svg, #chat-send svg { width: 19px; height: 19px; }
+  .primary, #authorize { text-decoration: none; }
+  h1 { font-size: 1.875rem; line-height: 1.2; font-weight: 650; letter-spacing: -.04em; }
+  h2 { font-weight: 600; }
+  .brand, .agent-message > strong svg { color: var(--foreground); background: var(--muted); }
+  .brand { border: 1px solid var(--border); border-radius: var(--radius); }
+  .screen-heading { padding-block: 16px; }
+  #entry .btn, #chat-empty .btn { padding-inline: 18px; }
+  #entry p, .chevron, .chat-glyph, #provider-health, #status, #instructions p,
+  #identity, #thread-profile, #chat-status, #draft-greeting label, #messages > li > strong,
+  #device-help summary, #pairing-code > span, #providers small { color: var(--muted-foreground); }
+  #chat-list button { border-radius: var(--radius); }
+  .chat-glyph { border-radius: var(--radius); }
+  .row-title { font-size: 1rem; font-weight: 550; }
+  #chat-model, .input, select.select, #chat-input { font-size: max(16px, 1rem); }
+  #chat-model { max-width: 45%; min-width: 0; }
+  #model-usage { flex: 0 0 44px; }
+  #model-usage svg { width: 16px; height: 16px; }
+  #usage-detail:popover-open {
+    position: fixed; inset: calc(env(safe-area-inset-top) + 64px) var(--pad) auto auto; margin: 0;
+    max-width: calc(100vw - 2 * var(--pad)); padding: 14px 18px; border: 1px solid var(--border);
+    border-radius: var(--radius); background: var(--popover); color: var(--popover-foreground);
+    box-shadow: 0 4px 18px rgb(0 0 0 / 12%);
+  }
+  #usage-detail h2 { font-size: 1rem; margin: 0 0 6px; }
+  #usage-windows p { margin: 8px 0 0; }
+  #usage-windows small { display: block; color: var(--muted-foreground); }
+  #draft-greeting { padding-block: 12px; }
+  #draft-greeting .brand { margin: 0; }
+  #draft-greeting label { margin-top: 4px; }
+  #chat-form { background: var(--background); }
+  .composer {
+    background: var(--background); border-color: var(--input); border-radius: calc(var(--radius) + 4px);
+    padding: 4px 5px 4px 12px; box-shadow: 0 1px 3px rgb(0 0 0 / 6%);
+  }
+  .composer:focus-within { border-color: var(--ring); }
+  #chat-input { height: auto; min-height: 44px; resize: none; padding: 9px 0; box-shadow: none; border: 0; background: transparent; }
+  #chat-input::placeholder { color: var(--muted-foreground); }
+  #chat-send { border-radius: var(--radius); }
+  #chat-send.enqueue { width: auto; padding-inline: .85rem; }
+  #chat-send:disabled { background: var(--muted); color: var(--muted-foreground); opacity: 1; }
+  .user-message div { border-radius: 14px 14px 4px 14px; }
+  .settings-content { display: grid; gap: 14px; padding-bottom: 24px; }
+  .settings-content > :empty:not(button), #pairing-code > span:empty { display: none; }
+  .card { min-width: 0; overflow-wrap: anywhere; }
+  .settings-group, #instructions, .action-card { padding: 16px; display: grid; gap: 10px; }
+  .settings-group label, #connection-account, #instructions label { font-size: .9rem; font-weight: 550; }
+  .settings-group p { color: var(--muted-foreground); font-size: .9rem; }
+  .settings-group select, #connection-profile { width: 100%; }
+  #workspace-access, #connect-google, #providers, #instructions, #instructions p { margin: 0; }
+  #providers { display: block; padding: 0 14px; }
+  #providers:empty { display: none; }
+  #providers li > span { min-width: 0; }
+  #providers button { max-width: 48%; }
+  .account-row, #viewer header { display: flex; flex-direction: row; align-items: center; padding: 14px; }
+  .account-row { border: 0; }
+  #viewer { padding: 0; display: block; }
+  #connection-account, #provider-account-form:not([hidden]) { display: grid; gap: 8px; }
+  #instructions > h2 { font-size: 1rem; }
+  #instructions .code-row { justify-content: space-between; }
+  #copy-code { background: var(--background); color: var(--foreground); }
+  #device-help summary { align-content: center; }
+  #instructions input { width: 100%; }
+  #instructions [role="status"]:not(:empty) { display: block; margin-top: 6px; }
+  .action-card pre { font: .87rem/1.5 ui-monospace, monospace; background: var(--muted); color: var(--foreground); padding: 10px; border-radius: var(--radius); }
+  #destinations { gap: 4px; padding: 6px 12px max(6px, env(safe-area-inset-bottom)); background: var(--background); }
+  #destinations .btn {
+    flex: 1; min-width: 0; height: auto; padding: 5px 2px; gap: 3px; font-size: .78rem; line-height: 1.2;
+    color: var(--muted-foreground); white-space: normal;
+  }
+  #destinations .btn svg { width: 19px; height: 19px; }
+  #destinations .btn[aria-current="page"] { background: var(--muted); color: var(--foreground); font-weight: 600; }
+  [hidden] { display: none !important; }
+  @media (max-height: 480px) { #workspace:not([data-thread]) .screen-heading { padding-block: 4px; } }
+  @media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; } }
+}

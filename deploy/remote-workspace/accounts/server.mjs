@@ -4,13 +4,18 @@ import { readFileSync } from 'node:fs';
 import { pipeline } from 'node:stream';
 import { WebSocketServer, createWebSocketStream } from 'ws';
 import { digest, linkMarker, verifiedIdentity, workspaceFor } from './identity.mjs';
-import { ProfileError, primaryProfile } from './profiles.mjs';
+import { ProfileError, primaryProfile, chatProviders, modelProvider } from './profiles.mjs';
 import { WorkspaceChats, ChatError, chatRoute } from './chats.mjs';
+import { workspaceUsage } from './usage.mjs';
 import { WorkspaceError } from './broker-client.mjs';
 
 const staticFiles = new Map([
   ['/', ['web/index.html', 'text/html']],
-  ['/chat.js', ['web/chat.js', 'text/javascript']],
+  ['/iphone.css', ['public/iphone.css', 'text/css']],
+  ['/iphone-notices.txt', ['public/iphone-notices.txt', 'text/plain']],
+  ['/chat.js', ['public/chat.js', 'text/javascript']],
+  ['/chat-licenses.txt', ['public/chat-licenses.txt', 'text/plain']],
+  ['/usage.js', ['web/usage.js', 'text/javascript']],
   ['/account.js', ['web/account.js', 'text/javascript']],
   ['/account.css', ['web/account.css', 'text/css']],
   ['/display.js', ['public/display.js', 'text/javascript']],
@@ -36,8 +41,9 @@ async function body(req) {
 }
 
 export function accountServer({ origin, accounts, google, broker, admit = () => true }) {
-  const chats = new WorkspaceChats(accounts.db, (owner, turn, onDelta) => broker.chat(owner, turn, onDelta),
+  const chats = new WorkspaceChats(accounts.db, (...args) => broker.chat(...args),
     (owner, action) => broker.tool(owner, action));
+  const readUsage = workspaceUsage(broker);
   const base = new URL(origin),
     local = base.protocol === 'http:' && base.hostname === '127.0.0.1';
   if (base.origin !== origin || (!local && base.protocol !== 'https:'))
@@ -59,6 +65,15 @@ export function accountServer({ origin, accounts, google, broker, admit = () => 
       return undefined;
     }
     return user;
+  }
+  function signInTarget(owner,chat,request,id) {
+    const item = chats.actions.list(owner,chat,request).find(row => row.id === id);
+    const redirected = item?.action.tool === 'browser_read' && ['failed','sign_in_required'].includes(item.state);
+    const chosen = ['browser_choose_account','browser_resume_sms','browser_resend_sms'].includes(item?.action.tool) && item.state === 'completed';
+    if (!redirected && !chosen) return;
+    const profile = chats.browserForTurn(owner,chat,request);
+    const {tab,url} = item.action;
+    return {profile,workspace:chats.profiles.namespace(owner,profile),tab,url};
   }
   // Only the node loopback accepts connections. Cloudflare overwrites CF-Connecting-IP
   // at the public edge and the account service never records these addresses in its logs or DB.
@@ -107,9 +122,13 @@ export function accountServer({ origin, accounts, google, broker, admit = () => 
         post = req.method === 'POST';
       const jar = cookies(req.headers.cookie),
         token = jar.get(prefix + 'session');
+      if (path.startsWith('/api/devices/imessage/')) return await chats.messages.route(path,req,res,json);
       if (req.method === 'GET' && staticFiles.has(path)) {
         const [file, type] = staticFiles.get(path);
-        const bytes = readFileSync(new URL(file, import.meta.url));
+        // PhoneUI is a presentation capability. All clients use the same authenticated routes.
+        const phone = path === '/' && /(?:^|\s)KolmogorPhoneUI\/1(?:\s|$)/.test(req.headers['user-agent'] || '');
+        if (path === '/') res.setHeader('Vary', 'User-Agent');
+        const bytes = readFileSync(new URL(phone ? 'public/iphone.html' : file, import.meta.url));
         res.writeHead(200, { 'Content-Type': type + '; charset=utf-8' });
         return res.end(bytes);
       }
@@ -188,14 +207,44 @@ export function accountServer({ origin, accounts, google, broker, admit = () => 
       const profiles = chats.profiles;
       const connectionWorkspace = () => profiles.namespace(workspace,url.searchParams.get('profile') ?? primaryProfile);
       if (path === '/api/profiles') {
-        if (req.method === 'GET') return json(200,{...profiles.list(workspace),connectMarker:linkMarker(token)});
-        if (post) return json(201,profiles.add(workspace,(await body(req)).label));
+        if (req.method === 'GET') return json(200,{...profiles.list(workspace,url.searchParams.get('provider') ?? undefined),connectMarker:linkMarker(token)});
+        if (post) {
+          const form = await body(req);
+          return json(201, form.provider === undefined ? profiles.add(workspace,form.label) : profiles.addProvider(workspace,form.provider,form.email));
+        }
       }
-      if (post && path === '/api/profiles/select') return json(200,profiles.select(workspace,(await body(req)).profile));
+      if (post && path === '/api/profiles/select') {
+        const form = await body(req);
+        return json(200,profiles.select(workspace,form.profile,form.provider));
+      }
       if (path === '/api/settings/access') {
         if (post && !chats.actions.setMode(workspace,(await body(req)).mode)) return fail(400,'Choose an access mode.');
         if (!post && req.method !== 'GET') return fail(405,'Unsupported method.');
         return json(200,{mode:chats.actions.mode(workspace)});
+      }
+      if (post && path.endsWith('/sign-in/display/size')) {
+        const view = views.get(user.subject)?.phone;
+        if (!view || view.path+'/size' !== path || view.token !== token) return fail(409,'Viewer closed.');
+        const form = await body(req), width = Number(form.width), height = Number(form.height);
+        if (view.id!==form.view || !Number.isInteger(width) || width<240 || width>800 ||
+            !Number.isInteger(height) || height<140 || height>900) return fail(400,'Invalid viewport.');
+        if (view.busy || Date.now()-view.last<200) return fail(429,'Resize pending.');
+        view.busy = true;
+        view.last = Date.now();
+        try {
+          const outcome = await broker.call(view.workspace,'browser-view-size',undefined,undefined,{view:view.id,width,height});
+          return json(outcome.ready ? 200 : 409,{ready:outcome.ready});
+        } finally { view.busy=false; }
+      }
+      const signIn = /^\/api\/chats\/([a-f0-9-]{36})\/turns\/([a-f0-9-]{36})\/actions\/([a-f0-9-]{36})\/sign-in(\/status)?$/.exec(path);
+      if (post && signIn) {
+        const [,chat,request,id,statusOnly] = signIn;
+        const binding = signInTarget(workspace,chat,request,id);
+        if (!binding) return fail(404,'Sign-in action not found.');
+        const {profile,workspace:target,tab,url} = binding;
+        const result = await broker.call(target,statusOnly ? 'browser-sign-in-status' : 'browser-sign-in',undefined,undefined,{tab,url});
+        if (!result.ready) return fail(409,'That sign-in tab is no longer available. Ask the agent to check the website.');
+        return json(200,statusOnly ? result.status : {profile,password:result.password,inset:result.inset});
       }
       const decision = /^\/api\/chats\/([a-f0-9-]{36})\/turns\/([a-f0-9-]{36})\/actions\/([a-f0-9-]{36})$/.exec(path);
       if (post && decision) {
@@ -204,35 +253,73 @@ export function accountServer({ origin, accounts, google, broker, admit = () => 
         return chats.actions.decide(workspace,...decision.slice(1),choice === 'allow')
           ? json(200,{received:true}) : fail(409,'This action is no longer awaiting your approval.');
       }
+      if (req.method === 'GET' && path === '/api/chats/usage') {
+        const model = url.searchParams.get('model');
+        if (!model || !/^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,119}$/.test(model)) return fail(400,'Choose a model.');
+        const provider = modelProvider(model), chat = url.searchParams.get('chat');
+        const profile = chat !== null ? chats.profileForChat(workspace,chat) :
+          url.searchParams.get('profile') ?? profiles.list(workspace,provider).selected;
+        if (!profiles.list(workspace,provider).profiles.some(p => p.id === profile)) return fail(404,'Account unavailable for this provider.');
+        const target = profiles.forProvider(workspace,profile,provider);
+        const expected = profiles.binding(workspace,profile)?.email ?? (chat ? chats.confirmedEmail(workspace,chat,provider) : undefined)
+          ?? (profile === primaryProfile ? profiles.primaryEmail(workspace,provider) : undefined);
+        return json(200,{windows:await readUsage(target,provider,model,expected)});
+      }
       if (req.method === 'GET' && path === '/api/chats/models') {
-        const {profiles: choices, selected} = profiles.list(workspace);
+        const provider = url.searchParams.get('provider') ?? undefined;
+        const {profiles: choices, selected} = profiles.list(workspace,provider);
         const profile = url.searchParams.has('chat') ? chats.profileForChat(workspace,url.searchParams.get('chat'))
           : url.searchParams.get('profile') ?? selected;
         const target = profiles.namespace(workspace,profile);
-        const sources = ['codex','gemini'];
+        const binding = profiles.binding(workspace,profile);
+        if (provider) profiles.forProvider(workspace,profile,provider);
+        const sources = provider ? [provider] : binding ? [binding.provider] : chatProviders;
         const catalogs = await Promise.allSettled(sources.map(p => broker.call(target,'chat-models',p)));
         const models = [], providers = {};
         for (const [i,source] of sources.entries()) {
           const catalog = catalogs[i].value;
           providers[source] = {status:catalog?.status || (catalog?.models?.length ? 'connected' : 'unavailable'), plan:catalog?.plan};
+          const savedEmail = binding?.email ?? (url.searchParams.has('chat') ? chats.confirmedEmail(workspace,url.searchParams.get('chat'),source) : undefined);
+          if (savedEmail && catalog?.models?.length && catalog.account?.toLowerCase() !== savedEmail) {
+            providers[source] = {status:'identity_mismatch'};
+            continue;
+          }
+          if (typeof catalog?.account === 'string') {
+            providers[source].account = catalog.account;
+            if (profile === primaryProfile) profiles.observePrimary(workspace,source,catalog.account);
+          }
           for (const row of catalog?.models || []) models.push({...row,provider:source});
         }
-        return json(200,{models,providers,profile,profiles:choices});
+        return json(200,{models,providers,profile,profileLabel:binding?.email ?? choices.find(p=>p.id===profile)?.label,profiles:choices});
       }
       if (path === '/api/chats' || path.startsWith('/api/chats/'))
-        return await chatRoute({ chats, workspace, req, res, url, json, authorized: () => Boolean(currentUser(token)) });
+        return await chatRoute({ chats, workspace, req, res, url, json, primaryGoogleEmail:user.email, authorized: () => Boolean(currentUser(token)) });
       if (post && path === '/auth/logout') {
         accounts.logout(token);
         res.setHeader('Set-Cookie',[cookie('session','',0),cookie('connect','',0)]);
         return json(200, { signedOut: true });
       }
       if (post && path === '/api/workspace') return json(200, await broker.call(connectionWorkspace(), 'ensure'));
-      if (req.method === 'GET' && path === '/api/connections')
-        return json(200, await broker.call(connectionWorkspace(), 'status'));
+      if (req.method === 'GET' && path === '/api/connections') {
+        const ns = connectionWorkspace();
+        const state = await broker.call(ns,'status');
+        const binding = profiles.binding(workspace,url.searchParams.get('profile') ?? primaryProfile);
+        if (binding && state.providers) {
+          let status = state.providers[binding.provider];
+          if (status === 'connected') {
+            const identity = await broker.call(ns,'identity',binding.provider);
+            if (identity.account?.toLowerCase() !== binding.email) status = 'identity_mismatch';
+          }
+          return json(200,{ready:state.ready,providers:{[binding.provider]:status}});
+        }
+        return json(200,state);
+      }
       const route = /^\/api\/connections\/(codex|claude|antigravity|chrome)\/(start|code|switch|authorize)$/.exec(path);
       if (post && route && providers.has(route[1])) {
-        if (route[2] === 'switch' && route[1] !== 'codex') return fail(404,'Unknown action.');
+        if (route[2] === 'switch' && !['codex','claude'].includes(route[1])) return fail(404,'Unknown action.');
         const form = await body(req);
+        const profile = url.searchParams.get('profile') ?? primaryProfile;
+        profiles.forProvider(workspace,profile,route[1] === 'antigravity' ? 'gemini' : route[1]);
         return json(
           200,
           await broker.call(connectionWorkspace(), route[2], route[1], route[2] === 'code' ? form.code : undefined)
@@ -256,20 +343,33 @@ export function accountServer({ origin, accounts, google, broker, admit = () => 
     const token = cookies(req.headers.cookie).get(prefix + 'session'),
       user = currentUser(token);
     const route = /^\/api\/display(?:\?profile=(primary|[a-f0-9-]{36}))?$/.exec(req.url);
+    const mobile = /^\/api\/chats\/([a-f0-9-]{36})\/turns\/([a-f0-9-]{36})\/actions\/([a-f0-9-]{36})\/sign-in\/display\?(?:width=([0-9]{3})&height=([0-9]{3}))(?:&view=([a-f0-9-]{36}))?$/.exec(req.url);
     if (
       req.headers.host !== base.host ||
       req.headers.origin !== origin ||
-      !route ||
+      (!route && !mobile) ||
       !user ||
       views.has(user.subject)
     ) {
       socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
       return;
     }
-    let target;
-    try { target = chats.profiles.namespace(workspaceFor(user.subject),route[1] ?? primaryProfile); }
+    let target, layout;
+    try {
+      const owner = workspaceFor(user.subject);
+      if (mobile) {
+        const [,chat,request,id,w,h,view] = mobile;
+        const binding = signInTarget(owner,chat,request,id);
+        const width = Number(w), height = Number(h);
+        if (binding?.url !== 'https://github.com/login' || width < 240 || width > 800 || height < 140 || height > 900)
+          throw Error('Unavailable display');
+        target = binding.workspace;
+        layout = {tab:binding.tab,url:binding.url,width,height,...(view && {view})};
+      } else target = chats.profiles.namespace(owner,route[1] ?? primaryProfile);
+    }
     catch { socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n'); return; }
     wss.handleUpgrade(req, socket, head, async (ws) => {
+      if (layout?.view) ws.phone = {id:layout.view,path:req.url.split('?')[0],token,workspace:target,last:0};
       views.set(user.subject, ws);
       let upstream;
       const check = setInterval(() => {
@@ -284,7 +384,7 @@ export function accountServer({ origin, accounts, google, broker, admit = () => 
         upstream?.destroy();
       });
       try {
-        upstream = await broker.display(target);
+        upstream = await broker.display(target,layout);
         if (ws.readyState !== 1) {
           upstream.destroy();
           return;

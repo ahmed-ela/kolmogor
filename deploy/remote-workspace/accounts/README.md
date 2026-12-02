@@ -4,9 +4,11 @@ In the Mac app, open **Settings → Account → Manage account**. Google signs y
 
 Codex CLI uses OpenAI’s device-code flow. If OpenAI reports that it is disabled, the account owner can enable device-code sign-in in ChatGPT’s Security settings, then return to **Connect**. Claude Code uses its own authorization page. Antigravity CLI opens Google’s personal-account consent flow. Enter the code from Google’s Antigravity confirmation page in the account window. Its worker checks the authenticated model catalog and keeps its credentials in its own persistent home. Remote Chrome opens Google’s sign-in page in the workspace and preserves the current verification step when reopened. Kolmogor shows Chrome as connected after it sees the signed-in Google Account menu.
 
-In the signed-in workspace, **Settings → Connect another Google account** opens Google’s account chooser. Returning from Google adds its verified email to your workspace. Choosing the same Google account again reopens its existing profile. In **Connections**, choose that profile and connect each service you use. **Open sign-in page** uses the device browser. **Sign in with workspace Chrome** opens the provider’s current authorization page in that profile’s private Chrome. Google can offer an account already signed in to the chosen browser. Each provider still requires its own authorization. Adding a Google identity requests only identity and email scopes. It does not grant provider subscriptions or create another workspace login.
+In the signed-in workspace, **Settings → Provider → Gemini → Connect another Google account** opens Google’s account chooser. Returning from Google adds its verified email to your workspace. Choosing the same Google account again reopens its existing profile. In **Connections**, choose that profile and connect each service you use. **Open sign-in page** uses the device browser. **Sign in with workspace Chrome** opens the provider’s current authorization page in that profile’s private Chrome. Google can offer an account already signed in to the chosen browser. Each provider still requires its own authorization. Adding a Google identity requests only identity and email scopes. It does not grant provider subscriptions or create another workspace login.
 
-Choose the default account for new chats in Settings, or choose an account in the new chat composer. A chat keeps its account when reopened, including after a default change. Existing chats and connections start under **Primary**. Each additional provisioned profile consumes one broker allocation and has separate provider homes, Chrome storage and display credentials. The workspace owner shares chat history, access settings, and the terminal tool’s files across their profiles.
+For OpenAI and Claude, choose the provider in **Settings**, tap **Connect another account**, and enter the email you use with that provider. Complete the provider's sign-in in Connections. A profile is ready for chat when the CLI reports that email. The catalog and the sending CLI both check the provider identity. A mismatched login cannot receive a prompt.
+
+A fresh chat offers provider, account, and model selection. Each provider has its own default for new chats. A chat keeps its account when reopened, including after a default change. Existing chats and connections start under **Primary**. Each additional provisioned profile consumes one broker allocation and has separate provider homes, Chrome storage and display credentials. The workspace owner shares chat history, access settings, and the terminal tool’s files across their profiles.
 
 ## Account and workspace boundaries
 
@@ -18,25 +20,33 @@ Codex uses its device approval flow. Claude opens its official sign-in page and 
 
 ## Workspace chats
 
-The **Chats** section in the iOS workspace and the Mac **Manage account** window opens the same account-owned history. Choose **New chat**, send a message, and open it again from **All chats**. The first message creates the chat. A workspace starts with an empty list. Existing desktop chats and third-party transcripts stay local until an explicit import is implemented.
+The **Chats** section in the iOS workspace and the Mac **Manage account** window opens the same account-owned history. Choose **New chat**, send a message, and open it again from **All chats**. The first message creates the chat. A workspace starts with an empty list. From the Mac app, **Import all to workspace** copies local official Codex Desktop chats into `workspace_chats` and `workspace_turns` once per `(owner, source_owner, source_thread)`. The first reply on an imported chat transfers bounded completed history into the selected Codex, Gemini, or Claude worker session.
 
 U01 runs one account service and one private SQLite database in WAL mode on durable node storage. The `workspace_chats` and `workspace_turns` tables use the server-derived workspace identity. Reads, pagination, and continuation check ownership. Store the chat title, prompts, replies, send receipts and provider-thread binding there. Each connected provider runs in its own isolated CLI worker. Its persistent volume holds its credentials and provider sessions. Keep backing up both the SQLite file using an online SQLite backup and the workspace PVC. Stopping a phone or refreshing the page does not cancel an accepted turn.
+
+On iPhone, type a follow-up while a reply is running and tap **Queue**. Once it appears under **Queued**, U01 has saved it in SQLite. The server runs queued prompts in order within each chat, up to two chats at a time per workspace, even while every client is disconnected. Each prompt retains its selected model and uses the chat’s account. Reopen the chat to see pending prompts and completed replies. The workspace accepts up to 32 waiting prompts. Restricted actions still require approval. If a turn fails, is paused or has an uncertain outcome after a service restart, pending prompts in that chat wait for **Resume queue**. Resuming starts the first waiting prompt; it never replays the interrupted turn.
 
 The workspace streams Codex's answer text from its private app-server transport. The worker accepts answer deltas only for the acknowledged thread, turn and final-answer item. A signed-in client can subscribe to its own active turn over Server-Sent Events. Reconnecting starts with a snapshot of the current preview and continues the same job. The account service commits the final reply to SQLite after the worker confirms completion. Interrupted previews are discarded.
 
 When upgrading an existing workspace, apply the updated Codex pod manifest before starting the new broker. The CLI pod mounts the same account and session volume at an additional path with read-only empty configuration and rules for chat inference. Its normal interactive configuration remains available at the original path.
 
-The workspace picker groups models by provider. Codex lists every selectable model for the remote Codex login and shows its plan. To use another subscription, open **Connections → Codex CLI → Switch account** and authorize the new login on OpenAI’s device page. Gemini lists the Google models and reasoning levels available through the workspace’s Antigravity CLI connection.
+The workspace picker groups models by provider. Codex lists every selectable model for the remote Codex login and shows its plan. To keep two subscriptions available, connect both in Settings and choose the account when starting a chat. Gemini lists the Google models and reasoning levels available through the workspace’s Antigravity CLI connection.
 
 Within a provider, the next message resumes the bound CLI session. Switching providers starts a new provider session in the same Kolmogor chat and includes recent completed exchanges from that chat. Transfers are limited to 32 KiB and 64 exchanges. The transfer marks omitted or shortened history, while the complete transcript stays in SQLite. Gemini checks the selected model and effort in its ACP session before dispatch. Completed replies retain their model and reopening restores the last successful choice.
+
+On iPhone, the composer’s two-bar Pause button interrupts the active reply. Partial text stays in the chat after reopening. Pausing withdraws pending approvals. An action already running can finish, and its receipt stays visible. A new message continues the chat from its saved history.
 
 ### Workspace access
 
 In **Settings → Workspace access**, **Restricted** asks for approval on each action.
 **Full Access** runs actions automatically in that user's workspace. This preference
-is stored in SQLite and shared by the user's devices. Both Codex and Gemini can read
+is stored in SQLite and shared by the user's devices. Codex, Gemini, and Claude can read
 connection statuses, run Bash commands, and list, open, read and interact with
 ordinary web pages in workspace Chrome.
+
+For a secondary model account, **Browser for next message** can use that account’s Chrome or the owner’s Primary Chrome. A sent message saves this choice for later turns in that chat. Models and earlier sign-in windows keep their original accounts. On sites using Google for basic identity, a chat can select the verified account on Google’s account chooser. Additional scopes, consent, passwords and verification use the private sign-in window.
+
+Hosted chats send the user’s message verbatim. Codex and Gemini discover tools through a turn-specific stdio MCP server. Claude discovers the same tools through its SDK MCP transport. The account service checks the model, account and thread and applies the workspace approval policy before dispatch. Claude receives the receipt on its original tool call and verifies the returned block before publishing the reply. Existing chats resume from visible history once when switching from the former prompt-based protocol. Use the workspace-v3 Claude image in existing and new workspaces.
 
 The account service binds each decision to the owner, chat, turn and complete action.
 Pending approvals survive closing and reopening a client. They expire after five
@@ -65,6 +75,10 @@ Back up the account database, broker allocation directory, cluster workspace Sec
 
 ## Checks
 
-From this directory run `npm ci`, `npm test`, `python3 -m unittest discover -s tests -p 'test_*.py'`, `npm run build`, and `npm audit`. Run `npm run test:browser` with an installed Chrome (or set `CHROME_BIN`) for a complete fixture walkthrough through the browser UI. The identity tests use a disposable database. The HTTP tests cover authorization, origin checks, native handoff, and sign-out. The broker tests cover ownership namespace validation, admission capacity, allowed operations, and the official provider authorization URLs.
+From this directory run `npm ci`, `npm test`, `python3 -m unittest discover -s tests -p 'test_*.py'`, `npm run build`, and `npm audit`. Run `npm run test:browser` with an installed Chrome (or set `CHROME_BIN`) for a complete fixture walkthrough through the browser UI. Run the same suite with `npm run test:browser -- --iphone` for the iPhone shell. The iPhone app advertises `KolmogorPhoneUI/1`. Its HTML shares the workspace template and controllers, and its bundled stylesheet uses Basecoat’s shadcn/ui Nova components. The identity tests use a disposable database. The HTTP tests cover authorization, origin checks, native handoff, and sign-out. The broker tests cover ownership namespace validation, admission capacity, allowed operations, and the official provider authorization URLs.
 
 [Google web authorization](https://developers.google.com/identity/protocols/oauth2/web-server) · [Cloudflare named tunnels](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/do-more-with-tunnels/local-management/create-local-tunnel/)
+
+## Paired Apple Contacts and Messages
+
+See the [Messages worker setup](../messages-guest/README.md) to pair one Mac, enable read-only contact lookup and verify iMessage submission from a workspace model.

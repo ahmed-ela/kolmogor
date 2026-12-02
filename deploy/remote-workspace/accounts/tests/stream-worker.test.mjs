@@ -5,7 +5,7 @@ import { PassThrough, Writable } from 'node:stream';
 import { randomUUID } from 'node:crypto';
 import worker from '../codex-chat.cjs';
 
-function fakeServer(thread, completed = true, {calls = [], resolved, reroute} = {}) {
+function fakeServer(thread, completed = true, {calls = [], resolved, reroute, email, error, beforeCompletion} = {}) {
   const proc = new EventEmitter();
   const turnId = randomUUID();
   const emit = (message) => proc.stdout.write(JSON.stringify(message) + '\n');
@@ -16,7 +16,7 @@ function fakeServer(thread, completed = true, {calls = [], resolved, reroute} = 
       const r = JSON.parse(chunk);
       calls.push(r);
       if (r.id === 1) emit({id:1, result:{}});
-      if (r.method === 'account/read') emit({id:r.id,result:{account:{type:'chatgpt',planType:'pro'}}});
+      if (r.method === 'account/read') emit({id:r.id,result:{account:{type:'chatgpt',planType:'pro',email}}});
       if (r.method === 'model/list') {
         assert.equal(r.params.includeHidden,false);
         emit({id:r.id, result:r.params.cursor
@@ -41,7 +41,8 @@ function fakeServer(thread, completed = true, {calls = [], resolved, reroute} = 
         notice('item/agentMessage/delta',{itemId:'final',delta:'one '});
         notice('item/agentMessage/delta',{itemId:'final',delta:'two'});
         notice('item/completed',{item:{id:'final',type:'agentMessage',phase:'final_answer',text:'one two'}});
-        notice('turn/completed',{turn:{id:turnId,status:completed ? 'completed' : 'failed'}});
+        beforeCompletion?.(notice);
+        notice('turn/completed',{turn:{id:turnId,status:completed ? 'completed' : 'failed',error}});
       }
       done();
     },
@@ -77,4 +78,64 @@ test('pages the signed-in catalog and validates the same model on resume and on 
   const changed = await run({thread,model:'a',prompt:'hi'},{reroute:'b'});
   assert.equal(changed.model,'b');
   assert.equal(changed.rerouted,true);
+});
+
+test('confirms the selected OpenAI email on the inference connection before opening a thread', async () => {
+  const thread = randomUUID(), calls = [];
+  const invoke = (email,expectedEmail) => worker.reply({thread,prompt:'hi',model:'a',expectedEmail},
+    () => fakeServer(thread,true,{calls,email}),()=>{});
+  for (const reported of [undefined,'other@example.invalid']) {
+    assert.equal((await invoke(reported,'work@example.invalid')).status,'identity_mismatch');
+    assert.ok(!calls.some(r=>r.method==='turn/start' || r.method?.startsWith('thread/')));
+  }
+  const result = await invoke('Work@example.invalid','work@example.invalid');
+  assert.equal(result.status,'completed');
+  assert.equal(result.account,'work@example.invalid');
+  assert.equal(calls.filter(r=>r.method==='turn/start').length,1);
+});
+
+test('a failed Codex turn exposes its typed cause without forwarding provider text', async () => {
+  const thread = randomUUID();
+  for (const [info, status] of [
+    ['usageLimitExceeded', 'usage_limit'], ['rateLimitExceeded', 'rate_limited'],
+    [{responseTooManyFailedAttempts:{httpStatusCode:429}}, 'rate_limited'],
+    ['contextWindowExceeded','context_limit'], ['sessionBudgetExceeded','session_budget'],
+    ['unauthorized','provider_auth'], ['modelNotFound','model_unavailable'],
+    ['serverOverloaded','provider_busy'], [{httpConnectionFailed:{httpStatusCode:403}}, 'provider_forbidden'],
+    ['unknownFutureValue','failed'], [null,'failed'],
+  ]) {
+    const error = {codexErrorInfo:info, message:'Private details mentioning usage limit, quota and credentials'};
+    const result = await worker.reply({thread,prompt:'hi'}, () => fakeServer(thread,false,{error}), () => {});
+    assert.deepEqual(result,{thread,status});
+  }
+});
+
+test('only a matching terminal error explains a failed turn, and completion overrides earlier notices', async () => {
+  const thread = randomUUID();
+  const error = {codexErrorInfo:'usageLimitExceeded'};
+  const run = (ok, noticeParams, finalInfo) => worker.reply({thread,prompt:'hi'}, () =>
+    fakeServer(thread,ok,{error:{codexErrorInfo:finalInfo},beforeCompletion:notify =>
+      notify('error',{error,willRetry:false,...noticeParams})}), () => {});
+  assert.equal((await run(false,{})).status,'usage_limit');
+  assert.equal((await run(false,{},'rateLimitExceeded')).status,'rate_limited');
+  for (const other of [{willRetry:true},{threadId:randomUUID()},{turnId:randomUUID()}])
+    assert.equal((await run(false,other)).status,'failed');
+  assert.equal((await run(true,{})).status,'completed');
+});
+
+test('Codex user input stays literal when a resumed thread has browser metadata', async () => {
+  const thread=randomUUID(), calls=[], prompt='  sign in\nplease  ', context='{"previousSignIn":{"tab":"fixture"}}';
+  await worker.reply({thread,prompt,context},()=>fakeServer(thread,true,{calls}),()=>{});
+  assert.deepEqual(calls.find(c=>c.method==='turn/start').params.input,[
+    {type:'text',text:context},{type:'text',text:prompt}]);
+  const params=calls.find(c=>c.method==='thread/resume').params;
+  assert.equal(params.baseInstructions,undefined);
+  assert.equal(params.developerInstructions,undefined);
+});
+
+test('Codex delivers screenshot pixels as an image on the original thread',async()=>{
+  const thread=randomUUID(),calls=[];
+  await worker.reply({thread,prompt:'visual receipt',image:'/9j/AA=='},()=>fakeServer(thread,true,{calls}),()=>{});
+  assert.deepEqual(calls.find(c=>c.method==='turn/start').params.input,
+    [{type:'text',text:'visual receipt'},{type:'image',url:'data:image/jpeg;base64,/9j/AA=='}]);
 });

@@ -1,9 +1,16 @@
 import { openChats } from './chat.js';
 
 const $ = (selector) => document.querySelector(selector);
+if (document.documentElement.dataset.ui === 'iphone') {
+  const appearance = matchMedia('(prefers-color-scheme: dark)');
+  const updateAppearance = () => document.documentElement.classList.toggle('dark', appearance.matches);
+  updateAppearance();
+  appearance.addEventListener('change', updateAppearance);
+}
 const names = { codex: 'Codex CLI', claude: 'Claude Code', antigravity: 'Antigravity CLI', chrome: 'Chrome' };
 let renderedProviders;
-let profile = 'primary', epoch = 0;
+let profile = 'primary', epoch = 0, connectionProvider;
+const loginProvider = p => p === 'gemini' ? 'antigravity' : p;
 const scoped = (path) => path + '?profile=' + encodeURIComponent(profile);
 function resetConnections(id) {
   epoch++;
@@ -47,13 +54,46 @@ function closeDisplay() {
   current?.();
   $('#viewer').hidden = true;
 }
+const pairing = $('#pairing-code');
+const deviceCode = $('#device-code');
+const copyStatus = $('#copy-status');
+function setPairingCode(code) {
+  if (!pairing) return;
+  deviceCode.textContent = code;
+  copyStatus.textContent = '';
+  pairing.hidden = !code;
+  $('#device-help').hidden = true;
+  $('#device-help').open = false;
+}
+$('#copy-code')?.addEventListener('click', async () => {
+  const code = deviceCode.textContent;
+  if (pairing.hidden || !code) return;
+  try {
+    await navigator.clipboard.writeText(code);
+    if (deviceCode.textContent !== code) return;
+    copyStatus.textContent = 'Copied';
+    // After a standalone copy, opening OpenAI should leave the clipboard alone.
+    const link = $('#authorize');
+    if (link.hash === '#kolmogor-copy-code') {
+      link.hash = '';
+      delete link.dataset.deviceCode;
+      link.textContent = 'Open OpenAI';
+    }
+  } catch {
+    if (deviceCode.textContent === code) copyStatus.textContent = 'Select the code and choose Copy.';
+  }
+});
 function clearStep() {
+  setPairingCode('');
   closeDisplay();
   active = null;
   pending = false;
   $('#instructions').hidden = true;
   $('#instructions input').value = '';
-  $('#authorize').removeAttribute('href');
+  const link = $('#authorize');
+  link.removeAttribute('href');
+  delete link.dataset.deviceCode;
+  link.textContent = 'Open sign-in page';
   $('#profile-authorize').hidden = true;
 }
 async function showDisplay(password, current, provider) {
@@ -66,10 +106,11 @@ async function showDisplay(password, current, provider) {
   }, profile);
   display = disconnect;
 }
-async function start(provider) {
+async function start(provider, action = 'start') {
   const current = epoch;
   if (active !== provider) clearStep();
   active = provider;
+  setPairingCode('');
   $('#instructions').hidden = false;
   $('#instructions h2').textContent = names[provider];
   $('#instructions p').textContent = 'Opening this connection…';
@@ -77,7 +118,7 @@ async function start(provider) {
   $('#instructions form').hidden = true;
   $('#authorize').hidden = true;
   $('#profile-authorize').hidden = true;
-  const data = await api(scoped('/api/connections/' + provider + '/start'), 'POST');
+  const data = await api(scoped('/api/connections/' + provider + '/' + action), 'POST');
   if (current !== epoch || active !== provider) return;
   if (data.connected) {
     clearStep();
@@ -89,10 +130,24 @@ async function start(provider) {
     await showDisplay(data.password, current, provider);
     return;
   }
-  $('#instructions p').textContent = data.message;
+  const hasCode = provider === 'codex' && data.url && /^[A-Z0-9]{4,6}-[A-Z0-9]{4,6}$/.test(data.userCode);
+  if (hasCode) setPairingCode(data.userCode);
+  $('#instructions p').textContent = hasCode && pairing ? 'Paste this code on the Codex device page.' : data.message;
+  if (pairing) $('#device-help').hidden = !(provider === 'codex' && data.url);
   const link = $('#authorize');
   link.hidden = !data.url;
-  if (data.url) link.href = data.url;
+  delete link.dataset.deviceCode;
+  link.textContent = 'Open sign-in page';
+  if (data.url) {
+    if (hasCode) link.textContent = 'Open OpenAI';
+    const target = new URL(data.url);
+    if (hasCode && navigator.userAgent.includes('KolmogorProviderSheet/1') && !target.hash && !target.search) {
+      link.dataset.deviceCode = data.userCode;
+      target.hash = 'kolmogor-copy-code';
+      link.textContent = 'Copy code and open OpenAI';
+    }
+    link.href = target.href;
+  }
   $('#profile-authorize').hidden = !data.url;
   $('#instructions form').hidden = !(data.acceptsCode && data.url);
   pending = !data.url;
@@ -105,7 +160,7 @@ async function next(states) {
     if (states[candidate] !== 'connected') provider = candidate;
   }
   if (provider) {
-    await start(provider);
+    await start(provider, states[provider] === 'identity_mismatch' ? 'switch' : 'start');
     return;
   }
   queue = null;
@@ -118,15 +173,19 @@ function renderProviders(providers) {
   if (signature === renderedProviders) return;
   const rows = [];
   for (const [provider, name] of Object.entries(names)) {
+    if (connectionProvider && provider !== loginProvider(connectionProvider) && !(connectionProvider === 'gemini' && provider === 'chrome')) continue;
     const row = document.createElement('li'),
       label = document.createElement('span'),
       sub = document.createElement('small'),
       button = document.createElement('button');
+    button.className = 'btn';
+    button.dataset.variant = 'outline';
     const status = providers[provider];
     label.textContent = name;
     sub.textContent =
       status === 'connected'
         ? 'Connected'
+        : status === 'identity_mismatch' ? 'Signed in with a different email'
         : status === 'ready'
           ? 'Private browser ready'
           : status === 'pending'
@@ -139,12 +198,12 @@ function renderProviders(providers) {
           ? 'Check connection'
           : status === 'pending'
             ? 'Continue'
-            : 'Connect';
+            : status === 'identity_mismatch' ? 'Reconnect' : 'Connect';
     button.onclick = () =>
       busy(button, async () => {
         queue = null;
         if (provider !== 'chrome' && status === 'connected') await refresh();
-        else await start(provider);
+        else await start(provider,status === 'identity_mismatch' ? 'switch' : 'start');
       });
     label.append(sub);
     row.append(label, button);
@@ -168,7 +227,15 @@ async function refresh() {
     }
     $('#provider-health').textContent = '';
     renderProviders(state.providers);
-    if (queue && (!active || state.providers[active] === 'connected')) await next(state.providers);
+    if (active === 'codex' && !pending && state.providers.codex === 'disconnected' && !$('#authorize').hidden) {
+      queue = null;
+      clearStep();
+      $('#status').textContent = 'OpenAI sign-in ended. Select Connect for a new device code.';
+    } else if (active && state.providers[active] === 'identity_mismatch') {
+      queue = null;
+      clearStep();
+      $('#status').textContent = 'The provider reported a different email. Reconnect and choose the account you entered.';
+    } else if (queue && (!active || state.providers[active] === 'connected')) await next(state.providers);
     else if (active && state.providers[active] === 'connected' && active !== 'chrome') clearStep();
     else if (active && pending) await start(active);
   } catch (err) {
@@ -199,17 +266,29 @@ access.onchange = async () => {
   await loadAccess();
 };
 const defaultProfile = $('#default-profile'), managedProfile = $('#connection-profile');
+const settingsProvider = $('#settings-provider');
 let profilesRequest = 0, connectMarker, managedAccount;
+function manage(provider,id) {
+  connectionProvider = provider;
+  managedAccount = id;
+  resetConnections(id);
+  $('#connect').hidden = Boolean(provider);
+  showSection('connections');
+}
 async function loadProfiles() {
   const request = ++profilesRequest;
-  const data = await api('/api/profiles');
+  const provider = $('#connections').hidden ? settingsProvider.value : connectionProvider;
+  const data = await api('/api/profiles' + (provider ? '?provider='+provider : ''));
   if (request !== profilesRequest) return;
   for (const picker of [defaultProfile, managedProfile])
-    picker.replaceChildren(...data.profiles.map(({id,label}) => new Option(label,id)));
+    picker.replaceChildren(...data.profiles.map(({id,label,email}) => new Option(email ? label + ' · ' + email : label,id)));
   connectMarker = data.connectMarker;
   const link = $('#connect-google');
   link.href = '/auth/google?connect=1';
-  link.hidden = false;
+  link.hidden = settingsProvider.value !== 'gemini';
+  const add = $('#add-provider-account');
+  add.hidden = settingsProvider.value === 'gemini';
+  add.textContent = 'Connect another ' + (settingsProvider.value === 'codex' ? 'OpenAI' : 'Claude') + ' account';
   defaultProfile.value = data.selected;
   managedProfile.value = profile;
   defaultProfile.disabled = false;
@@ -222,7 +301,8 @@ function profileError(err) {
 defaultProfile.onchange = async () => {
   defaultProfile.disabled = true;
   try {
-    await api('/api/profiles/select','POST',{profile:defaultProfile.value});
+    await api('/api/profiles/select','POST',{profile:defaultProfile.value,provider:settingsProvider.value});
+    managedAccount = defaultProfile.value;
     $('#profile-status').textContent = 'Account for new chats saved.';
   } catch (err) { profileError(err); }
   try { await loadProfiles(); } catch (err) { profileError(err); }
@@ -232,9 +312,31 @@ managedProfile.onchange = () => {
   resetConnections(managedAccount);
   checkConnections();
 };
-$('#manage-profile').onclick = () => {
-  resetConnections(managedAccount ?? defaultProfile.value);
-  showSection('connections');
+$('#manage-profile').onclick = () => manage(settingsProvider.value,managedAccount ?? defaultProfile.value);
+settingsProvider.onchange = () => {
+  managedAccount = undefined;
+  defaultProfile.disabled = $('#manage-profile').disabled = true;
+  $('#provider-account-form').hidden = true;
+  $('#provider-email').value = $('#profile-status').textContent = '';
+  void loadProfiles().catch(profileError);
+};
+$('#add-provider-account').onclick = () => {
+  $('#provider-account-form').hidden = false;
+  $('#provider-email').focus();
+};
+$('#provider-account-form').onsubmit = async event => {
+  event.preventDefault();
+  const button = $('#provider-account-form button'), provider = settingsProvider.value;
+  button.disabled = settingsProvider.disabled = true;
+  try {
+    const account = await api('/api/profiles','POST',{provider,email:$('#provider-email').value});
+    $('#provider-account-form').hidden = true;
+    $('#provider-email').value = '';
+    manage(provider,account.id);
+    queue = [loginProvider(provider)];
+    await refresh();
+  } catch (err) { profileError(err); }
+  finally { button.disabled = settingsProvider.disabled = false; }
 };
 // The native host follows this tap using its existing system Google sign-in flow.
 $('#connect-google').onclick = event => {
@@ -262,6 +364,7 @@ function showSection(name) {
   } else {
     resetConnections(profile);
     if (name === 'settings') {
+      if (connectionProvider === settingsProvider.value) managedAccount = profile;
       void loadAccess();
       void loadProfiles().catch(profileError);
     }
@@ -329,6 +432,7 @@ try {
       // Return to account settings even if this device last had a chat open.
       document.querySelector('#all-chats:not([hidden])')?.click();
       history.replaceState(null,'','/');
+      settingsProvider.value = 'gemini';
       showSection('settings');
       if (connected) {
         const data = await api('/api/profiles');

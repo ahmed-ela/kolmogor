@@ -108,14 +108,36 @@ a, .text-button { color: var(--accent); }
 }
 .reading-column { max-width: 650px; margin-inline: auto; padding: 18px var(--pad); }
 #draft-greeting { min-height: min(33vh, 220px); }
-#messages li + li { margin-top: 24px; }
-#messages li div { white-space: pre-wrap; overflow-wrap: anywhere; }
-#messages strong { font-size: .8rem; color: var(--secondary); }
-.user-message { width: fit-content; max-width: 86%; margin-inline-start: auto; }
+#messages > li + li { margin-top: 24px; }
+#messages > li > div:not(.reply-markdown) { white-space: pre-wrap; overflow-wrap: anywhere; }
+#messages > li > strong { font-size: .8rem; color: var(--secondary); }
+/* Keep the offscreen speaker label inside its message and the transcript's scroll area. */
+.user-message { position: relative; width: fit-content; max-width: 86%; margin-inline-start: auto; }
 .user-message div { padding: 10px 15px; background: var(--surface); border-radius: 20px 20px 6px 20px; }
 .user-message strong { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
-.agent-message strong { display: flex; align-items: center; gap: 6px; margin-bottom: 6px; }
-.agent-message strong svg { width: 26px; height: 26px; color: var(--accent); background: var(--tint); border-radius: 8px; }
+.agent-message > strong { display: flex; align-items: center; gap: 6px; margin-bottom: 6px; }
+.agent-message > strong svg { width: 26px; height: 26px; color: var(--accent); background: var(--tint); border-radius: 8px; }
+.reply-markdown { min-width: 0; overflow-wrap: anywhere; }
+.reply-markdown :where(p, h1, h2, h3, h4, h5, h6, ol, ul, blockquote, pre, hr) { margin: 0; }
+.reply-markdown > * + *, .reply-markdown blockquote > * + * { margin-top: .7em; }
+.reply-markdown :is(h1, h2, h3, h4, h5, h6) { font-weight: 650; line-height: 1.25; letter-spacing: -.015em; }
+.reply-markdown h1 { font-size: 1.45em; }
+.reply-markdown h2 { font-size: 1.25em; }
+.reply-markdown :is(h3, h4, h5, h6) { font-size: 1.05em; }
+.reply-markdown :is(ol, ul) { padding-inline-start: 1.6em; }
+.reply-markdown ol { list-style: decimal; }
+.reply-markdown ul { list-style: disc; }
+.reply-markdown li + li { margin-top: .2em; }
+.reply-markdown blockquote { padding-inline-start: .85em; border-inline-start: 3px solid var(--line); }
+.reply-markdown a { color: inherit; text-decoration: underline; text-underline-offset: .15em; }
+.reply-markdown code { font: .9em ui-monospace, monospace; background: var(--surface); border-radius: .25em; padding: .05em .25em; }
+.reply-markdown pre, .reply-table { overflow-x: auto; max-width: 100%; }
+.reply-markdown pre { padding: .75em; background: var(--surface); border-radius: .5em; white-space: pre; overflow-wrap: normal; }
+.reply-markdown pre code { padding: 0; }
+.reply-markdown hr { border: 0; border-top: 1px solid var(--line); }
+.reply-markdown table { border-collapse: collapse; }
+.reply-markdown :is(th, td) { padding: .35em .6em; border: 1px solid var(--line); }
+.reply-markdown th { background: var(--surface); }
 #chat-status { width: 100%; max-width: 650px; margin-inline: auto; padding: 4px var(--pad); color: var(--secondary); font-size: .9rem; }
 #provider-health:empty, #status:empty, #chat-status:empty { display: none; }
 #chat-form { flex: none; padding: 8px var(--pad) max(10px, env(safe-area-inset-bottom)); }
@@ -145,11 +167,44 @@ a, .text-button { color: var(--accent); }
 #providers button, #logout, #close-view { flex: none; font-size: .88rem; }
 #instructions { padding: 16px; margin-bottom: 16px; border-radius: 16px; background: var(--surface); }
 #instructions p { margin: 8px 0; }
+#pairing-code { margin-block: 12px; }
+#pairing-code > span { font-size: .9rem; color: var(--secondary); }
+.code-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; }
+#device-code { font: 600 1.25rem ui-monospace, monospace; letter-spacing: .045em; user-select: all; -webkit-user-select: all; }
+#copy-code { background: var(--tint); color: var(--accent); }
+#device-help summary { color: var(--secondary); font-size: .9rem; cursor: pointer; }
 #instructions a { display: inline-flex; align-items: center; min-height: 44px; }
 #instructions label { display: grid; gap: 6px; }
 #instructions input { width: 100%; min-height: 44px; border: 1px solid var(--line); border-radius: 9px; padding: 6px 10px; background: var(--page); }
 #instructions form button { margin-block: 6px; background: var(--ink); color: var(--page); }
-#screen { height: clamp(155px, 52vw, 390px); background: #191919; }
+#chat-sign-in { width: min(calc(100vw - 2rem), 25rem); padding: 1.1rem; border: 1px solid var(--line); border-radius: 16px; box-sizing: border-box; background: var(--background); color: var(--foreground); }
+#chat-sign-in.display-open { width: min(95vw, 850px); }
+#chat-sign-in [role=status] { line-height: 1.45; }
+#chat-sign-in .sign-in-controls { display: flex; flex-wrap: wrap; gap: .5rem; }
+#chat-sign-in [hidden] { display: none; }
+#chat-sign-in::backdrop { background: rgb(0 0 0 / 30%); }
+@media (max-width: 600px) {
+  html[data-ui=iphone] #chat-sign-in:not(.display-open) {
+    width: auto; max-width: none; margin: auto .65rem max(.65rem, env(safe-area-inset-bottom));
+    inset: auto 0 0; max-height: 76dvh; overflow: auto;
+    box-shadow: 0 5px 22px rgb(0 0 0 / 16%);
+  }
+}
+#chat-sign-in.phone-display {
+  box-sizing: border-box; width: min(100% - 1rem, 36rem); max-width: none;
+  margin: auto auto max(.5rem, env(safe-area-inset-bottom)); inset: auto 0 0;
+  padding: .75rem; max-height: calc(var(--visible-height, 100dvh) - 1rem); overflow-y: auto;
+  bottom: max(0px, calc(100dvh - var(--visible-height, 100dvh)));
+}
+#chat-sign-in.phone-display .browser-display {
+  height: clamp(170px, min(60dvh, calc(var(--visible-height, 100dvh) - 9rem)), 680px); width: 100%; overflow: hidden; border-radius: 6px;
+}
+/* WebKit magnifies editable surfaces with a font size under 16px on focus. */
+#chat-sign-in.phone-display canvas[contenteditable] { font-size: 16px; }
+#chat-sign-in-result { font-size: .9rem; color: var(--secondary); }
+#chat-sign-in header { display: flex; align-items: center; justify-content: space-between; gap: .75rem; }
+#chat-sign-in:not(.display-open) .browser-display:empty { display: none; }
+#screen, #chat-sign-in .browser-display { height: clamp(155px, 52vw, 390px); background: #191919; }
 .account-row { border-top: 1px solid var(--line); padding-top: 18px; }
 .account-row h2, #identity { font-size: .9rem; }
 @media (hover: hover) {
@@ -159,3 +214,16 @@ a, .text-button { color: var(--accent); }
   .screen-heading { padding-block: 4px; }
   #draft-greeting { min-height: 0; }
 }
+
+#chat-provider, #settings-provider, #provider-email { max-width: 100%; min-height: 44px; font: inherit; }
+#draft-greeting select { width: min(100%, 21rem); text-overflow: ellipsis; }
+#draft-greeting label { font-size: .85rem; color: var(--secondary); }
+#provider-account-form:not([hidden]) { display: grid; gap: .5rem; }
+
+
+#chat-queue { margin-block-start: 1rem; }
+#queue-heading { font-size: .875rem; font-weight: 600; }
+#queued-prompts { padding-inline-start: 1.5rem; list-style: decimal; }
+#queued-prompts li { padding-block: .2rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+#chat-send.enqueue { width: auto; padding-inline: .85rem; }
+#chat-send.enqueue svg { display: none; }

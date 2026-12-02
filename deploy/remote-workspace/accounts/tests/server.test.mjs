@@ -78,6 +78,20 @@ async function fixture(t, chatWorker) {
   return { request, sign, session, calls, port: server.address().port };
 }
 
+test('pausing a turn requires its owner and a same-origin POST', async t => {
+  const { request,sign,session }=await fixture(t);
+  const alice=session(await sign('alice')), bob=session(await sign('bob'));
+  const key='20000000-0000-4000-8000-000000000012';
+  const sent=await request('/api/chats',{method:'POST',headers:{origin,cookie:alice,'content-type':'application/json'},
+    data:JSON.stringify({request:key,prompt:'Hi'})});
+  assert.equal(sent.status,202);
+  const path='/api/chats/'+JSON.parse(sent.body).id+'/turns/'+key+'/pause';
+  assert.equal((await request(path,{method:'POST',headers:{origin}})).status,401);
+  assert.equal((await request(path,{method:'POST',headers:{origin,cookie:bob}})).status,404);
+  assert.equal((await request(path,{method:'POST',headers:{origin:'https://example.invalid',cookie:alice}})).status,403);
+  assert.equal((await request(path,{method:'POST',headers:{origin,cookie:alice}})).status,200);
+});
+
 test('owner is determined on the server at every provider and workspace route', async (t) => {
   const { request, sign, session, calls } = await fixture(t);
   for (const who of ['alice', 'bob']) {
@@ -258,6 +272,8 @@ test('only the workspace owner can manage, view, or use a provider account', asy
     assert.equal((await get(path+'?profile='+id,bob)).status,404);
   for(const path of ['/api/workspace','/api/connections/chrome/start','/api/connections/claude/authorize'])
     assert.equal((await post(path+'?profile='+id,bob,{})).status,404);
+  assert.equal((await request('/api/chats/usage?model=fixture')).status,401);
+  assert.equal((await get('/api/chats/usage?model=fixture&profile='+id,bob)).status,404);
   const ws=await request('/api/display?profile='+id,{headers:{cookie:bob,origin,connection:'Upgrade',upgrade:'websocket'}});
   assert.equal(ws.status,403);
   assert.equal(calls.length,0);
@@ -321,4 +337,91 @@ test('ordinary browser linking requires the initiating session at the callback',
   attempt=await begin();
   assert.equal((await read(attempt.path,alice+connect+attempt.login)).status,303);
   assert.equal(JSON.parse((await read('/api/profiles',alice)).body).profiles.length,2);
+});
+
+test('chat import HTTP endpoints enforce auth, origin, validation and per-workspace deduplication', async (t) => {
+  const { request, sign, session, calls } = await fixture(t);
+  const alice = session(await sign('alice'));
+  const bob = session(await sign('bob'));
+  const sourceOwner = 'c'.repeat(64);
+  const sourceThread = '20000000-0000-4000-8000-000000000001';
+  const payload = JSON.stringify({
+    sourceOwner,
+    sourceThread,
+    title: 'Imported via HTTP',
+    model: 'gpt-5.4',
+    turns: [{ prompt: 'hello from codex', reply: 'saved on server', model: 'gpt-5.4' }],
+  });
+
+  assert.equal((await request('/api/chats/imports?sourceOwner=' + sourceOwner)).status, 401);
+  assert.equal(
+    (await request('/api/chats/import', { method: 'POST', headers: { origin, 'content-type': 'application/json' }, data: payload })).status,
+    401,
+  );
+  assert.equal(
+    (await request('/api/chats/import', { method: 'POST', headers: { origin: 'https://elsewhere.invalid', cookie: alice, 'content-type': 'application/json' }, data: payload })).status,
+    403,
+  );
+  assert.equal(
+    (await request('/api/chats/import', { method: 'POST', headers: { origin, cookie: alice, 'content-type': 'text/plain' }, data: payload })).status,
+    415,
+  );
+  assert.equal((await request('/api/chats/imports?sourceOwner=bad', { headers: { cookie: alice } })).status, 400);
+
+  const created = await request('/api/chats/import', {
+    method: 'POST',
+    headers: { origin, cookie: alice, 'content-type': 'application/json' },
+    data: payload,
+  });
+  assert.equal(created.status, 201);
+  const imported = JSON.parse(created.body);
+  assert.equal(imported.created, true);
+
+  const duplicate = await request('/api/chats/import', {
+    method: 'POST',
+    headers: { origin, cookie: alice, 'content-type': 'application/json' },
+    data: payload,
+  });
+  assert.equal(duplicate.status, 200);
+  assert.deepEqual(JSON.parse(duplicate.body), { id: imported.id, created: false });
+
+  assert.deepEqual(
+    JSON.parse((await request('/api/chats/imports?sourceOwner=' + sourceOwner, { headers: { cookie: alice } })).body),
+    { threads: [sourceThread] },
+  );
+  assert.deepEqual(
+    JSON.parse((await request('/api/chats/imports?sourceOwner=' + sourceOwner, { headers: { cookie: bob } })).body),
+    { threads: [] },
+  );
+  assert.equal((await request('/api/chats/' + imported.id, { headers: { cookie: bob } })).status, 404);
+  assert.equal(calls.length, 0);
+});
+
+test('chat queue sync HTTP endpoints enforce auth, origin, validation and per-owner isolation', async (t) => {
+  const { request, sign, session } = await fixture(t);
+  const alice = session(await sign('alice'));
+  const bob = session(await sign('bob'));
+  const chatKey = '30000000-0000-4000-8000-000000000001';
+  const syncBody = JSON.stringify({
+    paused: true,
+    updatedAtMs: 5000,
+    items: [{ id: 'q1', text: 'Persist across crash', status: 'queued' }],
+  });
+
+  assert.equal((await request('/api/chats/queues')).status, 401);
+  assert.equal((await request('/api/chats/' + chatKey + '/queue', { method: 'POST', headers: { origin, 'content-type': 'application/json' }, data: syncBody })).status, 401);
+  assert.equal((await request('/api/chats/' + chatKey + '/queue', { method: 'POST', headers: { origin: 'https://elsewhere.invalid', cookie: alice, 'content-type': 'application/json' }, data: syncBody })).status, 403);
+  assert.equal((await request('/api/chats/' + chatKey + '/queue', { method: 'POST', headers: { origin, cookie: alice, 'content-type': 'text/plain' }, data: syncBody })).status, 415);
+  assert.equal((await request('/api/chats/' + chatKey + '/queue', { method: 'POST', headers: { origin, cookie: alice, 'content-type': 'application/json' }, data: JSON.stringify({ paused: true, items: [{ id: 'x', text: '   ' }] }) })).status, 400);
+
+  const synced = await request('/api/chats/' + chatKey + '/queue', {
+    method: 'POST',
+    headers: { origin, cookie: alice, 'content-type': 'application/json' },
+    data: syncBody,
+  });
+  assert.equal(synced.status, 200);
+  assert.equal(JSON.parse(synced.body).applied, true);
+  assert.equal(JSON.parse((await request('/api/chats/queues', { headers: { cookie: alice } })).body).queues[chatKey].items[0].text, 'Persist across crash');
+  assert.equal(JSON.parse((await request('/api/chats/' + chatKey + '/queue', { headers: { cookie: alice } })).body).items[0].text, 'Persist across crash');
+  assert.deepEqual(JSON.parse((await request('/api/chats/queues', { headers: { cookie: bob } })).body).queues, {});
 });
