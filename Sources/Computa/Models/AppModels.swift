@@ -95,7 +95,7 @@ struct ActionApprovalRequest: Identifiable, Hashable, Sendable {
 }
 
 struct TimelineEntry: Identifiable, Hashable, Codable, Sendable {
-    let id: String
+    var id: String
     var kind: TimelineEntryKind
     var title: String
     var body: String
@@ -148,15 +148,27 @@ struct TimelineEntry: Identifiable, Hashable, Codable, Sendable {
 }
 
 struct AgentTask: Identifiable, Hashable, Codable, Sendable {
+    /// Foundation and the runtime serialize the same UUID with different casing.
+    static func identityKey(_ id: String) -> String { UUID(uuidString: id)?.uuidString ?? id }
+
+    func matchesAnyAgentID(in normalizedIDs: Set<String>) -> Bool {
+        normalizedIDs.contains(id.lowercased()) || runtimeThreadID.map { normalizedIDs.contains($0.lowercased()) } == true
+    }
+
     let id: String
     /// Engine thread identity survives restarts; the UI's initial task UUID does not.
     var runtimeThreadID: String?
+    /// Latest turn for which the runtime can verify an interruption and settled tool state.
+    var restartInterruptedTurnID: String?
+    var restartModelFromReceipt: Bool?
+    var historyLoadError: String?
     var title: String
     var summary: String
     var status: TaskStatus
     var updatedAt: Date
     var workspace: String
     var model: String
+    var thinkingEffort: String?
     var branch: String?
     var entries: [TimelineEntry]
     var turnDiffs: [AgentTurnDiff]
@@ -170,6 +182,7 @@ struct AgentTask: Identifiable, Hashable, Codable, Sendable {
         updatedAt: Date = .now,
         workspace: String,
         model: String,
+        thinkingEffort: String? = nil,
         branch: String? = nil,
         entries: [TimelineEntry] = [],
         turnDiffs: [AgentTurnDiff] = []
@@ -182,9 +195,32 @@ struct AgentTask: Identifiable, Hashable, Codable, Sendable {
         self.updatedAt = updatedAt
         self.workspace = workspace
         self.model = model
+        self.thinkingEffort = thinkingEffort
         self.branch = branch
         self.entries = entries
         self.turnDiffs = turnDiffs
+    }
+
+    func withID(_ newID: String) -> AgentTask {
+        guard newID != id else { return self }
+        var copy = AgentTask(
+            id: newID,
+            runtimeThreadID: runtimeThreadID,
+            title: title,
+            summary: summary,
+            status: status,
+            updatedAt: updatedAt,
+            workspace: workspace,
+            model: model,
+            thinkingEffort: thinkingEffort,
+            branch: branch,
+            entries: entries,
+            turnDiffs: turnDiffs
+        )
+        copy.restartInterruptedTurnID = restartInterruptedTurnID
+        copy.restartModelFromReceipt = restartModelFromReceipt
+        copy.historyLoadError = historyLoadError
+        return copy
     }
 }
 

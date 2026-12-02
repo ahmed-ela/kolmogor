@@ -2,6 +2,8 @@ import Foundation
 
 /// Routes each chat to one app-server process for the lifetime of its thread.
 actor SelectableCodexRuntime: AgentRuntimeClient {
+    nonisolated let firstMessageStore: FirstMessageStore?
+    nonisolated let restartStore: AgentRestartStore?
     nonisolated let providerName: String
     private let bundled: CodexAppServerRuntime
     private let cli: CodexAppServerRuntime
@@ -16,13 +18,27 @@ actor SelectableCodexRuntime: AgentRuntimeClient {
 
     init(configuration: CodexAppServerRuntime.Configuration = .localQwen,
          providerCLISearchDirectories: [String] = ProviderCLI.directories()) {
+        firstMessageStore = FirstMessageStore(directory: URL(fileURLWithPath: configuration.codexHomePath)
+            .appendingPathComponent("FirstMessages-v1", isDirectory: true))
+        restartStore = AgentRestartStore(directory: URL(fileURLWithPath: configuration.codexHomePath)
+            .appendingPathComponent("InterruptedAgents-v1", isDirectory: true))
         let events = channel.continuation
         providerChats = ProviderCLIChats(root: URL(fileURLWithPath: configuration.codexHomePath)
             .appendingPathComponent("ProviderCLIChats", isDirectory: true), searchDirectories: providerCLISearchDirectories) { events.yield($0) }
-        bundled = CodexAppServerRuntime(configuration: configuration)
+        var hosted = configuration
+        hosted.crashRestartStore = restartStore
+        bundled = CodexAppServerRuntime(configuration: hosted)
         providerName = bundled.providerName
         var native = configuration
-        native.executable = .installedCLI
+        #if DEBUG
+        // As in production, installed CLI and bundled engine must own distinct
+        // inference servers and their respective tool-ownership callbacks.
+        native.apiModelServerForTesting = nil
+        // Two processes cannot append independent wire sequences to the same test trace.
+        native.protocolTracePath = configuration.protocolTracePath.map { $0 + ".installed-cli" }
+        #endif
+        native.executable = .installedCLI()
+        native.installedCLIProfile = configuration.installedCLIProfile ?? InstalledCodexCLI.privateProfile(appHome: configuration.codexHomePath)
         native.backend = .external
         native.modelProvider = "openai"
         native.model = ""
@@ -49,6 +65,7 @@ actor SelectableCodexRuntime: AgentRuntimeClient {
     private func forward(_ event: AgentRuntimeEvent, fromCLI: Bool) {
         switch event {
         case .connectionChanged where fromCLI: return
+        case .codexCLIUsageUpdated where !fromCLI: return
         case .approvalRequested(let request) where fromCLI: cliApprovals.insert(request.id)
         case .approvalResolved(let id) where fromCLI: cliApprovals.remove(id)
         default: break
@@ -56,20 +73,20 @@ actor SelectableCodexRuntime: AgentRuntimeClient {
         channel.continuation.yield(event)
     }
 
-    func loadTasks() async throws -> [AgentTask] { try await loadWorkspaceHistory(including: []).tasks }
+    func loadTasks() async throws -> [AgentTask] { try await loadWorkspaceHistory(including: [], excluding: []).tasks }
 
-    func loadWorkspaceHistory(including openThreadIDs: Set<String>) async throws -> WorkspaceHistory {
+    func loadWorkspaceHistory(including openThreadIDs: Set<String>, excluding deletedIDs: Set<String>) async throws -> WorkspaceHistory {
         listen()
         let external = try await providerChats.load()
         for chat in external { providerOwners[chat.id] = ProviderCLI(modelID: chat.model) }
-        let saved = try cliThreads.entries()
+        let saved = try cliThreads.entries().filter { !deletedIDs.contains($0.key.lowercased()) }
         let bundledIDs = openThreadIDs.subtracting(saved.keys).subtracting(external.map(\.id))
-        var history = try await bundled.loadWorkspaceHistory(including: bundledIDs)
+        var history = try await bundled.loadWorkspaceHistory(including: bundledIDs, excluding: deletedIDs)
         for chat in history.tasks { owners[chat.id] = false }
         history.tasks += external
         if !saved.isEmpty {
             let native: [AgentTask]
-            do { native = try await cli.loadTasks() }
+            do { native = try await cli.loadWorkspaceHistory(including: [], excluding: deletedIDs).tasks }
             catch { native = saved.map { InstalledCodexCLI.unavailableTask(threadID: $0.key, modelID: $0.value, error: error) } }
             for chat in native { owners[chat.id] = true }
             history.tasks += native
@@ -79,6 +96,11 @@ actor SelectableCodexRuntime: AgentRuntimeClient {
     }
 
     func readSavedChat(_ id: String) async throws -> AgentTask {
+        if try cliThreads.model(threadID: id) != nil {
+            let task = try await cli.readSavedChat(id)
+            owners[task.id] = true
+            return task
+        }
         let task = try await bundled.readSavedChat(id)
         owners[task.id] = false
         return task
@@ -88,11 +110,23 @@ actor SelectableCodexRuntime: AgentRuntimeClient {
 
     func installedCLIModels() async throws -> [LocalModelOption] { try await cli.installedCLIModels() }
 
+    func readCodexCLIUsage() async -> CodexCLIUsage.Report {
+        listen()
+        return await cli.readCodexCLIUsage()
+    }
+
     func submit(prompt: String, toTaskID taskID: String, modelID: String) async throws {
         try await submit(prompt: prompt, toTaskID: taskID, modelID: modelID, accessMode: .askEveryTime)
     }
 
     func submit(prompt: String, toTaskID taskID: String, modelID: String, accessMode: AccessMode) async throws {
+        try await submit(prompt: prompt, toTaskID: taskID, modelID: modelID, accessMode: accessMode, thinkingEffort: nil)
+    }
+
+    func submit(prompt: String, toTaskID taskID: String, modelID: String, accessMode: AccessMode, thinkingEffort: String?) async throws {
+        if thinkingEffort != nil, InstalledCodexCLI.slug(modelID) == nil, ProviderCLI.slug(modelID) == nil {
+            throw AgentRuntimeCapabilityError.thinkingEffortUnsupported
+        }
         listen()
         if let provider = ProviderCLI(modelID: modelID) {
             guard owners[taskID] == nil, providerOwners[taskID].map({ $0 == provider }) != false else { throw InstalledCodexCLI.Failure.differentRuntime }
@@ -100,7 +134,7 @@ actor SelectableCodexRuntime: AgentRuntimeClient {
             defer { submitting.remove(taskID) }
             let previous = providerOwners[taskID]
             providerOwners[taskID] = provider
-            do { try await providerChats.submit(prompt, id: taskID, provider: provider, modelID: modelID) }
+            do { try await providerChats.submit(prompt, id: taskID, provider: provider, modelID: modelID, thinkingEffort: thinkingEffort) }
             catch { providerOwners[taskID] = previous; throw error }
             return
         }
@@ -111,7 +145,7 @@ actor SelectableCodexRuntime: AgentRuntimeClient {
         defer { submitting.remove(taskID) }
         owners[taskID] = isCLI
         let target = runtime(for: taskID)
-        do { try await target.submit(prompt: prompt, toTaskID: taskID, modelID: modelID, accessMode: accessMode) }
+        do { try await target.submit(prompt: prompt, toTaskID: taskID, modelID: modelID, accessMode: accessMode, thinkingEffort: thinkingEffort) }
         catch {
             if !(await target.hasBoundThread(taskID: taskID)) { owners.removeValue(forKey: taskID) }
             throw error
@@ -141,6 +175,13 @@ actor SelectableCodexRuntime: AgentRuntimeClient {
         if providerOwners[taskID] != nil { await providerChats.interrupt(taskID); return }
         try await runtime(for: taskID).interrupt(taskID: taskID)
     }
+    func deleteTask(id: AgentTask.ID, preserveInFlightTurn: Bool) async {
+        await providerChats.deleteTask(id, preserveInFlightTurn: preserveInFlightTurn)
+        if !preserveInFlightTurn {
+            providerOwners.removeValue(forKey: id)
+            owners.removeValue(forKey: id)
+        }
+    }
     func retryWebsiteSessionCleanup(taskID: String) async -> WebsiteSessionCleanupReceipt {
         await runtime(for: taskID).retryWebsiteSessionCleanup(taskID: taskID)
     }
@@ -159,14 +200,25 @@ actor SelectableCodexRuntime: AgentRuntimeClient {
         await bundled.configureEmbeddedBrowserTools(controller)
         await cli.configureEmbeddedBrowserTools(controller)
     }
+    func configureWorkspaceBrowserTools(_ controller: WorkspaceBrowserToolController) async {
+        await providerChats.configureWorkspaceBrowserTools(controller)
+        await bundled.configureWorkspaceBrowserTools(controller)
+        await cli.configureWorkspaceBrowserTools(controller)
+    }
+    func configureAgentManagementTools(_ controller: AgentManagementToolController) async {
+        await providerChats.configureAgentManagementTools(controller)
+        await bundled.configureAgentManagementTools(controller)
+        await cli.configureAgentManagementTools(controller)
+    }
     func shutdown() async -> RuntimeShutdownReport {
         // Retire MCP callers before either app-server shuts down the shared browser.
-        let providerIssues = await providerChats.shutdown()
+        let providerReport = await providerChats.shutdownReport()
         async let mainReport = bundled.shutdown()
         async let cliReport = cli.shutdown()
         let reports = await [mainReport, cliReport]
         for listener in listeners { await listener.value }
         channel.continuation.finish()
-        return RuntimeShutdownReport(issues: reports.flatMap(\.issues) + providerIssues)
+        let all = reports + [providerReport]
+        return RuntimeShutdownReport(issues: all.flatMap(\.issues), interruptedTurns: all.flatMap(\.interruptedTurns))
     }
 }

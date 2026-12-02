@@ -19,14 +19,35 @@ retain their [separate qualification gates](../TODO.md#embedded-browser-agent-co
 
 ## Using browser tabs
 
-Press **⌘T** or click **New tab** in the mixed sidebar. **Browser** is selected first.
-Press **Return** to open Google, or type a query and press **Return** to search.
-Press **↓** to select **Chat**. **Return** opens a new chat with the cursor in the
-composer. If you entered text, Kolmogor sends it as the first message using your
-selected default model. **↑** moves back to Browser and **Esc** dismisses the launcher.
-Use **⇧⌘N** for a new agent chat or **⌘N** for a new window. Press **⌘⇧[** for the
+In a window with a browser side pane, click **Expand browser**, immediately left of the globe.
+The chat is hidden and the agent list shrinks to its icon rail. Hover over the rail to see
+the chat names; move away to collapse it again, or choose a chat to return to it. Click
+**Restore previous layout** to leave this mode without changing tabs or entering macOS full screen.
+
+Press **⌘T** to open a browser tab with its address selected. Type a URL or a
+Google search and press **Return**. **⇧⌘N** opens an agent composer in the current
+window. **⌘N** opens a new window with the cursor in its agent composer. An agent
+gets a sidebar tab when you send its first message.
+
+Click **New tab** in the sidebar to choose a destination. **Browser** is first.
+Press **↓** to select **Agent**, **↑** to return to **Browser**, or **Esc** to
+dismiss the chooser. **Return** opens the selected destination. Text submitted
+on the Browser row searches Google. Text submitted on the Agent row becomes
+its first message using your selected model. Press **⌘⇧[** for the
 previous open tab and **⌘⇧]** for the next. Both follow the sidebar order across
-agent and browser tabs and wrap at either end.
+agent and browser tabs and wrap at either end. **⌘W** closes the selected tab.
+If it was the last tab, or the window was already empty, **⌘W** closes that window.
+
+Hover over an open agent or browser tab and click the pin to move it into **Pinned**
+at the top of the sidebar. Click **Unpin tab** to return it to the regular list.
+Pins follow a tab between windows. The main window restores its pins on relaunch.
+
+Drag a browser or agent tab out of the sidebar to open it in a temporary window.
+You can open more tabs there. Drag a tab onto another window’s sidebar to place it
+between its tabs, or drag the window by its title bar onto that sidebar to move
+all its tabs in order. The source window closes after a merge. Closing a temporary
+window discards its open-tab layout. Tabs moved back to the main window reopen on
+the next launch. Sent conversations stay in agent history.
 
 Click the address bar once to select the entire URL. Type a web address or search term to replace it,
 then press **Return**. Click again within the selected URL to place the cursor and edit it.
@@ -44,7 +65,15 @@ and revokes inspection when a tool takes control of the tab.
 
 - `EmbeddedBrowserSession` owns tabs, WebViews, independent website data,
   navigation state and teardown on the main actor. Hiding a view does not
-  destroy its session. The default limit is eight tabs (configurable 1–32).
+  destroy its session. User-created tabs have no fixed count limit. Agent-owned
+  renderers and pending inference preparations share eight slots. Website pop-ups
+  have a separate four-window allowance.
+- The macOS workspace restores background tabs without allocating a WebView until
+  needed. On memory warnings it suspends eligible detached views. It can release
+  the renderer for a standalone, cacheable plain-text or raster-image GET with no
+  navigation history. Selecting that tab reloads it in place. Editable websites,
+  pop-ups, inspected pages and active tool sessions retain their documents.
+  Critical pressure also clears WebKit’s in-memory resource cache.
 - `EmbeddedBrowserPane` presents only human tabs from its injected session: tab strip, address field,
   history/reload/stop controls and errors. Only a human new-tab action focuses
   the address field.
@@ -130,7 +159,9 @@ those IDs; browser addresses start persisting with the first build that records 
 Human browser pages can open pop-ups as visible tabs, using WebKit's supplied
 configuration so the opener relationship and signed-in profile remain intact.
 Closing a child from the website returns selection to its surviving opener.
-Pop-ups count toward the normal tab limit and obey the same URL policy.
+Ordinary tabs and agent tasks do not consume the pop-up allowance, so opening
+more user tabs leaves room for flows such as Google Docs sign-in. Closing a
+pop-up releases its slot. The same URL policy applies.
 Inference-owned pages cannot create or close browser tabs this way.
 
 Browser tools also reject popups from a human document after attempting input on it, including delayed callbacks after task cleanup. Human popup use on that document requires a reload or fresh document navigation that commits; a SPA route change is insufficient. Untouched documents and declined tool actions retain normal human popup behavior. This is a conservative ownership boundary, not precise attribution of concurrent human and agent input.
@@ -139,8 +170,8 @@ Downloads, file selection, camera/microphone requests, external-app schemes and
 JavaScript modal dialogs are declined. Google can independently reject embedded
 browser OAuth; pop-up support alone does not establish sign-in compatibility.
 Website models accept text/Accessibility observations;
-image, screenshot and audio inputs are unsupported. A tab count
-limit does not guarantee bounded memory on arbitrarily heavy websites.
+image, screenshot and audio inputs are unsupported. Unsaved website edits are
+session-local and may be lost if macOS terminates a WebKit process.
 
 ## Validation
 

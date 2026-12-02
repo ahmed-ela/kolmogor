@@ -5,6 +5,8 @@ actor ProviderCLIChats {
     struct Record: Codable {
         var task: AgentTask
         var session: String
+        var defaultThinkingEffort: String? = nil
+        var appliedThinkingEffort: String? = nil
     }
     struct Turn {
         var id = UUID().uuidString
@@ -14,6 +16,9 @@ actor ProviderCLIChats {
         var tools: [String: TimelineEntry] = [:]
         var item = UUID().uuidString
         var acceptingUpdates = false
+        var canLoadSession = false
+        var restartCancellation: AsyncStream<Void>.Continuation?
+        var browserCalls = 0
         var ending = false
         var browser: OpenCodeBrowserBridge?
         var browserController: EmbeddedBrowserToolController?
@@ -35,16 +40,27 @@ actor ProviderCLIChats {
     private var permissions: [String: Permission] = [:]
     private var discoveries: [UUID: AgentCLIConnection] = [:]
     private var browserController: EmbeddedBrowserToolController?
+    private var workspaceBrowserController: WorkspaceBrowserToolController?
+    private var agentManagementController: AgentManagementToolController?
     private struct BrowserPermission {
         let task: String
         let turn: String
         let decision: CheckedContinuation<Bool, Never>
     }
     private var browserPermissions: [String: BrowserPermission] = [:]
+    private var deletedTaskIDs = Set<String>()
     private var shuttingDown = false
 
     func configureEmbeddedBrowserTools(_ controller: EmbeddedBrowserToolController) {
         browserController = controller
+    }
+
+    func configureWorkspaceBrowserTools(_ controller: WorkspaceBrowserToolController) {
+        workspaceBrowserController = controller
+    }
+
+    func configureAgentManagementTools(_ controller: AgentManagementToolController) {
+        agentManagementController = controller
     }
 
     init(root: URL, searchDirectories: [String] = ProviderCLI.directories(), publish: @escaping @Sendable (AgentRuntimeEvent) -> Void) {
@@ -68,7 +84,7 @@ actor ProviderCLIChats {
             var row = try JSONDecoder().decode(Record.self, from: Data(contentsOf: file))
             guard row.task.id == file.deletingPathExtension().lastPathComponent, ProviderCLI(modelID: row.task.model) != nil,
                   active[row.task.id] == nil else { continue }
-            if row.task.status == .running || row.task.status == .waiting {
+            if row.task.status == .running || (row.task.status == .waiting && row.task.restartInterruptedTurnID == nil) {
                 row.task.status = .failed
                 row.task.entries.append(.init(kind: .system, title: "CLI session interrupted",
                     body: "Kolmogor closed before the CLI confirmed this turn."))
@@ -84,8 +100,14 @@ actor ProviderCLIChats {
         guard !shuttingDown, active[id]?.id == turnID, active[id]?.ending == false else { throw AgentCLIError.cancelled }
     }
 
+    private func checkActiveUpdates(_ id: String, _ turnID: String) throws {
+        try Task.checkCancellation()
+        try check(id, turnID)
+        guard active[id]?.acceptingUpdates == true else { throw AgentCLIError.cancelled }
+    }
+
     private func rpc(_ conn: AgentCLIConnection, _ method: String, _ params: [String: Any],
-                     timeout: Duration = .seconds(40)) async throws -> [String: Any] {
+                     timeout: Duration? = .seconds(40)) async throws -> [String: Any] {
         let result = try await conn.request(method, params: JSONSerialization.data(withJSONObject: params), timeout: timeout)
         guard let object = try JSONSerialization.jsonObject(with: result) as? [String: Any] else {
             throw AgentCLIError.protocolError("Invalid CLI response to " + method)
@@ -130,20 +152,127 @@ actor ProviderCLIChats {
         do {
             _ = try await initialize(conn)
             let config = try await rpc(conn, "session/new", ["cwd": directory.path, "mcpServers": [Any]()])
+            guard let session = config["sessionId"] as? String, !session.isEmpty else {
+                throw AgentCLIError.protocolError("The provider did not confirm a CLI session.")
+            }
+            let catalog = AgentCLIModels(session: config)
+            let initialOptions = config["configOptions"] as? [[String: Any]] ?? []
+            let initialEffort = AgentCLIThinkingEffort(configOptions: initialOptions)
+            var currentModel = catalog.currentValue
+            var currentEffort = initialEffort
+            var needsDefaultRestore = false
+            var probing = catalog.configID != nil && (initialEffort != nil || [.antigravity, .claude].contains(provider))
             var seen = Set<String>()
-            let options = AgentCLIModels(session: config).entries.compactMap { row -> LocalModelOption? in
+            var options: [LocalModelOption] = []
+            for row in catalog.entries {
                 let id = provider.route + "/model/" + row.id
-                guard ProviderCLI.slug(id) != nil, seen.insert(id).inserted else { return nil }
-                return LocalModelOption(id: id, label: provider.name + " / " + row.label, detail: row.id, highMemory: false)
+                guard ProviderCLI.slug(id) != nil, seen.insert(id).inserted else { continue }
+                var effort: AgentCLIThinkingEffort?
+                if probing, let key = catalog.configID {
+                    if row.id == currentModel && !needsDefaultRestore {
+                        effort = currentEffort
+                    } else {
+                        do {
+                            if needsDefaultRestore, let initialModel = catalog.currentValue, row.id != initialModel {
+                                let restored = try await rpc(conn, "session/set_config_option", [
+                                    "sessionId": session, "configId": key, "value": initialModel,
+                                ], timeout: .seconds(10))
+                                if let controls = restored["configOptions"] as? [[String: Any]],
+                                   controls.first(where: { $0["id"] as? String == key })?["currentValue"] as? String == initialModel {
+                                    currentModel = initialModel
+                                    currentEffort = AgentCLIThinkingEffort(configOptions: controls)
+                                    needsDefaultRestore = false
+                                }
+                            }
+                            let changed = try await rpc(conn, "session/set_config_option", [
+                                "sessionId": session, "configId": key, "value": row.id,
+                            ], timeout: .seconds(10))
+                            if let controls = changed["configOptions"] as? [[String: Any]],
+                               controls.first(where: { $0["id"] as? String == key })?["currentValue"] as? String == row.id {
+                                let parsed = AgentCLIThinkingEffort(configOptions: controls)
+                                currentModel = row.id
+                                currentEffort = parsed
+                                effort = parsed
+                                if parsed == nil, initialEffort != nil { needsDefaultRestore = true }
+                            }
+                        } catch {
+                            if shuttingDown || Task.isCancelled { throw error }
+                            if case AgentCLIError.cancelled = error { probing = false }
+                        }
+                    }
+                }
+                options.append(LocalModelOption(
+                    id: id, label: provider.name + " / " + row.label, detail: row.id, highMemory: false,
+                    thinkingEfforts: effort?.values, defaultThinkingEffort: effort?.defaultValue
+                ))
             }
             await conn.close()
             return options
         } catch { await conn.close(); throw error }
     }
 
-    func submit(_ prompt: String, id: String, provider: ProviderCLI, modelID: String) async throws {
+    @discardableResult
+    private func selectModel(_ modelID: String, session: String, config: [String: Any], connection conn: AgentCLIConnection) async throws -> [[String: Any]] {
+        let initial = config["configOptions"] as? [[String: Any]] ?? []
+        guard let slug = ProviderCLI.slug(modelID) else { return initial }
+        let catalog = AgentCLIModels(session: config)
+        guard catalog.entries.contains(where: { $0.id == slug }) else {
+            throw AgentCLIError.unavailable("The CLI no longer lists this model. Refresh its models and choose again.")
+        }
+        if let key = catalog.configID {
+            let changed = try await rpc(conn, "session/set_config_option", ["sessionId": session, "configId": key, "value": slug])
+            let controls = changed["configOptions"] as? [[String: Any]]
+            guard let controls, controls.first(where: { $0["id"] as? String == key })?["currentValue"] as? String == slug else {
+                throw AgentCLIError.protocolError("The CLI did not confirm the selected model.")
+            }
+            return controls
+        } else {
+            _ = try await rpc(conn, "session/set_model", ["sessionId": session, "modelId": slug])
+            return initial
+        }
+    }
+
+    private func selectThinkingEffort(_ effort: String?, wasOverridden: Bool, defaultEffort: String?,
+                                      session: String, configOptions: [[String: Any]], connection conn: AgentCLIConnection) async throws {
+        let control = AgentCLIThinkingEffort(configOptions: configOptions)
+        if let effort {
+            guard let control, control.values.contains(effort) else {
+                throw AgentRuntimeCapabilityError.thinkingEffortUnsupported
+            }
+            let changed = try await rpc(conn, "session/set_config_option", [
+                "sessionId": session, "configId": control.configID, "value": effort,
+            ])
+            let controls = changed["configOptions"] as? [[String: Any]]
+            guard controls?.first(where: { $0["id"] as? String == control.configID })?["currentValue"] as? String == effort else {
+                throw AgentCLIError.protocolError("The CLI did not confirm the selected thinking effort.")
+            }
+            return
+        }
+        guard wasOverridden, let control else { return }
+        let target: String?
+        if let sentinel = control.providerDefaultValue {
+            target = control.currentValue != sentinel ? sentinel : nil
+        } else if let fallback = defaultEffort, control.values.contains(fallback), control.currentValue != fallback {
+            target = fallback
+        } else {
+            target = nil
+        }
+        guard let target else { return }
+        let changed = try await rpc(conn, "session/set_config_option", [
+            "sessionId": session, "configId": control.configID, "value": target,
+        ])
+        let controls = changed["configOptions"] as? [[String: Any]]
+        guard controls?.first(where: { $0["id"] as? String == control.configID })?["currentValue"] as? String == target else {
+            throw AgentCLIError.protocolError("The CLI did not confirm the default thinking effort.")
+        }
+    }
+
+    /// A fresh ACP session gets only the messages from the selected thread.
+    /// Client capabilities and approval scope belong to this connection.
+    func submit(_ prompt: String, id: String, provider: ProviderCLI, modelID: String, thinkingEffort: String? = nil) async throws {
         guard UUID(uuidString: id) != nil, !shuttingDown else { throw AgentCLIError.cancelled }
         guard active[id] == nil else { throw InstalledCodexCLI.Failure.busy }
+        deletedTaskIDs.remove(id)
         let saved = records[id]
         guard saved.map({ ProviderCLI(modelID: $0.task.model) == provider }) != false else { throw InstalledCodexCLI.Failure.differentRuntime }
         let directory: URL
@@ -161,22 +290,42 @@ actor ProviderCLIChats {
         do {
             let initResult = try await initialize(conn)
             try check(id, turnID)
+            active[id]?.canLoadSession = (initResult["agentCapabilities"] as? [String: Any])?["loadSession"] as? Bool == true
             var params: [String: Any] = ["cwd": directory.path, "mcpServers": [Any]()]
-            if provider == .opencode, let controller = browserController {
-                let capabilities = initResult["agentCapabilities"] as? [String: Any]
-                guard (capabilities?["mcpCapabilities"] as? [String: Any])?["http"] as? Bool == true else {
-                    throw AgentCLIError.unavailable("Update OpenCode to a version with HTTP MCP support to use Kolmogor’s browser.")
-                }
-                let scope = ComputerTaskScope(userPrompt: prompt)
-                let bridge = OpenCodeBrowserBridge { [weak self] tool, input in
+            let hasKolmogorTools = browserController != nil || workspaceBrowserController != nil || agentManagementController != nil
+            let capabilities = initResult["agentCapabilities"] as? [String: Any]
+            let supportsHTTPMCP = (capabilities?["mcpCapabilities"] as? [String: Any])?["http"] as? Bool == true
+            if provider == .opencode, hasKolmogorTools, !supportsHTTPMCP {
+                throw AgentCLIError.unavailable("Update OpenCode to a version with HTTP MCP support to use Kolmogor’s built-in tools.")
+            }
+            if hasKolmogorTools {
+                let controller = browserController
+                let workspaceBrowser = workspaceBrowserController
+                let agentTools = agentManagementController
+                let scope = ComputerTaskScope(userPrompt: AgentRestartStore.originalRequest ?? prompt)
+                let bridge = OpenCodeBrowserBridge(
+                    includeBrowserTools: controller != nil,
+                    includeWorkspaceBrowserTools: workspaceBrowser != nil,
+                    includeAgentManagementTools: agentTools != nil
+                ) { [weak self] tool, input in
                     guard let self else { throw AgentCLIError.cancelled }
+                    if AgentManagementTools.names.contains(tool), let agentTools {
+                        try await self.checkActiveUpdates(id, turnID)
+                        let response = try await agentTools.execute(tool: tool, argumentsData: input, callingTaskID: id)
+                        try await self.checkActiveUpdates(id, turnID)
+                        return [response]
+                    }
+                    if WorkspaceBrowserTools.names.contains(tool), let workspaceBrowser {
+                        return try await self.workspaceBrowserCall(tool, input: input, task: id, turn: turnID, controller: workspaceBrowser, scope: scope)
+                    }
+                    guard let controller else { throw AgentCLIError.unavailable("Browser tools are unavailable.") }
                     return try await self.browserCall(tool, input: input, task: id, turn: turnID, controller: controller, scope: scope)
                 }
                 active[id]?.browser = bridge
                 active[id]?.browserController = controller
                 let endpoint = try await bridge.start()
                 try check(id, turnID)
-                params["mcpServers"] = [endpoint.descriptor]
+                params["mcpServers"] = [supportsHTTPMCP ? endpoint.descriptor : endpoint.stdioDescriptor]
             }
             let session: String
             let config: [String: Any]
@@ -195,29 +344,20 @@ actor ProviderCLIChats {
                 session = newID
             }
             try check(id, turnID)
-            if let slug = ProviderCLI.slug(modelID) {
-                let catalog = AgentCLIModels(session: config)
-                guard catalog.entries.contains(where: { $0.id == slug }) else {
-                    throw AgentCLIError.unavailable("The CLI no longer lists this model. Refresh its models and choose again.")
-                }
-                if let key = catalog.configID {
-                    let changed = try await rpc(conn, "session/set_config_option", ["sessionId": session, "configId": key, "value": slug])
-                    let controls = changed["configOptions"] as? [[String: Any]]
-                    guard controls?.first(where: { $0["id"] as? String == key })?["currentValue"] as? String == slug else {
-                        throw AgentCLIError.protocolError("The CLI did not confirm the selected model.")
-                    }
-                } else {
-                    _ = try await rpc(conn, "session/set_model", ["sessionId": session, "modelId": slug])
-                }
-                try check(id, turnID)
-            }
+            let configOptions = try await selectModel(modelID, session: session, config: config, connection: conn)
+            try check(id, turnID)
+            let observedDefault = saved?.defaultThinkingEffort ?? AgentCLIThinkingEffort(configOptions: configOptions)?.defaultValue
+            try await selectThinkingEffort(thinkingEffort, wasOverridden: saved?.appliedThinkingEffort != nil,
+                defaultEffort: observedDefault, session: session, configOptions: configOptions, connection: conn)
+            try check(id, turnID)
             var task = saved?.task ?? AgentTask(id: id, runtimeThreadID: id, title: String(prompt.prefix(72)),
                 summary: prompt, status: .running, workspace: directory.path, model: modelID, entries: [])
+            task.restartInterruptedTurnID = nil
             task.model = modelID
             task.status = .running
             task.updatedAt = .now
-            task.entries.append(.init(kind: .user, title: "You", body: prompt))
-            try save(Record(task: task, session: session))
+            task.entries.append(.init(kind: .user, title: "You", body: prompt, turnID: turnID))
+            try save(Record(task: task, session: session, defaultThinkingEffort: observedDefault, appliedThinkingEffort: thinkingEffort))
             active[id]?.session = session
             active[id]?.acceptingUpdates = true
             publish(.taskThreadBound(taskID: id, threadID: id))
@@ -236,8 +376,17 @@ actor ProviderCLIChats {
 
     private func run(_ prompt: String, id: String, turn: String, session: String, conn: AgentCLIConnection) async {
         do {
-            let response = try await rpc(conn, "session/prompt", ["sessionId": session, "prompt": [["type": "text", "text": prompt]]], timeout: .seconds(1800))
-            try check(id, turn)
+            // Unlike setup RPCs, this reply spans the entire interactive turn, including
+            // quiet builds and human approvals. Stop, shutdown, and EOF still end the wait.
+            let response = try await rpc(conn, "session/prompt", ["sessionId": session, "prompt": [["type": "text", "text": prompt]]], timeout: nil)
+            guard let owner = active[id], owner.id == turn, !owner.ending else { throw AgentCLIError.cancelled }
+            if response["stopReason"] as? String == "cancelled", owner.restartCancellation != nil, canResume(owner, task: id) {
+                await finish(id, turn: turn, entry: .init(kind: .system, title: "Paused for restart",
+                    body: "Kolmogor closed during this turn.", turnID: turn), status: .waiting, restarting: true)
+                await conn.close()
+                return
+            }
+            if owner.restartCancellation == nil { try check(id, turn) }
             guard response["stopReason"] as? String == "end_turn", let current = active[id],
                   !current.answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 throw AgentCLIError.protocolError("The CLI ended the turn without a completed answer.")
@@ -251,17 +400,27 @@ actor ProviderCLIChats {
         await conn.close()
     }
 
-    private func finish(_ id: String, turn: String, entry: TimelineEntry, status: TaskStatus) async {
+    private func finish(_ id: String, turn: String, entry: TimelineEntry, status: TaskStatus, restarting: Bool = false) async {
         guard let current = active[id], current.id == turn, !current.ending else { return }
+        defer { current.restartCancellation?.finish() }
         active[id]?.ending = true
         active[id]?.acceptingUpdates = false
         clearPermissions(id)
         let issues = await retireBrowser(current, task: id)
         active.removeValue(forKey: id)
+        if deletedTaskIDs.remove(id) != nil {
+            records.removeValue(forKey: id)
+            directories.removeValue(forKey: id)
+            if UUID(uuidString: id) != nil {
+                try? FileManager.default.removeItem(at: root.appendingPathComponent(id + ".json"))
+            }
+            return
+        }
         guard var row = records[id] else { return }
         let status = issues.isEmpty ? status : .failed
         row.task.updatedAt = .now
         row.task.status = status
+        row.task.restartInterruptedTurnID = restarting && issues.isEmpty ? turn : nil
         row.task.entries += current.tools.values.sorted { $0.timestamp < $1.timestamp }
         row.task.entries.append(entry)
         let cleanup = issues.isEmpty ? nil : TimelineEntry(kind: .system, title: "Browser cleanup unconfirmed", body: issues.joined(separator: " "))
@@ -294,6 +453,8 @@ actor ProviderCLIChats {
             guard active[task]?.acceptingUpdates == true else { throw AgentCLIError.cancelled }
         }
         try checkTurn()
+        active[task]?.browserCalls += 1
+        defer { if active[task]?.id == turn { active[task]?.browserCalls -= 1 } }
         guard let arguments = try JSONSerialization.jsonObject(with: input) as? [String: Any] else {
             throw AgentCLIError.protocolError("Invalid browser arguments.")
         }
@@ -324,10 +485,49 @@ actor ProviderCLIChats {
         }
         try checkTurn()
         let result = try await controller.executeResult(taskKey: turn, tool: tool, arguments: input, scope: scope,
-            prepared: prepared, lifecycleObservationsEnabled: true)
+            prepared: prepared, lifecycleObservationsEnabled: true, ownerTaskID: task)
         try checkTurn()
         return [result.completeObservation ? BrowserCompleteObservation.marker : nil,
                 result.actionReceipt?.compactText ?? result.lifecycleReceipt?.compactText, result.response].compactMap { $0 }
+    }
+
+    private func workspaceBrowserCall(_ tool: String, input: Data, task: String, turn: String,
+                                      controller: WorkspaceBrowserToolController, scope: ComputerTaskScope) async throws -> [String] {
+        func checkTurn() throws {
+            try Task.checkCancellation()
+            try check(task, turn)
+            guard active[task]?.acceptingUpdates == true else { throw AgentCLIError.cancelled }
+        }
+        try checkTurn()
+        active[task]?.browserCalls += 1
+        defer { if active[task]?.id == turn { active[task]?.browserCalls -= 1 } }
+        guard let arguments = try JSONSerialization.jsonObject(with: input) as? [String: Any] else {
+            throw AgentCLIError.protocolError("Invalid built-in browser UI arguments.")
+        }
+        try WorkspaceBrowserTools.validate(tool: tool, arguments: arguments)
+        if let violation = scope.embeddedBrowserToolViolation() { throw AgentCLIError.protocolError(violation) }
+        if let raw = arguments["url"] as? String, let url = URL(string: raw), let violation = scope.siteViolation(url: url) {
+            throw AgentCLIError.protocolError(violation)
+        }
+        try checkTurn()
+        if WorkspaceBrowserTools.requiresApproval(tool: tool) {
+            let details = try JSONSerialization.data(withJSONObject: arguments, options: [.prettyPrinted, .sortedKeys])
+            let key = "provider-cli/" + UUID().uuidString
+            let allowed = await withTaskCancellationHandler {
+                await withCheckedContinuation { decision in
+                    browserPermissions[key] = BrowserPermission(task: task, turn: turn, decision: decision)
+                    publish(.approvalRequested(.init(id: key, taskID: task, kind: .computerUse, title: "Allow built-in browser tab action?",
+                        summary: tool, details: String(decoding: details, as: UTF8.self))))
+                }
+            } onCancel: {
+                Task { await self.resolveBrowserPermission(key, allowed: false) }
+            }
+            guard allowed else { throw AgentCLIError.unavailable("The built-in browser tab action was declined.") }
+        }
+        try checkTurn()
+        let response = try await controller.execute(tool: tool, argumentsData: input, callingTaskID: task)
+        try checkTurn()
+        return [response]
     }
 
     private func resolveBrowserPermission(_ key: String, allowed: Bool) {
@@ -412,14 +612,67 @@ actor ProviderCLIChats {
         await current.connection?.close()
     }
 
-    func shutdown() async -> [String] {
+    func deleteTask(_ id: String, preserveInFlightTurn: Bool) async {
+        deletedTaskIDs.insert(id)
+        if !preserveInFlightTurn, active[id] != nil {
+            await interrupt(id)
+        }
+        records.removeValue(forKey: id)
+        directories.removeValue(forKey: id)
+        if UUID(uuidString: id) != nil {
+            try? FileManager.default.removeItem(at: root.appendingPathComponent(id + ".json"))
+        }
+        if !preserveInFlightTurn {
+            deletedTaskIDs.remove(id)
+        }
+    }
+
+    func shutdown() async -> [String] { await shutdownReport().issues }
+
+    private func canResume(_ turn: Turn, task: String) -> Bool {
+        turn.canLoadSession && turn.acceptingUpdates && !turn.ending && turn.session != nil && turn.browserCalls == 0
+            && turn.tools.values.allSatisfy { $0.toolEvent?.status == .succeeded }
+            && !permissions.values.contains { $0.taskID == task }
+            && !browserPermissions.values.contains { $0.task == task }
+    }
+
+    private func cancelForRestart(_ id: String, turnID: String) async {
+        guard let turn = active[id], turn.id == turnID, canResume(turn, task: id),
+              let session = turn.session, let conn = turn.connection else { return }
+        let (stream, finished) = AsyncStream<Void>.makeStream()
+        active[id]?.restartCancellation = finished
+        defer { finished.finish() }
+        do {
+            let message = try JSONSerialization.data(withJSONObject: ["jsonrpc": "2.0", "method": "session/cancel",
+                "params": ["sessionId": session]])
+            try await conn.send(message)
+            // ACP acknowledges cancellation on the outstanding session/prompt.
+            // A client that never acknowledges stays paused after its process exits.
+            await withTaskGroup(of: Void.self) { group in
+                group.addTask { for await _ in stream { } }
+                group.addTask { try? await Task.sleep(for: .seconds(2)) }
+                await group.next()
+                group.cancelAll()
+            }
+        } catch { return }
+    }
+
+    func shutdownReport() async -> RuntimeShutdownReport {
         shuttingDown = true
+        let turns = active
         var issues: [String] = []
+        await withTaskGroup(of: Void.self) { group in
+            for (id, turn) in turns { group.addTask { await self.cancelForRestart(id, turnID: turn.id) } }
+        }
         for conn in Array(discoveries.values) { issues += await conn.close() }
-        for (id, turn) in active {
+        var interrupted = [AgentRestartStore.Turn]()
+        for (id, turn) in turns {
+            if records[id]?.task.restartInterruptedTurnID == turn.id {
+                interrupted.append(.init(taskID: id, threadID: id, turnID: turn.id))
+            }
             await interrupt(id)
             if let conn = turn.connection { issues += await conn.close() }
         }
-        return issues
+        return RuntimeShutdownReport(issues: issues, interruptedTurns: interrupted)
     }
 }

@@ -16,18 +16,17 @@ function fixture(): AppSnapshot {
     workspaceOrder: [{kind:'browser', id:sharedID}, {kind:'agent', id:sharedID}, {kind:'browser', id:'empty'}],
     workspaceBrowsers: [{id:sharedID,title:'Trips',host:'www.rail.example'}, {id:'empty',title:'New tab'}] };
 }
-test('open tabs keep their order and closed chats follow once, even with overlapping IDs', () => {
+test('open tabs keep their order and closed chats appear only in search', () => {
   const snapshot = fixture();
   const stale = { id: snapshot.tasks[0].id, title: 'Old title', workspace: '/', updatedAt: 0 };
   const older = { id: 'oldest', title: 'Saved conversation', workspace: '/old-project', updatedAt: 0 };
   snapshot.savedChats = [stale, older];
   const items = workspaceItems(snapshot, '');
   expect(items.filter(item => item.open).map(item => item.ref)).toEqual(snapshot.workspaceOrder!);
-  expect(items.filter(item => !item.open).map(item => item.ref.id)).toEqual([...snapshot.tasks.slice(1).sort((a,b) => b.updatedAt - a.updatedAt).map(t => t.id), older.id]);
+  expect(items.filter(item => !item.open)).toEqual([]);
   expect(workspaceItems(snapshot, 'rail.example').map(item => item.title)).toEqual(['Trips']);
   expect(workspaceItems(snapshot, 'OLD-project').map(item => item.title)).toEqual([older.title]);
-  expect(workspaceItems({ ...snapshot, workspaceOrder: [] }, '').map(item => item.ref.id))
-    .toEqual([...snapshot.tasks.slice().sort((a,b) => b.updatedAt - a.updatedAt).map(task => task.id), older.id]);
+  expect(workspaceItems({ ...snapshot, workspaceOrder: [] }, '')).toEqual([]);
 });
 test('sidebar uses the site icon or hostname initial in both sizes; an empty tab uses the globe', () => {
   for (const collapsed of [true,false]) {
@@ -48,6 +47,37 @@ test('sidebar uses the site icon or hostname initial in both sizes; an empty tab
     expect(render()).not.toContain('class="site-initial"');
   }
 });
+
+test('pinned tabs appear once above regular tabs, and filtering hides empty sections', () => {
+  const snapshot = fixture();
+  snapshot.workspacePinnedCount = 2;
+  const render = (search: string, compact = false) => renderToStaticMarkup(h(WorkspaceSidebar, {
+    snapshot: { ...snapshot, isTaskSidebarCollapsed: compact }, search, setSearch: () => {}, post: () => {}, nativeHost: true,
+  })).html;
+  for (const compact of [false, true]) {
+    const html = render('', compact);
+    expect(html.match(/data-tab-kind=/g)).toHaveLength(3);
+    expect(html.match(/data-pinned="true"/g)).toHaveLength(2);
+    expect(html.indexOf('data-section="pinned"')).toBeLessThan(html.indexOf('aria-label="Trips"'));
+    expect(html.indexOf('aria-label="Trips"')).toBeLessThan(html.indexOf('data-section="tabs"'));
+    const divider = html.match(/<h2[^>]*data-section="tabs"[^>]*>[\s\S]*?<\/h2>/)?.[0];
+    expect(divider).toContain('<span class="sr-only">Tabs</span>');
+    expect(divider).not.toContain('title=');
+    expect(html).toContain('lucide-pin');
+  }
+  expect(render('')).toContain('aria-label="Unpin tab: Trips"');
+  expect(render('')).toContain('aria-label="Pin tab: New tab"');
+  snapshot.workspaceBrowsers![1].pinIsTemporary = false;
+  expect(render('')).toContain('aria-label="Pin tab: New tab"');
+  snapshot.workspaceBrowsers![1].pinIsTemporary = true;
+  expect(render('')).toContain('aria-label="Pin tab for this session: New tab"');
+  expect(render('')).toContain('aria-label="Close tab: New tab"');
+  expect(render('rail.example')).toContain('data-section="pinned"');
+  expect(render('rail.example')).not.toContain('data-section="tabs"');
+  expect(render('New tab')).not.toContain('data-section="pinned"');
+  snapshot.workspacePinnedCount = 0;
+  expect(render('')).not.toContain('sidebar-section-heading');
+});
 test('a matching browser tab stays available at either width in mixed mode', () => {
   for (const isTaskSidebarCollapsed of [false, true]) {
     const html = renderToStaticMarkup(h(WorkspaceSidebar, {
@@ -63,6 +93,11 @@ test('the browser address is separate from the tab filter and follows the active
   const render = () => renderToStaticMarkup(h(WorkspaceSidebar, {
     snapshot, search: '', setSearch: () => {}, nativeHost: true, post: () => {},
   })).html;
+  expect(snapshot.browserAddressPlacement).toBe('titleBar');
+  expect(render()).not.toContain('class="sidebar-address"');
+  expect(render()).not.toContain('aria-label="Browser navigation"');
+  expect(render()).toContain('id="task-search"');
+  snapshot.browserAddressPlacement = 'sidebar';
   const expanded = render();
   const controls = expanded.indexOf('class="sidebar-controls-row"');
   const toggle = expanded.indexOf('id="task-sidebar-toggle"');
@@ -84,7 +119,15 @@ test('the browser address is separate from the tab filter and follows the active
   Object.assign(snapshot.workspaceBrowsers![0], { isLoading: true });
   expect(render()).toContain('aria-label="Stop loading"');
   snapshot.primaryBrowserID = undefined;
-  expect(render()).not.toContain('aria-label="Website address"');
+  for (const compact of [false, true]) {
+    snapshot.isTaskSidebarCollapsed = compact;
+    snapshot.isTaskSidebarPeeked = false;
+    const html = render();
+    const emptyAddress = html.match(/<button[^>]*class="sidebar-address"[^>]*>[\s\S]*?<\/button>/)?.[0];
+    expect(emptyAddress).toContain('aria-label="Open Google in a new tab"');
+    expect(emptyAddress).not.toMatch(/<span|rail\.example/);
+    expect(html.indexOf(emptyAddress!)).toBeLessThan(html.indexOf('class="sidebar-search-row"'));
+  }
   expect(render()).not.toContain('aria-label="Browser navigation"');
 });
 
@@ -92,6 +135,7 @@ test('a browser in the main pane does not acknowledge the previously selected ag
   const snapshot = fixture(), task = snapshot.tasks[0];
   Object.assign(task,{status:'Completed',hasUnreadCompletion:true,isBusy:false,unreadCompletionID:'completion'});
   expect(displayedCompletionAcknowledgment(snapshot,true,true)).toBeUndefined();
+  expect(displayedCompletionAcknowledgment({...snapshot,primaryBrowserID:undefined,isBrowserExpanded:true},true,true)).toBeUndefined();
   expect(displayedCompletionAcknowledgment({...snapshot,primaryBrowserID:undefined},true,true)?.taskID).toBe(task.id);
 });
 
@@ -101,41 +145,80 @@ test('chat-only navigation hides browser rows and creation in either sidebar wid
     const html = renderToStaticMarkup(h(WorkspaceSidebar, {
       snapshot, search: '', setSearch: () => {}, nativeHost: true, post: () => {},
     })).html;
-    expect(html).toContain('aria-label="Chats"');
+    expect(html).toContain('aria-label="Agents"');
     expect(html).not.toContain('Show chat history');
     expect(html).not.toContain('aria-label="New agent"');
     expect(html).toContain('data-tab-kind="agent"');
-    if (!isTaskSidebarCollapsed) expect(html).toContain('aria-current="page"');
+    expect(html).toContain('aria-current="page"');
     expect(html).not.toContain('data-tab-kind="browser"');
     expect(html).not.toContain('aria-label="New tab"');
     expect(workspaceItems(snapshot, 'rail.example')).toEqual([]);
   }
 });
 
-test('expanded chats have titles and activity indicators; the rail contains only active chats', () => {
+test('agent library includes saved conversations before search and keeps empty composers and previous contexts out', () => {
+  const snapshot = { ...fixture(), mixesBrowserTabsInSidebar: false };
+  const original = snapshot.tasks[0];
+  snapshot.workspaceOrder = [{ kind: 'agent', id: original.id }];
+  snapshot.tasks = [original, {...original, id: 'closed', title: 'Finished agent', status: 'Completed'},
+    {...original, id: 'draft', title: 'Unused', status: 'Draft', hasBoundThread: false}];
+  snapshot.savedChats = [
+    {id: 'closed', title: 'Duplicate', workspace: '/', updatedAt: 6},
+    {id: 'unloaded', title: 'Older agent', workspace: '/', updatedAt: 4},
+    {id: 'before-reset', title: 'Previous context', workspace: '/', updatedAt: 2},
+  ];
+  snapshot.priorAgentConversationIDs = ['before-reset'];
+  expect(workspaceItems(snapshot, '').map(row => row.ref.id)).toEqual([original.id, 'closed', 'unloaded']);
+  expect(workspaceItems(snapshot, 'Previous').map(row => row.ref.id)).toEqual(['before-reset']);
+  for (const compact of [false, true]) {
+    const html = renderToStaticMarkup(h(WorkspaceSidebar, {
+      snapshot: {...snapshot, isTaskSidebarCollapsed: compact}, search: '', nativeHost: true, setSearch: () => {}, post: () => {},
+    })).html;
+    expect(html).toContain('Saved agents');
+    expect(html.match(/data-tab-kind="agent"/g)).toHaveLength(3);
+    expect(html).not.toContain('data-tab-kind="browser"');
+  }
+});
+
+test('agent and browser rows retain order, selection, icons and activity in both widths', () => {
   const snapshot = fixture();
-  snapshot.mixesBrowserTabsInSidebar = false;
-  snapshot.tasks = ['Running', 'Waiting', 'Completed', 'Failed', 'Draft'].map((status, index) => ({
-    ...snapshot.tasks[0], id: String(index), title: 'Chat ' + index, status,
-    isBusy: index === 1, hasUnreadCompletion: index === 2,
-  }));
-  snapshot.workspaceOrder = [];
-  snapshot.savedChats = [{ id: 'saved', title: 'Saved chat', workspace: '/', updatedAt: 0 }];
-  const rows = () => renderToStaticMarkup(h(WorkspaceSidebar, {
-    snapshot, search: '', setSearch: () => {}, nativeHost: true, post: () => {},
-  })).html.split('<nav').at(-1)!;
-  const expanded = rows();
-  expect(expanded.match(/class="task-row-title"/g)).toHaveLength(6);
-  expect(expanded).not.toContain('<svg');
-  expect(expanded).toContain('task-row-unread');
-  snapshot.isTaskSidebarCollapsed = true;
-  const collapsed = rows();
-  expect(workspaceItems(snapshot, '').map(item => item.ref.id)).toEqual(['0', '1']);
-  expect(collapsed.match(/data-tab-kind="agent"/g)).toHaveLength(2);
-  expect(collapsed.match(/class="agent-status-icon"/g)).toHaveLength(2);
-  expect(collapsed).toContain('aria-label="Chat 1 — Working"');
-  snapshot.tasks = snapshot.tasks.slice(2);
-  expect(rows()).not.toContain('data-tab-kind="agent"');
+  const [active, idle] = snapshot.tasks;
+  active.status = 'Running';
+  idle.status = 'Completed';
+  idle.isBusy = false;
+  idle.hasUnreadCompletion = true;
+  idle.unreadCompletionID = 'finished-turn';
+  snapshot.primaryBrowserID = undefined;
+  snapshot.selectedTaskID = idle.id;
+  snapshot.workspaceOrder!.push({kind:'agent', id:idle.id});
+  snapshot.agentNames = {[idle.id]: 'Release agent'};
+  for (const compact of [false, true]) {
+    snapshot.isTaskSidebarCollapsed = compact;
+    const items = workspaceItems(snapshot, '');
+    expect(items.map(item => item.ref)).toEqual(snapshot.workspaceOrder!);
+    expect(items.at(-1)?.title).toBe('Release agent');
+    const render = () => renderToStaticMarkup(h(WorkspaceSidebar, {snapshot, search:'', setSearch:()=>{}, nativeHost:true, post:()=>{}})).html;
+    snapshot.primaryBrowserID = undefined;
+    snapshot.canViewConversation = true;
+    const rows = render();
+    expect(rows).not.toContain('agent-status-icon');
+    expect(rows).not.toContain('bot-sparkle-star');
+    expect(rows).not.toContain('task-row-elapsed');
+    expect(rows.match(/task-row-chat/g)).toHaveLength(2);
+    expect(rows.match(/data-agent-status="working"/g)).toHaveLength(1);
+    expect(rows.match(/class="task-row-spinner"/g)).toHaveLength(1);
+    expect(rows.match(/class="task-row-spinner-badge"/g) ?? []).toHaveLength(compact ? 1 : 0);
+    expect(rows).not.toContain('Ready to read');
+    expect(rows).not.toContain('task-row-unread');
+    expect(rows.match(/aria-current="page"/g)).toHaveLength(1);
+    snapshot.canViewConversation = false;
+    expect(render()).toContain('aria-label="Release agent — Ready to read"');
+    snapshot.canViewConversation = true;
+    snapshot.primaryBrowserID = snapshot.workspaceBrowsers![0].id;
+    const behindBrowser = render();
+    expect(behindBrowser).toContain('aria-label="Release agent — Ready to read"');
+    expect(behindBrowser.match(/task-row-unread/g)).toHaveLength(1);
+  }
 });
 
 test('tab filtering lives below the title bar and keeps a compact search button', () => {
@@ -150,12 +233,39 @@ test('tab filtering lives below the title bar and keeps a compact search button'
     expect(titlebar).not.toContain('id="task-search"');
     expect(html.indexOf('class="sidebar-search-row"')).toBeGreaterThan(html.indexOf('class="window-drag-strip"'));
     expect(titlebar.includes('aria-label="Collapse chat sidebar"')).toBe(!nativeControls);
-    expect(render(nativeControls, true)).toContain('aria-label="Search chats"');
+    expect(render(nativeControls, true)).toContain('aria-label="Search agents"');
     expect(html.match(/id="task-search"/g) ?? []).toHaveLength(1);
     expect(html).not.toContain('aria-label="Clear search"');
     expect(render(nativeControls, false, 'Trip')).toContain('aria-label="Clear search"');
     expect(render(nativeControls, true)).not.toContain('id="task-search"');
   }
+});
+
+test('agent rows show robot placeholder or custom PFP and omit pin and close buttons in agent mode', () => {
+  const snapshot = { ...fixture(), mixesBrowserTabsInSidebar: false, primaryBrowserID: undefined, workspacePinnedCount: 1 };
+  const [first] = snapshot.tasks;
+  snapshot.workspaceOrder = [{ kind: 'agent', id: first.id }];
+  snapshot.savedChats = [{ id: 'older-agent', title: 'Older agent', workspace: '/', updatedAt: 4 }];
+  const render = (avatars?: Record<string, string>, collapsed = false) => renderToStaticMarkup(h(WorkspaceSidebar, {
+    snapshot: { ...snapshot, agentAvatars: avatars, isTaskSidebarCollapsed: collapsed },
+    search: '', setSearch: () => {}, nativeHost: true, post: () => {},
+  })).html;
+
+  for (const collapsed of [false, true]) {
+    const html = render(undefined, collapsed);
+    expect(html).not.toContain('class="workspace-pin"');
+    expect(html).not.toContain('class="workspace-close"');
+    expect(html).not.toContain('data-section="pinned"');
+    expect(html).toContain('agent-avatar-default');
+    expect(html).toContain('lucide-bot');
+  }
+
+  const customURL = 'localcodex-app://ui/agent-avatar/11111111-2222-3333-4444-555555555555.png';
+  const withAvatar = render({ [first.id]: customURL });
+  expect(withAvatar).toContain(`src="${customURL}"`);
+  expect(withAvatar).toContain('agent-avatar-img');
+  // Older saved agent still falls back to default robot icon.
+  expect(withAvatar).toContain('agent-avatar-default');
 });
 
 test('hover reveals the open tabs and their close buttons without changing the pinned preference', () => {

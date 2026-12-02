@@ -3,6 +3,34 @@ import XCTest
 @testable import Computa
 
 final class ProviderCLIIntegrationTests: XCTestCase {
+    func testQuietTurnCanCompleteWhileControlRequestsStillTimeOut() async throws {
+        let fixture = #"""
+        import json, sys, time
+        for line in sys.stdin:
+            request = json.loads(line)
+            time.sleep(0.2)
+            print(json.dumps({"jsonrpc":"2.0", "id":request["id"], "result":{"stopReason":"end_turn"}}), flush=True)
+        """#
+        let conn = try AgentCLIConnection(executable: URL(fileURLWithPath: "/usr/bin/python3"),
+            arguments: ["-c", fixture], directory: FileManager.default.temporaryDirectory,
+            environment: ["PATH": "/usr/bin:/bin"]) { _ in }
+        do {
+            let params = Data("{}".utf8)
+            let result = try await conn.request("session/prompt", params: params, timeout: nil)
+            XCTAssertEqual(try JSONDecoder().decode([String: String].self, from: result)["stopReason"], "end_turn")
+            do {
+                _ = try await conn.request("initialize", params: params, timeout: .milliseconds(20))
+                XCTFail("The control request did not time out")
+            } catch AgentCLIError.protocolError(let reason) {
+                XCTAssertEqual(reason, "The CLI timed out during initialize.")
+            }
+        } catch {
+            await conn.close()
+            throw error
+        }
+        await conn.close()
+    }
+
     func testCurrentAndLegacyModelCatalog() {
         let current = AgentCLIModels(session: ["configOptions": [["id": "engine", "category": "model", "options": [
             ["group": "Group", "options": [["value": "p/m", "name": "My model"]]]]]]])
@@ -14,6 +42,405 @@ final class ProviderCLIIntegrationTests: XCTestCase {
         XCTAssertNil(ProviderCLI(modelID: "cli/codex/model/other"))
         XCTAssertNil(ProviderCLI(modelID: "cli/deepseek/default"))
         XCTAssertNil(ProviderCLI(modelID: "cli/gemini/default"))
+    }
+
+    func testThinkingEffortOptionParsingAcrossAntigravityAndClaude() {
+        let antigravity = AgentCLIThinkingEffort(session: ["configOptions": [
+            ["id": "model", "category": "model", "currentValue": "gemini-4-neon", "options": [["value": "gemini-4-neon", "name": "Gemini 4 Neon"]]],
+            ["id": "thought_level", "category": "thought_level", "currentValue": "high", "options": [
+                ["value": "low", "name": "Low"], ["value": "medium", "name": "Medium"],
+                ["value": "high", "name": "High"], ["value": "xhigh", "name": "Extra"],
+            ]],
+        ]])
+        XCTAssertEqual(antigravity?.configID, "thought_level")
+        XCTAssertEqual(antigravity?.values, ["low", "medium", "high", "xhigh"])
+        XCTAssertEqual(antigravity?.defaultValue, "high")
+        XCTAssertNil(antigravity?.providerDefaultValue)
+
+        let claude = AgentCLIThinkingEffort(session: ["configOptions": [
+            ["id": "effort", "category": "thought_level", "currentValue": "default", "options": [
+                ["value": "default", "name": "Default"], ["value": "low", "name": "Low"],
+                ["value": "medium", "name": "Medium"], ["value": "high", "name": "High"], ["value": "max", "name": "Max"],
+            ]],
+        ]])
+        XCTAssertEqual(claude?.configID, "effort")
+        XCTAssertEqual(claude?.values, ["low", "medium", "high", "max"])
+        XCTAssertNil(claude?.defaultValue)
+        XCTAssertEqual(claude?.providerDefaultValue, "default")
+
+        let claudeConfigured = AgentCLIThinkingEffort(session: ["configOptions": [
+            ["id": "effort", "category": "thought_level", "currentValue": "medium", "options": [
+                ["group": "Levels", "options": [["value": "default", "name": "Default"], ["value": "medium", "name": "Medium"], ["value": "medium", "name": "Medium"]]],
+            ]],
+        ]])
+        XCTAssertEqual(claudeConfigured?.values, ["medium"])
+        XCTAssertEqual(claudeConfigured?.defaultValue, "medium")
+        XCTAssertEqual(claudeConfigured?.providerDefaultValue, "default")
+
+        XCTAssertNil(AgentCLIThinkingEffort(session: ["configOptions": [
+            ["id": "effort", "category": "thought_level", "currentValue": "default", "options": [["value": "default", "name": "Default"]]],
+        ]]))
+        XCTAssertNil(AgentCLIThinkingEffort(session: ["configOptions": [
+            ["id": "mode", "category": "mode", "currentValue": "default", "options": [["value": "default", "name": "Default"]]],
+        ]]))
+    }
+
+    @MainActor
+    func testAntigravityAndClaudeThinkingEffortsDiscoverDispatchResetAndRestore() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let agyLog = root.appendingPathComponent("agy.log")
+        let agyBin = root.appendingPathComponent("agy")
+        let agyScript = #"""
+        #!/usr/bin/python3
+        import json, os, sys
+        from pathlib import Path
+        log_path = Path(os.environ["FIXTURE_LOG"])
+        efforts_by_model = {
+            "gemini-4-neon": ["low", "medium", "high", "xhigh"],
+            "gemini-4-carbon": ["low", "medium", "high"],
+            "gemini-pro-orchestrator": None,
+            "gemini-3.8-flash": ["low", "medium", "high"],
+        }
+        state_path = Path(os.environ["FIXTURE_STATE"])
+        def load_state():
+            if state_path.exists(): return json.loads(state_path.read_text())
+            return {"model": "gemini-4-neon", "thought": "high"}
+        def save_state(st): state_path.write_text(json.dumps(st))
+        def options_for(st):
+            opts = [{
+                "id": "model", "category": "model", "currentValue": st["model"],
+                "options": [
+                    {"value": "gemini-4-neon", "name": "Gemini 4 Neon"},
+                    {"value": "gemini-4-carbon", "name": "Gemini 4 Carbon"},
+                    {"value": "gemini-pro-orchestrator", "name": "Orchestrator"},
+                    {"value": "gemini-3.8-flash", "name": "Gemini 3.8 Flash"},
+                ],
+            }]
+            allowed = efforts_by_model.get(st["model"])
+            if allowed:
+                opts.append({
+                    "id": "thought_level", "category": "thought_level", "currentValue": st["thought"],
+                    "options": [{"value": v, "name": v.title()} for v in allowed],
+                })
+            return opts
+        st = {"model": "gemini-4-neon", "thought": "high"}
+        for line in sys.stdin:
+            m = json.loads(line); method = m["method"]; p = m.get("params", {})
+            if method == "initialize":
+                result = {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}
+            elif method == "session/new":
+                st = {"model": "gemini-4-neon", "thought": "high"}
+                result = {"sessionId": "agy-session", "configOptions": options_for(st)}
+            elif method == "session/load":
+                st = load_state()
+                result = {"configOptions": options_for(st)}
+            elif method == "session/set_config_option":
+                cid, val = p["configId"], p["value"]
+                if cid == "model":
+                    st["model"] = val
+                    allowed = efforts_by_model.get(val)
+                    if not allowed: st["thought"] = None
+                    elif st["thought"] not in allowed: st["thought"] = "high" if val == "gemini-4-neon" else "medium"
+                elif cid == "thought_level":
+                    allowed = efforts_by_model.get(st["model"]) or []
+                    if val not in allowed:
+                        print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "error": {"code": -32602, "message": "Invalid effort"}}), flush=True)
+                        continue
+                    st["thought"] = val
+                result = {"configOptions": options_for(st)}
+            elif method == "session/prompt":
+                save_state(st)
+                with log_path.open("a") as f: f.write(json.dumps(st) + "\n")
+                print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+                    "sessionId": "agy-session",
+                    "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"{st['model']}:{st['thought']}"}},
+                }}), flush=True)
+                result = {"stopReason": "end_turn"}
+            else:
+                raise Exception(method)
+            print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": result}), flush=True)
+        """#
+        let agyWrapper = "#!/bin/sh\nFIXTURE_LOG=\(ProviderCLISetup.shellWord(agyLog.path)) FIXTURE_STATE=\(ProviderCLISetup.shellWord(root.appendingPathComponent("agy-state.json").path)) exec /usr/bin/python3 \(ProviderCLISetup.shellWord(root.appendingPathComponent("agy.py").path)) \"$@\"\n"
+        try Data(agyScript.utf8).write(to: root.appendingPathComponent("agy.py"))
+        try Data(agyWrapper.utf8).write(to: agyBin)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: agyBin.path)
+
+        let claudeLog = root.appendingPathComponent("claude.log")
+        let claudeBin = root.appendingPathComponent("claude")
+        try Data("#!/bin/sh\nexit 0\n".utf8).write(to: claudeBin)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: claudeBin.path)
+        let claudeAcpBin = root.appendingPathComponent("claude-agent-acp")
+        let claudeScript = #"""
+        #!/usr/bin/python3
+        import json, os, sys
+        from pathlib import Path
+        log_path = Path(os.environ["FIXTURE_LOG"])
+        state_path = Path(os.environ["FIXTURE_STATE"])
+        efforts_by_model = {
+            "haiku": None,
+            "sonnet": ["default", "low", "medium", "high"],
+            "opus": ["default", "low", "medium", "high", "max"],
+        }
+        def load_state():
+            if state_path.exists(): return json.loads(state_path.read_text())
+            return {"model": "haiku", "effort": "default"}
+        def save_state(st): state_path.write_text(json.dumps(st))
+        def options_for(st):
+            opts = [{
+                "id": "model", "category": "model", "currentValue": st["model"],
+                "options": [
+                    {"value": "haiku", "name": "Haiku"},
+                    {"value": "sonnet", "name": "Sonnet"},
+                    {"value": "opus", "name": "Opus"},
+                ],
+            }]
+            allowed = efforts_by_model.get(st["model"])
+            if allowed:
+                opts.append({
+                    "id": "effort", "category": "thought_level", "currentValue": st["effort"] if st["effort"] in allowed else "default",
+                    "options": [{"value": v, "name": v.title()} for v in allowed],
+                })
+            return opts
+        st = {"model": "haiku", "effort": "default"}
+        for line in sys.stdin:
+            m = json.loads(line); method = m["method"]; p = m.get("params", {})
+            if method == "initialize":
+                result = {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}
+            elif method == "session/new":
+                st = {"model": "haiku", "effort": "default"}
+                result = {"sessionId": "claude-session", "configOptions": options_for(st)}
+            elif method == "session/load":
+                st = load_state()
+                result = {"configOptions": options_for(st)}
+            elif method == "session/set_config_option":
+                cid, val = p["configId"], p["value"]
+                if cid == "model":
+                    st["model"] = val
+                    allowed = efforts_by_model.get(val)
+                    if not allowed or st["effort"] not in allowed: st["effort"] = "default"
+                elif cid == "effort":
+                    allowed = efforts_by_model.get(st["model"]) or []
+                    if val not in allowed:
+                        print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "error": {"code": -32602, "message": "Invalid effort"}}), flush=True)
+                        continue
+                    st["effort"] = val
+                result = {"configOptions": options_for(st)}
+            elif method == "session/prompt":
+                save_state(st)
+                with log_path.open("a") as f: f.write(json.dumps(st) + "\n")
+                print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+                    "sessionId": "claude-session",
+                    "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"{st['model']}:{st['effort']}"}},
+                }}), flush=True)
+                result = {"stopReason": "end_turn"}
+            else:
+                raise Exception(method)
+            print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": result}), flush=True)
+        """#
+        let claudeWrapper = "#!/bin/sh\nFIXTURE_LOG=\(ProviderCLISetup.shellWord(claudeLog.path)) FIXTURE_STATE=\(ProviderCLISetup.shellWord(root.appendingPathComponent("claude-state.json").path)) exec /usr/bin/python3 \(ProviderCLISetup.shellWord(root.appendingPathComponent("claude-acp.py").path)) \"$@\"\n"
+        try Data(claudeScript.utf8).write(to: root.appendingPathComponent("claude-acp.py"))
+        try Data(claudeWrapper.utf8).write(to: claudeAcpBin)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: claudeAcpBin.path)
+
+        var config = CodexAppServerRuntime.Configuration.localQwen
+        config.codexHomePath = root.appendingPathComponent("store").path
+        let runtime = SelectableCodexRuntime(configuration: config, providerCLISearchDirectories: [root.path, "/usr/bin"])
+        let prefs = isolatedTestPreferences()
+        let state = AppState(tasks: [], runtime: runtime, preferences: prefs)
+        let listener = Task { @MainActor in
+            for await event in runtime.events() { state.apply(event) }
+        }
+        defer { listener.cancel() }
+
+        func connect(_ provider: ProviderCLI) async throws {
+            state.connectModelProvider(route: provider.route)
+            let deadline = ContinuousClock.now.advanced(by: .seconds(10))
+            while state.providerCLISetups.first(where: { $0.route == provider.route })?.connected != true,
+                  ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertTrue(state.providerCLISetups.first(where: { $0.route == provider.route })?.connected == true)
+        }
+
+        func sendAndWait(taskID: String, prompt: String) async throws -> String {
+            let previousCount = state.tasks.first(where: { $0.id == taskID })?.entries.count ?? 0
+            let accepted = await state.submit(prompt: prompt, toTaskID: taskID)
+            XCTAssertTrue(accepted)
+            let deadline = ContinuousClock.now.advanced(by: .seconds(10))
+            while ContinuousClock.now < deadline {
+                if let task = state.tasks.first(where: { $0.id == taskID }), task.status == .completed, task.entries.count > previousCount {
+                    return task.entries.last?.body ?? ""
+                }
+                if let task = state.tasks.first(where: { $0.id == taskID }), task.status == .failed {
+                    XCTFail(task.entries.last?.body ?? "Turn failed")
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            throw AgentCLIError.protocolError("Timed out waiting for reply")
+        }
+
+        // 1. Antigravity CLI discovery & sticky default preservation across non-thinking orchestrator model
+        try await connect(.antigravity)
+        let agyOptions = WebUISnapshot(state: state).modelOptions.filter { $0.id.hasPrefix("cli/antigravity/model/") }
+        XCTAssertEqual(agyOptions.map(\.id), [
+            "cli/antigravity/model/gemini-4-neon",
+            "cli/antigravity/model/gemini-4-carbon",
+            "cli/antigravity/model/gemini-pro-orchestrator",
+            "cli/antigravity/model/gemini-3.8-flash",
+        ])
+        XCTAssertEqual(agyOptions.map(\.thinkingEfforts), [
+            ["low", "medium", "high", "xhigh"],
+            ["low", "medium", "high"],
+            nil,
+            ["low", "medium", "high"],
+        ])
+        XCTAssertEqual(agyOptions.map(\.defaultThinkingEffort), ["high", "high", nil, "high"])
+
+        // Selection validation, explicit effort dispatch, default restoration, and stale effort rejection
+        state.createTask()
+        let agyTaskID = try XCTUnwrap(state.selectedTaskID)
+        XCTAssertFalse(state.setTaskModel("cli/antigravity/model/gemini-4-carbon", taskID: agyTaskID, thinkingEffort: "xhigh"))
+        XCTAssertFalse(state.setTaskModel("cli/antigravity/model/gemini-pro-orchestrator", taskID: agyTaskID, thinkingEffort: "low"))
+        XCTAssertTrue(state.setTaskModel("cli/antigravity/model/gemini-4-neon", taskID: agyTaskID, thinkingEffort: "low"))
+        let agyFirst = try await sendAndWait(taskID: agyTaskID, prompt: "first")
+        XCTAssertEqual(agyFirst, "gemini-4-neon:low")
+
+        do {
+            try await runtime.submit(prompt: "invalid", toTaskID: agyTaskID,
+                modelID: "cli/antigravity/model/gemini-4-carbon", accessMode: .askEveryTime, thinkingEffort: "xhigh")
+            XCTFail("Accepted unsupported thinking effort on Antigravity CLI")
+        } catch AgentRuntimeCapabilityError.thinkingEffortUnsupported { }
+
+        XCTAssertTrue(state.setTaskModel("cli/antigravity/model/gemini-4-carbon", taskID: agyTaskID))
+        let agySecond = try await sendAndWait(taskID: agyTaskID, prompt: "second")
+        XCTAssertEqual(agySecond, "gemini-4-carbon:high")
+
+        // Idle model+effort switch persists across relaunch for ProviderCLI chats
+        XCTAssertTrue(state.setTaskModel("cli/antigravity/model/gemini-4-neon", taskID: agyTaskID, thinkingEffort: "xhigh"))
+
+        // 2. Claude Code discovery starting from non-thinking Haiku, explicit "max", and reset to "default"
+        try await connect(.claude)
+        let claudeOptions = WebUISnapshot(state: state).modelOptions.filter { $0.id.hasPrefix("cli/claude/model/") }
+        XCTAssertEqual(claudeOptions.map(\.id), [
+            "cli/claude/model/haiku",
+            "cli/claude/model/sonnet",
+            "cli/claude/model/opus",
+        ])
+        XCTAssertEqual(claudeOptions.map(\.thinkingEfforts), [
+            nil,
+            ["low", "medium", "high"],
+            ["low", "medium", "high", "max"],
+        ])
+        XCTAssertEqual(claudeOptions.map(\.defaultThinkingEffort), [nil, nil, nil])
+
+        state.createTask()
+        let claudeTaskID = try XCTUnwrap(state.selectedTaskID)
+        XCTAssertFalse(state.setTaskModel("cli/claude/model/haiku", taskID: claudeTaskID, thinkingEffort: "low"))
+        XCTAssertFalse(state.setTaskModel("cli/claude/model/sonnet", taskID: claudeTaskID, thinkingEffort: "max"))
+        XCTAssertTrue(state.setTaskModel("cli/claude/model/opus", taskID: claudeTaskID, thinkingEffort: "max"))
+        let claudeFirst = try await sendAndWait(taskID: claudeTaskID, prompt: "claude first")
+        XCTAssertEqual(claudeFirst, "opus:max")
+
+        XCTAssertTrue(state.setTaskModel("cli/claude/model/opus", taskID: claudeTaskID))
+        let claudeSecond = try await sendAndWait(taskID: claudeTaskID, prompt: "claude default")
+        XCTAssertEqual(claudeSecond, "opus:default")
+
+        let stopped = await runtime.shutdown()
+        XCTAssertTrue(stopped.succeeded, stopped.issues.joined(separator: ", "))
+
+        let reopened = SelectableCodexRuntime(configuration: config, providerCLISearchDirectories: [root.path, "/usr/bin"])
+        let chats = try await reopened.loadTasks()
+        let relaunched = AppState(tasks: [], runtime: nil, preferences: prefs)
+        relaunched.replaceTasks(with: chats)
+        let restoredAgy = try XCTUnwrap(relaunched.tasks.first { $0.id == agyTaskID })
+        XCTAssertEqual(restoredAgy.model, "cli/antigravity/model/gemini-4-neon")
+        XCTAssertEqual(restoredAgy.thinkingEffort, "xhigh")
+        let restoredClaude = try XCTUnwrap(relaunched.tasks.first { $0.id == claudeTaskID })
+        XCTAssertEqual(restoredClaude.model, "cli/claude/model/opus")
+        XCTAssertNil(restoredClaude.thinkingEffort)
+        _ = await reopened.shutdown()
+    }
+
+    func testOnlyAcknowledgedACPInterruptionsWithSettledToolsResume() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let executable = root.appendingPathComponent("agy")
+        let source = #"""
+        #!/usr/bin/python3
+        import json, sys, uuid
+        from pathlib import Path
+        def emit(obj): print(json.dumps(dict(jsonrpc="2.0", **obj)),flush=True)
+        def update(change): emit({"method":"session/update","params":{"sessionId":session,"update":change}})
+        for line in sys.stdin:
+            m=json.loads(line); method=m["method"]; p=m.get("params",{})
+            if method=="initialize": result={"protocolVersion":1,"agentCapabilities":{"loadSession":True}}
+            elif method=="session/new": session=str(uuid.uuid4()); result={"sessionId":session}
+            elif method=="session/load": session=p["sessionId"]; result={}
+            elif method=="session/prompt":
+                word=p["prompt"][0]["text"]; pending=m["id"]
+                if word in ("safe","unconfirmed","noack","manual"):
+                    if word in ("safe","unconfirmed"):
+                        with (Path(__file__).parent/word).open("a") as f: f.write("one\n")
+                        update({"sessionUpdate":"tool_call","toolCallId":"write","title":"Synthetic write","status":"in_progress"})
+                        if word=="safe": update({"sessionUpdate":"tool_call_update","toolCallId":"write","status":"completed"})
+                    update({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ready"}})
+                    continue
+                update({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"resumed "+session}})
+                result={"stopReason":"end_turn"}
+            elif method=="session/cancel":
+                if word!="noack": emit({"id":pending,"result":{"stopReason":"cancelled"}})
+                continue
+            else: raise Exception(method)
+            emit({"id":m["id"],"result":result})
+        """#
+        try Data(source.utf8).write(to: executable)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+        let channel = AsyncStream<AgentRuntimeEvent>.makeStream()
+        let store = root.appendingPathComponent("store")
+        let chats = ProviderCLIChats(root: store, searchDirectories: [root.path, "/usr/bin"]) { channel.continuation.yield($0) }
+        var ids = [String: String]()
+        for word in ["safe", "unconfirmed", "noack", "manual"] {
+            let id = UUID().uuidString
+            ids[word] = id
+            try await chats.submit(word, id: id, provider: .antigravity, modelID: ProviderCLI.antigravity.modelID)
+        }
+        let ready = await withTaskGroup(of: Bool.self) { group in
+            group.addTask {
+                var seen = Set<String>()
+                for await event in channel.stream {
+                    if case .assistantMessageDelta(let id, _, let delta) = event, delta == "ready" { seen.insert(id) }
+                    if seen.count == 4 { return true }
+                }
+                return false
+            }
+            group.addTask { try? await Task.sleep(for: .seconds(8)); return false }
+            let first = await group.next() ?? false
+            group.cancelAll()
+            return first
+        }
+        XCTAssertTrue(ready)
+        await chats.interrupt(try XCTUnwrap(ids["manual"]))
+        let report = await chats.shutdownReport()
+        XCTAssertTrue(report.succeeded, report.issues.description)
+        let safe = try XCTUnwrap(ids["safe"])
+        XCTAssertEqual(report.interruptedTurns.map(\.taskID), [safe])
+        let next = AsyncStream<AgentRuntimeEvent>.makeStream()
+        let fresh = ProviderCLIChats(root: store, searchDirectories: [root.path, "/usr/bin"]) { next.continuation.yield($0) }
+        let rows = try await fresh.load()
+        XCTAssertEqual(rows.filter { $0.restartInterruptedTurnID != nil }.map(\.id), [safe])
+        let disk = try JSONDecoder().decode(ProviderCLIChats.Record.self, from: Data(contentsOf: store.appendingPathComponent(safe + ".json")))
+        try await fresh.submit(AgentRestartStore.continuation, id: safe, provider: .antigravity, modelID: ProviderCLI.antigravity.modelID)
+        let answer = try await Self.answer(next.stream, id: safe) { _ in XCTFail("Unexpected approval") }
+        XCTAssertEqual(answer, "resumed " + disk.session)
+        for word in ["safe", "unconfirmed"] {
+            XCTAssertEqual(try String(contentsOf: root.appendingPathComponent(word), encoding: .utf8), "one\n")
+        }
+        _ = await fresh.shutdown()
     }
 
     @MainActor
@@ -184,7 +611,7 @@ final class ProviderCLIIntegrationTests: XCTestCase {
                        ["cli/codex", "cli/antigravity", "cli/qwen", "cli/kimi", "cli/opencode", "cli/claude"])
         XCTAssertFalse(initial.modelOptions.contains { $0.id.hasPrefix("cli/") })
         state.connectModelProvider(route: route)
-        let missing = try await waitForSetup { $0.checkStatus == .unavailable }
+        let missing = try await waitForSetup { $0.checkStatus == .installRequired }
         XCTAssertTrue(missing.detail?.contains("Install OpenCode") == true)
         XCTAssertFalse(state.setDefaultModel(ProviderCLI.opencode.modelID))
 
@@ -215,9 +642,38 @@ final class ProviderCLIIntegrationTests: XCTestCase {
 
         try FileManager.default.removeItem(at: binary)
         state.connectModelProvider(route: route)
-        _ = try await waitForSetup { $0.checkStatus == .unavailable }
+        _ = try await waitForSetup { $0.checkStatus == .installRequired }
         XCTAssertFalse(state.setDefaultModel(model))
         XCTAssertEqual(state.defaultModel, model)
+        var launches = 0
+        state.performCLISetup = { _, _ in
+            launches += 1
+            try await Task.sleep(for: .seconds(60))
+        }
+        state.manageCLISetup(route: "cli/unknown", operation: "install")
+        state.manageCLISetup(route: route, operation: "signIn")
+        XCTAssertEqual(launches, 0)
+        state.manageCLISetup(route: route, operation: "install")
+        state.manageCLISetup(route: route, operation: "install")
+        _ = try await waitForSetup { $0.checkStatus == .settingUp && launches == 1 }
+        state.manageCLISetup(route: route, operation: "stopWaiting")
+        _ = try await waitForSetup { $0.checkStatus == .installRequired }
+        XCTAssertFalse(state.setDefaultModel(model))
+        let signedOut = source.replacingOccurrences(of: "result = {\"sessionId\":", with: """
+            print(json.dumps({"jsonrpc":"2.0", "id":request["id"], "error":{"code":-32000,"message":"Login required"}}), flush=True)
+                    continue
+                    result = {"sessionId":
+            """)
+        state.performCLISetup = { _, intent in
+            try Data((intent == .install ? signedOut : source).utf8).write(to: binary)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: binary.path)
+        }
+        state.manageCLISetup(route: route, operation: "install")
+        _ = try await waitForSetup { $0.checkStatus == .signInRequired }
+        XCTAssertFalse(state.setDefaultModel(model))
+        state.manageCLISetup(route: route, operation: "signIn")
+        _ = try await waitForSetup { $0.connected }
+        XCTAssertTrue(state.setDefaultModel(model))
         _ = await runtime.shutdown()
     }
 
@@ -250,10 +706,12 @@ final class ProviderCLIIntegrationTests: XCTestCase {
             let setup = try XCTUnwrap(picker.providerSetups.first { $0.route == provider.route })
             XCTAssertTrue(setup.connected, setup.detail ?? "Model discovery did not finish")
             let model = env["COMPUTA_TEST_AGENT_MODEL"].map { provider.route + "/model/" + $0 } ?? provider.modelID
-            XCTAssertTrue(picker.modelOptions.contains { $0.id == model })
+            let option = try XCTUnwrap(picker.modelOptions.first { $0.id == model })
+            let effort = env["COMPUTA_TEST_AGENT_EFFORT"]
+            if let effort { XCTAssertTrue(option.allowsThinkingEffort(effort), "Missing effort \(effort) in \(option.thinkingEfforts ?? [])") }
             state.createTask()
             let id = try XCTUnwrap(state.selectedTaskID)
-            XCTAssertTrue(state.setTaskModel(model, taskID: id))
+            XCTAssertTrue(state.setTaskModel(model, taskID: id, thinkingEffort: effort))
             let workspace = directory.appendingPathComponent("fixture", isDirectory: true)
             try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
             try await state.setTaskWorkspace(workspace, taskID: id)
@@ -287,6 +745,108 @@ final class ProviderCLIIntegrationTests: XCTestCase {
         }
         let report = await runtime.shutdown()
         XCTAssertTrue(report.succeeded, report.issues.joined(separator: ", "))
+    }
+
+    @MainActor
+    func testNonHTTPMCPProviderReceivesStdioBridgeAndDeleteTaskCleansDisk() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let executable = directory.appendingPathComponent("agy")
+        let source = #"""
+        #!/usr/bin/python3
+        import json, os, re, subprocess, sys
+        def emit(**obj): print(json.dumps(dict(jsonrpc="2.0", **obj)), flush=True)
+        mcp_proc = None
+        def mcp_rpc(i, method, params):
+            msg = {"jsonrpc": "2.0", "method": method, "params": params}
+            if i is not None: msg["id"] = i
+            mcp_proc.stdin.write(json.dumps(msg) + "\n")
+            mcp_proc.stdin.flush()
+            if i is None: return None
+            return json.loads(mcp_proc.stdout.readline())
+        for line in sys.stdin:
+            m = json.loads(line); method = m["method"]; p = m.get("params", {})
+            if method == "initialize":
+                result = {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}
+            elif method in ("session/new", "session/load"):
+                if p.get("mcpServers"):
+                    server, = p["mcpServers"]
+                    assert "type" not in server
+                    assert server["command"] == "/usr/bin/python3"
+                    env = dict(os.environ)
+                    for item in server["env"]:
+                        env[item["name"]] = item["value"]
+                    mcp_proc = subprocess.Popen(
+                        [server["command"]] + server["args"],
+                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env
+                    )
+                    init_r = mcp_rpc(1, "initialize", {"protocolVersion": "2025-11-25"})
+                    assert "tools" in init_r["result"]["capabilities"]
+                    tools = mcp_rpc(2, "tools/list", {})["result"]["tools"]
+                    wait = next(t["inputSchema"] for t in tools if t["name"] == "browser_wait")
+                    for schema in (wait, wait["oneOf"][0]):
+                        pattern = schema["properties"]["text"]["pattern"]
+                        assert r"\u" not in pattern, "Go regexp rejects regex-level Unicode escapes at toolbox startup"
+                        assert not re.search(pattern, "\t\r \u0085\u00a0\u200b\u3000")
+                        assert re.search(pattern, "\u200bReady")
+                    names = {t["name"] for t in tools}
+                    assert "browser_tab_create" in names and "agent_list" in names and "agent_start_fresh" in names
+                result = {"sessionId": "agy-stdio", "models": {"availableModels": [{"modelId": "fixture", "name": "Fixture"}]}}
+            elif method == "session/set_model":
+                result = {}
+            elif method == "session/prompt":
+                listed = mcp_rpc(3, "tools/call", {"name": "agent_list", "arguments": {}})["result"]
+                assert not listed.get("isError")
+                created = mcp_rpc(4, "tools/call", {"name": "browser_tab_create", "arguments": {}})["result"]
+                assert not created.get("isError")
+                mcp_proc.stdin.close()
+                mcp_proc.wait(timeout=5)
+                emit(method="session/update", params={"sessionId": "agy-stdio", "update": {
+                    "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "stdio-ok"}
+                }})
+                result = {"stopReason": "end_turn"}
+            else:
+                raise ValueError(method)
+            emit(id=m["id"], result=result)
+        """#
+        try Data(source.utf8).write(to: executable)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+
+        let store = directory.appendingPathComponent("store")
+        let prefs = isolatedTestPreferences()
+        let session = EmbeddedBrowserSession(persistent: false, defaults: prefs)
+        defer { session.shutdown() }
+        let state = AppState(tasks: [], preferences: prefs, browserSession: session)
+        let events = AsyncStream<AgentRuntimeEvent>.makeStream()
+        let runtime = ProviderCLIChats(root: store, searchDirectories: [directory.path, "/usr/bin"]) {
+            events.continuation.yield($0)
+        }
+        await runtime.configureEmbeddedBrowserTools(.init(transport: EmbeddedBrowserTabTransport(session: session)))
+        await runtime.configureWorkspaceBrowserTools(WorkspaceBrowserToolController { [weak state] tool, data, callingID in
+            guard let state else { throw AppState.WorkspaceBrowserError.unavailable }
+            return try await state.executeWorkspaceBrowserTool(tool, argumentsData: data, callingTaskID: callingID)
+        })
+        await runtime.configureAgentManagementTools(AgentManagementToolController { [weak state] tool, data, callingID in
+            guard let state else { throw AppState.AgentManagementError.unavailable }
+            return try await state.executeAgentManagementTool(tool, argumentsData: data, callingTaskID: callingID)
+        })
+
+        let taskID = UUID().uuidString
+        let models = try await runtime.models(.antigravity)
+        let model = try XCTUnwrap(models.first?.id)
+        try await runtime.submit("test stdio mcp", id: taskID, provider: .antigravity, modelID: model)
+        let reply = try await Self.answer(events.stream, id: taskID) { request in
+            XCTFail("Expected approval-free execution, got approval request: \(request.summary)")
+        }
+        XCTAssertEqual(reply, "stdio-ok")
+        XCTAssertEqual(session.workspaceBrowserTabs.count, 1)
+
+        let recordPath = store.appendingPathComponent(taskID + ".json")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: recordPath.path))
+        await runtime.deleteTask(taskID, preserveInFlightTurn: false)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: recordPath.path), "deleteTask must remove persisted CLI record from disk")
+        _ = await runtime.shutdown()
     }
 
     private static func answer(_ events: AsyncStream<AgentRuntimeEvent>, id: String,

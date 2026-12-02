@@ -17,6 +17,16 @@ BRANCH = "kolmogor"
 ANCHOR = "c72bcdba2a9afdaed159e63cc8d722eb91c79dea"
 LABEL = "wtf.computa.merge-release"
 SERVICE = Path.home() / "Library/Application Support/ComputaRelease"
+NON_RELEASE_PREFIXES = ("docs/", "Design/", "Benchmarks/", ".github/", "Mobile/")
+NON_RELEASE_FILES = {"README.md", "TODO.md", "AGENTS.md", ".gitignore", ".gitattributes"}
+
+
+def is_non_release_path(path):
+    return (
+        path in NON_RELEASE_FILES
+        or path.startswith(NON_RELEASE_PREFIXES)
+        or ("/" not in path and path.endswith(".md"))
+    )
 
 
 def output(*args, cwd=None):
@@ -61,28 +71,41 @@ def run(state):
         checkpoint = state / "checkpoint.json"
         record = json.loads(checkpoint.read_text()) if checkpoint.exists() else {"cursor": ANCHOR}
         pending = history[history.index(record["cursor"]) + 1:]
+        if not pending:
+            return
+        target = pending[-1]
+        failed_commit = record.get("failedCommit")
+        if (failed_commit == target or (failed_commit is None and len(pending) == 1)) and time.time() < record.get("retryAfter", 0):
+            return
+        changed = [path for path in git("-c", "core.quotepath=false", "diff", "--name-only",
+                                        record["cursor"], target).splitlines() if path]
+        if changed and all(is_non_release_path(path) for path in changed):
+            for commit in pending:
+                if commit != failed_commit:
+                    report(commit, "success", "Skipped macOS release (non-app changes only)")
+            save(checkpoint, {"cursor": target})
+            return
+        git("checkout", "--quiet", "--force", "--detach", target)
+        git("clean", "-fdq")
+        log = state / f"{target}.log"
+        try:
+            tag = output("bun", "Scripts/version.ts", "alpha-tag", cwd=checkout)
+            report(target, "pending", f"Building and notarizing {tag}")
+            with log.open("w") as stream:
+                subprocess.run([sys.executable, "-u", "Scripts/release-merged-mac.py", str(state), tag],
+                               cwd=checkout, check=True, stdout=stream, stderr=subprocess.STDOUT)
+            url = f"https://github.com/{REPO}/releases/tag/{tag}"
+            report(target, "success", f"Published {tag}", url)
+            for earlier in pending[:-1]:
+                if earlier != failed_commit:
+                    report(earlier, "success", f"Superseded by {tag}", url)
+        except Exception as error:
+            print(f"Release failed for {target}: {error}; see {log}", file=sys.stderr)
+            report(target, "failure", "Release failed on signing Mac; see release service log")
+            save(checkpoint, {"cursor": record["cursor"], "failedCommit": target, "retryAfter": time.time() + 600})
+            raise
+        save(checkpoint, {"cursor": target})
         for commit in pending:
-            if len(pending) == 1 and time.time() < record.get("retryAfter", 0):
-                return
-            git("checkout", "--quiet", "--force", "--detach", commit)
-            git("clean", "-fdq")
-            log = state / f"{commit}.log"
-            try:
-                tag = output("bun", "Scripts/version.ts", "alpha-tag", cwd=checkout)
-                report(commit, "pending", f"Building and notarizing {tag}")
-                with log.open("w") as stream:
-                    subprocess.run([sys.executable, "-u", "Scripts/release-merged-mac.py", str(state), tag],
-                                   cwd=checkout, check=True, stdout=stream, stderr=subprocess.STDOUT)
-                report(commit, "success", f"Published {tag}", f"https://github.com/{REPO}/releases/tag/{tag}")
-            except Exception as error:
-                print(f"Release failed for {commit}: {error}; see {log}", file=sys.stderr)
-                report(commit, "failure", "Release failed on signing Mac; see release service log")
-                if commit == pending[-1]:
-                    save(checkpoint, {"cursor": record["cursor"], "retryAfter": time.time() + 600})
-                    raise
-                # A later merged fix can ship even if an earlier source cannot build.
-            record = {"cursor": commit}
-            save(checkpoint, record)
             shutil.rmtree(state / "jobs" / commit, ignore_errors=True)
 
 
@@ -118,7 +141,7 @@ def install():
     if subprocess.run(["launchctl", "print", f"{domain}/{LABEL}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
         subprocess.run(["launchctl", "bootout", f"{domain}/{LABEL}"], check=True)
     agent.write_bytes(plistlib.dumps({"Label": LABEL, "ProgramArguments": [sys.executable, str(script), "run", str(state)],
-        "EnvironmentVariables": cfg, "RunAtLoad": True, "StartInterval": 60, "ProcessType": "Background",
+        "EnvironmentVariables": cfg, "RunAtLoad": True, "StartInterval": 60, "ProcessType": "Standard",
         "StandardOutPath": str(SERVICE / "worker.log"), "StandardErrorPath": str(SERVICE / "worker.log")}))
     subprocess.run(["launchctl", "bootstrap", domain, str(agent)], check=True)
 

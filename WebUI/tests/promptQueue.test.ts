@@ -1,5 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import {
+  composerKeyAction,
+  composerPrimaryAction,
   dropQueuedPrompt,
   isValidPrompt,
   moveQueuedPrompt,
@@ -18,6 +20,16 @@ const key = (overrides: Partial<Parameters<typeof shouldSubmitPromptKey>[0]> = {
 });
 
 describe('prompt keyboard behavior', () => {
+  test('only Cmd+Enter steers instead of queueing; idle submission stays unchanged', () => {
+    expect(composerKeyAction(key(), true)).toBe('submit');
+    expect(composerKeyAction(key({ ctrlKey: true }), true)).toBe('submit');
+    expect(composerKeyAction(key({ metaKey: true }), true)).toBe('steer');
+    expect(composerKeyAction(key({ metaKey: true }), false)).toBe('submit');
+    for (const modifier of [{ shiftKey: true }, { isComposing: true }, { keyCode: 229 }, { repeat: true }]) {
+      expect(composerKeyAction(key({ metaKey: true, ...modifier }), true)).toBeNull();
+    }
+  });
+
   test('Enter and Cmd+Enter submit while Shift+Enter stays a newline', () => {
     expect(shouldSubmitPromptKey(key())).toBe(true);
     expect(shouldSubmitPromptKey(key({ metaKey: true }))).toBe(true);
@@ -38,6 +50,26 @@ describe('prompt keyboard behavior', () => {
   });
 });
 
+describe('composer primary action', () => {
+  test('a running turn shows Stop until the user has a draft to queue', () => {
+    expect(composerPrimaryAction(true, '', true)).toBe('stop');
+    expect(composerPrimaryAction(true, 'Follow-up', true)).toBe('queue');
+    // A nonempty draft shows the arrow even while the draft is invalid.
+    expect(composerPrimaryAction(true, ' ', true)).toBe('queue');
+  });
+
+  test('an accepted follow-up restores Stop only if the draft clears and the turn is still running', () => {
+    const pending = { requestID: 'request-1', draft: 'Follow-up' };
+    const receipts = [{ id: 'request-1', accepted: true }];
+    const accepted = resolvePromptReceipt(pending.draft, pending, receipts)!;
+    expect(composerPrimaryAction(true, accepted.draft, true)).toBe('stop');
+    expect(composerPrimaryAction(false, accepted.draft, false)).toBe('send');
+    expect(composerPrimaryAction(false, accepted.draft, true)).toBe('queue');
+    const edited = resolvePromptReceipt('Different draft', pending, receipts)!;
+    expect(composerPrimaryAction(true, edited.draft, true)).toBe('queue');
+  });
+});
+
 describe('prompt submission receipts', () => {
   const pending = { requestID: 'request-1', draft: 'Original draft' };
 
@@ -49,6 +81,8 @@ describe('prompt submission receipts', () => {
   });
 
   test('preserves rejected drafts and ignores unrelated receipts', () => {
+    expect(resolvePromptReceipt('Original draft', { ...pending, steering: true }, [{ id: 'request-1', accepted: false }]))
+      .toEqual({ accepted: false, draft: 'Original draft', error: 'The turn could not take this message. Your draft was not queued.' });
     expect(resolvePromptReceipt('Original draft', pending, [{ id: 'request-1', accepted: false }]))
       .toEqual({ accepted: false, draft: 'Original draft', error: 'Message was not accepted. Try again.' });
     expect(resolvePromptReceipt('Original draft', pending, [{ id: 'other', accepted: true }])).toBeNull();

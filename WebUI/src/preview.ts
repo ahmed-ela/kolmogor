@@ -1,5 +1,6 @@
-import type { AppSnapshot, EntrySnapshot, NativeAction, ReviewScope, ReviewState, TaskSnapshot } from './types';
+import type { AgentProfile, AppSnapshot, EntrySnapshot, NativeAction, ReviewScope, ReviewState, TaskSnapshot, WorkspaceTab } from './types';
 import { reorderQueuedPrompts } from './promptQueue';
+import { displayedConversationID, unreadCompletionID } from './completionAcknowledgment';
 
 const previewWorkspace = '/Users/preview/Projects/localcodex-demo';
 const modelChatGPT = 'browser/chatgpt/choice/preview-instant';
@@ -44,7 +45,7 @@ const previewTasks: TaskSnapshot[] = [
     status: 'Completed', statusTone: 'green', updatedAt: now - 100,
     unreadCompletionID: 'preview-completion-formatting',
     workspace: previewWorkspace, model: modelCerebras, modelSelectable: true,
-    queuedPrompts: [], queuePaused: false, canSteer: false, isBusy: false, hasUnreadCompletion: true,
+    queuedPrompts: [], queuePaused: false, canStartQueuedTurn: true, canSteer: false, isBusy: false, hasUnreadCompletion: true,
     entries: [{
       id: 'preview-formatted-answer', kind: 'assistant', title: 'Kolmogor', timestamp: now - 100,
       workedForSeconds: 65,
@@ -77,7 +78,7 @@ const previewTasks: TaskSnapshot[] = [
     modelSelectable: true,
     queuedPrompts: [],
     queuePaused: false,
-    canSteer: false,
+    canStartQueuedTurn: true, canSteer: false,
     isBusy: false, hasUnreadCompletion: false,
     branch: 'design/dashboard-pass',
     entries: [
@@ -124,7 +125,7 @@ const previewTasks: TaskSnapshot[] = [
     modelSelectable: true,
     queuedPrompts: [],
     queuePaused: false,
-    canSteer: false,
+    canStartQueuedTurn: true, canSteer: false,
     isBusy: false, hasUnreadCompletion: false,
     entries: [],
   },
@@ -136,6 +137,7 @@ const previewTasks: TaskSnapshot[] = [
     statusTone: 'blue',
     updatedAt: now - 28,
     activeTurnStartedAt: now - 95,
+    activeActivityGroupID: 'preview-running-user',
     workspace: previewWorkspace,
     model: modelClaude,
     modelSelectable: false,
@@ -144,7 +146,7 @@ const previewTasks: TaskSnapshot[] = [
       { id: 'preview-queue-2', text: 'Then summarize the result in three concise bullets.', status: 'queued' },
     ],
     queuePaused: false,
-    canSteer: true,
+    canStartQueuedTurn: false, canSteer: true,
     isBusy: true, hasUnreadCompletion: false,
     entries: [
       {
@@ -185,7 +187,7 @@ const previewTasks: TaskSnapshot[] = [
       error: 'The local model disconnected before this prompt could start.',
     }],
     queuePaused: true,
-    canSteer: false,
+    canStartQueuedTurn: true, canSteer: false,
     isBusy: false, hasUnreadCompletion: false,
     entries: [
       {
@@ -212,7 +214,7 @@ const previewTasks: TaskSnapshot[] = [
     modelSelectable: true,
     queuedPrompts: [],
     queuePaused: false,
-    canSteer: false,
+    canStartQueuedTurn: true, canSteer: false,
     isBusy: false, hasUnreadCompletion: false,
     entries: [
       {
@@ -260,6 +262,7 @@ return {
   connection: { state: 'disconnected', label: 'Preview only · no runtime connected', tone: 'neutral' },
   permissions: { accessibility: 'Not granted', screenRecording: 'Not granted' },
   appearance: 'system',
+  browserAddressPlacement: 'titleBar',
   accessMode: 'askEveryTime',
   defaultModel: modelChatGPT,
   providerSetups: ['ChatGPT', 'Gemini', 'Claude', 'Grok', 'Kimi', 'Qwen', 'DeepSeek'].map((name) => ({
@@ -283,8 +286,8 @@ return {
   ],
   showToolPayloads: false,
   isInspectorPresented: false,
-  mixesBrowserTabsInSidebar: true,
-  allowsBrowserSidePane: false,
+  mixesBrowserTabsInSidebar: false,
+  allowsBrowserSidePane: true,
   isBrowserPresented: false,
   isSettingsPresented: false,
   isReviewPresented: false,
@@ -305,15 +308,32 @@ export function installPreviewBridge(receive: (snapshot: AppSnapshot) => void): 
   let snapshot = previewSnapshot;
   let nextID = 0;
   const issueID = () => `preview-action-${++nextID}`;
+  const profiles = new Map<string, AgentProfile>();
+  let newAgentDraft: TaskSnapshot | undefined;
   const publish = (next: AppSnapshot) => {
-    snapshot = { ...next, revision: snapshot.revision + 1 };
+    const composing = !next.primaryBrowserID && newAgentDraft?.id === next.selectedTaskID ? newAgentDraft : undefined;
+    const task = composing ?? next.tasks.find(item => item.id === next.selectedTaskID);
+    snapshot = {
+      ...next, newAgentDraft: composing, revision: snapshot.revision + 1, selectedAgentProfile: task && profiles.get(task.id),
+      canStartFresh: !!task && !next.primaryBrowserID && !task.isBusy && !task.queuedPrompts.length && task.status === 'Completed',
+      agentNames: Object.fromEntries(Array.from(profiles, ([id, agent]) => [id, agent.name])),
+    };
     receive(snapshot);
   };
-  const selectedTask = () => snapshot.tasks.find((task) => task.id === snapshot.selectedTaskID);
-  const isSelectableModel = (id: string) => snapshot.modelOptions.some((option) =>
-    option.id === id && option.available !== false && option.selectable !== false,
+  const taskByID = (id: string | undefined) => newAgentDraft && newAgentDraft.id === id ? newAgentDraft : snapshot.tasks.find(task => task.id === id);
+  const selectedTask = () => taskByID(snapshot.selectedTaskID);
+  const openTab = (tab: WorkspaceTab) => {
+    const order = [...(snapshot.workspaceOrder ?? [])];
+    if (!order.some(other => other.kind === tab.kind && other.id === tab.id)) {
+      order.splice(snapshot.workspacePinnedCount ?? 0, 0, tab);
+    }
+    return order;
+  };
+  const isSelectableModel = (id: string, effort?: string) => snapshot.modelOptions.some((option) =>
+    option.id === id && option.available !== false && option.selectable !== false && (!effort || option.thinkingEfforts?.includes(effort)),
   );
   const updateTask = (id: string, transform: (task: TaskSnapshot) => TaskSnapshot) => {
+    if (newAgentDraft?.id === id) newAgentDraft = transform(newAgentDraft);
     publish({
       ...snapshot,
       tasks: snapshot.tasks.map((task) => task.id === id ? transform(task) : task),
@@ -329,6 +349,7 @@ export function installPreviewBridge(receive: (snapshot: AppSnapshot) => void): 
       case 'ready':
       case 'refreshPermissions':
       case 'requestAccessibilityPermission':
+      case 'revealRunningApp':
       case 'requestScreenRecordingPermission':
         // A browser preview must never request macOS permissions.
         return;
@@ -336,7 +357,7 @@ export function installPreviewBridge(receive: (snapshot: AppSnapshot) => void): 
       case 'newWorkspaceBrowserTab': {
         const id = issueID();
         publish({ ...snapshot, workspaceBrowsers: [...(snapshot.workspaceBrowsers ?? []), { id, title: 'New tab' }],
-          workspaceOrder: [{ kind: 'browser', id }, ...(snapshot.workspaceOrder ?? [])], primaryBrowserID: id });
+          workspaceOrder: openTab({kind: 'browser', id}), primaryBrowserID: id });
         return;
       }
       case 'closeWorkspaceTab': {
@@ -346,18 +367,29 @@ export function installPreviewBridge(receive: (snapshot: AppSnapshot) => void): 
         const remaining = order.filter((_,i) => i !== index);
         const selected = kind === 'browser' ? snapshot.primaryBrowserID === id : !snapshot.primaryBrowserID && snapshot.selectedTaskID === id;
         const next = remaining[Math.min(index, remaining.length - 1)];
-        publish({ ...snapshot, workspaceOrder: remaining,
+        const pins = snapshot.workspacePinnedCount ?? 0;
+        publish({ ...snapshot, workspaceOrder: remaining, workspacePinnedCount: index < pins ? pins - 1 : pins,
           workspaceBrowsers: snapshot.workspaceBrowsers?.filter(tab => kind !== 'browser' || tab.id !== id),
           primaryBrowserID: selected ? (next?.kind === 'browser' ? next.id : undefined) : snapshot.primaryBrowserID,
           selectedTaskID: selected && next?.kind === 'agent' ? next.id : kind === 'agent' && snapshot.selectedTaskID === id
             ? remaining.find(tab => tab.kind === 'agent')?.id : snapshot.selectedTaskID });
         return;
       }
+      case 'setWorkspaceTabPinned': {
+        const order = [...(snapshot.workspaceOrder ?? [])], pins = snapshot.workspacePinnedCount ?? 0;
+        const index = order.findIndex(tab => tab.kind === action.tab.kind && tab.id === action.tab.id);
+        if (index < 0 || (index < pins) === action.pinned) return;
+        const [tab] = order.splice(index, 1);
+        order.splice(action.pinned ? pins : pins - 1, 0, tab);
+        publish({...snapshot, workspaceOrder: order, workspacePinnedCount: pins + (action.pinned ? 1 : -1)});
+        return;
+      }
       case 'moveWorkspaceTab': {
         const order = [...(snapshot.workspaceOrder ?? [])];
         const from = order.findIndex(t => t.kind === action.tab.kind && t.id === action.tab.id);
         const to = order.findIndex(t => t.kind === action.target.kind && t.id === action.target.id);
-        if (from < 0 || to < 0) return;
+        const pins = snapshot.workspacePinnedCount ?? 0;
+        if (from < 0 || to < 0 || (from < pins) !== (to < pins)) return;
         order.splice(to,0,...order.splice(from,1)); publish({ ...snapshot, workspaceOrder: order });
         return;
       }
@@ -373,8 +405,7 @@ export function installPreviewBridge(receive: (snapshot: AppSnapshot) => void): 
         publish({
           ...snapshot,
           selectedTaskID: task.id, primaryBrowserID: undefined,
-          workspaceOrder: snapshot.workspaceOrder?.some(tab => tab.kind === 'agent' && tab.id === task.id) ? snapshot.workspaceOrder
-            : [{kind: 'agent', id: task.id}, ...(snapshot.workspaceOrder ?? [])],
+          workspaceOrder: openTab({kind: 'agent', id: task.id}),
           tasks: snapshot.tasks.map((candidate) => candidate.id === task.id ? {
             ...candidate, hasUnreadCompletion: false, unreadCompletionID: undefined,
           } : candidate),
@@ -385,11 +416,9 @@ export function installPreviewBridge(receive: (snapshot: AppSnapshot) => void): 
       }
 
       case 'acknowledgeTaskCompletion': {
-        if (snapshot.selectedTaskID !== action.taskID || snapshot.isSettingsPresented
-          || snapshot.isReviewPresented || snapshot.pendingApprovalCount > 0) return;
+        if (displayedConversationID(snapshot) !== action.taskID) return;
         const task = selectedTask();
-        if (!task || task.status !== 'Completed' || task.isBusy || !task.hasUnreadCompletion
-          || task.unreadCompletionID !== action.completionID) return;
+        if (!task || unreadCompletionID(task) !== action.completionID) return;
         updateTask(task.id, (candidate) => ({ ...candidate, hasUnreadCompletion: false, unreadCompletionID: undefined }));
         return;
       }
@@ -400,31 +429,63 @@ export function installPreviewBridge(receive: (snapshot: AppSnapshot) => void): 
         return;
       }
 
+      case 'saveAgentSettings': {
+        const task = selectedTask();
+        if (!task || task.id !== action.taskID || !action.name.trim()) return;
+        profiles.set(task.id, {name: action.name, instructions: action.instructions, history: profiles.get(task.id)?.history ?? []});
+        publish(snapshot);
+        return;
+      }
+      case 'openAgentHistory': {
+        const task = selectedTask();
+        if (!task || task.id !== action.taskID || !profiles.get(task.id)?.history.some(row => row.id === action.conversationID)) return;
+        const id = action.conversationID;
+        publish({...snapshot, selectedTaskID: id, selectedEntryID: undefined,
+          workspaceOrder: openTab({kind: 'agent', id})});
+        return;
+      }
+      case 'startFresh':
       case 'createTask': {
+        const previous = action.action === 'startFresh' ? selectedTask() : undefined;
+        if (action.action === 'startFresh' && (!previous || previous.id !== action.taskID || !snapshot.canStartFresh)) return;
         const task: TaskSnapshot = {
-          id: issueID(), title: 'New preview task',
+          id: issueID(), title: 'Untitled task',
           summary: 'Draft task in the browser preview.', status: 'Draft', statusTone: 'neutral',
-          updatedAt: Math.floor(Date.now() / 1000), workspace: previewWorkspace,
-          model: snapshot.defaultModel, modelSelectable: true, entries: [],
-          queuedPrompts: [], queuePaused: false, canSteer: false, isBusy: false, hasUnreadCompletion: false,
+          updatedAt: Math.floor(Date.now() / 1000), workspace: previous?.workspace ?? previewWorkspace,
+          model: previous?.model ?? snapshot.defaultModel, thinkingEffort: previous ? previous.thinkingEffort : snapshot.defaultThinkingEffort, modelSelectable: true, entries: [],
+          queuedPrompts: [], queuePaused: false, canStartQueuedTurn: true, canSteer: false, isBusy: false, hasUnreadCompletion: false,
         };
+        if (action.action === 'createTask') {
+          newAgentDraft ??= task;
+          publish({ ...snapshot, selectedTaskID: newAgentDraft.id, selectedEntryID: undefined, primaryBrowserID: undefined });
+          return;
+        }
+        const order = snapshot.workspaceOrder ?? [];
+        if (previous) {
+          const profile = profiles.get(previous.id) ?? {name: previous.title, instructions: '', history: []};
+          profiles.delete(previous.id);
+          profiles.set(task.id, {...profile, history: [{id: previous.id, title: previous.title}, ...profile.history]});
+        }
         publish({ ...snapshot, tasks: [task, ...snapshot.tasks], selectedTaskID: task.id, selectedEntryID: undefined,
-          primaryBrowserID: undefined, workspaceOrder: [{ kind: 'agent', id: task.id }, ...(snapshot.workspaceOrder ?? [])] });
+          primaryBrowserID: undefined, workspaceOrder: previous ? order.map(tab =>
+            tab.kind === 'agent' && tab.id === previous.id ? {...tab, id: task.id} : tab) : openTab({kind: 'agent', id: task.id}) });
         return;
       }
 
       case 'chooseTaskWorkspace': {
-        const task = snapshot.tasks.find((candidate) => candidate.id === action.taskID);
+        const task = taskByID(action.taskID);
         if (!task || task.status !== 'Draft' || task.entries.length || task.isBusy) return;
         updateTask(task.id, (candidate) => ({ ...candidate, workspace: previewWorkspace }));
         return;
       }
 
+      case 'steerPrompt':
       case 'submitPrompt': {
-        const task = snapshot.tasks.find((candidate) => candidate.id === action.taskID);
+        const task = taskByID(action.taskID);
         const prompt = action.prompt.trim();
         const accepted = Boolean(
           task
+          && (action.action !== 'steerPrompt' || (task.canSteer && action.activityGroupID === task.activeActivityGroupID))
           && (task.modelSelectable || task.isBusy || task.queuePaused || task.queuedPrompts.length > 0)
           && prompt
           && new TextEncoder().encode(prompt).length <= 200_000,
@@ -437,7 +498,17 @@ export function installPreviewBridge(receive: (snapshot: AppSnapshot) => void): 
           publish({ ...snapshot, promptReceipts });
           return;
         }
+        if (newAgentDraft?.id === task.id) {
+          newAgentDraft = undefined;
+          snapshot = { ...snapshot, tasks: [task, ...snapshot.tasks], workspaceOrder: openTab({ kind: 'agent', id: task.id }) };
+        }
         const timestamp = Math.floor(Date.now() / 1000);
+        if (action.action === 'steerPrompt') {
+          const entry: EntrySnapshot = { id: issueID(), kind: 'user', title: 'You · steered', body: prompt, timestamp, activityGroupID: action.activityGroupID };
+          publish({ ...snapshot, promptReceipts, tasks: snapshot.tasks.map(candidate => candidate.id === task.id
+            ? { ...candidate, updatedAt: timestamp, entries: [...candidate.entries, entry] } : candidate) });
+          return;
+        }
         if (task.isBusy || task.queuePaused || task.queuedPrompts.length > 0) {
           const queuedPrompt = { id: issueID(), text: prompt, status: 'queued' as const };
           publish({
@@ -496,7 +567,8 @@ export function installPreviewBridge(receive: (snapshot: AppSnapshot) => void): 
         updateTask(task.id, (candidate) => ({
           ...candidate,
           queuedPrompts: candidate.queuedPrompts.map((item) => item.id === action.id ? {
-            ...item, text: prompt, status: 'queued', error: undefined,
+            ...item, text: prompt,
+            ...(item.error && item.deliveryUncertain !== false ? { status: 'failed' as const } : { status: 'queued' as const, error: undefined }),
           } : item),
         }));
         return;
@@ -534,13 +606,18 @@ export function installPreviewBridge(receive: (snapshot: AppSnapshot) => void): 
         return;
       }
 
+      case 'sendQueuedPrompt':
       case 'steerQueuedPrompt': {
         const task = snapshot.tasks.find((candidate) => candidate.id === action.taskID);
         const queued = task?.queuedPrompts.find((item) => item.id === action.id);
-        if (!task?.canSteer || !queued || queued.status !== 'queued') return;
+        if (!task || !queued || queued.deliveryUncertain === true) return;
+        const steer = task.canSteer && queued.status === 'queued';
+        const start = action.action === 'sendQueuedPrompt' && task.canStartQueuedTurn &&
+          (queued.status === 'queued' || (queued.status === 'failed' && queued.deliveryUncertain === false));
+        if (!steer && !start) return;
         const timestamp = Math.floor(Date.now() / 1000);
         const entry: EntrySnapshot = {
-          id: issueID(), kind: 'user', title: 'You · steered', body: queued.text, timestamp,
+          id: issueID(), kind: 'user', title: steer ? 'You · steered' : 'You', body: queued.text, timestamp,
         };
         publish({
           ...snapshot,
@@ -583,7 +660,7 @@ export function installPreviewBridge(receive: (snapshot: AppSnapshot) => void): 
           tasks: snapshot.tasks.map((candidate) => candidate.id === task.id ? {
             ...candidate, status: 'Waiting', statusTone: 'orange', modelSelectable: true,
             updatedAt: timestamp, entries: [...candidate.entries, entry],
-            queuePaused: true, canSteer: false, isBusy: false, hasUnreadCompletion: false,
+            queuePaused: true, canStartQueuedTurn: true, canSteer: false, isBusy: false, hasUnreadCompletion: false,
           } : candidate),
         });
         return;
@@ -633,19 +710,23 @@ export function installPreviewBridge(receive: (snapshot: AppSnapshot) => void): 
       case 'setAppearance':
         publish({ ...snapshot, appearance: action.value });
         return;
+      case 'setBrowserAddressPlacement':
+        publish({ ...snapshot, browserAddressPlacement: action.value });
+        return;
       case 'setDefaultModel':
-        if (!isSelectableModel(action.modelID)) return;
-        publish({ ...snapshot, defaultModel: action.modelID });
+        if (!isSelectableModel(action.modelID, action.thinkingEffort)) return;
+        publish({ ...snapshot, defaultModel: action.modelID, defaultThinkingEffort: action.thinkingEffort });
         return;
       case 'prepareWebsiteModel':
         // Preview never opens a website or submits a prompt.
         return;
       case 'setTaskModel':
-        if (!isSelectableModel(action.modelID)) return;
-        if (!snapshot.tasks.some((task) => task.id === action.taskID && task.modelSelectable)) return;
+        if (!isSelectableModel(action.modelID, action.thinkingEffort)) return;
+        if (!taskByID(action.taskID)?.modelSelectable) return;
+        if (newAgentDraft?.id === action.taskID) newAgentDraft = { ...newAgentDraft, model: action.modelID, thinkingEffort: action.thinkingEffort };
         publish({
-          ...snapshot, defaultModel: action.modelID,
-          tasks: snapshot.tasks.map((task) => task.id === action.taskID ? { ...task, model: action.modelID } : task),
+          ...snapshot, defaultModel: action.modelID, defaultThinkingEffort: action.thinkingEffort,
+          tasks: snapshot.tasks.map((task) => task.id === action.taskID ? { ...task, model: action.modelID, thinkingEffort: action.thinkingEffort } : task),
         });
         return;
       case 'setShowToolPayloads':
@@ -662,6 +743,6 @@ export function installPreviewBridge(receive: (snapshot: AppSnapshot) => void): 
   };
 
   window.addEventListener('localcodex-preview-action', onAction);
-  receive(snapshot);
+  publish(snapshot);
   return () => window.removeEventListener('localcodex-preview-action', onAction);
 }

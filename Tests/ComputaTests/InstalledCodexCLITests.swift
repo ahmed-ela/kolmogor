@@ -48,6 +48,98 @@ final class InstalledCodexCLITests: XCTestCase {
         XCTAssertNil(Version("0.171.0-alpha.01"))
     }
 
+    func testQuotaReadPrefersAllReportedBucketsAndFallsBackForOlderCLIs() throws {
+        let response = Data("""
+        {"result":{
+          "rateLimits":{"limitId":"codex","primary":{"usedPercent":32}},
+          "rateLimitsByLimitId":{
+            "codex":{"primary":{"usedPercent":32,"windowDurationMins":300,"resetsAt":1800000000},
+                     "secondary":{"usedPercent":76,"windowDurationMins":10080}},
+            "other":{"limitName":"Other models","primary":{"usedPercent":10},"secondary":null},
+            "creditsOnly":{"credits":{"balance":"100"}}
+          }
+        }}
+        """.utf8)
+        var session = CodexCLIUsage.Session()
+        let id = session.beginRead()
+        let buckets = try XCTUnwrap(session.completeRead(id, buckets: CodexCLIUsage.read(response)).buckets)
+        XCTAssertEqual(buckets.map(\.id), ["codex", "other"])
+        XCTAssertEqual(buckets[0].primary, .init(usedPercent: 32, windowDurationMins: 300, resetsAt: 1_800_000_000))
+        XCTAssertEqual(buckets[0].secondary?.usedPercent, 76)
+        XCTAssertNil(buckets[0].secondary?.resetsAt)
+        XCTAssertEqual(buckets[1].label, "Other models")
+        XCTAssertNil(buckets[1].secondary)
+
+        let legacy = Data(#"{"result":{"rateLimits":{"primary":{"usedPercent":100},"secondary":null}}}"#.utf8)
+        XCTAssertEqual(try CodexCLIUsage.read(legacy).first?.id, "codex")
+        let noWindows = Data(#"{"result":{"rateLimits":{"primary":null,"secondary":null,"credits":{"balance":"15"}}}}"#.utf8)
+        XCTAssertEqual(try CodexCLIUsage.read(noWindows), [])
+        XCTAssertThrowsError(try CodexCLIUsage.read(Data(#"{"error":{"code":-32601}}"#.utf8)))
+    }
+
+    func testQuotaNotificationsPreserveOtherBucketsAndCannotReviveInvalidatedRead() throws {
+        let original = try XCTUnwrap(CodexCLIUsage.notification(["rateLimits": [
+            "limitId": "codex", "primary": ["usedPercent": 25]
+        ]]))
+        let updated = try XCTUnwrap(CodexCLIUsage.notification(["rateLimits": [
+            "limitId": "codex", "primary": ["usedPercent": 73]
+        ]]))
+        let other = try XCTUnwrap(CodexCLIUsage.notification(["rateLimits": [
+            "limitId": "other", "secondary": ["usedPercent": 29]
+        ]]))
+        XCTAssertNil(CodexCLIUsage.notification(["rateLimits": ["primary": ["usedPercent": "wrong type"]]]))
+
+        var session = CodexCLIUsage.Session()
+        let read = session.beginRead()
+        _ = session.apply(updated)
+        let received = session.completeRead(read, buckets: [original, other])
+        XCTAssertEqual(received.buckets, [updated, other])
+        XCTAssertEqual(session.apply(original).buckets, [original, other])
+
+        let nextRead = session.beginRead()
+        let signedOut = session.invalidate()
+        let stale = session.completeRead(nextRead, buckets: [original])
+        XCTAssertEqual(stale.revision, signedOut.revision)
+        XCTAssertNil(stale.buckets)
+    }
+
+    func testClearedQuotaWindowStaysClearedAcrossAnOlderRead() throws {
+        let used = try XCTUnwrap(CodexCLIUsage.notification(["rateLimits": [
+            "limitId": "codex", "primary": ["usedPercent": 99]
+        ]]))
+        let other = try XCTUnwrap(CodexCLIUsage.notification(["rateLimits": [
+            "limitId": "other", "primary": ["usedPercent": 10]
+        ]]))
+        var session = CodexCLIUsage.Session()
+        _ = session.apply(used)
+        _ = session.apply(other)
+        let read = session.beginRead()
+        let cleared = try XCTUnwrap(CodexCLIUsage.notification(["rateLimits": [
+            "limitId": "codex", "primary": NSNull(), "secondary": NSNull()
+        ]]))
+        XCTAssertEqual(session.apply(cleared).buckets, [other])
+        XCTAssertEqual(session.completeRead(read, buckets: [used, other]).buckets, [other])
+        XCTAssertNil(CodexCLIUsage.notification(["rateLimits": [:]]))
+    }
+
+    func testThinkingEffortsComeFromEachModelAndLegacyCatalogsStillLoad() async throws {
+        let page = try JSONDecoder().decode(InstalledCodexCLI.Page.self, from: Data(#"""
+        {"data":[
+          {"model":"one","displayName":"One","hidden":false,"supportedReasoningEfforts":[{"reasoningEffort":"low"},{"reasoningEffort":"ultra"},{"reasoningEffort":"low"}],"defaultReasoningEffort":"low"},
+          {"model":"two","displayName":"Two","hidden":false,"supportedReasoningEfforts":[{"reasoningEffort":"medium"}],"defaultReasoningEffort":"ultra"},
+          {"model":"legacy","displayName":"Legacy","hidden":false}
+        ]}
+        """#.utf8))
+        let options = try await InstalledCodexCLI.models { _ in page }
+        XCTAssertEqual(options.map(\.thinkingEfforts), [["low", "ultra"], ["medium"], nil])
+        XCTAssertEqual(options.map(\.defaultThinkingEffort), ["low", nil, nil])
+        XCTAssertTrue(options[0].allowsThinkingEffort("ultra"))
+        XCTAssertFalse(options[1].allowsThinkingEffort("ultra"))
+        XCTAssertFalse(options[2].allowsThinkingEffort("low"))
+        XCTAssertTrue(options[2].allowsThinkingEffort(nil))
+        XCTAssertFalse(LocalModelOption.availableForNewPrompt(options[1].id, thinkingEffort: "ultra", in: options))
+    }
+
     func testPickerLoadsEveryVisibleModelAcrossPagesAndRejectsRepeatedCursor() async throws {
         typealias Page = InstalledCodexCLI.Page
         let one = Page.Model(model: "one", displayName: "First", description: nil, hidden: false)
@@ -80,6 +172,7 @@ final class InstalledCodexCLITests: XCTestCase {
             let snapshot = WebUISnapshot(state: state)
             let setup = snapshot.providerSetups.first { $0.route == InstalledCodexCLI.route }
             XCTAssertEqual(setup?.connected, false)
+            XCTAssertEqual(setup?.checkStatus, .signInRequired)
             XCTAssertEqual(setup?.detail, InstalledCodexCLI.Failure.signedOut.localizedDescription)
             XCTAssertFalse(snapshot.modelOptions.contains { InstalledCodexCLI.slug($0.id) != nil })
         }
@@ -94,8 +187,10 @@ final class InstalledCodexCLITests: XCTestCase {
         var config = CodexAppServerRuntime.Configuration.localQwen
         config.codexHomePath = root.path
         config.workspacePath = root.appendingPathComponent("Workspace").path
+        config.protocolTracePath = root.appendingPathComponent("wire.jsonl").path
         let runtime = SelectableCodexRuntime(configuration: config)
-        let state = AppState(tasks: [], runtime: runtime, preferences: isolatedTestPreferences())
+        let preferences = isolatedTestPreferences()
+        let state = AppState(tasks: [], runtime: runtime, preferences: preferences)
         state.startRuntimeIfNeeded()
         do {
             try await waitUntil {
@@ -107,10 +202,14 @@ final class InstalledCodexCLITests: XCTestCase {
             let snapshot = WebUISnapshot(state: state)
             XCTAssertTrue(snapshot.providerSetups.contains { $0.route == "cli/codex" && $0.connected }, state.installedCLIError ?? "")
             let options = snapshot.modelOptions.filter { InstalledCodexCLI.slug($0.id) != nil }
-            let model = try XCTUnwrap(options.first)
+            let model = try XCTUnwrap(options.first { ($0.thinkingEfforts?.count ?? 0) > 1 })
+            let effort = try XCTUnwrap(model.thinkingEfforts?.first { $0 != model.defaultThinkingEffort })
             state.createTask()
             let id = try XCTUnwrap(state.selectedTaskID)
-            XCTAssertTrue(state.setTaskModel(model.id, taskID: id))
+            XCTAssertFalse(state.setTaskModel(model.id, taskID: id, thinkingEffort: "unadvertised"))
+            XCTAssertTrue(state.setTaskModel(model.id, taskID: id, thinkingEffort: effort))
+            XCTAssertEqual(state.selectedTask?.thinkingEffort, effort)
+            XCTAssertEqual(state.defaultThinkingEffort, effort)
             let marker = "COMPUTA-" + UUID().uuidString.prefix(8)
             let sent = await state.submit(prompt: "Reply with exactly " + marker + " and use no tools.", toTaskID: id)
             XCTAssertTrue(sent, state.selectedTask?.entries.last?.body ?? "")
@@ -122,7 +221,12 @@ final class InstalledCodexCLITests: XCTestCase {
             }
             let thread = try XCTUnwrap(state.selectedTask?.runtimeThreadID)
             print("Kolmogor CLI live: \(options.count) models; \(model.label); reply \(marker)")
-            let next = try XCTUnwrap(options.dropFirst().first)
+            do {
+                try await runtime.submit(prompt: "This stale choice must fail before dispatch.", toTaskID: id,
+                                         modelID: model.id, accessMode: .askEveryTime, thinkingEffort: "unadvertised")
+                XCTFail("Submitted an effort missing from the live model catalog")
+            } catch AgentRuntimeCapabilityError.thinkingEffortUnsupported { }
+            let next = try XCTUnwrap(options.first { $0.id != model.id && $0.defaultThinkingEffort != nil })
             XCTAssertTrue(state.setTaskModel(next.id, taskID: id))
             let secondMarker = "SWITCH-" + UUID().uuidString.prefix(8)
             let nextSent = await state.submit(prompt: "Reply with exactly " + secondMarker + " and use no tools.", toTaskID: id)
@@ -133,6 +237,14 @@ final class InstalledCodexCLITests: XCTestCase {
             }
             print("Kolmogor CLI switch: \(next.label); reply \(secondMarker)")
             XCTAssertEqual(state.selectedTask?.runtimeThreadID, thread)
+            let trace = try AppServerWireTrace.load(URL(fileURLWithPath: try XCTUnwrap(config.protocolTracePath) + ".installed-cli"))
+            let turns = trace.messages.filter { $0.direction == .clientToServer && $0.method == "turn/start" }
+                .compactMap { $0.object["params"] as? [String: Any] }
+            XCTAssertEqual(turns.compactMap { $0["model"] as? String }, [model.id, next.id].compactMap(InstalledCodexCLI.slug))
+            XCTAssertEqual(turns.compactMap { $0["effort"] as? String }, [effort, try XCTUnwrap(next.defaultThinkingEffort)])
+            print("Verified turn/start efforts: explicit \(effort), provider default \(next.defaultThinkingEffort ?? "")")
+            let idleChoice = try XCTUnwrap(next.thinkingEfforts?.first { $0 != next.defaultThinkingEffort })
+            XCTAssertTrue(state.setTaskModel(next.id, taskID: id, thinkingEffort: idleChoice))
             let stopped = await state.shutdownRuntime()
             XCTAssertTrue(stopped.succeeded, stopped.issues.joined(separator: ", "))
             let reopened = SelectableCodexRuntime(configuration: config)
@@ -140,6 +252,10 @@ final class InstalledCodexCLITests: XCTestCase {
                 let chats = try await reopened.loadTasks()
                 XCTAssertEqual(chats.map(\.id), [thread])
                 XCTAssertEqual(chats.first?.model, next.id)
+                let relaunched = AppState(tasks: [], runtime: nil, preferences: preferences)
+                relaunched.replaceTasks(with: chats)
+                XCTAssertEqual(relaunched.tasks.first?.thinkingEffort, idleChoice)
+                XCTAssertEqual(relaunched.presentNewAgent().thinkingEffort, idleChoice)
                 XCTAssertTrue(chats.first?.entries.contains { $0.kind == .assistant && $0.body.contains(secondMarker) } == true)
                 XCTAssertTrue(chats.first?.entries.contains { $0.kind == .assistant && $0.body.contains(marker) } == true)
             } catch { _ = await reopened.shutdown(); throw error }
@@ -147,8 +263,66 @@ final class InstalledCodexCLITests: XCTestCase {
         } catch { _ = await state.shutdownRuntime(); throw error }
     }
 
-    private func waitUntil(_ condition: () throws -> Bool) async throws {
-        let limit = ContinuousClock.now.advanced(by: .seconds(70))
+    func testLiveCodexExplainsRealMacOSAccessibilityDenial() async throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["KOLMOGOR_LIVE_CODEX_AX_DENIAL"] == "1",
+            "Requires signed-in GPT-6.2-Sol, running Kolmogor, and a test host without Accessibility permission.")
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("KolmogorAX-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        var config = CodexAppServerRuntime.Configuration.localQwen
+        config.codexHomePath = root.path
+        config.workspacePath = root.appendingPathComponent("Workspace").path
+        let runtime = SelectableCodexRuntime(configuration: config)
+        let state = AppState(tasks: [], runtime: runtime, preferences: isolatedTestPreferences())
+        do {
+            state.startRuntimeIfNeeded()
+            try await waitUntil {
+                if case .failed(let error) = state.connectionState { throw NSError(domain: error, code: 1) }
+                if case .connected = state.connectionState { return true }
+                return false
+            }
+            await state.refreshInstalledCLIModels()
+            let model = try XCTUnwrap(WebUISnapshot(state: state).modelOptions.first {
+                InstalledCodexCLI.slug($0.id) == "gpt-6.2-sol"
+            })
+            state.createTask()
+            let id = try XCTUnwrap(state.selectedTaskID)
+            XCTAssertTrue(state.setTaskModel(model.id, taskID: id))
+            XCTAssertTrue(state.setAccessMode(.fullAccess))
+            let submitted = await state.submit(prompt: """
+                Check whether you can inspect the running Kolmogor app (com.ahmedelamin.LocalCodex).
+                Use computer_v2_open with activation none once. Do not activate the app, read its contents, or use other tools.
+                Tell me whether the inspection was possible.
+                """, toTaskID: id)
+            XCTAssertTrue(submitted)
+            try await waitUntil(timeout: .seconds(180)) {
+                guard let task = state.selectedTask else { return false }
+                if task.status == .failed { throw NSError(domain: task.entries.last?.body ?? "Turn failed", code: 2) }
+                return [.waiting, .completed].contains(task.status) && task.entries.contains { $0.turnID != nil && $0.id.hasPrefix("computer-outcome:") }
+            }
+            let task = try XCTUnwrap(state.selectedTask)
+            func check(_ entries: [TimelineEntry]) throws {
+                let failed = entries.filter { $0.toolEvent?.name == NativeAccessibilityDenial.tool && $0.toolEvent?.status == .failed }
+                XCTAssertEqual(failed.map(\.body), [NativeAccessibilityDenial.error])
+                let reply = try XCTUnwrap(entries.last { $0.kind == .assistant && $0.assistantPhase == "final_answer" })
+                XCTAssertEqual(NativeAccessibilityDenial.projectedReply(reply.body), reply.body)
+            }
+            XCTAssertEqual(task.status, .waiting)
+            try check(task.entries)
+            let thread = try XCTUnwrap(task.runtimeThreadID)
+            _ = await state.shutdownRuntime()
+            let reopened = SelectableCodexRuntime(configuration: config)
+            do {
+                let tasks = try await reopened.loadTasks()
+                let restored = try XCTUnwrap(tasks.first { $0.id == thread })
+                XCTAssertEqual(restored.status, .waiting)
+                try check(restored.entries)
+            } catch { _ = await reopened.shutdown(); throw error }
+            _ = await reopened.shutdown()
+        } catch { _ = await state.shutdownRuntime(); throw error }
+    }
+
+    private func waitUntil(timeout: Duration = .seconds(70), _ condition: () throws -> Bool) async throws {
+        let limit = ContinuousClock.now.advanced(by: timeout)
         while try !condition() {
             guard ContinuousClock.now < limit else { throw NSError(domain: "Timed out waiting for Kolmogor", code: 3) }
             try await Task.sleep(for: .milliseconds(100))

@@ -12,7 +12,7 @@ const tool = (id: string, status = 'Succeeded', changes: Partial<EntrySnapshot> 
 const task = (entries: EntrySnapshot[], changes: Partial<TaskSnapshot> = {}): TaskSnapshot => ({
   id: 'task-one', title: 'Test task', summary: '', status: 'Running', statusTone: 'blue', updatedAt: 100,
   workspace: '', model: 'test-model', modelSelectable: true, entries,
-  queuedPrompts: [], queuePaused: false, canSteer: true, isBusy: true, hasUnreadCompletion: false, ...changes,
+  queuedPrompts: [], queuePaused: false, canStartQueuedTurn: false, canSteer: true, isBusy: true, hasUnreadCompletion: false, ...changes,
 });
 const activity = (rows: ActivityRow[]): ActivityGroup[] => rows.flatMap((row) => row.kind === 'activity' ? [row.group] : []);
 const outside = (rows: ActivityRow[]) => rows.filter((row): row is Extract<ActivityRow, { kind: 'entry' }> => row.kind === 'entry');
@@ -22,7 +22,7 @@ describe('activity timeline', () => {
     expect(activityTimeline(task([], { status: 'Draft', isBusy: false }))).toEqual([]);
   });
 
-  test('a running user turn gets one open preparation group before tools or reasoning arrive', () => {
+  test('a running user turn gets one collapsed-by-default preparation group before tools or reasoning arrive', () => {
     const rows = activityTimeline(task([entry('prompt', 'user')], { activeTurnStartedAt: 90 }));
     expect(rows.map((row) => row.kind)).toEqual(['entry', 'activity']);
     const [group] = activity(rows);
@@ -30,16 +30,16 @@ describe('activity timeline', () => {
     expect(group.entries).toEqual([]);
     expect(group.startedAt).toBe(90);
     expect(group.isRunning).toBe(true);
-    expect(activityDisclosureOpen(group.isRunning, group.hasFinalAnswer)).toBe(true);
+    expect(activityDisclosureOpen(group.isRunning, group.hasFinalAnswer)).toBe(false);
   });
 
-  test('approval Waiting remains automatically open while its active-turn clock exists', () => {
+  test('approval Waiting stays running with default collapsed disclosure while its active-turn clock exists', () => {
     const rows = activityTimeline(task([entry('prompt', 'user'), tool('approve', 'Needs approval')], {
       status: 'Waiting', activeTurnStartedAt: 90,
     }));
     const [group] = activity(rows);
     expect(group.isRunning).toBe(true);
-    expect(activityDisclosureOpen(group.isRunning, group.hasFinalAnswer)).toBe(true);
+    expect(activityDisclosureOpen(group.isRunning, group.hasFinalAnswer)).toBe(false);
     expect(outside(rows).map(({ entry }) => entry.id)).toEqual(['prompt']);
     expect(group.entries.map(({ id }) => id)).toEqual(['approve']);
   });
@@ -249,6 +249,33 @@ describe('activity timeline', () => {
     expect(activityDisclosureOpen(group.isRunning, group.hasFinalAnswer)).toBe(false);
     expect(outside(rows).map(({ entry }) => entry.id)).toEqual(['prompt', 'error']);
     expect(group.entries.map(({ id }) => id)).toEqual(['failed']);
+  });
+
+  test('a confirmed close stays inspectable once in the original collapsed Worked group', () => {
+    const close = tool('close', 'Succeeded', { activityGroupID: 'one' });
+    const receipt = entry('embedded-browser-cleanup:t1', 'system', {
+      title: 'Browser cleanup', body: 'Existing user tabs were preserved.', turnID: 't1', activityGroupID: 'one',
+    });
+    const rows = activityTimeline(task([
+      entry('one', 'user'), close, entry('answer', 'assistant', { activityGroupID: 'one', assistantPhase: 'final_answer' }),
+      entry('two', 'user'), receipt,
+    ], { status: 'Completed', isBusy: false }));
+    expect(outside(rows).map(r => r.entry.id)).toEqual(['one', 'answer', 'two']);
+    const [group] = activity(rows);
+    expect(group.id).toBe('one');
+    expect(group.entries).toEqual([close, receipt]);
+    expect(activityDisclosureOpen(group.isRunning, group.hasFinalAnswer)).toBe(false);
+  });
+
+  test('close failures, unsaved receipts and unrelated notices remain visible outside Worked', () => {
+    for (const body of ['A browser tab could not be closed.', 'Cleanup receipt could not be saved.']) {
+      const warning = entry('embedded-browser-cleanup:t1', 'system', { title: 'Browser cleanup unconfirmed', turnID: 't1', body });
+      const other = entry('other', 'system', { title: 'Browser cleanup', turnID: 't1' });
+      const rows = activityTimeline(task([entry('one', 'user'), tool('close'), warning, other], { status: 'Waiting', isBusy: false }));
+      expect(outside(rows).map(r => r.entry)).toContain(warning);
+      expect(outside(rows).map(r => r.entry)).toContain(other);
+      expect(activity(rows)[0].entries.map(e => e.id)).toEqual(['close']);
+    }
   });
 
   test('a completed text-only turn has no empty activity group and keeps its metadata', () => {

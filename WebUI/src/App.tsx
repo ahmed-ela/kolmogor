@@ -2,7 +2,6 @@ import { useEffect, useRef, useState } from 'octane';
 import { Button } from '@octanejs/shadcn/Button';
 import { Textarea } from '@octanejs/shadcn/Textarea';
 import { NativeSelect, NativeSelectOption } from '@octanejs/shadcn/NativeSelect';
-import { Badge } from '@octanejs/shadcn/Badge';
 import { Switch } from '@octanejs/shadcn/Switch';
 import {
   DropdownMenu,
@@ -12,20 +11,26 @@ import {
   DropdownMenuTrigger,
 } from '@octanejs/shadcn/DropdownMenu';
 import { Icon } from './Icon';
+import { agentAvatarURL } from './AgentAvatar';
+import { AgentMenu } from './AgentMenu';
 import { useConversationDrafts } from './conversationDrafts';
 import { WorkspaceSidebar, sidebarIsCompact } from './WorkspaceSidebar';
 import { copyText } from './clipboard';
 import { ReviewPanel } from './ReviewPanel';
 import { ModelLabel, ModelSelector } from './ModelSelector';
+import { CodexCLIUsage, SelectedCLIUsage, codexModelBuckets, isCodexCLIModel } from './CodexCLIUsage';
 import { WebsiteSessionCleanupControl } from './WebsiteSessionCleanupControl';
 import { fileChangeSummary } from './reviewDiff';
 import { ResponseMarkdown } from './ResponseMarkdown';
+import { updateWithResponseSelection } from './responseSelection';
 import { ActivityDisclosure, activityLabel } from './ActivityDisclosure';
 import { activityTimeline, systemMessageText, type ActivityGroup, type ConversationEntry } from './activityTimeline';
 import { formatWorkedFor } from './duration';
-import { observeDisplayedCompletion } from './completionAcknowledgment';
+import { displayedConversationID, observeDisplayedCompletion } from './completionAcknowledgment';
 import { previewSnapshot, installPreviewBridge } from './preview';
 import {
+  composerKeyAction,
+  composerPrimaryAction,
   dropQueuedPrompt,
   isValidPrompt,
   moveQueuedPrompt,
@@ -86,22 +91,31 @@ const toolNames: Record<string, string> = {
   computer_v2_ax: 'Interact with interface', computer_v2_set_text: 'Enter text',
   computer_v2_click: 'Click target', computer_v2_pointer: 'Move pointer',
   computer_v2_keypress: 'Press keys', computer_v2_type: 'Type text',
+  agent_list: 'List agents', agent_create: 'Create agent',
+  agent_select: 'Switch agent', agent_start_fresh: 'Start fresh conversation',
+  agent_rename: 'Rename agent', agent_delete: 'Delete agent',
+  agent_set_avatar: 'Update agent avatar', agent_delete_avatar: 'Remove agent avatar',
+  browser_tab_list: 'List browser tabs', browser_tab_create: 'Open browser tab',
+  browser_tab_select: 'Switch browser tab', browser_tab_close: 'Close browser tab',
+  browser_tab_navigate: 'Navigate browser tab', browser_tab_pin: 'Pin browser tab',
+  browser_tab_reopen: 'Reopen closed tab', browser_tab_reorder: 'Reorder browser tab',
+  browser_pane: 'Toggle browser pane',
+  browser_tabs: 'Inspect browser tabs', browser_open: 'Open background tab',
+  browser_bind: 'Bind browser tab', browser_navigate: 'Navigate page',
+  browser_read: 'Read webpage', browser_continue: 'Continue reading webpage',
+  browser_click: 'Click webpage control', browser_fill: 'Fill webpage field',
+  browser_wait: 'Wait for webpage', browser_close: 'Release browser tab',
 };
 
-function TaskToolbar({ task, rowHeight, onNewChat }: { task?: TaskSnapshot; rowHeight?: number; onNewChat?: () => void }) {
+function TaskToolbar({ task, snapshot, allowFresh, rowHeight }: { snapshot: AppSnapshot; allowFresh: boolean; task?: TaskSnapshot; rowHeight?: number }) {
+  const avatar = task ? agentAvatarURL(snapshot, task.id) : undefined;
   return (
     <header className="task-toolbar" style={rowHeight ? { height: `${rowHeight}px` } : undefined}>
       <div className="toolbar-title-block">
-        {task ? <strong>{task.title === 'Untitled task' ? 'New task' : task.title}</strong> : null}
-        {task?.workspace && task.workspace !== 'No workspace selected' ? <span className="toolbar-workspace" title={task.workspace}>{task.workspace.split('/').filter(Boolean).at(-1) ?? task.workspace}</span> : null}
+        {task && <strong>{snapshot.agentNames?.[task.id] || (task.title === 'Untitled task' ? 'New agent' : task.title)}</strong>}
       </div>
       <div className="toolbar-actions">
         {showProjectFolderPicker && task?.status === 'Draft' && task.entries.length === 0 && !task.isBusy ? <Button variant="ghost" size="sm" onClick={() => post({ action: 'chooseTaskWorkspace', taskID: task.id })}>Choose folder</Button> : null}
-        {task && task.status !== 'Draft' && task.status !== 'Completed' ? (
-          <Badge variant="secondary" className={`status-label ${toneClass(task.statusTone)}`}>
-            <span className="status-dot" />{task.status}
-          </Badge>
-        ) : null}
         {/* Temporarily hide the Changes and inspector buttons.
         {task ? <Button variant="ghost" size="sm" className={`review-toolbar-button ${snapshot.isReviewPresented ? 'active' : ''}`}
           aria-label="Toggle changes" aria-pressed={Boolean(snapshot.isReviewPresented)} onClick={() => post({ action: 'toggleReview' })}>
@@ -117,9 +131,9 @@ function TaskToolbar({ task, rowHeight, onNewChat }: { task?: TaskSnapshot; rowH
           <Icon name="info" size={18} />
         </Button>
         */}
-        {onNewChat && <Button variant="ghost" size="icon-xs" aria-label="New chat" title="New chat (⇧⌘N)" onClick={onNewChat}>
-          <Icon name="compose" size={16} />
-        </Button>}
+        {task && <AgentMenu key={task.id} taskID={task.id} name={task.title} profile={snapshot.selectedAgentProfile}
+          avatarURL={avatar} canStartFresh={Boolean(snapshot.canStartFresh && allowFresh)}
+          canDelete={!snapshot.mixesBrowserTabsInSidebar} post={post} />}
       </div>
     </header>
   );
@@ -188,14 +202,19 @@ function MessageActions({ timestamp, label, copy }: { timestamp: number; label: 
   </div>;
 }
 
+function selectEntryFromKeyboard(event: KeyboardEvent, id: string) {
+  if (event.target !== event.currentTarget || (event.key !== 'Enter' && event.key !== ' ')) return;
+  event.preventDefault();
+  post({ action: 'selectEntry', id });
+}
+
 function UserMessage({ entry, selected }: { entry: EntrySnapshot; selected: boolean }) {
   return (
-    <article className={`message-row user-message ${selected ? 'selected' : ''}`}>
-      <Button variant="secondary" className="user-bubble"
-        onClick={() => post({ action: 'selectEntry', id: entry.id })}
-        aria-label={`You: ${entry.body}`}>
-        {entry.body}
-      </Button>
+    <article className={`message-row user-message ${selected ? 'selected' : ''}`}
+      tabIndex={0} aria-label={`You: ${entry.body}`}
+      onClick={() => post({ action: 'selectEntry', id: entry.id })}
+      onKeyDown={event => selectEntryFromKeyboard(event, entry.id)}>
+      <p className="user-bubble">{entry.body}</p>
       <MessageActions timestamp={entry.timestamp} label="Copy message" copy={() => copyText(entry.body)} />
     </article>
   );
@@ -229,9 +248,10 @@ function TimelineEntry({
   return (
     <article
       className={`message-row assistant-message ${selected ? 'selected' : ''}`}
+      data-entry-id={entry.id}
       onClick={() => post({ action: 'selectEntry', id: entry.id })}
       tabIndex={0}
-      onKeyDown={(event) => { if (event.target === event.currentTarget && (event.key === 'Enter' || event.key === ' ')) { event.preventDefault(); post({ action: 'selectEntry', id: entry.id }); } }}
+      onKeyDown={event => selectEntryFromKeyboard(event, entry.id)}
       aria-label="Assistant response"
     >
       {!hideAnswerDuration && entry.workedForSeconds != null && Number.isFinite(entry.workedForSeconds) && entry.workedForSeconds >= 0
@@ -258,20 +278,10 @@ function queueStatusLabel(item: QueuedPromptSnapshot) {
 }
 
 function PromptQueue({ task }: { task: TaskSnapshot }) {
-  const [editDrafts, setEditDrafts] = useState<Record<string, QueueEditDraft>>({});
+  const [localEdit, setTaskEdit] = useState<QueueEditDraft | undefined>(undefined);
   const [draggedID, setDraggedID] = useState<string | null>(null);
   const nativeEditingItem = task.queuedPrompts.find((item) => item.status === 'editing');
-  const editDraft = editDrafts[task.id]
-    ?? (nativeEditingItem ? { id: nativeEditingItem.id, text: nativeEditingItem.text } : undefined);
-
-  const setTaskEdit = (draft?: QueueEditDraft) => {
-    setEditDrafts((current) => {
-      const next = { ...current };
-      if (draft) next[task.id] = draft;
-      else delete next[task.id];
-      return next;
-    });
-  };
+  const editDraft = localEdit ?? (nativeEditingItem ? { id: nativeEditingItem.id, text: nativeEditingItem.text } : undefined);
 
   const beginEdit = (item: QueuedPromptSnapshot) => {
     if (item.status === 'sending' || (editDraft && editDraft.id !== item.id)) return;
@@ -281,14 +291,14 @@ function PromptQueue({ task }: { task: TaskSnapshot }) {
 
   const cancelEdit = (id: string) => {
     post({ action: 'cancelQueueEdit', taskID: task.id, id });
-    setTaskEdit();
+    setTaskEdit(undefined);
   };
 
   const saveEdit = (id: string) => {
     const prompt = editDraft?.id === id ? editDraft.text.trim() : '';
     if (!isValidPrompt(prompt)) return;
     post({ action: 'editQueuedPrompt', taskID: task.id, id, prompt });
-    setTaskEdit();
+    setTaskEdit(undefined);
   };
 
   const move = (id: string, direction: -1 | 1) => {
@@ -341,13 +351,16 @@ function PromptQueue({ task }: { task: TaskSnapshot }) {
           <span>{hasUncertainFailure
             ? 'Delivery is uncertain and may already have happened. Review this message before resuming or resending.'
             : hasFailure
-              ? 'The message was not sent. Choose a model or fix the connection, then resume manually.'
-              : 'The queue is paused after this task stopped. Review it, then resume manually.'}</span>
+              ? 'The message was not sent. After fixing the error, send one message or resume the queue.'
+              : 'The queue is paused. Send one message or resume the queue.'}</span>
         </div>
       ) : null}
       <div className="queue-list">
         {task.queuedPrompts.map((item, index) => {
           const locked = item.status === 'sending';
+          const canRetry = item.status === 'failed' && item.deliveryUncertain === false;
+          const canSend = item.deliveryUncertain !== true &&
+            (task.canStartQueuedTurn || (item.status === 'queued' && task.canSteer));
           const editing = !locked && editDraft?.id === item.id;
           const canMoveUp = !locked && !editing && index > 0 && task.queuedPrompts[index - 1]?.status !== 'sending';
           const canMoveDown = !locked && !editing && index < task.queuedPrompts.length - 1;
@@ -375,7 +388,11 @@ function PromptQueue({ task }: { task: TaskSnapshot }) {
                     rows={2}
                     maxLength={200000}
                     aria-label="Edit queued message"
-                    onInput={(event) => setTaskEdit({ id: item.id, text: (event.currentTarget as HTMLTextAreaElement).value })}
+                    onInput={(event) => {
+                      const text = (event.currentTarget as HTMLTextAreaElement).value;
+                      setTaskEdit({ id: item.id, text });
+                      post({ action: 'setQueueEditDraft', taskID: task.id, id: item.id, text });
+                    }}
                     onKeyDown={(event) => {
                       if (event.key === 'Escape' && !event.isComposing && !event.repeat) {
                         event.preventDefault();
@@ -403,42 +420,56 @@ function PromptQueue({ task }: { task: TaskSnapshot }) {
                 </div>
               )}
               {!editing ? (
-                <DropdownMenu>
-                  <DropdownMenuTrigger asChild>
+                <div className="queue-item-actions">
+                  {(item.status === 'queued' || canRetry) && (
                     <Button
                       variant="ghost"
-                      size="icon-xs"
-                      className="queue-menu-trigger"
-                      disabled={locked}
-                      aria-label={`Actions for queued message ${index + 1}`}
+                      size="xs"
+                      disabled={!canSend}
+                      aria-label={`Send queued message ${index + 1} now`}
+                      title={canSend ? (task.canSteer ? 'Send into the current turn' : 'Start a new turn with this message') : 'The agent cannot take a message right now'}
+                      onClick={() => post({ action: 'sendQueuedPrompt', taskID: task.id, id: item.id })}
                     >
-                      <Icon name="more" size={15} />
+                      <Icon name="send" size={14} /> Send
                     </Button>
-                  </DropdownMenuTrigger>
-                  <DropdownMenuContent align="end" className="queue-menu-content">
-                    {task.canSteer && item.status === 'queued' ? (
-                      <>
-                        <DropdownMenuItem onSelect={() => post({ action: 'steerQueuedPrompt', taskID: task.id, id: item.id })}>
-                          <Icon name="steer" size={14} /> Steer into current turn
-                        </DropdownMenuItem>
-                        <DropdownMenuSeparator />
-                      </>
-                    ) : null}
-                    <DropdownMenuItem disabled={!canMoveUp} onSelect={() => move(item.id, -1)}>
-                      <Icon name="send" size={14} /> Move up
-                    </DropdownMenuItem>
-                    <DropdownMenuItem disabled={!canMoveDown} onSelect={() => move(item.id, 1)}>
-                      <Icon name="down" size={14} /> Move down
-                    </DropdownMenuItem>
-                    <DropdownMenuSeparator />
-                    <DropdownMenuItem disabled={Boolean(editDraft && editDraft.id !== item.id)} onSelect={() => beginEdit(item)}>
-                      <Icon name="edit" size={14} /> Edit
-                    </DropdownMenuItem>
-                    <DropdownMenuItem variant="destructive" onSelect={() => post({ action: 'deleteQueuedPrompt', taskID: task.id, id: item.id })}>
-                      <Icon name="delete" size={14} /> Delete
-                    </DropdownMenuItem>
-                  </DropdownMenuContent>
-                </DropdownMenu>
+                  )}
+                  <DropdownMenu>
+                    <DropdownMenuTrigger asChild>
+                      <Button
+                        variant="ghost"
+                        size="icon-xs"
+                        className="queue-menu-trigger"
+                        disabled={locked}
+                        aria-label={`Actions for queued message ${index + 1}`}
+                      >
+                        <Icon name="more" size={15} />
+                      </Button>
+                    </DropdownMenuTrigger>
+                    <DropdownMenuContent align="end" className="queue-menu-content">
+                      {task.canSteer && item.status === 'queued' ? (
+                        <>
+                          <DropdownMenuItem onSelect={() => post({ action: 'steerQueuedPrompt', taskID: task.id, id: item.id })}>
+                            <Icon name="steer" size={14} /> Steer into current turn
+                          </DropdownMenuItem>
+                          <DropdownMenuSeparator />
+                        </>
+                      ) : null}
+                      <DropdownMenuItem disabled={!canMoveUp} onSelect={() => move(item.id, -1)}>
+                        <Icon name="send" size={14} /> Move up
+                      </DropdownMenuItem>
+                      <DropdownMenuItem disabled={!canMoveDown} onSelect={() => move(item.id, 1)}>
+                        <Icon name="down" size={14} /> Move down
+                      </DropdownMenuItem>
+                      <DropdownMenuSeparator />
+                      <DropdownMenuItem disabled={Boolean(editDraft && editDraft.id !== item.id)} onSelect={() => beginEdit(item)}>
+                        <Icon name="edit" size={14} /> Edit
+                      </DropdownMenuItem>
+                      <DropdownMenuItem variant="destructive" onSelect={() => post({ action: 'deleteQueuedPrompt', taskID: task.id, id: item.id })}>
+                        <Icon name="delete" size={14} /> Delete
+                      </DropdownMenuItem>
+                    </DropdownMenuContent>
+                  </DropdownMenu>
+                </div>
               ) : null}
             </div>
           );
@@ -469,7 +500,7 @@ function Composer({
   setValue: (value: string) => void;
   pending: boolean;
   submissionError?: string;
-  onSubmit: () => void;
+  onSubmit: (mode: 'submit' | 'steer') => void;
 }) {
   const textarea = useRef<HTMLTextAreaElement | null>(null);
   const websitePrepareDemand = useRef<{ taskID: string; model: string; at: number | null }>({ taskID: task.id, model: task.model, at: null });
@@ -488,6 +519,8 @@ function Composer({
   const willQueue = task.isBusy || task.queuePaused || queueActive;
   const selectedModel = snapshot.modelOptions.find((option) => option.id === task.model);
   const canSubmit = !pending && isValidPrompt(value) && (willQueue || task.modelSelectable && availableForNewPrompt(task.model, snapshot));
+  const primaryAction = composerPrimaryAction(task.status === 'Running', value, willQueue);
+  const stopsTask = primaryAction === 'stop';
   useEffect(() => {
     if (!textarea.current) return;
     textarea.current.style.height = 'auto';
@@ -496,20 +529,20 @@ function Composer({
 
   const submit = () => {
     if (!canSubmit) return;
-    onSubmit();
+    onSubmit('submit');
   };
 
   return (
     <div className="composer-zone">
       <WebsiteSessionCleanupControl task={task} blocked={snapshot.pendingApprovalCount > 0} post={post} />
-      <PromptQueue task={task} />
+      <PromptQueue key={task.id} task={task} />
       <div className="composer-shell">
         <Textarea
           ref={textarea}
           id="task-prompt"
           value={value}
           rows={2}
-          placeholder={task.isBusy ? 'Type your next message to queue it…' : 'Ask a question or describe a task…'}
+          placeholder={task.canSteer && task.activeActivityGroupID ? 'Enter to queue · ⌘Enter to steer this turn' : task.isBusy ? 'Type your next message to queue it…' : 'Ask a question or describe a task…'}
           aria-label="Task prompt"
           maxLength={200000}
           onFocus={prepareWebsiteModel}
@@ -518,9 +551,10 @@ function Composer({
             prepareWebsiteModel();
           }}
           onKeyDown={(event) => {
-            if (shouldSubmitPromptKey(event)) {
+            const action = composerKeyAction(event, willQueue);
+            if (action) {
               event.preventDefault();
-              submit();
+              if (canSubmit) onSubmit(action);
             }
           }}
         />
@@ -530,36 +564,35 @@ function Composer({
               key={task.id}
               className="model-picker"
               label="Task model"
-              model={task.model}
-              boundToRuntime={task.hasBoundThread}
+              model={task.model} thinkingEffort={task.thinkingEffort}
               options={snapshot.modelOptions}
               setups={snapshot.providerSetups}
               canConnect={snapshot.canRefreshWebsiteModels === true}
               onConnect={(route) => post({ action: 'connectModelProvider', route })}
+              onCLISetup={(route, operation) => post({ action: 'manageCLISetup', route, operation })}
               onRefresh={post}
               disabled={!task.modelSelectable}
-              onSelect={(modelID) => post({ action: 'setTaskModel', taskID: task.id, modelID })}
+              onSelect={(modelID, thinkingEffort) => post({ action: 'setTaskModel', taskID: task.id, modelID, ...(thinkingEffort ? { thinkingEffort } : {}) })}
             />
+            {isCodexCLIModel(task.model) ? (
+              <CodexCLIUsage key={task.model} buckets={codexModelBuckets(task.model, snapshot.codexCLIUsage)}
+                refreshing={snapshot.codexCLIUsageRefreshing === true}
+                blocked={snapshot.pendingApprovalCount > 0}
+                onRefresh={() => post({ action: 'refreshCodexCLIUsage', taskID: task.id })} />
+            ) : <SelectedCLIUsage model={task.model} selection={{taskID: task.id}} busy={task.isBusy} blocked={snapshot.pendingApprovalCount > 0} />}
             {/* Model refresh controls are temporarily hidden; retain the component for later restoration.
             <WebsiteModelsRefresh model={task.model} canRefresh={snapshot.canRefreshWebsiteModels === true} refreshing={snapshot.websiteModelsRefreshing}
               onRefresh={post} />
             */}
           </div>
           <div className="composer-right">
-            {task.status === 'Running' ? (
-              <Button variant="outline" size="icon" className="stop-button" aria-label="Stop task" title="Stop task" onClick={() => post({ action: 'interruptTask', taskID: task.id })}>
-                <Icon name="pause" size={18} />
-              </Button>
-            ) : null}
-            {willQueue ? (
-              <Button size="sm" className="queue-send-button" disabled={!canSubmit} aria-label="Queue prompt" title="Queue message · Enter" onClick={submit}>
-                <Icon name="send" size={15} /> Queue
-              </Button>
-            ) : (
-              <Button size="icon" className="send-button" disabled={!canSubmit} aria-label="Send prompt" title="Send message · Enter" onClick={submit}>
-                <Icon name="send" size={19} />
-              </Button>
-            )}
+            <Button variant={stopsTask ? 'outline' : 'default'} size="icon" className="composer-action"
+              disabled={!stopsTask && !canSubmit}
+              aria-label={stopsTask ? 'Stop task' : primaryAction === 'queue' ? 'Queue prompt' : 'Send prompt'}
+              title={stopsTask ? 'Stop task' : primaryAction === 'queue' ? 'Queue message · Enter' : 'Send message · Enter'}
+              onClick={stopsTask ? () => post({ action: 'interruptTask', taskID: task.id }) : submit}>
+              <Icon name={stopsTask ? 'pause' : 'send'} size={stopsTask ? 18 : 19} />
+            </Button>
           </div>
         </div>
       </div>
@@ -599,8 +632,13 @@ function Conversation({ snapshot, task, draftState }: { snapshot: AppSnapshot; t
     const scroll = scrollRef.current;
     const content = contentRef.current;
     if (!scroll || !content) return;
+    const workspace = scroll.closest<HTMLElement>('.workspace');
     followingOutput.current = true;
     const follow = () => {
+      const gutter = (scroll.offsetWidth - scroll.clientWidth) + 'px';
+      if (workspace && workspace.style.getPropertyValue('--conversation-scrollbar') !== gutter) {
+        workspace.style.setProperty('--conversation-scrollbar', gutter);
+      }
       if (followingOutput.current) scroll.scrollTop = scroll.scrollHeight;
     };
     // A streaming reply grows without adding another entry. Observe its
@@ -609,9 +647,13 @@ function Conversation({ snapshot, task, draftState }: { snapshot: AppSnapshot; t
     observer.observe(content);
     observer.observe(scroll);
     follow();
-    return () => observer.disconnect();
+    return () => {
+      observer.disconnect();
+      workspace?.style.removeProperty('--conversation-scrollbar');
+    };
   }, [task.id]);
   const setDraft = (value: string) => {
+    post({ action: 'setComposerDraft', taskID: task.id, text: value });
     setDrafts((current) => ({ ...current, [task.id]: value }));
     setSubmissionErrors((current) => {
       if (!(task.id in current)) return current;
@@ -621,38 +663,48 @@ function Conversation({ snapshot, task, draftState }: { snapshot: AppSnapshot; t
     });
   };
 
-  const submitDraft = () => {
+  const submitDraft = (mode: 'submit' | 'steer') => {
     if (pendingSubmissions[task.id]) return;
     const draft = drafts[task.id] ?? '';
     const prompt = draft.trim();
     const canSubmit = task.modelSelectable && availableForNewPrompt(task.model, snapshot) || task.isBusy || task.queuePaused || task.queuedPrompts.length > 0;
     if (!canSubmit || !isValidPrompt(draft)) return;
 
-    followingOutput.current = true;
     const requestID = crypto.randomUUID();
-    setPendingSubmissions((current) => ({ ...current, [task.id]: { requestID, draft } }));
+    let action: NativeAction;
+    if (mode === 'steer') {
+      if (!task.canSteer || !task.activeActivityGroupID) {
+        setSubmissionErrors(current => ({ ...current, [task.id]: 'This turn cannot take a message right now. Press Enter to queue it instead.' }));
+        return;
+      }
+      action = { action: 'steerPrompt', requestID, taskID: task.id, prompt, activityGroupID: task.activeActivityGroupID };
+    } else {
+      action = { action: 'submitPrompt', requestID, taskID: task.id, prompt };
+    }
+    followingOutput.current = true;
+    setPendingSubmissions((current) => ({ ...current, [task.id]: { requestID, draft, steering: mode === 'steer' } }));
     setSubmissionErrors((current) => {
       if (!(task.id in current)) return current;
       const next = { ...current };
       delete next[task.id];
       return next;
     });
-    post({ action: 'submitPrompt', requestID, taskID: task.id, prompt });
+    post(action);
   };
   const handledLaunch = useRef<string>();
   useEffect(() => {
     const launch = snapshot.launcherChat;
-    if (!launch || launch.taskID !== task.id || handledLaunch.current === task.id ||
-        snapshot.pendingApprovalCount || snapshot.isSettingsPresented || snapshot.primaryBrowserID) return;
-    handledLaunch.current = task.id;
+    if (!launch || launch.taskID !== task.id || handledLaunch.current === launch.id ||
+        snapshot.pendingApprovalCount || snapshot.isSettingsPresented || snapshot.primaryBrowserID || snapshot.isBrowserExpanded) return;
+    handledLaunch.current = launch.id;
     if (launch.unsentDraft) {
       setDraft(launch.unsentDraft);
       const reason = isValidPrompt(launch.unsentDraft) ? 'Choose an available model to send this draft.' : 'Shorten this draft before sending.';
       setSubmissionErrors(current => ({ ...current, [task.id]: reason }));
     }
     document.getElementById('task-prompt')?.focus();
-    post({ action: 'launcherChatReady', taskID: task.id });
-  }, [snapshot.launcherChat?.taskID, task.id, snapshot.pendingApprovalCount, snapshot.isSettingsPresented, snapshot.primaryBrowserID]);
+    post({ action: 'launcherChatReady', taskID: task.id, requestID: launch.id });
+  }, [snapshot.launcherChat?.id, snapshot.launcherChat?.taskID, task.id, snapshot.pendingApprovalCount, snapshot.isSettingsPresented, snapshot.primaryBrowserID, snapshot.isBrowserExpanded]);
   const rows = activityTimeline(task);
   return (
     <div className={`conversation-column ${rows.length === 0 && !snapshot.isReviewPresented ? 'is-empty' : ''} ${snapshot.isReviewPresented ? 'is-reviewing' : ''}`}>
@@ -686,10 +738,11 @@ function Conversation({ snapshot, task, draftState }: { snapshot: AppSnapshot; t
                 manualOpen={activityOpenOverrides[key]}
                 onOpenChange={(open) => setActivityOpenOverrides((current) => ({ ...current, [key]: open }))}>
                 {group.entries.map((entry) => <div key={entry.id}
-                  className={`activity-step ${entry.kind === 'tool' ? 'activity-tool' : 'activity-reasoning'} ${snapshot.selectedEntryID === entry.id ? 'selected' : ''}`}
+                  className={`activity-step activity-${entry.kind} ${snapshot.selectedEntryID === entry.id ? 'selected' : ''}`}
                   onClick={() => post({ action: 'selectEntry', id: entry.id })}>
                   {entry.kind === 'tool'
                     ? <ToolDetails entry={entry} showPayload={snapshot.showToolPayloads} />
+                    : entry.kind === 'system' ? <div className="system-message"><div><strong>{entry.title}</strong><p>{entry.body}</p></div></div>
                     : <ResponseMarkdown text={entry.body} />}
                 </div>)}
               </ActivityDisclosure>;
@@ -756,11 +809,13 @@ function Inspector({ snapshot, task }: { snapshot: AppSnapshot; task: TaskSnapsh
 }
 
 function DefaultModelSelector({ snapshot }: { snapshot: AppSnapshot }) {
-  return <ModelSelector label="Default model for new tasks" model={snapshot.defaultModel}
+  return <div className="composer-left"><ModelSelector label="Default model for new tasks" model={snapshot.defaultModel} thinkingEffort={snapshot.defaultThinkingEffort}
     options={snapshot.modelOptions} setups={snapshot.providerSetups} canConnect={snapshot.canRefreshWebsiteModels === true}
     onConnect={(route) => post({ action: 'connectModelProvider', route })}
+    onCLISetup={(route, operation) => post({ action: 'manageCLISetup', route, operation })}
     onRefresh={post}
-    onSelect={(modelID) => post({ action: 'setDefaultModel', modelID })} />;
+    onSelect={(modelID, thinkingEffort) => post({ action: 'setDefaultModel', modelID, ...(thinkingEffort ? { thinkingEffort } : {}) })} />
+    <SelectedCLIUsage model={snapshot.defaultModel} selection={{}} blocked={snapshot.pendingApprovalCount > 0} /></div>;
 }
 
 function SettingsModal({ snapshot, nativeHost }: { snapshot: AppSnapshot; nativeHost: boolean }) {
@@ -803,6 +858,12 @@ function SettingsModal({ snapshot, nativeHost }: { snapshot: AppSnapshot; native
           <Button variant="ghost" size="icon" className="icon-button" aria-label="Close settings" onClick={() => post({ action: 'dismissSettings' })}><Icon name="x" /></Button>
         </header>
         <div className="settings-content">
+          {nativeHost && <section>
+            <h2>Account</h2>
+            <div className="setting-row"><span><strong>Remote workspace</strong><small>Sign in with Google to connect Codex, Claude Code, and Chrome.</small></span>
+              <Button variant="outline" onClick={() => post({ action: 'openWorkspaceAccount' })}>Manage account</Button>
+            </div>
+          </section>}
           <section>
             <h2>Appearance</h2>
             <label className="setting-row">
@@ -818,6 +879,24 @@ function SettingsModal({ snapshot, nativeHost }: { snapshot: AppSnapshot; native
               </NativeSelect>
             </label>
           </section>
+          {nativeHost && <section>
+            <h2>Browser</h2>
+            <label className="setting-row">
+              <span><strong>Address bar location</strong></span>
+              <NativeSelect aria-label="Address bar location" value={snapshot.browserAddressPlacement}
+                onChange={(event: Event) => post({ action: 'setBrowserAddressPlacement',
+                  value: (event.currentTarget as HTMLSelectElement).value as AppSnapshot['browserAddressPlacement'] })}>
+                <NativeSelectOption value="titleBar">Title bar (traffic-light row)</NativeSelectOption>
+                <NativeSelectOption value="sidebar">Left sidebar</NativeSelectOption>
+              </NativeSelect>
+            </label>
+            <div className="setting-row">
+              <span><strong>Import browser data</strong><small>Choose a Chrome profile to bring in history, bookmarks, and saved passwords. Find imported pages in the address bar. Use View → Fill Saved Login on a sign-in page.</small></span>
+              <Button variant="outline" disabled={snapshot.importingChromeProfile}
+                onClick={() => post({ action: 'importChromeProfile' })}>Import from Chrome…</Button>
+            </div>
+            {snapshot.chromeProfileImportStatus && <p className="model-note" role="status">{snapshot.chromeProfileImportStatus}</p>}
+          </section>}
           <section>
             <h2>Models and runtime</h2>
             <label className="setting-row">
@@ -871,6 +950,11 @@ function SettingsModal({ snapshot, nativeHost }: { snapshot: AppSnapshot; native
                 </Button>
               </span>
             </div>
+            {!accessibilityGranted && <div className="setting-row permission-row">
+              <span><strong>Already enabled?</strong><small>In macOS Accessibility settings, remove the old entry, then add the copy selected in Finder.</small></span>
+              <Button variant="outline" disabled={!nativeHost}
+                onClick={() => post({ action: 'revealRunningApp' })}>Show in Finder</Button>
+            </div>}
             <div className="setting-row permission-row">
               <span><strong>Screen Recording</strong><small>Required for screenshots.</small></span>
               <span className="permission-controls">
@@ -918,11 +1002,12 @@ export function App() {
   const nativeHost = Boolean(window.webkit?.messageHandlers?.localCodex);
   const [snapshot, setSnapshot] = useState<AppSnapshot | null>(nativeHost ? null : previewSnapshot);
   const [search, setSearch] = useState('');
-  const draftState = useConversationDrafts(snapshot?.promptReceipts);
+  const draftState = useConversationDrafts(snapshot?.promptReceipts, snapshot?.draftHandoff,
+    id => post({ action: 'acknowledgeDraftHandoff', id }));
   const focusSearchOnExpand = useRef(false);
   const currentSnapshot = useRef(snapshot);
   currentSnapshot.current = snapshot;
-  const selectedTask = snapshot?.tasks.find((candidate) => candidate.id === snapshot.selectedTaskID);
+  const selectedTask = snapshot?.newAgentDraft ?? snapshot?.tasks.find((candidate) => candidate.id === snapshot.selectedTaskID);
 
   useEffect(() => observeDisplayedCompletion(() => currentSnapshot.current, {
     visible: () => document.visibilityState === 'visible',
@@ -939,15 +1024,17 @@ export function App() {
         document.removeEventListener('visibilitychange', callback);
       };
     },
-  }, post), [snapshot?.selectedTaskID, selectedTask?.unreadCompletionID,
-    selectedTask?.hasUnreadCompletion, selectedTask?.status, selectedTask?.isBusy,
-    snapshot?.primaryBrowserID, snapshot?.isSettingsPresented, snapshot?.isReviewPresented, snapshot?.pendingApprovalCount]);
+  }, post), [displayedConversationID(snapshot), selectedTask?.unreadCompletionID,
+    selectedTask?.hasUnreadCompletion, selectedTask?.status, selectedTask?.isBusy]);
 
   useEffect(() => {
-    if (import.meta.env.DEV && !nativeHost) return installPreviewBridge(setSnapshot);
-    window.__localCodexReceiveState = (next) => {
-      setSnapshot((current) => (!current || next.revision >= current.revision ? next : current));
+    const receive = (next: AppSnapshot) => {
+      updateWithResponseSelection(currentSnapshot.current, next, () => {
+        setSnapshot(current => !current || next.revision >= current.revision ? next : current);
+      });
     };
+    if (import.meta.env.DEV && !nativeHost) return installPreviewBridge(receive);
+    window.__localCodexReceiveState = receive;
     post({ action: 'ready' });
     return () => {
       delete window.__localCodexReceiveState;
@@ -1011,16 +1098,19 @@ export function App() {
 
   if (!snapshot) return nativeHost ? <LoadingView /> : <BridgeUnavailableView />;
 
-  const task = snapshot.tasks.find((candidate) => candidate.id === snapshot.selectedTaskID);
+  const task = selectedTask;
   return (
     <div className="app-shell" data-native-host={nativeHost ? 'true' : undefined} data-native-sidebar-controls={snapshot.nativeSidebarControls || undefined}
-      data-browser-primary={snapshot.primaryBrowserID && !snapshot.isSettingsPresented ? (nativeHost ? "native" : "preview") : undefined}
+      style={nativeHost && !snapshot.allowsBrowserSidePane ? {
+        '--window-controls-width': (snapshot.trafficLightClearance ?? 0) + 'px',
+      } : undefined}
+      data-browser-primary={(snapshot.primaryBrowserID || snapshot.isBrowserExpanded) && !snapshot.isSettingsPresented ? (nativeHost ? "native" : "preview") : undefined}
       data-sidebar-peeked={snapshot.isTaskSidebarCollapsed && snapshot.isTaskSidebarPeeked || undefined}
       data-sidebar-collapsed={sidebarIsCompact(snapshot) ? 'true' : undefined}
       data-allows-side-pane={snapshot.allowsBrowserSidePane || undefined}
       data-browser-pane={nativeHost && snapshot.isBrowserPresented && !snapshot.isSettingsPresented ? 'open' : undefined}>
       <div className="app-panels" inert={snapshot.isSettingsPresented || snapshot.pendingApprovalCount > 0}>
-      <WorkspaceSidebar post={post} snapshot={snapshot} search={search} setSearch={setSearch} nativeHost={nativeHost} />
+      <WorkspaceSidebar post={post} snapshot={snapshot} search={search} setSearch={setSearch} nativeHost={nativeHost} onNewChat={snapshot.allowsBrowserSidePane && !snapshot.nativeSidebarControls ? createChat : undefined} />
       {!nativeHost && snapshot.primaryBrowserID && <main className="preview-browser-content">
         <Icon name="browser" /><strong>{snapshot.workspaceBrowsers?.find(tab => tab.id === snapshot.primaryBrowserID)?.title}</strong>
         <span>Pages open in the desktop browser.</span></main>}
@@ -1031,7 +1121,7 @@ export function App() {
           onClick={() => post({ action: 'toggleBrowser' })}>
           <Icon name="browser" size={18} />
         </Button>}
-        <TaskToolbar task={task} rowHeight={snapshot.titlebarHeight} onNewChat={snapshot.allowsBrowserSidePane && !snapshot.nativeSidebarControls ? createChat : undefined} />
+        <TaskToolbar task={task} snapshot={snapshot} allowFresh={Boolean(task && !draftState.drafts[task.id] && !draftState.pendingSubmissions[task.id])} rowHeight={snapshot.titlebarHeight} />
         {snapshot.savedChatSelection ? (
           <div className="no-task-view" role={snapshot.savedChatSelection.error ? 'alert' : 'status'}>
             {snapshot.savedChatSelection.error ? <>

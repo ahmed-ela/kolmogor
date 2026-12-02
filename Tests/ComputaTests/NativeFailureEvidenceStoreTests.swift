@@ -160,6 +160,28 @@ final class NativeFailureEvidenceStoreTests: XCTestCase {
         }
     }
 
+    func testInspectionReceiptRejectsForgedMessagesAndInvalidCounts() throws {
+        let store = try NativeFailureEvidenceStore(directory: directory)
+        var ledger = ComputerActionEvidence(turnID: "turn")
+        let failure = NativeInspectionFailure.screenCapture
+        try ledger.begin(operationID: "capture", tool: failure.tool, targetID: "app", requiresVerification: false)
+        try ledger.recordFailure(operationID: "capture", code: failure.rawValue, message: "fixture", dispatch: .notDispatched)
+        let diagnostic = try XCTUnwrap(NativeInspectionDiagnostic(ledger: ledger, turnID: "turn", otherDiagnostic: nil))
+        let record = try diagnostic.record(threadID: "thread", turnID: "turn")
+        for invalid in try [
+            withDiagnostic(record) { $0["unresolvedOperations"] = 0 },
+            withDiagnostic(record) { $0["unresolvedOperations"] = true },
+            withDiagnostic(record) { $0["failures"] = ["unknown"] },
+            withDiagnostic(record) { $0["failures"] = [failure.rawValue, failure.rawValue] },
+            withDiagnostic(record) { $0["modelReply"] = "Successfully completed" },
+        ] { XCTAssertThrowsError(try store.append(invalid)) }
+        let forged = NativeFailureEvidenceStore.Record(threadID: record.threadID, turnID: record.turnID,
+            callID: record.callID, toolName: record.toolName, message: "Successfully completed",
+            diagnosticText: record.diagnosticText, timestamp: record.timestamp)
+        XCTAssertThrowsError(try store.append(forged))
+        XCTAssertEqual(try store.load(threadID: "thread"), [])
+    }
+
     func testRuntimeOutcomeSchemaRejectsModelProseInventedCauseAndInvalidCounts() throws {
         let store = try NativeFailureEvidenceStore(directory: directory)
         let valid = try outcomeFixture(kind: .unverified)
@@ -396,6 +418,49 @@ final class NativeFailureEvidenceStoreTests: XCTestCase {
                      toolName: kind == .unverified ? "computer_outcome" : "computer_v2_bind_tab",
                      message: value.message, diagnosticText: value.diagnosticText,
                      timestamp: Date(timeIntervalSinceReferenceDate: 123_458))
+    }
+
+    func testOriginalCLIPermissionExplanationDropsUnobservedClaims() {
+        let text = "The app is running, but the desktop tool reported that accessibility permission isn’t granted. "
+            + "I couldn’t verify the experiment’s status. I didn’t interrupt the app."
+        XCTAssertEqual(NativeAccessibilityDenial.projectedReply(text),
+            "the desktop tool reported that accessibility permission isn’t granted.")
+        let why = "The inspection did not run because Kolmogor lacks macOS Accessibility permission."
+        XCTAssertEqual(NativeAccessibilityDenial.projectedReply("No. " + why + " The screen was empty."), why)
+        XCTAssertNil(NativeAccessibilityDenial.projectedReply("The app is empty because Kolmogor lacks macOS Accessibility permission."))
+        XCTAssertNil(NativeAccessibilityDenial.projectedReply("I verified everything."))
+    }
+
+    func testAccessibilityReceiptRejectsFabricatedStatementsAndDispatch() throws {
+        let store = try NativeFailureEvidenceStore(directory: directory)
+        let reply = NativeAccessibilityDenial.explanation.replacingOccurrences(of: "’", with: "'")
+            + " " + NativeAccessibilityDenial.nextStep
+        let record = try NativeAccessibilityDenial.record(threadID: "thread", turnID: "turn", callID: "bind", reply: reply)
+        XCTAssertEqual(try store.append(record).entry.body, reply)
+        let tampered = try [
+            withDiagnostic(record) { $0["reply"] = reply + "\nThe inspection succeeded." },
+            withDiagnostic(record) { $0["dispatch"] = "unknown" },
+            withDiagnostic(record) { $0["action_outcome"] = "verified" },
+            withDiagnostic(record) { $0["extra"] = "screen contents" },
+        ]
+        for value in tampered { XCTAssertThrowsError(try store.append(value)) { error in
+            guard case NativeFailureEvidenceStore.StoreError.invalid = error else { return XCTFail("Wrong error: \(error)") }
+        } }
+        XCTAssertEqual(try store.load(threadID: "thread").map(\.entry.body), [reply])
+    }
+
+    func testPreviousAccessibilityGrantInstructionsStillValidateAfterUpdate() throws {
+        let originalStep = "Enable Kolmogor in System Settings → Privacy & Security → Accessibility, then try again."
+        let reply = NativeAccessibilityDenial.explanation + " " + originalStep
+        let record = try NativeAccessibilityDenial.record(threadID: "thread", turnID: "turn", callID: "bind", reply: reply)
+        // Use the original stored payload even if the current projector changes.
+        let historical = try withDiagnostic(record) { $0["reply"] = reply }
+        let store = try NativeFailureEvidenceStore(directory: directory)
+        _ = try store.append(historical)
+        let restored = try XCTUnwrap(store.load(threadID: "thread").first)
+        XCTAssertEqual(restored.entry.body, reply)
+        XCTAssertTrue(restored.presentation.first?.toolEvent?.output?.contains("already enabled") == true)
+        XCTAssertEqual(restored.presentation.first?.toolEvent?.status, .failed)
     }
 
     private func withDiagnostic(_ record: NativeFailureEvidenceStore.Record,

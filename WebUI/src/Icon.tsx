@@ -1,5 +1,6 @@
 import ArrowUp from '@octanejs/lucide/icons/arrow-up';
 import ArrowDown from '@octanejs/lucide/icons/arrow-down';
+import Bot from '@octanejs/lucide/icons/bot';
 import Check from '@octanejs/lucide/icons/check';
 import ChevronLeft from '@octanejs/lucide/icons/chevron-left';
 import ChevronRight from '@octanejs/lucide/icons/chevron-right';
@@ -10,12 +11,16 @@ import Ellipsis from '@octanejs/lucide/icons/ellipsis';
 import Globe from '@octanejs/lucide/icons/globe';
 import GripVertical from '@octanejs/lucide/icons/grip-vertical';
 import Monitor from '@octanejs/lucide/icons/monitor';
-import PanelLeft from '@octanejs/lucide/icons/panel-left';
+import PanelLeftClose from '@octanejs/lucide/icons/panel-left-close';
+import PanelLeftOpen from '@octanejs/lucide/icons/panel-left-open';
 import PanelRight from '@octanejs/lucide/icons/panel-right';
 import Pause from '@octanejs/lucide/icons/pause';
 import Pencil from '@octanejs/lucide/icons/pencil';
+import Pin from '@octanejs/lucide/icons/pin';
+import PinOff from '@octanejs/lucide/icons/pin-off';
 import SquarePen from '@octanejs/lucide/icons/square-pen';
 import Play from '@octanejs/lucide/icons/play';
+import Plus from '@octanejs/lucide/icons/plus';
 import RotateCw from '@octanejs/lucide/icons/rotate-cw';
 import Search from '@octanejs/lucide/icons/search';
 import Settings from '@octanejs/lucide/icons/settings';
@@ -26,6 +31,7 @@ import X from '@octanejs/lucide/icons/x';
 
 // Import only the icons we use, through the same native Octane port as shadcn.
 const icons = {
+  bot: Bot,
   browser: Globe,
   check: Check,
   back: ChevronLeft,
@@ -42,11 +48,15 @@ const icons = {
   inspect: PanelRight,
   more: Ellipsis,
   pause: Pause,
+  pin: Pin,
+  unpin: PinOff,
   compose: SquarePen,
+  plus: Plus,
   resume: Play,
   search: Search,
   send: ArrowUp,
-  sidebar: PanelLeft,
+  sidebarClose: PanelLeftClose,
+  sidebarOpen: PanelLeftOpen,
   sparkles: Sparkles,
   steer: CornerUpLeft,
   terminal: Terminal,

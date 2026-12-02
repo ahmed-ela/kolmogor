@@ -64,8 +64,8 @@ final class ComputaLaunchModeTests: XCTestCase {
             preferencesFactory: { preferenceReads += 1; return preferences },
             unreadCompletionStoreFactory: { unreadStoreConstructions += 1; return nil }
         )
-        XCTAssertTrue(state.mixesBrowserTabsInSidebar)
-        XCTAssertFalse(state.workspaceLayout.allowsBrowserSidePane)
+        XCTAssertFalse(state.mixesBrowserTabsInSidebar)
+        XCTAssertTrue(state.workspaceLayout.allowsBrowserSidePane)
         XCTAssertEqual(runtimeConstructions, 1)
         XCTAssertEqual(preferenceReads, 1)
         XCTAssertEqual(unreadStoreConstructions, 1)
@@ -74,6 +74,35 @@ final class ComputaLaunchModeTests: XCTestCase {
         XCTAssertEqual(state.connectionState, .connected(provider: runtime.providerName))
         let loadCount = await runtime.loadCount
         XCTAssertEqual(loadCount, 1)
+        _ = await state.shutdownRuntime()
+    }
+
+    func testOldImportSelectionReopensTheAgentWorkspace() async throws {
+        let prefs = isolatedTestPreferences()
+        let agent = UUID().uuidString
+        let snapshotKey = "Computa.Workspace.OpenTabs.v2"
+        let previous: [String: Any] = [
+            "showsImportedChats": true, "importedChatID": "retired-reader",
+            "order": [["kind": "agent", "id": agent]], "selectedAgent": agent,
+            "drafts": [agent: ["title": "Existing agent", "summary": "", "workspace": "", "model": "example"]],
+            "pages": [], "browserIsPrimary": false, "showsBrowserPane": false,
+        ]
+        prefs.set(try JSONSerialization.data(withJSONObject: previous), forKey: snapshotKey)
+        let state = ComputaLaunchMode.application.makeState(
+            runtimeFactory: { LaunchModeRuntimeSpy() }, preferencesFactory: { prefs },
+            unreadCompletionStoreFactory: { nil }, queuedPromptStoreFactory: { nil },
+            queueSyncTransportFactory: { nil }
+        )
+        XCTAssertEqual(state.selectedTask?.id, agent)
+        XCTAssertEqual(state.selectedTask?.title, "Existing agent")
+        state.saveAgentSettings(taskID: agent, name: "Renamed agent", instructions: "")
+        state.saveWorkspace()
+        let saved = try XCTUnwrap(prefs.data(forKey: snapshotKey))
+        let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: saved) as? [String: Any])
+        let agents = try XCTUnwrap(fields["agents"] as? [String: [String: Any]])
+        XCTAssertEqual(agents[agent.lowercased()]?["name"] as? String, "Renamed agent")
+        XCTAssertNil(fields["showsImportedChats"])
+        XCTAssertNil(fields["importedChatID"])
         _ = await state.shutdownRuntime()
     }
 }

@@ -54,7 +54,7 @@ export class Element {
 // Selector fixtures mirror the observed native picker semantics. They qualify
 // selection/ownership behavior; live DOM diagnostics separately qualify shape.
 export function installObservedModelPicker(f: any, provider: 'chatgpt' | 'gemini' | 'claude', Node: any = Element,
-  behavior: { genericHeader?: boolean; closedGenericHeader?: boolean; closedCompositeHeader?: boolean; resetToPowerOnClose?: boolean; unmountMenus?: boolean; replacePrimaryOnSecondary?: boolean; geminiMenuitemMarkers?: boolean;
+  behavior: { genericHeader?: boolean; closedGenericHeader?: boolean; closedCompositeHeader?: boolean; versionedHeader?: boolean; resetToPowerOnClose?: boolean; unmountMenus?: boolean; replacePrimaryOnSecondary?: boolean; geminiMenuitemMarkers?: boolean;
     escapeOnlyClose?: boolean; inlineFamilyPanel?: boolean; parentReturnAfterSelection?: boolean } = {}) {
   if (provider === 'chatgpt') return installObservedChatPowerPicker(f, Node, behavior);
   const initial = provider === 'chatgpt' ? 'GPT-5.6 Sol' : provider === 'gemini' ? '3.1 Pro' : 'Sonnet 5.5';
@@ -176,8 +176,10 @@ export function installObservedModelPicker(f: any, provider: 'chatgpt' | 'gemini
 // Power entries below are telemetry for keyboard steps, not invented DOM radios.
 function installObservedChatPowerPicker(f: any, Node: any, behavior: any) {
   const labels = ['Instant', 'Medium', 'High', 'Extra High', 'Pro'];
-  let powerIndex = 1, selectedFamily = 'GPT-6';
+  const newestFamily = behavior.versionedHeader ? 'GPT-6.2' : 'GPT-6';
+  let powerIndex = 1, selectedFamily = newestFamily;
   const closedLabel = () => behavior.closedGenericHeader ? 'Thinking effort'
+    : behavior.versionedHeader ? selectedFamily.slice(4) + ' ' + labels[powerIndex]
     : behavior.closedCompositeHeader ? 'Thinking effort\n\n' + labels[powerIndex] : labels[powerIndex];
   let primary = new Node('SPAN', {}, closedLabel());
   let trigger = new Node('BUTTON', { id: 'model-picker-button', 'aria-label': 'Select ChatGPT model',
@@ -190,7 +192,7 @@ function installObservedChatPowerPicker(f: any, Node: any, behavior: any) {
   powerItem.focus = () => { f.document.activeElement = powerItem; };
   powerItem.append(slider);
   const secondary = new Node('DIV', { role: 'menuitem', 'aria-label': 'Select model', tabindex: '-1' }, 'Select model');
-  const familyOptions = ['GPT-6', 'GPT-5.6 Sol', 'GPT-5.5'].map(label => {
+  const familyOptions = [newestFamily, 'GPT-5.6 Sol', 'GPT-5.5'].map(label => {
     const node = new Node('DIV', { role: 'menuitemradio', 'aria-checked': label === selectedFamily ? 'true' : 'false' });
     node.append(new Node('DIV', {}, label === 'GPT-5.5' ? label + '\nLeaving on October 14' : label));
     node.onClick = () => {

@@ -5,7 +5,7 @@ struct ModelProviderSetup: Codable, Equatable, Sendable {
     let route: String
     let name: String
     let connected: Bool
-    enum CheckStatus: String, Codable, Sendable { case checking, signInRequired, unavailable }
+    enum CheckStatus: String, Codable, Sendable { case checking, installRequired, signInRequired, settingUp, unavailable }
     var checkStatus: CheckStatus? = nil
     var detail: String? = nil
 
@@ -25,6 +25,7 @@ struct WorkspaceBrowserSnapshot: Codable, Equatable, Sendable {
     let host: String?
     let favicon: Data?
     let isFaviconLoading: Bool
+    let pinIsTemporary: Bool
     let canGoBack: Bool
     let canGoForward: Bool
     let canReload: Bool
@@ -32,31 +33,47 @@ struct WorkspaceBrowserSnapshot: Codable, Equatable, Sendable {
 }
 
 struct LauncherChat: Codable, Equatable, Sendable {
+    var id = UUID()
     let taskID: String
     let unsentDraft: String?
 }
 
 struct WebUISnapshot: Codable, Equatable, Sendable {
     var revision: UInt64 = 0
+    var sidebarRail = SidebarRailGeometry.compact
+    var trafficLightClearance: CGFloat = 0
     var isTaskSidebarPeeked = false
     var nativeSidebarControls = false
+    var canViewConversation: Bool?
     var launcherChat: LauncherChat?
     let titlebarHeight: CGFloat?
     let allowsBrowserSidePane: Bool
     let mixesBrowserTabsInSidebar: Bool
+    var draftHandoff: WorkspaceTabs.DraftHandoff?
+    var sidebarDropTarget: Bool?
     let workspaceOrder: [WorkspaceTabID]
+    let workspacePinnedCount: Int
     let workspaceBrowsers: [WorkspaceBrowserSnapshot]
     let primaryBrowserID: String?
+    let isBrowserExpanded: Bool
     let selectedTaskID: String?
     let selectedEntryID: String?
+    let selectedAgentProfile: SavedWorkspace.Agent?
+    let priorAgentConversationIDs: [String]
+    let agentNames: [String: String]
+    let agentAvatars: [String: String]
+    let canStartFresh: Bool
     let savedChats: [SavedChatSummary]
     let savedChatSelection: AppState.SavedChatSelection?
+    let newAgentDraft: WebTaskSnapshot?
     let tasks: [WebTaskSnapshot]
     let pendingApprovalCount: Int
     let connection: WebConnectionSnapshot
     let permissions: WebPermissionSnapshot
     let appearance: String
+    let browserAddressPlacement: BrowserAddressPlacement
     let accessMode: String
+    let defaultThinkingEffort: String?
     let defaultModel: String
     let modelOptions: [LocalModelOption]
     let selectedModelAvailableForNewPrompt: Bool
@@ -64,12 +81,16 @@ struct WebUISnapshot: Codable, Equatable, Sendable {
     let websiteModelsRefreshing: Bool
     let canRefreshWebsiteModels: Bool
     let websiteModelsError: String?
+    let codexCLIUsage: [CodexCLIUsage.Bucket]?
+    let codexCLIUsageRefreshing: Bool?
     let showToolPayloads: Bool
     let isInspectorPresented: Bool
     let isTaskSidebarCollapsed: Bool
     let isBrowserPresented: Bool
     let isReviewPresented: Bool
     let review: AppReviewState?
+    let chromeProfileImportStatus: String?
+    let importingChromeProfile: Bool
     let isSettingsPresented: Bool
     let promptReceipts: [PromptReceipt]
 
@@ -78,16 +99,53 @@ struct WebUISnapshot: Codable, Equatable, Sendable {
         self.titlebarHeight = titlebarHeight
         allowsBrowserSidePane = state.workspaceLayout.allowsBrowserSidePane
         mixesBrowserTabsInSidebar = state.mixesBrowserTabsInSidebar
+        launcherChat = state.workspaceTabs.launcherChat
+        draftHandoff = state.workspaceTabs.draftHandoff
+        sidebarDropTarget = state.workspaceTabs.isDropTarget ? true : nil
         workspaceOrder = state.openWorkspaceTabs
-        workspaceBrowsers = mixesBrowserTabsInSidebar ? state.browserSession.workspaceBrowserTabs.map {
+        let open = Set(workspaceOrder)
+        workspacePinnedCount = mixesBrowserTabsInSidebar ? state.workspaceTabs.pinnedTabs.filter(open.contains).count : 0
+        workspaceBrowsers = mixesBrowserTabsInSidebar ? state.browserSession.workspaceBrowserTabs.filter { open.contains(.browser($0.workspaceID)) }.map {
             WorkspaceBrowserSnapshot(id: $0.workspaceID.uuidString, title: $0.title, host: $0.url?.host,
-                                     favicon: $0.favicon, isFaviconLoading: $0.isFaviconLoading,
+                                     favicon: $0.favicon, isFaviconLoading: $0.isFaviconLoading, pinIsTemporary: $0.pinIsTemporary,
                                      canGoBack: $0.canGoBack, canGoForward: $0.canGoForward,
                                      canReload: $0.url != nil, isLoading: $0.isLoading)
         } : []
         primaryBrowserID = state.primaryBrowserID?.uuidString
+        isBrowserExpanded = state.workspaceTabs.isBrowserExpanded
         selectedTaskID = state.selectedTaskID
-        selectedEntryID = state.selectedEntryID
+        newAgentDraft = state.workspaceTabs.showsNewAgent ? state.workspaceTabs.newAgentDraft.map { WebTaskSnapshot($0.task, modelSelectable: state.canChangeModel(for: $0.task.id)) } : nil
+        selectedEntryID = newAgentDraft == nil ? state.selectedEntryID : nil
+        selectedAgentProfile = state.selectedTask.flatMap { state.workspaceTabs.agent(for: $0) }
+        canStartFresh = state.selectedTask.map(state.canStartFresh) ?? false
+        var names = state.workspaceTabs.agents.mapValues(\.name)
+        var avatars: [String: String] = [:]
+        for (key, profile) in state.workspaceTabs.agents {
+            if let file = profile.avatarFile, let url = AgentAvatarStore.webURL(forFilename: file) {
+                avatars[key] = url
+            }
+        }
+        for task in state.tasks {
+            if let agent = state.workspaceTabs.agent(for: task) {
+                names[task.id] = agent.name
+                if let file = agent.avatarFile, let url = AgentAvatarStore.webURL(forFilename: file) {
+                    avatars[task.id] = url
+                }
+            }
+        }
+        if let draft = state.workspaceTabs.newAgentDraft, let profile = draft.profile {
+            names[draft.task.id] = profile.name
+            if let file = profile.avatarFile, let url = AgentAvatarStore.webURL(forFilename: file) {
+                avatars[draft.task.id] = url
+            }
+        }
+        let prior = Set(state.workspaceTabs.agents.values.flatMap { $0.history.map { $0.id.lowercased() } })
+        let priorLocalIDs = state.tasks.compactMap { task in
+            prior.contains((task.runtimeThreadID ?? task.id).lowercased()) ? task.id.lowercased() : nil
+        }
+        priorAgentConversationIDs = prior.union(priorLocalIDs).sorted()
+        agentNames = names
+        agentAvatars = avatars
         savedChats = state.savedChats
         savedChatSelection = state.savedChatSelection
         tasks = state.tasks.map { task in
@@ -96,8 +154,9 @@ struct WebUISnapshot: Codable, Equatable, Sendable {
                 includeEntries: task.id == state.selectedTaskID,
                 includeToolPayloads: state.showToolPayloads,
                 modelSelectable: state.canChangeModel(for: task.id),
-                queuedPrompts: task.id == state.selectedTaskID ? state.queuedPrompts[task.id, default: []] : [],
+                queuedPrompts: task.id == state.selectedTaskID ? state.queuedPromptsForDisplay(taskID: task.id) : [],
                 queuePaused: state.pausedQueueTaskIDs.contains(task.id),
+                canStartQueuedTurn: state.canStartQueuedTurn(taskID: task.id),
                 canSteer: state.canSteer(taskID: task.id),
                 isBusy: state.isBusy(taskID: task.id),
                 websiteSessionCleanupAvailable: state.canRetryWebsiteSessionCleanup(taskID: task.id),
@@ -116,11 +175,14 @@ struct WebUISnapshot: Codable, Equatable, Sendable {
         connection = WebConnectionSnapshot(state.connectionState)
         permissions = WebPermissionSnapshot(state.automationPermissions)
         appearance = state.appearance.rawValue
+        browserAddressPlacement = state.browserAddressPlacement
         accessMode = state.accessMode.rawValue
+        defaultThinkingEffort = state.defaultThinkingEffort
         defaultModel = state.defaultModel
         modelOptions = state.modelOptions
         selectedModelAvailableForNewPrompt = LocalModelOption.availableForNewPrompt(
-            state.selectedTask?.model ?? state.defaultModel, in: modelOptions)
+            state.selectedTask?.model ?? state.defaultModel,
+            thinkingEffort: state.selectedTask.map(\.thinkingEffort) ?? state.defaultThinkingEffort, in: modelOptions)
         var setups = WebsiteModelCatalog.discoveryProviders.map { provider in
             ModelProviderSetup(route: "browser/" + provider, name: WebsiteModelCatalog.providerLabel(provider),
                 connected: state.websiteModelChoices.contains { choice in choice.provider == provider }
@@ -132,19 +194,24 @@ struct WebUISnapshot: Codable, Equatable, Sendable {
                 connected: state.apiProviders.contains(where: \.isAlibabaModelStudioInference)))
         }
         setups.append(ModelProviderSetup(route: InstalledCodexCLI.route, name: "Codex CLI",
-            connected: !state.installedCLIOptions.isEmpty, checkStatus: state.installedCLICheckStatus,
+            connected: !state.installedCLIOptions.isEmpty, checkStatus: state.cliSetupInProgress(InstalledCodexCLI.route) ? .settingUp : state.installedCLICheckStatus,
             detail: state.installedCLIError))
         setups += state.providerCLISetups
         providerSetups = setups
         websiteModelsRefreshing = state.websiteModelsRefreshing
         canRefreshWebsiteModels = state.canRefreshWebsiteModels
         websiteModelsError = state.websiteModelsError
+        let showsCodexCLIUsage = state.selectedTask.flatMap { InstalledCodexCLI.slug($0.model) } != nil
+        codexCLIUsage = showsCodexCLIUsage ? state.codexCLIUsage : nil
+        codexCLIUsageRefreshing = showsCodexCLIUsage ? state.codexCLIUsageRefreshing : nil
         showToolPayloads = state.showToolPayloads
         isInspectorPresented = state.isInspectorPresented
         isTaskSidebarCollapsed = state.isTaskSidebarCollapsed
         isBrowserPresented = state.isBrowserPresented
         isReviewPresented = state.isReviewPresented
         review = state.review
+        chromeProfileImportStatus = state.chromeProfileImportStatus
+        importingChromeProfile = state.importingChromeProfile
         isSettingsPresented = state.presentedSheet == .settings
         promptReceipts = state.promptReceipts
     }
@@ -159,10 +226,12 @@ struct WebTaskSnapshot: Codable, Equatable, Sendable {
     let updatedAt: TimeInterval
     let workspace: String
     let model: String
+    let thinkingEffort: String?
     let hasBoundThread: Bool
     let modelSelectable: Bool
     let queuedPrompts: [QueuedPrompt]
     let queuePaused: Bool
+    let canStartQueuedTurn: Bool
     let canSteer: Bool
     let isBusy: Bool
     let websiteSessionCleanupAvailable: Bool
@@ -183,6 +252,7 @@ struct WebTaskSnapshot: Codable, Equatable, Sendable {
         modelSelectable: Bool = true,
         queuedPrompts: [QueuedPrompt] = [],
         queuePaused: Bool = false,
+        canStartQueuedTurn: Bool = false,
         canSteer: Bool = false,
         isBusy: Bool = false,
         websiteSessionCleanupAvailable: Bool = false,
@@ -202,10 +272,12 @@ struct WebTaskSnapshot: Codable, Equatable, Sendable {
         updatedAt = task.updatedAt.timeIntervalSince1970
         workspace = task.workspace
         model = task.model
+        thinkingEffort = task.thinkingEffort
         hasBoundThread = task.runtimeThreadID != nil
         self.modelSelectable = modelSelectable
         self.queuedPrompts = queuedPrompts
         self.queuePaused = queuePaused
+        self.canStartQueuedTurn = canStartQueuedTurn
         self.canSteer = canSteer
         self.isBusy = isBusy
         self.websiteSessionCleanupAvailable = websiteSessionCleanupAvailable
@@ -223,8 +295,8 @@ struct WebTaskSnapshot: Codable, Equatable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, title, summary, status, statusTone, updatedAt, workspace, model, modelSelectable, hasBoundThread
-        case queuedPrompts, queuePaused, canSteer, isBusy, websiteSessionCleanupAvailable
+        case id, title, summary, status, statusTone, updatedAt, workspace, model, thinkingEffort, modelSelectable, hasBoundThread
+        case queuedPrompts, queuePaused, canStartQueuedTurn, canSteer, isBusy, websiteSessionCleanupAvailable
         case websiteSessionCleanupInProgress, websiteSessionCleanupOutcome, websiteSessionCleanupReceiptSaved
         case activeTurnStartedAt, activeActivityGroupID, hasUnreadCompletion, unreadCompletionID, branch, entries
     }
@@ -239,10 +311,12 @@ struct WebTaskSnapshot: Codable, Equatable, Sendable {
         updatedAt = try values.decode(TimeInterval.self, forKey: .updatedAt)
         workspace = try values.decode(String.self, forKey: .workspace)
         model = try values.decode(String.self, forKey: .model)
+        thinkingEffort = try values.decodeIfPresent(String.self, forKey: .thinkingEffort)
         hasBoundThread = try values.decodeIfPresent(Bool.self, forKey: .hasBoundThread) ?? false
         modelSelectable = try values.decode(Bool.self, forKey: .modelSelectable)
         queuedPrompts = try values.decode([QueuedPrompt].self, forKey: .queuedPrompts)
         queuePaused = try values.decode(Bool.self, forKey: .queuePaused)
+        canStartQueuedTurn = try values.decodeIfPresent(Bool.self, forKey: .canStartQueuedTurn) ?? false
         canSteer = try values.decode(Bool.self, forKey: .canSteer)
         isBusy = try values.decode(Bool.self, forKey: .isBusy)
         websiteSessionCleanupAvailable = try values.decode(Bool.self, forKey: .websiteSessionCleanupAvailable)

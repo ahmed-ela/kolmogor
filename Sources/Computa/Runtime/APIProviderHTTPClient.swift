@@ -1,6 +1,38 @@
 import Foundation
 import CoreFoundation
 
+/// One budget per admitted inference, shared with its optional correction. Only
+/// complete data events on its successful upstream SSE stream can renew it.
+final class APIInferenceDeadline: @unchecked Sendable {
+    static let defaultInterval: Duration = .seconds(300)
+    private let interval: Duration
+    private let lock = NSLock()
+    private var end: ContinuousClock.Instant
+
+    init(interval: Duration) {
+        self.interval = interval
+        end = .now + interval
+    }
+
+    private var liveEnd: ContinuousClock.Instant? {
+        lock.withLock { ContinuousClock.now < end ? end : nil }
+    }
+
+    var expired: Bool { liveEnd == nil }
+
+    func receivedEvent() throws {
+        try lock.withLock {
+            let now = ContinuousClock.now
+            guard now < end else { throw APIProviderHTTPClient.Failure.timeout }
+            end = now + interval
+        }
+    }
+
+    func waitForExpiry() async throws {
+        while let next = liveEnd { try await ContinuousClock().sleep(until: next) }
+    }
+}
+
 /// Credentials enter only this native HTTP boundary. Redirects, cookies,
 /// credential storage and application-level retries are deliberately disabled.
 final class APIProviderHTTPClient: @unchecked Sendable {
@@ -176,6 +208,7 @@ final class APIProviderHTTPClient: @unchecked Sendable {
                         completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(nil) }
     }
     private let session: URLSession
+    private let streamSession: URLSession
     private let delegate = NoRedirects()
     static let maximumResponseBytes = 8 * 1_024 * 1_024
 
@@ -185,12 +218,17 @@ final class APIProviderHTTPClient: @unchecked Sendable {
         configuration.urlCredentialStorage = nil
         configuration.urlCache = nil
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+        // URLSession snapshots the configuration. For an SSE request, retain
+        // Foundation's resource ceiling rather than imposing a five-minute
+        // download limit; the inference watchdog measures time between events.
+        configuration.timeoutIntervalForRequest = 300
+        streamSession = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
         configuration.timeoutIntervalForRequest = 120
         configuration.timeoutIntervalForResource = 300
         session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
     }
 
-    deinit { session.invalidateAndCancel() }
+    deinit { session.invalidateAndCancel(); streamSession.invalidateAndCancel() }
 
     static func endpoint(_ base: URL, path: String) throws -> URL {
         guard var c = URLComponents(url: base, resolvingAgainstBaseURL: false),
@@ -208,7 +246,8 @@ final class APIProviderHTTPClient: @unchecked Sendable {
 
     func request(provider: APIProviderDefinition, key: String, path: String, body: Data?, modelID: String? = nil,
                  onRejection: (@Sendable (RejectionDiagnostic) -> Void)? = nil,
-                 projectionExpectation: RequestProjectionExpectation? = nil) async throws -> Result {
+                 projectionExpectation: RequestProjectionExpectation? = nil,
+                 streamDeadline: APIInferenceDeadline? = nil) async throws -> Result {
         let url = try Self.endpoint(provider.baseURL, path: path)
         guard !key.isEmpty, key.utf8.count <= 16_384,
               !key.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else { throw Failure.missingCredential }
@@ -221,7 +260,8 @@ final class APIProviderHTTPClient: @unchecked Sendable {
         do {
             try Task.checkCancellation()
             let projection = projectionExpectation?.inspect(request.httpBody)
-            let (bytes, response) = try await session.bytes(for: request)
+            let (bytes, response) = try await (streamDeadline == nil ? session : streamSession).bytes(for: request)
+            defer { bytes.task.cancel() }
             guard let http = response as? HTTPURLResponse, http.url == url else { throw Failure.invalidResponse }
             switch http.statusCode {
             case 200...299: break
@@ -238,13 +278,31 @@ final class APIProviderHTTPClient: @unchecked Sendable {
             guard http.expectedContentLength <= Int64(Self.maximumResponseBytes) else { throw Failure.responseTooLarge }
             var data = Data()
             let maximum = http.statusCode >= 400 ? 16_384 : Self.maximumResponseBytes
-            for try await byte in bytes {
-                guard data.count < maximum else {
-                    if http.statusCode == 429 { throw Failure.rateLimited }
-                    throw Failure.responseTooLarge
+            let events = (200...299).contains(http.statusCode) && http.mimeType?.lowercased() == "text/event-stream" ? streamDeadline : nil
+            try await withTaskCancellationHandler {
+                var lineStart = 0, eventHasData = false
+                for try await byte in bytes {
+                    guard data.count < maximum else {
+                        if http.statusCode == 429 { throw Failure.rateLimited }
+                        throw Failure.responseTooLarge
+                    }
+                    data.append(byte)
+                    // Count an SSE dispatch boundary, not a TCP fragment or a
+                    // keepalive comment. Preserve the bytes for normal decoding.
+                    if let events, byte == 10 {
+                        var end = data.endIndex - 1
+                        if end > lineStart, data[end - 1] == 13 { end -= 1 }
+                        if lineStart == end {
+                            if eventHasData { try events.receivedEvent() }
+                            eventHasData = false
+                        } else if data[lineStart..<end].starts(with: "data:".utf8),
+                                  data[(lineStart + 5)..<end].contains(where: { $0 != 32 && $0 != 9 }) {
+                            eventHasData = true
+                        }
+                        lineStart = data.endIndex
+                    }
                 }
-                data.append(byte)
-            }
+            } onCancel: { bytes.task.cancel() }
             try Task.checkCancellation()
             if http.statusCode >= 400 {
                 if let onRejection { onRejection(Self.rejectionDiagnostic(status: http.statusCode, body: data, modelID: modelID, key: key, requestBody: body)) }

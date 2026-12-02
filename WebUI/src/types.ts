@@ -117,12 +117,14 @@ export interface TaskSnapshot {
   activeActivityGroupID?: string;
   workspace: string;
   model: string;
+  thinkingEffort?: string;
   modelSelectable: boolean;
   hasBoundThread?: boolean;
   branch?: string;
   entries: EntrySnapshot[];
   queuedPrompts: QueuedPromptSnapshot[];
   queuePaused: boolean;
+  canStartQueuedTurn: boolean;
   canSteer: boolean;
   isBusy: boolean;
   hasUnreadCompletion: boolean;
@@ -140,11 +142,13 @@ export interface ModelOption {
   highMemory: boolean;
   available?: boolean;
   selectable?: boolean;
+  thinkingEfforts?: string[];
+  defaultThinkingEffort?: string;
 }
 
 export interface ModelProviderSetup {
   detail?: string | null;
-  checkStatus?: 'checking' | 'signInRequired' | 'unavailable';
+  checkStatus?: 'checking' | 'installRequired' | 'signInRequired' | 'settingUp' | 'unavailable';
   route: string;
   name: string;
   connected: boolean;
@@ -152,49 +156,91 @@ export interface ModelProviderSetup {
 
 export interface WorkspaceTab { kind: 'agent' | 'browser'; id: string }
 export interface WorkspaceBrowser {
-  id: string; title: string; host?: string; favicon?: string; isFaviconLoading?: boolean;
+  id: string; title: string; host?: string; favicon?: string; isFaviconLoading?: boolean; pinIsTemporary?: boolean;
   canGoBack?: boolean; canGoForward?: boolean; canReload?: boolean; isLoading?: boolean;
 }
 
+export interface AgentProfile {
+  name: string;
+  instructions: string;
+  history: {id: string; title: string}[];
+}
+
+export interface CodexCLIUsageWindow {
+  usedPercent: number;
+  windowDurationMins?: number;
+  resetsAt?: number;
+}
+
+export interface CodexCLIUsageBucket {
+  id: string;
+  label?: string;
+  primary?: CodexCLIUsageWindow;
+  secondary?: CodexCLIUsageWindow;
+}
+
 export interface AppSnapshot {
-  launcherChat?: { taskID: string; unsentDraft?: string };
+  selectedAgentProfile?: AgentProfile;
+  agentNames?: Record<string, string>;
+  agentAvatars?: Record<string, string>;
+  priorAgentConversationIDs?: string[];
+  canStartFresh?: boolean;
+  launcherChat?: { id: string; taskID: string; unsentDraft?: string };
   nativeSidebarControls?: boolean;
   revision: number;
   allowsBrowserSidePane?: boolean;
   mixesBrowserTabsInSidebar?: boolean;
+  draftHandoff?: { id: string; drafts: Record<string, string> };
+  sidebarDropTarget?: boolean;
   workspaceOrder?: WorkspaceTab[];
+  workspacePinnedCount?: number;
   savedChats?: { id: string; title: string; workspace: string; updatedAt: number }[];
   savedChatSelection?: { id: string; error?: string };
   workspaceBrowsers?: WorkspaceBrowser[];
   primaryBrowserID?: string;
+  isBrowserExpanded?: boolean;
+  canViewConversation?: boolean;
   titlebarHeight?: number;
+  sidebarRail?: { width: number; iconCenter: number };
+  trafficLightClearance?: number;
   selectedTaskID?: string;
   selectedEntryID?: string;
+  newAgentDraft?: TaskSnapshot;
   tasks: TaskSnapshot[];
   promptReceipts: PromptReceiptSnapshot[];
   pendingApprovalCount: number;
   connection: ConnectionSnapshot;
   permissions: PermissionSnapshot;
   appearance: 'system' | 'light' | 'dark';
+  browserAddressPlacement: 'titleBar' | 'sidebar';
   accessMode: 'askEveryTime' | 'fullAccess';
   defaultModel: string;
+  defaultThinkingEffort?: string;
   modelOptions: ModelOption[];
   providerSetups: ModelProviderSetup[];
   websiteModelsRefreshing?: boolean;
   selectedModelAvailableForNewPrompt?: boolean;
   canRefreshWebsiteModels?: boolean;
   websiteModelsError?: string;
+  codexCLIUsage?: CodexCLIUsageBucket[];
+  codexCLIUsageRefreshing?: boolean;
   showToolPayloads: boolean;
   isInspectorPresented: boolean;
   isTaskSidebarCollapsed?: boolean;
   isTaskSidebarPeeked?: boolean;
   isBrowserPresented: boolean;
   isSettingsPresented: boolean;
+  chromeProfileImportStatus?: string;
+  importingChromeProfile?: boolean;
   isReviewPresented?: boolean;
   review?: ReviewState;
 }
 
 export type NativeAction =
+  | {action: 'startFresh'; taskID: string}
+  | {action: 'saveAgentSettings'; taskID: string; name: string; instructions: string}
+  | {action: 'pickAgentAvatar' | 'deleteAgentAvatar' | 'deleteAgent'; taskID: string}
+  | {action: 'openAgentHistory'; taskID: string; conversationID: string}
   | { action: 'ready' }
   | { action: 'selectTask'; id: string }
   | { action: 'acknowledgeTaskCompletion'; taskID: string; completionID: string }
@@ -202,20 +248,27 @@ export type NativeAction =
   | { action: 'createTask' | 'newWorkspaceBrowserTab' | 'openTabLauncher' }
   | { action: 'openBrowserAddress'; id: string }
   | { action: 'browserNavigation'; id: string; command: 'back' | 'forward' | 'reload' | 'stop' }
-  | { action: 'selectWorkspaceTab' | 'closeWorkspaceTab'; tab: WorkspaceTab }
+  | { action: 'selectWorkspaceTab' | 'closeWorkspaceTab' | 'showWorkspaceTabMenu'; tab: WorkspaceTab }
+  | { action: 'setWorkspaceTabPinned'; tab: WorkspaceTab; pinned: boolean }
+  | { action: 'setComposerDraft'; taskID: string; text: string }
+  | { action: 'beginWorkspaceTabDrag'; tab: WorkspaceTab }
+  | { action: 'acknowledgeDraftHandoff'; id: string }
   | { action: 'moveWorkspaceTab'; tab: WorkspaceTab; target: WorkspaceTab }
   | { action: 'chooseTaskWorkspace'; taskID: string }
   | { action: 'prepareWebsiteModel'; taskID: string }
-  | { action: 'launcherChatReady'; taskID: string }
+  | { action: 'refreshCodexCLIUsage'; taskID: string }
+  | { action: 'launcherChatReady'; taskID: string; requestID: string }
   | { action: 'submitPrompt'; requestID: string; taskID: string; prompt: string }
+  | { action: 'steerPrompt'; requestID: string; taskID: string; prompt: string; activityGroupID: string }
   | { action: 'interruptTask'; taskID: string }
   | { action: 'retryWebsiteSessionCleanup'; taskID: string }
   | { action: 'beginQueueEdit'; taskID: string; id: string }
+  | { action: 'setQueueEditDraft'; taskID: string; id: string; text: string }
   | { action: 'editQueuedPrompt'; taskID: string; id: string; prompt: string }
   | { action: 'cancelQueueEdit'; taskID: string; id: string }
   | { action: 'deleteQueuedPrompt'; taskID: string; id: string }
   | { action: 'moveQueuedPrompt'; taskID: string; id: string; beforeID: string | null }
-  | { action: 'steerQueuedPrompt'; taskID: string; id: string }
+  | { action: 'sendQueuedPrompt' | 'steerQueuedPrompt'; taskID: string; id: string }
   | { action: 'resumeQueue'; taskID: string }
   | { action: 'toggleInspector' }
   | { action: 'setTaskSidebarPeeked'; peeked: boolean }
@@ -228,23 +281,29 @@ export type NativeAction =
   | { action: 'reviewMutation'; taskID: string; snapshotID: string; operation: ReviewOperation; fileID?: string; hunkID?: string }
   | { action: 'openReviewFile'; taskID: string; snapshotID: string; fileID: string }
   | { action: 'showSettings' }
+  | { action: 'openWorkspaceAccount' }
+  | { action: 'importChromeProfile' }
   | { action: 'dismissSettings' }
   | { action: 'setAppearance'; value: 'system' | 'light' | 'dark' }
-  | { action: 'setDefaultModel'; modelID: string }
-  | { action: 'setTaskModel'; taskID: string; modelID: string }
+  | { action: 'setBrowserAddressPlacement'; value: AppSnapshot['browserAddressPlacement'] }
+  | { action: 'setDefaultModel'; modelID: string; thinkingEffort?: string }
+  | { action: 'setTaskModel'; taskID: string; modelID: string; thinkingEffort?: string }
   | { action: 'refreshWebsiteModels'; provider?: WebsiteModelProvider }
+  | { action: 'manageCLISetup'; route: string; operation: 'install' | 'signIn' | 'stopWaiting' }
   | { action: 'connectModelProvider'; route: string }
   | { action: 'showAccessModeSettings' }
   | { action: 'showAPIProviders' }
   | { action: 'setShowToolPayloads'; value: boolean }
   | { action: 'refreshPermissions' }
   | { action: 'requestAccessibilityPermission' }
+  | { action: 'revealRunningApp' }
   | { action: 'requestScreenRecordingPermission' };
 
 declare global {
   interface Window {
     webkit?: {
       messageHandlers?: {
+        agentCLIUsage?: { postMessage(message: Record<string, string>): Promise<unknown> };
         localCodex?: {
           postMessage(message: NativeAction): void;
         };

@@ -4,6 +4,139 @@ import XCTest
 
 final class AppStateTests: XCTestCase {
     @MainActor
+    func testDeletedAgentsStayDeletedAcrossWorkspaceAndRuntimeRecovery() async throws {
+        let prefs = isolatedTestPreferences()
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let store = FirstMessageStore(directory: folder)
+        let local = UUID(), thread = UUID().uuidString.lowercased()
+        let deleted = AgentTask(id: local.uuidString, runtimeThreadID: thread, title: "Deleted", summary: "",
+                                status: .waiting, workspace: "", model: "fixture")
+        let live = AgentTask(id: "keep", title: "Keep", summary: "", status: .completed, workspace: "", model: "fixture")
+        let draft = SavedWorkspace.Draft(deleted)
+        try store.save(.init(localID: local, threadID: thread, metadata: draft,
+                             entries: [.init(kind: .user, title: "You", body: "fixture")]))
+        let closed = "deleted-closed-draft"
+        let snapshot = SavedWorkspace(thinkingSelections: [thread: .init(model: "fixture", effort: "high")],
+            agents: [closed: .init(name: "Deleted draft")], deletedAgentIDs: [thread.uppercased(), closed],
+            order: [.agent(thread), .agent(live.id), .agent(local.uuidString)], pinnedCount: 2,
+            selectedAgent: thread, drafts: [closed: draft], pages: [], browserIsPrimary: false, showsBrowserPane: false)
+        let key = "Computa.Workspace.OpenTabs.v2"
+        prefs.set(try JSONEncoder().encode(snapshot), forKey: key)
+        let runtime = StubRuntime(tasks: [deleted, live], firstMessageStore: store)
+        let state = AppState(tasks: [], runtime: runtime, preferences: prefs)
+        XCTAssertTrue(state.tasks.isEmpty, "Recovery files and closed drafts cannot override deletion")
+        XCTAssertEqual(state.workspaceTabs.order, [.agent(live.id)])
+        XCTAssertEqual(state.workspaceTabs.pinnedCount, 1)
+        await state.startRuntime()
+        state.apply(.tasksSnapshot([deleted, live]))
+        XCTAssertEqual(state.listAgents().map(\.id), [live.id])
+        XCTAssertEqual(state.tasks.map(\.id), [live.id])
+        XCTAssertEqual(state.selectedTaskID, live.id)
+        let saved = try JSONDecoder().decode(SavedWorkspace.self, from: XCTUnwrap(prefs.data(forKey: key)))
+        XCTAssertEqual(saved.order, [.agent(live.id)])
+        XCTAssertEqual(saved.pinnedCount, 1)
+        XCTAssertNil(saved.drafts[closed])
+        XCTAssertNil(saved.agents?[closed])
+        XCTAssertNil(saved.thinkingSelections?[thread])
+        XCTAssertTrue(saved.deletedAgentIDs?.contains(thread) == true)
+        XCTAssertTrue(saved.deletedAgentIDs?.contains(local.uuidString.lowercased()) == true)
+    }
+
+    @MainActor
+    func testDeletingRecoveredAgentRetiresOnlyItsOwnHandoff() throws {
+        let prefs = isolatedTestPreferences()
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let store = FirstMessageStore(directory: folder)
+        let removed = UUID(), keep = UUID(), thread = UUID().uuidString.lowercased()
+        let draft = SavedWorkspace.Draft(AgentTask(title: "Untitled task", summary: "", status: .draft,
+                                                   workspace: "", model: "fixture"))
+        for id in [removed, keep] {
+            try store.save(.init(localID: id, threadID: id == removed ? thread : nil, metadata: draft,
+                                 entries: [.init(kind: .user, title: "You", body: "fixture")]))
+        }
+        let runtime = StubRuntime(tasks: [], firstMessageStore: store)
+        let state = AppState(tasks: [], runtime: runtime, preferences: prefs)
+        _ = try state.deleteAgent(id: thread)
+        XCTAssertEqual(try store.load().map(\.localID), [keep])
+        let reopened = AppState(tasks: [], runtime: runtime, preferences: prefs)
+        XCTAssertEqual(reopened.tasks.map(\.id), [keep.uuidString])
+        XCTAssertTrue(reopened.workspaceTabs.deletedAgentIDs.isSuperset(of: [thread, removed.uuidString.lowercased()]))
+    }
+
+    @MainActor
+    func testFirstRejectedMessageSurvivesRelaunchWithItsAgentTab() async throws {
+        let prefs = isolatedTestPreferences()
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let runtime = RejectingRuntime(tasks: [], firstMessageStore: .init(directory: folder))
+        let state = AppState(tasks: [], runtime: runtime, preferences: prefs)
+        let id = state.presentNewAgent().id
+        XCTAssertTrue(state.openWorkspaceTabs.isEmpty)
+        XCTAssertTrue(try XCTUnwrap(runtime.firstMessageStore).load().isEmpty)
+        let accepted = await state.submit(prompt: "first delivery fixture", toTaskID: id)
+        XCTAssertFalse(accepted)
+        let expected = try XCTUnwrap(state.selectedTask).entries
+        XCTAssertEqual(expected.map(\.kind), [.user, .system])
+
+        let reopened = AppState(tasks: [], runtime: runtime, preferences: prefs)
+        await reopened.startRuntime()
+        XCTAssertEqual(reopened.selectedTaskID, id)
+        XCTAssertEqual(reopened.openWorkspaceTabs, [.agent(id)])
+        XCTAssertEqual(reopened.selectedTask?.entries, expected)
+        reopened.closeWorkspaceTab(.agent(id))
+        let closed = AppState(tasks: [], runtime: runtime, preferences: prefs)
+        await closed.startRuntime()
+        XCTAssertTrue(closed.openWorkspaceTabs.isEmpty)
+        XCTAssertNil(closed.selectedTaskID)
+        XCTAssertEqual(closed.tasks.first(where: { $0.id == id })?.entries, expected)
+    }
+
+    @MainActor
+    func testFirstMessageHandoffRequiresTheSavedThreadAndItsFirstUserMessage() async throws {
+        let prefs = isolatedTestPreferences()
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = FirstMessageStore(directory: directory)
+        let state = AppState(tasks: [], runtime: StubRuntime(tasks: [], firstMessageStore: store), preferences: prefs)
+        state.createTask()
+        let local = try XCTUnwrap(state.selectedTaskID)
+        let workspaceKey = "Computa.Workspace.OpenTabs.v2"
+        let beforeBinding = try XCTUnwrap(prefs.data(forKey: workspaceKey))
+        let prompt = "identical text in two conversations"
+        let sent = await state.submit(prompt: prompt, toTaskID: local)
+        XCTAssertTrue(sent)
+        let thread = UUID().uuidString.lowercased()
+        state.apply(.taskThreadBound(taskID: local, threadID: thread))
+        func history(_ id: String, _ entries: [TimelineEntry]) -> AgentTask {
+            AgentTask(id: id, runtimeThreadID: id, title: "Saved", summary: "", status: .completed,
+                      workspace: "", model: "fixture", entries: entries)
+        }
+        let turns = [TimelineEntry(kind: .user, title: "You", body: prompt),
+                     TimelineEntry(kind: .assistant, title: "Assistant", body: "durable answer")]
+        let other = history(UUID().uuidString.lowercased(), turns)
+        // Simulate a kill after the binding reached the transcript file but before preferences caught up.
+        prefs.set(beforeBinding, forKey: workspaceKey)
+        let missing = AppState(tasks: [], runtime: StubRuntime(tasks: [other], firstMessageStore: store), preferences: prefs)
+        await missing.startRuntime()
+        XCTAssertEqual(missing.openWorkspaceTabs, [.agent(thread)])
+        XCTAssertFalse(missing.tasks.contains { $0.id == local })
+        XCTAssertEqual(missing.selectedTask?.entries.first?.body, prompt)
+        XCTAssertEqual(missing.selectedTask?.entries.last?.title, "Prompt delivery unconfirmed")
+        let misplaced = await missing.submit(prompt: "must not start a different thread", toTaskID: thread)
+        XCTAssertFalse(misplaced)
+        XCTAssertEqual(try store.load().count, 1)
+
+        let restored = AppState(tasks: [], runtime: StubRuntime(tasks: [other, history(thread, turns)],
+                                                                firstMessageStore: store), preferences: prefs)
+        await restored.startRuntime()
+        XCTAssertEqual(restored.openWorkspaceTabs, [.agent(thread)])
+        XCTAssertEqual(restored.selectedTask?.entries, turns)
+        XCTAssertTrue(try store.load().isEmpty)
+    }
+
+    @MainActor
     func testAdvancedInterfaceDetailsAreOptIn() {
         let state = AppState(tasks: [], preferences: isolatedTestPreferences())
         XCTAssertFalse(state.isInspectorPresented)
@@ -14,6 +147,80 @@ final class AppStateTests: XCTestCase {
         let snapshot = WebUISnapshot(state: state)
         XCTAssertTrue(snapshot.isInspectorPresented)
         XCTAssertTrue(snapshot.showToolPayloads)
+    }
+
+    @MainActor
+    func testReusableAgentStartsIsolatedThreadInSameSlotAndRetainsHistoryAcrossLaunch() async throws {
+        let prefs = isolatedTestPreferences()
+        let runtime = FreshConversationFixture()
+        let original = AgentTask(runtimeThreadID: UUID().uuidString.lowercased(), title: "First review", summary: "",
+            status: .completed, workspace: "/tmp", model: LocalModelCatalog.defaultModelID,
+            entries: [.init(kind: .user, title: "You", body: "old-private-marker")])
+        let second = AgentTask(title: "Other", summary: "", status: .draft, workspace: "", model: "other")
+        let state = AppState(tasks: [original, second], runtime: runtime, preferences: prefs)
+        state.selectTask(second.id)
+        state.selectTask(original.id)
+        let order = state.openWorkspaceTabs
+        state.saveAgentSettings(taskID: original.id, name: "Reviewer", instructions: "Prefer concise answers.")
+        let identity = try XCTUnwrap(WebUISnapshot(state: state).selectedAgentProfile?.id)
+        state.startFresh(taskID: second.id)
+        XCTAssertEqual(state.selectedTaskID, original.id)
+        state.startFresh(taskID: original.id)
+        let fresh = try XCTUnwrap(state.selectedTask)
+        XCTAssertNotEqual(fresh.id, original.id)
+        XCTAssertEqual(state.openWorkspaceTabs, order.map { $0 == .agent(original.id) ? .agent(fresh.id) : $0 })
+        XCTAssertTrue(fresh.entries.isEmpty)
+        XCTAssertNil(fresh.runtimeThreadID)
+        XCTAssertEqual(fresh.model, original.model)
+        XCTAssertEqual(fresh.workspace, original.workspace)
+        state.startFresh(taskID: original.id)
+        XCTAssertEqual(state.tasks.count, 3)
+        let restored = AppState(tasks: [original, second], runtime: runtime, preferences: prefs)
+        XCTAssertEqual(restored.selectedTaskID, fresh.id)
+        XCTAssertEqual(WebUISnapshot(state: restored).selectedAgentProfile?.id, identity)
+        let sent = await restored.submit(prompt: "Review this", toTaskID: fresh.id)
+        XCTAssertTrue(sent)
+        let delivery = await runtime.delivery
+        XCTAssertEqual(delivery?.id, fresh.id)
+        XCTAssertEqual(delivery?.model, original.model)
+        XCTAssertEqual(delivery?.prompt, "Review this\n\nSaved agent instructions\nPrefer concise answers.")
+        let directory = await runtime.workspace
+        XCTAssertEqual(directory?.path, original.workspace)
+        XCTAssertEqual(directory?.id, fresh.id)
+        let bound = UUID().uuidString.lowercased()
+        restored.apply(.taskThreadBound(taskID: fresh.id, threadID: bound))
+        let loaded = AgentTask(id: bound, runtimeThreadID: bound, title: "Review this", summary: "",
+            status: .completed, workspace: fresh.workspace, model: fresh.model)
+        let reopened = AppState(tasks: [original, loaded, second], runtime: runtime, preferences: prefs)
+        let profile = try XCTUnwrap(WebUISnapshot(state: reopened).selectedAgentProfile)
+        XCTAssertEqual(profile.id, identity)
+        XCTAssertEqual(profile.name, "Reviewer")
+        XCTAssertEqual(profile.history, [.init(id: try XCTUnwrap(original.runtimeThreadID), title: original.title)])
+        reopened.openAgentHistory(taskID: bound, conversationID: "unrelated")
+        XCTAssertEqual(reopened.selectedTaskID, bound)
+        reopened.openAgentHistory(taskID: bound, conversationID: profile.history[0].id)
+        XCTAssertEqual(reopened.selectedTask?.entries.first?.body, "old-private-marker")
+        XCTAssertTrue(reopened.openWorkspaceTabs.contains(.agent(bound)))
+        XCTAssertNil(WebUISnapshot(state: reopened).selectedAgentProfile)
+    }
+
+    @MainActor
+    func testStartFreshRefusesActiveQueuedOrUnboundConversations() {
+        let task = AgentTask(runtimeThreadID: UUID().uuidString.lowercased(), title: "Active", summary: "",
+            status: .running, workspace: "", model: "fixture")
+        let state = AppState(tasks: [task], preferences: isolatedTestPreferences())
+        state.startFresh(taskID: task.id)
+        XCTAssertEqual(state.selectedTaskID, task.id)
+        state.apply(.taskStatusChanged(taskID: task.id, status: .completed))
+        state.queuedPrompts[task.id] = [QueuedPrompt(text: "pending")]
+        state.startFresh(taskID: task.id)
+        XCTAssertEqual(state.selectedTaskID, task.id)
+        state.queuedPrompts[task.id] = []
+        state.startFresh(taskID: task.id)
+        let fresh = state.selectedTaskID!
+        state.startFresh(taskID: fresh)
+        XCTAssertEqual(state.selectedTaskID, fresh)
+        XCTAssertEqual(state.tasks.count, 2)
     }
 
     func testLocalQwenConfigurationFitsAConstrainedLocalContext() {
@@ -96,6 +303,34 @@ final class AppStateTests: XCTestCase {
         XCTAssertEqual(state.selectedTask?.entries.first?.body, "Inspect the workspace")
         XCTAssertEqual(state.selectedTask?.status, .waiting)
         XCTAssertTrue(state.composerText.isEmpty)
+    }
+
+    @MainActor
+    func testThinkingEffortIsScopedToItsChatAndNewAgentsInheritTheLastChoice() async throws {
+        let option = LocalModelOption(id: "cli/codex/model/fixture", label: "Fixture", detail: "", highMemory: false,
+                                      thinkingEfforts: ["low", "high"], defaultThinkingEffort: "low")
+        let runtime = ModelRecordingRuntime(recorder: ModelSubmissionRecorder(), catalog: [option])
+        let prefs = isolatedTestPreferences()
+        let task = AgentTask(id: "first", runtimeThreadID: UUID().uuidString, title: "First", summary: "", status: .completed,
+                             workspace: "/tmp", model: option.id)
+        let other = AgentTask(id: "second", runtimeThreadID: UUID().uuidString, title: "Second", summary: "", status: .completed,
+                              workspace: "/tmp", model: option.id)
+        let state = AppState(tasks: [task, other], runtime: runtime, preferences: prefs)
+        await state.refreshInstalledCLIModels()
+        XCTAssertTrue(state.setTaskModel(option.id, taskID: task.id, thinkingEffort: "high"))
+        XCTAssertFalse(state.setTaskModel(option.id, taskID: task.id, thinkingEffort: "unavailable"))
+        XCTAssertTrue(state.setTaskModel(option.id, taskID: other.id, thinkingEffort: "low"))
+        let snapshot = WebUISnapshot(state: state)
+        XCTAssertEqual(snapshot.tasks.map(\.thinkingEffort), ["high", "low"])
+        XCTAssertEqual(state.presentNewAgent().thinkingEffort, "low")
+        let relaunched = AppState(tasks: [], runtime: runtime, preferences: prefs)
+        relaunched.replaceTasks(with: [task, other])
+        XCTAssertEqual(relaunched.tasks.map(\.thinkingEffort), ["high", "low"])
+        await relaunched.refreshInstalledCLIModels()
+        XCTAssertTrue(relaunched.setTaskModel(option.id, taskID: task.id))
+        XCTAssertNil(relaunched.tasks.first?.thinkingEffort)
+        XCTAssertNil(relaunched.defaultThinkingEffort)
+        XCTAssertEqual(relaunched.tasks.last?.thinkingEffort, "low")
     }
 
     @MainActor
@@ -1036,6 +1271,7 @@ private final class PermissionClientRecorder: AutomationPermissionClient {
 
 private struct StubRuntime: AgentRuntimeClient {
     let tasks: [AgentTask]
+    var firstMessageStore: FirstMessageStore? = nil
     let providerName = "Stub runtime"
 
     func loadTasks() async throws -> [AgentTask] {
@@ -1119,6 +1355,7 @@ private struct RejectingRuntime: AgentRuntimeClient {
 
     let tasks: [AgentTask]
     var cancelSubmission = false
+    var firstMessageStore: FirstMessageStore? = nil
     let providerName = "Rejecting runtime"
 
     func loadTasks() async throws -> [AgentTask] { tasks }
@@ -1305,6 +1542,8 @@ private actor ModelSubmissionRecorder {
 private struct ModelRecordingRuntime: AgentRuntimeClient {
     let recorder: ModelSubmissionRecorder
     let providerName = "Model recording runtime"
+    var catalog: [LocalModelOption] = []
+    func installedCLIModels() async throws -> [LocalModelOption] { catalog }
 
     func loadTasks() async throws -> [AgentTask] { [] }
 
@@ -1484,3 +1723,15 @@ private actor EventLifetimeRuntime: AgentRuntimeClient {
 }
 
 private enum EventLifetimeSyntheticStartupFailure: Error { case failed }
+
+private actor FreshConversationFixture: AgentRuntimeClient {
+    nonisolated let providerName = "Fresh conversation fixture"
+    var delivery: (id: String, model: String, prompt: String)?
+    var workspace: (id: String, path: String)?
+    nonisolated func events() -> AsyncStream<AgentRuntimeEvent> { AsyncStream { $0.finish() } }
+    func loadTasks() async throws -> [AgentTask] { [] }
+    func configureWorkspace(path: String, forTaskID id: String) async throws { workspace = (id, path) }
+    func submit(prompt: String, toTaskID id: String, modelID: String) async throws { delivery = (id, modelID, prompt) }
+    func interrupt(taskID: String) async throws {}
+    func resolveApproval(requestID: String, approved: Bool) async throws {}
+}

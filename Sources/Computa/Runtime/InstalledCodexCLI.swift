@@ -1,6 +1,112 @@
 import Darwin
 import Foundation
 
+/// Only quota data is passed to the composer; the RPC's account, plan, and credit details stay out of the web bridge.
+enum CodexCLIUsage {
+    struct Window: Codable, Equatable, Sendable {
+        let usedPercent: Int
+        let windowDurationMins: Int?
+        let resetsAt: Int?
+    }
+
+    struct Bucket: Codable, Equatable, Sendable {
+        let id: String
+        let label: String?
+        let primary: Window?
+        let secondary: Window?
+    }
+
+    struct Report: Sendable {
+        var revision: UInt64 = 0
+        var buckets: [Bucket]?
+    }
+
+    private struct WireBucket: Decodable {
+        let limitId: String?
+        let limitName: String?
+        let primary: Window?
+        let secondary: Window?
+
+        func bucket(key: String? = nil, includeEmpty: Bool = false) -> Bucket? {
+            guard includeEmpty || primary != nil || secondary != nil else { return nil }
+            let id = key ?? limitId
+            return Bucket(id: id.flatMap { $0.isEmpty ? nil : $0 } ?? "codex",
+                          label: limitName, primary: primary, secondary: secondary)
+        }
+    }
+
+    static func read(_ data: Data) throws -> [Bucket] {
+        return try readResultPayload(data, wrapped: true)
+    }
+
+    /// AgentCLIConnection unwraps the JSON-RPC result before returning it.
+    static func readResultPayload(_ data: Data, wrapped: Bool = false) throws -> [Bucket] {
+        struct Result: Decodable {
+            let rateLimits: WireBucket?
+            let rateLimitsByLimitId: [String: WireBucket]?
+        }
+        struct Reply: Decodable { let result: Result }
+        let result = try wrapped ? JSONDecoder().decode(Reply.self, from: data).result : JSONDecoder().decode(Result.self, from: data)
+        let buckets = result.rateLimitsByLimitId?.compactMap { key, value in value.bucket(key: key) } ?? []
+        if !buckets.isEmpty { return buckets }
+        return result.rateLimits?.bucket().map { [$0] } ?? []
+    }
+
+    static func notification(_ params: [String: Any]) -> Bucket? {
+        struct Params: Decodable { let rateLimits: WireBucket }
+        guard let fields = params["rateLimits"] as? [String: Any], fields["primary"] != nil || fields["secondary"] != nil,
+              let data = try? JSONSerialization.data(withJSONObject: params),
+              let message = try? JSONDecoder().decode(Params.self, from: data) else { return nil }
+        // A snapshot with cleared windows supersedes an older read for this bucket.
+        return message.rateLimits.bucket(includeEmpty: true)
+    }
+
+    /// Reads replace the account snapshot; notifications replace only their own bucket.
+    /// A notification delivered during a read wins over the response for that bucket.
+    struct Session {
+        private(set) var report = Report()
+        private(set) var readID: UUID?
+        private var updatesDuringRead: [String: Bucket] = [:]
+
+        mutating func beginRead() -> UUID {
+            let id = UUID()
+            readID = id
+            updatesDuringRead.removeAll()
+            return id
+        }
+
+        mutating func completeRead(_ id: UUID, buckets: [Bucket]?) -> Report {
+            guard id == readID else { return report }
+            var snapshot: [String: Bucket] = [:]
+            for bucket in buckets ?? [] { snapshot[bucket.id] = bucket }
+            snapshot.merge(updatesDuringRead) { _, newer in newer }
+            readID = nil
+            updatesDuringRead.removeAll()
+            return publish(snapshot.isEmpty && buckets == nil ? nil : Array(snapshot.values))
+        }
+
+        mutating func apply(_ bucket: Bucket) -> Report {
+            if readID != nil { updatesDuringRead[bucket.id] = bucket }
+            return publish((report.buckets ?? []).filter { $0.id != bucket.id } + [bucket])
+        }
+
+        mutating func invalidate() -> Report {
+            readID = nil
+            updatesDuringRead.removeAll()
+            return publish(nil)
+        }
+
+        private mutating func publish(_ buckets: [Bucket]?) -> Report {
+            let visible = buckets?.filter { $0.primary != nil || $0.secondary != nil }
+            report = Report(revision: report.revision + 1, buckets: visible?.sorted {
+                if ($0.id == "codex") != ($1.id == "codex") { return $0.id == "codex" }
+                return $0.id < $1.id
+            })
+            return report
+        }
+    }
+}
+
 enum InstalledCodexCLI {
     static let route = "cli/codex"
     static let prefix = route + "/model/"
@@ -9,9 +115,9 @@ enum InstalledCodexCLI {
         case missing, incompatible, signedOut, invalidCatalog, unavailable, differentRuntime, busy
         var errorDescription: String? {
             switch self {
-            case .missing: "Install Codex CLI, run codex login in Terminal, then check available models."
+            case .missing: "Codex CLI is missing. Install it to connect your account."
             case .incompatible: "No installed Codex CLI could provide Kolmogor’s app-server interface. Update Codex CLI and check available models."
-            case .signedOut: "Run codex login in Terminal, then check available models."
+            case .signedOut: "Codex CLI is installed. Sign in to load your account’s models."
             case .invalidCatalog: "Codex CLI returned an unreadable model catalog. Update the CLI and check again."
             case .unavailable: "This model is unavailable in the current Codex CLI account. Check available models and select one."
             case .busy: "A message is already being submitted for this chat."
@@ -27,9 +133,22 @@ enum InstalledCodexCLI {
         "-c", "features.plugins=false", "-c", "features.apps=false",
     ]
 
+    static var userProfile: URL {
+        if let path = ProcessInfo.processInfo.environment["CODEX_HOME"], path.hasPrefix("/") {
+            return URL(fileURLWithPath: path, isDirectory: true)
+        }
+        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex", isDirectory: true)
+    }
+
+    static func privateProfile(appHome: String) -> URL {
+        URL(fileURLWithPath: appHome, isDirectory: true)
+            .appendingPathComponent("InstalledCLI/Profile", isDirectory: true)
+    }
+
     static var candidateURLs: [URL] {
         let home = FileManager.default.homeDirectoryForCurrentUser
         return [home.appendingPathComponent(".local/bin/codex").path,
+                home.appendingPathComponent(".local/share/kolmogor/bin/codex").path,
                 "/opt/homebrew/bin/codex", "/usr/local/bin/codex",
                 "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
                 "/Applications/Codex.app/Contents/Resources/codex"].map { URL(fileURLWithPath: $0) }
@@ -48,6 +167,9 @@ enum InstalledCodexCLI {
             let displayName: String
             let description: String?
             let hidden: Bool
+            struct Effort: Decodable { let reasoningEffort: String }
+            var supportedReasoningEfforts: [Effort]?
+            var defaultReasoningEffort: String?
         }
         let data: [Model]
         let nextCursor: String?
@@ -64,7 +186,14 @@ enum InstalledCodexCLI {
                 let id = prefix + row.model
                 guard slug(id) != nil, seen.insert(id).inserted else { continue }
                 let label = row.displayName.isEmpty ? row.model : row.displayName
-                options.append(LocalModelOption(id: id, label: "Codex CLI / " + label, detail: row.description ?? row.model, highMemory: false))
+                var efforts: [String] = []
+                for choice in row.supportedReasoningEfforts ?? [] {
+                    let value = choice.reasoningEffort
+                    if !value.isEmpty, !efforts.contains(value) { efforts.append(value) }
+                }
+                options.append(LocalModelOption(id: id, label: "Codex CLI / " + label, detail: row.description ?? row.model,
+                    highMemory: false, thinkingEfforts: efforts.isEmpty ? nil : efforts,
+                    defaultThinkingEffort: row.defaultReasoningEffort.flatMap { efforts.contains($0) ? $0 : nil }))
             }
             cursor = result.nextCursor
             if let cursor, !cursors.insert(cursor).inserted { throw Failure.invalidCatalog }
@@ -73,14 +202,16 @@ enum InstalledCodexCLI {
     }
 
     static func unavailableTask(threadID: String, modelID: String, error: Error) -> AgentTask {
-        AgentTask(id: threadID, runtimeThreadID: threadID, title: "Codex CLI chat",
+        var task = AgentTask(id: threadID, runtimeThreadID: threadID, title: "Codex CLI chat",
                   summary: error.localizedDescription, status: .failed, updatedAt: .distantPast,
                   workspace: "", model: modelID,
                   entries: [TimelineEntry(kind: .system, title: "CLI history unavailable", body: error.localizedDescription)])
+        task.historyLoadError = error.localizedDescription
+        return task
     }
 
-    /// The installed CLI shares its login and history with Terminal. Only read
-    /// threads that were created by Kolmogor and recorded in its private index.
+    /// Old entries are bare model IDs. New entries identify a thread committed
+    /// to the private profile, including migrated threads with their original ID.
     struct Threads {
         let directory: URL
         init(home: String) {
@@ -89,13 +220,18 @@ enum InstalledCodexCLI {
         func save(threadID: String, modelID: String) throws {
             guard UUID(uuidString: threadID) != nil, InstalledCodexCLI.slug(modelID) != nil else { throw Failure.unavailable }
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            try Data(modelID.utf8).write(to: directory.appendingPathComponent(threadID), options: .atomic)
+            try Data(("private-v1\n" + modelID).utf8).write(to: directory.appendingPathComponent(threadID), options: .atomic)
         }
-        func model(threadID: String) throws -> String? {
+        func model(threadID: String) throws -> String? { try entry(threadID: threadID)?.model }
+
+        func entry(threadID: String) throws -> (model: String, isPrivate: Bool)? {
             guard UUID(uuidString: threadID) != nil else { return nil }
             do {
-                let model = try String(contentsOf: directory.appendingPathComponent(threadID), encoding: .utf8)
-                return InstalledCodexCLI.slug(model) == nil ? nil : model
+                let value = try String(contentsOf: directory.appendingPathComponent(threadID), encoding: .utf8)
+                let prefix = "private-v1\n"
+                let isPrivate = value.hasPrefix(prefix)
+                let model = isPrivate ? String(value.dropFirst(prefix.count)) : value
+                return InstalledCodexCLI.slug(model) == nil ? nil : (model, isPrivate)
             } catch let error as CocoaError where error.code == .fileReadNoSuchFile { return nil }
         }
         func entries() throws -> [String: String] {

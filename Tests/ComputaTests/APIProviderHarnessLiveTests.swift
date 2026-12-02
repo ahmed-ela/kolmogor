@@ -1,3 +1,4 @@
+import AppKit
 import Darwin
 import Foundation
 import Network
@@ -5,10 +6,353 @@ import XCTest
 @testable import Computa
 
 #if DEBUG
+private struct UnboundRuntime: AgentRuntimeClient {
+    let root: URL
+    var firstMessageStore: FirstMessageStore? { .init(directory: root.appendingPathComponent("FirstMessages-v1")) }
+    let providerName = "Unbound fixture"
+    func loadTasks() async throws -> [AgentTask] { [] }
+    func events() -> AsyncStream<AgentRuntimeEvent> { AsyncStream { $0.finish() } }
+    func submit(prompt: String, toTaskID taskID: String, modelID: String) async throws {
+        try Data("once".utf8).write(to: root.appendingPathComponent("kill-ready"), options: .withoutOverwriting)
+        try await Task.sleep(for: .seconds(40))
+    }
+    func interrupt(taskID: String) async throws {}
+    func resolveApproval(requestID: String, approved: Bool) async throws {}
+}
+
 /// Opt-in, model-free integration. Only the bundled native engine executes
 /// tools; provider inference and credentials are isolated loopback fixtures.
 @MainActor
 final class APIProviderHarnessLiveTests: XCTestCase {
+    /// Each phase runs in a new host process with its own provider connection,
+    /// sharing the isolated task directory and workspace preference suite.
+    func testAgentContinuesAcrossColdProcesses() async throws {
+        try await exerciseRelaunch(firstPhase: "interrupt")
+    }
+
+    func testAgentContinuesOnceAfterHostSIGKILL() async throws {
+        try await exerciseRelaunch(firstPhase: "crash")
+    }
+
+    func testFirstMessageSurvivesHostKillBeforeThreadBinding() async throws {
+        try await exerciseRelaunch(firstPhase: "unbound")
+    }
+
+    func testRecoveryWhenBothHostAndBundledEngineAreKilled() async throws {
+        try await exerciseRelaunch(firstPhase: "host-and-engine")
+    }
+
+    func testHostCrashDuringCommandPausesWithoutRepeatingTheWrite() async throws {
+        try await exerciseRelaunch(firstPhase: "command")
+    }
+
+    func testHostCrashAfterCommandResumesWithoutRepeatingTheWrite() async throws {
+        try await exerciseRelaunch(firstPhase: "after-command")
+    }
+
+    func testUserStopFollowedByHostCrashStaysStopped() async throws {
+        try await exerciseRelaunch(firstPhase: "stopped")
+    }
+
+    private func exerciseRelaunch(firstPhase: String) async throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["COMPUTA_API_ENGINE_TEST"] == "1")
+        guard let temp = realpath(FileManager.default.temporaryDirectory.path, nil) else { throw CocoaError(.fileReadUnknown) }
+        defer { free(temp) }
+        let root = URL(fileURLWithPath: String(cString: temp)).appendingPathComponent("KolmogorRelaunch-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let suite = "KolmogorTests." + root.lastPathComponent
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let phases: [String]
+        switch firstPhase {
+        case "unbound": phases = [firstPhase, "recover-local"]
+        case "command", "stopped": phases = [firstPhase, "paused"]
+        default: phases = [firstPhase, "resume", "reopen"]
+        }
+        for phase in phases {
+            let child = Process()
+            child.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
+            child.arguments = ["xctest", "-XCTest", "ComputaTests.APIProviderHarnessLiveTests/testAgentRelaunchPhase",
+                               Bundle(for: Self.self).bundleURL.path]
+            var env = ProcessInfo.processInfo.environment
+            env["KOLMOGOR_TEST_PHASE"] = phase
+            env["KOLMOGOR_TEST_FIRST_PHASE"] = firstPhase
+            env["KOLMOGOR_TEST_RELAUNCH_HOME"] = root.path
+            child.environment = env
+            let output = root.appendingPathComponent(phase + ".log")
+            FileManager.default.createFile(atPath: output.path, contents: nil)
+            let handle = try FileHandle(forWritingTo: output)
+            child.standardOutput = handle
+            child.standardError = handle
+            try child.run()
+            let deadline = ContinuousClock.now.advanced(by: .seconds(50))
+            var killed = false
+            while child.isRunning && ContinuousClock.now < deadline {
+                if phase == firstPhase && phase != "interrupt", !killed, FileManager.default.fileExists(atPath: root.appendingPathComponent("kill-ready").path) {
+                    if phase == "host-and-engine" {
+                        // Stop the isolated host before killing its own engine, so neither
+                        // process can run cleanup or acknowledge a cancellation.
+                        guard kill(child.processIdentifier, SIGSTOP) == 0 else { throw APIHarnessFailure("Cannot stop test host") }
+                        var children = [pid_t](repeating: 0, count: 64)
+                        let bytes = Int32(MemoryLayout<pid_t>.size * children.count)
+                        _ = proc_listchildpids(child.processIdentifier, &children, bytes)
+                        let expected = try ComputaRuntimeArtifact.resolve().executableURL.resolvingSymlinksInPath()
+                        let matches = children.filter { pid in
+                            guard pid > 1 else { return false }
+                            var buffer = [CChar](repeating: 0, count: 4096)
+                            guard proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 else { return false }
+                            return URL(fileURLWithPath: String(cString: buffer)).resolvingSymlinksInPath() == expected
+                        }
+                        guard matches.count == 1, let pid = matches.first else {
+                            kill(child.processIdentifier, SIGKILL)
+                            throw APIHarnessFailure("Expected the test host's own bundled engine")
+                        }
+                        if kill(pid, SIGKILL) != 0 { kill(child.processIdentifier, SIGKILL); throw APIHarnessFailure("Cannot kill fixture engine") }
+                    }
+                    killed = kill(child.processIdentifier, SIGKILL) == 0
+                }
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            if child.isRunning {
+                child.terminate()
+                try await Task.sleep(for: .milliseconds(250))
+                if child.isRunning { kill(child.processIdentifier, SIGKILL) }
+            }
+            child.waitUntilExit()
+            try handle.close()
+            let log = try String(contentsOf: output, encoding: .utf8)
+            let succeeded: Bool
+            if phase == "interrupt" {
+                // AppKit can exit the host before XCTest prints its summary.
+                let saved = try AgentRestartStore(directory: root.appendingPathComponent("home/InterruptedAgents-v1")).pending()
+                succeeded = saved.count == 1 && FileManager.default.fileExists(atPath: root.appendingPathComponent("quit-requested").path)
+            } else {
+                succeeded = log.contains("Executed 1 test") && FileManager.default.fileExists(atPath: root.appendingPathComponent(phase + ".passed").path)
+            }
+            if phase == firstPhase && phase != "interrupt" {
+                guard killed, child.terminationReason == .uncaughtSignal, child.terminationStatus == SIGKILL,
+                      !log.contains(": error:") else {
+                    XCTFail("The crash fixture did not reach the requested kill point. " + log.suffix(6500))
+                    return
+                }
+                continue
+            }
+            guard child.terminationStatus == 0, succeeded else {
+                XCTFail("Cold restart phase " + phase + " failed. " + log.suffix(6500))
+                return
+            }
+        }
+    }
+
+    func testAgentRelaunchPhase() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let phase = env["KOLMOGOR_TEST_PHASE"], let path = env["KOLMOGOR_TEST_RELAUNCH_HOME"] else {
+            throw XCTSkip("Runs in the three child processes of the cold restart test.")
+        }
+        let root = URL(fileURLWithPath: path, isDirectory: true)
+        if env["KOLMOGOR_TEST_FIRST_PHASE"] == "unbound" {
+            try await verifyUnboundMessage(root: root, phase: phase)
+            return
+        }
+        let home = root.appendingPathComponent("home")
+        let project = root.appendingPathComponent("project")
+        try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
+        let received = root.appendingPathComponent(phase + ".received")
+        let effect = project.appendingPathComponent("effect")
+        let upstream = try APIHarnessHTTPFixture { request in
+            do {
+                try request.body.write(to: received)
+                var delta: [String: Any] = ["role": "assistant", "content": "RELAUNCH-COMPLETE"]
+                var finish = "stop"
+                if ["command", "after-command"].contains(phase) {
+                    let wire = try JSONSerialization.jsonObject(with: request.body) as? [String: Any]
+                    let messages = wire?["messages"] as? [[String: Any]] ?? []
+                    if messages.contains(where: { $0["tool_call_id"] as? String == "write-once" }) {
+                        try Data().write(to: root.appendingPathComponent("tool-returned"))
+                        try await Task.sleep(for: .seconds(35))
+                    } else {
+                        let functions = (wire?["tools"] as? [[String: Any]] ?? []).compactMap { $0["function"] as? [String: Any] }
+                        let command = functions.first { function in
+                            let fields = (function["parameters"] as? [String: Any])?["properties"] as? [String: Any]
+                            return fields?["cmd"] != nil
+                        }
+                        guard let name = command?["name"] as? String else { throw APIHarnessFailure("Missing command tool") }
+                        let cmd = "echo once >> effect" + (phase == "command" ? " && sleep 4" : "")
+                        let args = try JSONSerialization.data(withJSONObject: ["cmd": cmd, "workdir": project.path, "yield_time_ms": 6000])
+                        delta = ["role": "assistant", "tool_calls": [["index": 0, "id": "write-once", "type": "function",
+                            "function": ["name": name, "arguments": String(decoding: args, as: UTF8.self)]]]]
+                        finish = "tool_calls"
+                    }
+                }
+                if ["interrupt", "crash", "host-and-engine", "stopped"].contains(phase) { try await Task.sleep(for: .seconds(35)) }
+                let frames: [[String: Any]] = [
+                    ["choices": [["index": 0, "delta": delta, "finish_reason": NSNull()]]],
+                    ["choices": [["index": 0, "delta": [:], "finish_reason": finish]]],
+                    ["choices": [], "usage": ["prompt_tokens": 80, "completion_tokens": 12, "total_tokens": 92]],
+                ]
+                var data = Data()
+                for frame in frames {
+                    let chunk = frame.merging(["id": "chatcmpl-restart", "object": "chat.completion.chunk", "model": "restart"]) { a, _ in a }
+                    data.append(Data("data: ".utf8))
+                    data.append(try JSONSerialization.data(withJSONObject: chunk))
+                    data.append(Data("\n\n".utf8))
+                }
+                data.append(Data("data: [DONE]\n\n".utf8))
+                return .init(status: "200 OK", body: data)
+            } catch { return .init(status: "503 Service Unavailable", body: Data()) }
+        }
+        let url = try await upstream.start()
+        let provider = APIProviderDefinition(id: "restart", name: "Local restart fixture", baseURL: url,
+            wireAPI: .chatCompletions, models: [.init(id: "restart", name: "Restart")])
+        let model = APIProviderCatalog.appModelID(providerID: "restart", modelID: "restart")
+        let preferences = try XCTUnwrap(UserDefaults(suiteName: "KolmogorTests." + root.lastPathComponent))
+        try APIProviderCatalog.save([provider], to: preferences)
+        preferences.set(model, forKey: "LocalCodex.defaultModelID")
+        preferences.set(AccessMode.fullAccess.rawValue, forKey: "HeyDash.accessMode")
+        var config = CodexAppServerRuntime.Configuration.externalLocalQwen
+        config.codexHomePath = home.path
+        config.workspacePath = project.path
+        config.apiModelServerForTesting = APIModelServer(credentials: APIHarnessCredentials(providerID: "restart", value: "synthetic"),
+            capsules: try APIReasoningCapsules(key: Data(repeating: 5, count: 32)), toolNamingDirectory: home.appendingPathComponent("APIToolNaming-v1"))
+        let runtime = SelectableCodexRuntime(configuration: config)
+        let state = ComputaLaunchMode.application.makeState(runtimeFactory: { runtime }, preferencesFactory: { preferences },
+            unreadCompletionStoreFactory: { nil })
+        func wait(timeout: Duration = .seconds(12), _ condition: @MainActor () -> Bool) async throws {
+            let deadline = ContinuousClock.now.advanced(by: timeout)
+            while !condition() && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(60)) }
+            guard condition() else {
+                throw APIHarnessFailure("Timed out in " + phase + ": " + String(describing: state.connectionState)
+                    + " " + state.tasks.map { String(describing: $0.status) + " " + ($0.entries.last?.body ?? "") }.joined(separator: ", "))
+            }
+        }
+        do {
+            state.startRuntimeIfNeeded()
+            // A cold launch validates the bundled engine on disk before opening its transport.
+            try await wait(timeout: .seconds(30)) { if case .connected = state.connectionState { true } else { false } }
+            let store = try XCTUnwrap(runtime.restartStore)
+            let layout = root.appendingPathComponent("expected-workspace.json")
+            if phase != env["KOLMOGOR_TEST_FIRST_PHASE"] {
+                let expected = try JSONDecoder().decode(SavedWorkspace.self, from: Data(contentsOf: layout))
+                XCTAssertEqual(state.openWorkspaceTabs, expected.order)
+                XCTAssertEqual(state.selectedTaskID, expected.selectedAgent)
+                XCTAssertNil(state.primaryBrowserID)
+            }
+            let request = "Return the marker RELAUNCH-COMPLETE when this synthetic review is finished."
+            switch phase {
+            case "interrupt", "crash", "host-and-engine", "command", "after-command", "stopped":
+                state.createTask()
+                _ = try state.browserSession.createTab()
+                state.createTask()
+                let id = try XCTUnwrap(state.selectedTaskID)
+                let accepted = await state.submit(prompt: request, toTaskID: id)
+                XCTAssertTrue(accepted)
+                try await wait { FileManager.default.fileExists(atPath: received.path) && state.selectedTask?.status == .running }
+                let saved = try XCTUnwrap(state.workspaceTabs.saved)
+                XCTAssertEqual(saved.order.map(\.kind), [.agent, .browser, .agent])
+                XCTAssertEqual(saved.selectedAgent, try XCTUnwrap(state.selectedTask?.runtimeThreadID))
+                try JSONEncoder().encode(saved).write(to: layout, options: .atomic)
+                if phase != "interrupt" {
+                    if phase == "command" { try await wait { FileManager.default.fileExists(atPath: effect.path) } }
+                    if phase == "after-command" { try await wait { FileManager.default.fileExists(atPath: root.appendingPathComponent("tool-returned").path) } }
+                    if phase == "stopped" {
+                        let stopped = await state.interrupt(taskID: id)
+                        XCTAssertTrue(stopped)
+                        let files = try FileManager.default.contentsOfDirectory(atPath: store.directory.path)
+                        XCTAssertFalse(files.contains { $0.hasSuffix(".inference") })
+                    }
+                    // A simultaneous launch must leave the live owner's request alone.
+                    XCTAssertTrue(try store.pending().isEmpty)
+                    try Data().write(to: root.appendingPathComponent("kill-ready"))
+                    try await Task.sleep(for: .seconds(40))
+                    XCTFail("The parent did not kill the running host")
+                }
+                let app = NSApplication.shared
+                let delegate = ComputaAppDelegate()
+                delegate.state = state
+                app.delegate = delegate
+                defer { withExtendedLifetime(delegate) {} }
+                try Data().write(to: root.appendingPathComponent("quit-requested"))
+                // Deliver Quit as an AppKit event, outside the XCTest MainActor job.
+                RunLoop.main.perform { MainActor.assumeIsolated { app.terminate(nil) } }
+                try await wait { (try? store.pending().count) == 1 }
+            case "paused":
+                let paused = try XCTUnwrap(state.tasks.first(where: { $0.entries.contains { $0.body == request } }))
+                XCTAssertFalse(state.isBusy(taskID: paused.id))
+                XCTAssertTrue([TaskStatus.failed, .waiting].contains(paused.status))
+                if env["KOLMOGOR_TEST_FIRST_PHASE"] == "command" {
+                    XCTAssertEqual(try String(contentsOf: effect, encoding: .utf8), "once\n")
+                } else {
+                    XCTAssertFalse(FileManager.default.fileExists(atPath: effect.path))
+                }
+                XCTAssertTrue(try store.pending().isEmpty)
+                XCTAssertFalse(state.tasks.flatMap(\.entries).contains { $0.body.hasPrefix(AgentRestartStore.continuation) })
+                XCTAssertFalse(FileManager.default.fileExists(atPath: received.path))
+            case "resume", "reopen":
+                if FileManager.default.fileExists(atPath: effect.path) {
+                    XCTAssertEqual(try String(contentsOf: effect, encoding: .utf8), "once\n")
+                }
+                try await wait { state.tasks.contains { $0.status == .completed && $0.entries.last?.body == "RELAUNCH-COMPLETE" } }
+                let task = try XCTUnwrap(state.tasks.first(where: { $0.status == .completed }))
+                XCTAssertEqual(task.model, model)
+                XCTAssertEqual(task.entries.filter { $0.kind == .user && $0.body == request }.count, 1)
+                XCTAssertEqual(task.entries.filter { $0.body.hasPrefix(AgentRestartStore.continuation) }.count, 1)
+                XCTAssertEqual(try store.pending().count, 0)
+                XCTAssertEqual(FileManager.default.fileExists(atPath: received.path), phase == "resume")
+                if phase == "resume" {
+                    let sent = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: received)) as? [String: Any])
+                    XCTAssertEqual(sent["model"] as? String, "restart")
+                    let messages = try XCTUnwrap(sent["messages"] as? [[String: Any]])
+                    let userTexts = messages.filter { $0["role"] as? String == "user" }.map { message in
+                        message["content"] as? String ?? (message["content"] as? [[String: Any]] ?? [])
+                            .compactMap { $0["text"] as? String }.joined(separator: "\n")
+                    }
+                    let original = try XCTUnwrap(userTexts.firstIndex(of: request), "Provider lost the interrupted request")
+                    let continuation = try XCTUnwrap(userTexts.lastIndex { $0.hasPrefix(AgentRestartStore.continuation) })
+                    XCTAssertLessThan(original, continuation)
+                    if FileManager.default.fileExists(atPath: effect.path) {
+                        XCTAssertTrue(userTexts[continuation].contains("echo once >> effect"), "Missing saved command receipt: " + userTexts[continuation])
+                    }
+                }
+            default: XCTFail("Unexpected test phase")
+            }
+            let report = await state.shutdownRuntime()
+            XCTAssertTrue(report.succeeded, report.issues.description)
+            await upstream.stop()
+            try Data().write(to: root.appendingPathComponent(phase + ".passed"))
+        } catch {
+            _ = await state.shutdownRuntime()
+            await upstream.stop()
+            throw error
+        }
+    }
+
+    private func verifyUnboundMessage(root: URL, phase: String) async throws {
+        let preferences = try XCTUnwrap(UserDefaults(suiteName: "KolmogorTests." + root.lastPathComponent))
+        let runtime = UnboundRuntime(root: root)
+        let state = AppState(tasks: [], runtime: runtime, preferences: preferences, workspaceLayout: .mixedTabs)
+        await state.startRuntime()
+        let marker = "Keep this local message through an abrupt exit"
+        let layout = root.appendingPathComponent("workspace.json")
+        if phase == "unbound" {
+            _ = try state.browserSession.createTab()
+            state.createTask()
+            try JSONEncoder().encode(XCTUnwrap(state.workspaceTabs.saved)).write(to: layout)
+            let id = try XCTUnwrap(state.selectedTaskID)
+            _ = await state.submit(prompt: marker, toTaskID: id)
+            XCTFail("Expected the parent to kill the host during submission")
+        } else {
+            let saved = try JSONDecoder().decode(SavedWorkspace.self, from: Data(contentsOf: layout))
+            XCTAssertEqual(state.openWorkspaceTabs, saved.order)
+            XCTAssertEqual(state.selectedTaskID, saved.selectedAgent)
+            XCTAssertEqual(state.selectedTask?.entries.filter { $0.kind == .user }.map(\.body), [marker])
+            XCTAssertEqual(state.selectedTask?.entries.last?.title, "Prompt delivery unconfirmed")
+            XCTAssertFalse(state.isBusy(taskID: try XCTUnwrap(state.selectedTaskID)))
+            XCTAssertEqual(try String(contentsOf: root.appendingPathComponent("kill-ready"), encoding: .utf8), "once")
+            _ = await state.shutdownRuntime()
+            try Data().write(to: root.appendingPathComponent(phase + ".passed"))
+        }
+    }
+
     func testBundledEngineRetainsLifecycleObservationsAcrossCompactionAndColdResume() async throws {
         try XCTSkipUnless(ProcessInfo.processInfo.environment["COMPUTA_API_ENGINE_TEST"] == "1",
             "Enable the isolated bundled API harness qualification.")
