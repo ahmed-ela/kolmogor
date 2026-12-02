@@ -181,7 +181,7 @@ final class AppState {
     @ObservationIgnored var transferringWorkspaceTabs = false
     // Unsubmitted editor text can cross windows, but never enters workspace preferences or the runtime.
     @ObservationIgnored var composerDrafts: [String: String] = [:]
-    @ObservationIgnored private var waitingForWorkspaceHistory = false
+    private(set) var waitingForWorkspaceHistory = false
     @ObservationIgnored private var restoredWorkspaceDraftIDs = Set<String>()
     @ObservationIgnored private var firstMessages: [String: FirstMessageStore.Record] = [:]
     @ObservationIgnored private var missingRuntimeThreads = Set<String>()
@@ -569,8 +569,16 @@ final class AppState {
         let active = layouts.first { $0.id == workspaceWindows.focused.id } ?? layouts.first
         let temporaryKeys = Set(temporaryDrafts.map { $0.lowercased() })
         let profiles = workspaceTabs.agents.filter { !temporaryKeys.contains($0.key) }
+        var titles: [String: String] = [:]
+        for (tab, ref) in references where tab.kind == .agent {
+            if let title = byID[tab.id]?.title {
+                titles[ref.id] = String(title.prefix(256))
+            } else if waitingForWorkspaceHistory {
+                titles[ref.id] = workspaceTabs.saved?.openAgentTitles?[ref.id]
+            }
+        }
         let deletedIDs = workspaceTabs.deletedAgentIDs.sorted()
-        workspaceTabs.save(SavedWorkspace(windows: layouts, focusedWindow: active?.id, thinkingSelections: threadThinkingSelections.isEmpty ? nil : threadThinkingSelections, agents: profiles.isEmpty ? nil : profiles, deletedAgentIDs: deletedIDs.isEmpty ? nil : deletedIDs, order: order,
+        workspaceTabs.save(SavedWorkspace(windows: layouts, focusedWindow: active?.id, thinkingSelections: threadThinkingSelections.isEmpty ? nil : threadThinkingSelections, agents: profiles.isEmpty ? nil : profiles, openAgentTitles: titles.isEmpty ? nil : titles, deletedAgentIDs: deletedIDs.isEmpty ? nil : deletedIDs, order: order,
             pinnedCount: pins.isEmpty ? nil : pins.count, selectedAgent: active?.selectedAgent, drafts: drafts,
             browserProfile: pages.isEmpty ? nil : browserSession.workspaceProfileID,
             pages: pages, selectedPage: active?.selectedPage, browserIsPrimary: active?.browserIsPrimary == true,
@@ -1422,6 +1430,7 @@ final class AppState {
     struct SavedChatSelection: Codable, Equatable {
         let id: String
         var error: String?
+        var restoringTitle: String?
     }
 
     func selectSidebarChat(_ id: String) {
@@ -1432,6 +1441,11 @@ final class AppState {
             return
         }
         if tasks.contains(where: { $0.id == id }) { selectTask(id); return }
+        if waitingForWorkspaceHistory && workspaceTabs.order.contains(.agent(id)) {
+            selectTask(id)
+            if case .failed = connectionState { startRuntimeIfNeeded() }
+            return
+        }
         guard savedChats.contains(where: { $0.id == id }), let runtime,
               savedChatSelection?.id != id || savedChatSelection?.error != nil else { return }
         selectTask(nil)

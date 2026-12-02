@@ -5,6 +5,52 @@ import XCTest
 
 @MainActor
 final class WorkspaceWindowTests: XCTestCase {
+    func testColdStartShowsSavedRowsAndLastAgentBeforeHistoryArrives() throws {
+        let prefs = isolatedTestPreferences()
+        let tabs: [WorkspaceTabID] = [.agent("first"), .agent("last")]
+        let layout = SavedWorkspace.Window(id: UUID(), order: tabs, selectedAgent: "last",
+                                           selectedPage: nil, browserIsPrimary: false, frame: nil)
+        let saved = SavedWorkspace(windows: [layout], order: tabs, selectedAgent: "last",
+                                   drafts: [:], pages: [], browserIsPrimary: false, showsBrowserPane: false)
+        prefs.set(try JSONEncoder().encode(saved), forKey: "Computa.Workspace.OpenTabs.v2")
+        let state = AppState(tasks: [], preferences: prefs,
+                             browserSession: EmbeddedBrowserSession(persistent: false, defaults: prefs))
+        defer { state.browserSession.shutdown() }
+        let first = WebUISnapshot(state: state)
+        XCTAssertEqual(first.workspaceOrder, tabs)
+        XCTAssertEqual(first.selectedTaskID, "last")
+        XCTAssertEqual(first.savedChatSelection?.id, "last", "The selected pane must not show the new-task chooser")
+        XCTAssertTrue(state.tasks.isEmpty, "Display metadata must not become runnable tasks")
+        state.replaceTasks(with: [AgentTask(id: "last", title: "Actual chat", summary: "", status: .completed, workspace: "", model: "local")])
+        let ready = WebUISnapshot(state: state)
+        XCTAssertNil(ready.savedChatSelection)
+        XCTAssertEqual(ready.selectedTaskID, "last")
+        XCTAssertEqual(ready.tasks.first?.title, "Actual chat")
+        XCTAssertEqual(ready.workspaceOrder, [.agent("last")])
+    }
+
+    func testColdStartRetainsCachedLabelsAndHonorsSelectionMadeDuringRestore() throws {
+        let prefs = isolatedTestPreferences()
+        let rows = ["first", "last"].map { id in AgentTask(id: id, runtimeThreadID: id, title: "Title for " + id,
+            summary: "", status: .completed, workspace: "", model: "local") }
+        let initial = AppState(tasks: rows, preferences: prefs, browserSession: EmbeddedBrowserSession(persistent: false, defaults: prefs))
+        defer { initial.browserSession.shutdown() }
+        initial.selectTask("first")
+        initial.selectTask("last")
+        initial.prepareWorkspaceForQuit()
+        let next = AppState(tasks: [], preferences: prefs, browserSession: EmbeddedBrowserSession(persistent: false, defaults: prefs))
+        defer { next.browserSession.shutdown() }
+        XCTAssertEqual(WebUISnapshot(state: next).savedChatSelection?.restoringTitle, "Title for last")
+        next.saveWorkspace() // A frame change during startup must not erase cached titles.
+        next.selectSidebarChat("first")
+        XCTAssertEqual(WebUISnapshot(state: next).savedChatSelection?.restoringTitle, "Title for first")
+        next.connectionState = .failed(message: "Fixture offline")
+        XCTAssertEqual(WebUISnapshot(state: next).savedChatSelection?.error, "Fixture offline")
+        next.replaceTasks(with: rows)
+        XCTAssertEqual(next.selectedTaskID, "first")
+        XCTAssertNil(WebUISnapshot(state: next).restoringAgents)
+    }
+
     func testNumberedShortcutsCountPinsAndUseTheLastTabOfTheActiveWindow() throws {
         let prefs = isolatedTestPreferences()
         let session = EmbeddedBrowserSession(persistent: false, defaults: prefs)

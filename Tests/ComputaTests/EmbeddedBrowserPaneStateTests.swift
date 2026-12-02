@@ -532,6 +532,39 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
     }
 
     @MainActor
+    func testColdStartRendersLastAgentWithoutShowingChooserInWebKit() async throws {
+        let prefs = isolatedTestPreferences()
+        let order: [WorkspaceTabID] = [.agent("first"), .agent("last")]
+        let saved = SavedWorkspace(agents: ["last": .init(name: "Release agent")], order: order,
+            selectedAgent: "last", drafts: [:], pages: [], browserIsPrimary: false, showsBrowserPane: false)
+        WorkspaceTabs(defaults: prefs).save(saved)
+        let session = EmbeddedBrowserSession(persistent: false, defaults: prefs)
+        let state = AppState(tasks: [], preferences: prefs, browserSession: session, workspaceLayout: .mixedTabs)
+        let host = NSHostingView(rootView: WebWorkspaceView(state: state))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1000, height: 680),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host // Never order the test window on screen.
+        defer { window.close(); session.shutdown() }
+        await settleLayout(host)
+        let web = try XCTUnwrap(nativeViews(in: host).compactMap { $0 as? WKWebView }.first {
+            $0.configuration.urlSchemeHandler(forURLScheme: WebUIResourceLocator.scheme) != nil
+        })
+        // Withhold all history. This samples the actual shipping UI, not a fast-machine race.
+        let ready = await waitForScriptBool(on: web, script: "!!document.querySelector('main.workspace')")
+        XCTAssertTrue(ready)
+        let before = try await web.evaluateJavaScript("document.querySelector('main.workspace').innerText") as? String
+        XCTAssertTrue(before?.contains("Release agent") == true, "First pane: " + (before ?? "missing"))
+        XCTAssertFalse(before?.contains("Choose a model for your next task") == true)
+        let count = try await web.evaluateJavaScript("document.querySelectorAll('.task-row').length") as? Int
+        XCTAssertEqual(count, 2)
+        state.replaceTasks(with: [AgentTask(id: "last", title: "Release agent", summary: "", status: .completed,
+            workspace: "", model: "local", entries: [.init(kind: .user, title: "You", body: "Last conversation restored")])])
+        let hydrated = await waitForScriptBool(on: web, script: "document.querySelector('main.workspace')?.textContent.includes('Last conversation restored') === true")
+        XCTAssertTrue(hydrated, "The selected transcript must appear without a click")
+    }
+
+    @MainActor
     func testSearchAndReopenOldestSavedChatInWebKit() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("KolmogorSidebar-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)

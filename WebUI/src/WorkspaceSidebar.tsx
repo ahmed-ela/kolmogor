@@ -22,6 +22,10 @@ export function sidebarIsCompact(snapshot: AppSnapshot): boolean {
 export function workspaceItems(snapshot: AppSnapshot, search: string): Item[] {
   const needle = search.trim().toLocaleLowerCase();
   const available = new Map<string, Item>();
+  for (const [id, title] of Object.entries(snapshot.restoringAgents ?? {})) {
+    const ref: WorkspaceTab = { kind: 'agent', id };
+    available.set(keyOf(ref), { ref, title, open: false, pinned: false, updatedAt: 0, searchText: title });
+  }
   for (const task of snapshot.tasks) {
     const title = snapshot.agentNames?.[task.id] || (task.title === 'Untitled task' ? 'New agent' : task.title);
     const ref: WorkspaceTab = { kind: 'agent', id: task.id };

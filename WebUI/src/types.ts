@@ -195,7 +195,8 @@ export interface AppSnapshot {
   workspaceOrder?: WorkspaceTab[];
   workspacePinnedCount?: number;
   savedChats?: { id: string; title: string; workspace: string; updatedAt: number }[];
-  savedChatSelection?: { id: string; error?: string };
+  restoringAgents?: Record<string, string>;
+  savedChatSelection?: { id: string; error?: string; restoringTitle?: string };
   workspaceBrowsers?: WorkspaceBrowser[];
   primaryBrowserID?: string;
   isBrowserExpanded?: boolean;
