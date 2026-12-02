@@ -167,7 +167,7 @@ struct EmbeddedBrowserPane: View {
     @State private var railHovered = false
     @State private var newTabHovered = false
     @State private var searchButtonHovered = false
-    @State private var expandButtonHovered = false
+    @State private var addressHovered = false
     @State private var tabSearchActive = false
     @State private var tabSearchQuery = ""
     @State private var selectedTabSearchIndex = 0
@@ -912,7 +912,8 @@ struct EmbeddedBrowserPane: View {
             if vertical { navigationBar }
             else if !usesSidebarTabs { tabPicker(includeInlineNewTab: false, stickyNewTab: false) }
             if let openTitlebarAddress, let tab = selectedTab {
-                BrowserTitlebarAddressControls(session: session, tab: tab, rowHeight: tabRowHeight, edit: openTitlebarAddress)
+                BrowserTitlebarAddressControls(session: session, tab: tab, rowHeight: tabRowHeight, edit: openTitlebarAddress,
+                                              allowSiteInfo: { siteControlsAllowed(for: tab.id) })
             }
 
             if showsNewTabButton && !vertical {
@@ -1026,12 +1027,13 @@ struct EmbeddedBrowserPane: View {
 
             HStack(spacing: 8) {
                 HStack(spacing: 8) {
-                    Image(systemName: addressFocused || address.isEmpty ? "magnifyingglass" : "globe")
-                        .font(.system(size: 14.5))
-                        .frame(width: 18)
-                        .foregroundStyle(.secondary)
-                        .allowsHitTesting(false)
-                        .accessibilityHidden(true)
+                    if let tab = selectedTab, !isInteractionBlocked {
+                        BrowserSiteButton(session: session, tab: tab, hovered: addressHovered, allowed: { siteControlsAllowed(for: tab.id) })
+                            .id(tab.documentID)
+                            .opacity(addressFocused ? 0 : 1)
+                            .disabled(addressFocused)
+                            .accessibilityHidden(addressFocused)
+                    }
                     EmbeddedBrowserAddressField(
                         text: $address,
                         isFocused: $addressFocused,
@@ -1063,13 +1065,14 @@ struct EmbeddedBrowserPane: View {
                         onSubmit: submitAddress,
                         onCancel: { blurAddress(focusPage: true) }
                     )
-                }
-                .frame(maxHeight: .infinity)
-                .background {
-                    AddressFieldClickTarget {
-                        focusAddressAndSelectAll(protectPage: false)
+                    .frame(maxHeight: .infinity)
+                    .background {
+                        AddressFieldClickTarget {
+                            focusAddressAndSelectAll(protectPage: false)
+                        }
                     }
                 }
+                .frame(maxHeight: .infinity)
                 let hasSavedLogins = !(selectedTab?.savedLoginAccounts.isEmpty ?? true)
                 let hasPendingSave = selectedTab != nil && session.pendingLoginSave?.tabID == selectedTab?.id
                 let showsLoginKey = !addressFocused && !usesSidebarTabs && (hasSavedLogins || hasPendingSave)
@@ -1112,44 +1115,9 @@ struct EmbeddedBrowserPane: View {
             .padding(.horizontal, 13)
             .frame(height: BrowserChromeMetrics.addressHeight)
             .background(.primary.opacity(0.055), in: Capsule())
+            .onHover { addressHovered = $0 }
             .overlay { Capsule().strokeBorder(Color.secondary.opacity(addressFocused ? 0.7 : 0), lineWidth: 1.5).allowsHitTesting(false) }
             .anchorPreference(key: InlineBrowserAddressBounds.self, value: .bounds) { $0 }
-            if let workspace, !usesSidebarTabs {
-                Button { workspace.state.usesVerticalBrowserTabs.toggle() } label: {
-                    Image(systemName: vertical ? "rectangle.topthird.inset.filled" : "sidebar.trailing")
-                        .font(.system(size: 14.5))
-                        .frame(width: 26, height: 26)
-                        .contentShape(Rectangle())
-                }
-                .accessibilityLabel(vertical ? "Use horizontal browser tabs" : "Use vertical browser tabs")
-                .accessibilityIdentifier("browser-tab-layout")
-                .help(vertical ? "Use horizontal browser tabs" : "Use vertical browser tabs")
-            }
-            if vertical, let workspace {
-                let pinned = workspace.state.keepsVerticalBrowserTabsExpanded
-                let label = pinned ? "Collapse browser tab bar" : "Keep browser tab bar expanded"
-                Button {
-                    workspace.state.keepsVerticalBrowserTabsExpanded.toggle()
-                    if !workspace.state.keepsVerticalBrowserTabsExpanded { railHovered = false }
-                } label: {
-                    Image(systemName: "sidebar.right")
-                        .font(.system(size: 15.5, weight: .medium))
-                        .foregroundStyle(pinned ? .primary : .secondary)
-                        .frame(width: 26, height: 26)
-                        .background(
-                            BrowserChromeMetrics.tabFill(selected: pinned, hovered: expandButtonHovered, colorScheme: colorScheme),
-                            in: RoundedRectangle(cornerRadius: 6.5)
-                        )
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .onHover { expandButtonHovered = $0 }
-                .onDisappear { expandButtonHovered = false }
-                .help(label)
-                .accessibilityLabel(label)
-                .accessibilityValue(pinned ? "Expanded" : "Collapsed")
-                .accessibilityIdentifier("browser-tab-rail-expand")
-            }
         }
         .buttonStyle(.borderless)
     }
@@ -1600,6 +1568,11 @@ struct EmbeddedBrowserPane: View {
         .padding(24)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(nsColor: .textBackgroundColor))
+    }
+
+    private func siteControlsAllowed(for tabID: UUID) -> Bool {
+        !isInteractionBlocked && selectedTab?.id == tabID && workspace?.state.approvalGateBlocksInteraction != true
+            && workspace?.tabs.presentedSheet == nil && workspace?.tabs.isClosed != true
     }
 
     private func clearAddressSuggestions() {
@@ -2104,6 +2077,7 @@ private struct EmbeddedBrowserAddressField: NSViewRepresentable {
     let onCancel: () -> Void
 
     final class Field: NSTextField {
+        var fullAddress = ""
         var lastFocusRequest = 0
         var pendingFocusRequest = 0
         var pendingProtectFocus = false
@@ -2114,8 +2088,12 @@ private struct EmbeddedBrowserAddressField: NSViewRepresentable {
         private var protectionActive = false
 
         override func becomeFirstResponder() -> Bool {
+            // Restore before AppKit constructs/selects the field editor. The
+            // abbreviated display string must never be copied or submitted as the URL.
+            let idle = stringValue
+            if currentEditor() == nil { stringValue = fullAddress }
             let accepted = super.becomeFirstResponder()
-            guard accepted else { return false }
+            guard accepted else { stringValue = idle; return false }
             selectAllAfterFirstMouseDown = true
             RunLoop.main.perform(inModes: [.default, .modalPanel]) { [weak self] in
                 MainActor.assumeIsolated { self?.selectAllAfterFirstMouseDown = false }
@@ -2141,6 +2119,7 @@ private struct EmbeddedBrowserAddressField: NSViewRepresentable {
         }
 
         override func selectText(_ sender: Any?) {
+            if currentEditor() == nil { stringValue = fullAddress }
             super.selectText(sender)
             selectAllAfterFirstMouseDown = false
             if let editor = currentEditor(), window?.firstResponder === editor {
@@ -2331,7 +2310,8 @@ private struct EmbeddedBrowserAddressField: NSViewRepresentable {
         field.setAccessibilityLabel("Website address")
         field.setAccessibilityIdentifier("browser-address")
         field.identifier = NSUserInterfaceItemIdentifier("browser-address")
-        field.stringValue = text
+        field.fullAddress = text
+        field.stringValue = BrowserAddressPreview.text(text)
         field.lastFocusRequest = 0
         field.pendingFocusRequest = focusRequest
         field.pendingProtectFocus = protectOnFocusRequest
@@ -2356,6 +2336,7 @@ private struct EmbeddedBrowserAddressField: NSViewRepresentable {
     func updateNSView(_ field: Field, context: Context) {
         context.coordinator.parent = self
         field.protectFocus = protectFocus
+        field.fullAddress = text
         if text != context.coordinator.lastPublishedText {
             context.coordinator.lastPublishedText = text
             context.coordinator.lastTypedPrefix = typedPrefix
@@ -2367,6 +2348,10 @@ private struct EmbeddedBrowserAddressField: NSViewRepresentable {
                     editor.selectedRange = NSRange(location: text.utf16.count, length: 0)
                 }
             }
+        }
+        if field.currentEditor() == nil, !isFocused {
+            let preview = BrowserAddressPreview.text(text)
+            if field.stringValue != preview { field.stringValue = preview }
         }
         if let completion = inlineCompletion,
            !typedPrefix.isEmpty,

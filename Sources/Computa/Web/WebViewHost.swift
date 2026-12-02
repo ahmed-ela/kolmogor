@@ -239,7 +239,10 @@ struct WebWorkspaceView: View {
                 if windowAddress, let tab = state.displayedBrowserTab {
                     VStack(spacing: 0) {
                         BrowserTitlebarAddressControls(session: state.browserSession, tab: tab, rowHeight: rowHeight,
-                                                       edit: openBrowserAddress)
+                                                       edit: openBrowserAddress, allowSiteInfo: {
+                                !state.approvalGateBlocksInteraction && windowTabs.presentedSheet == nil && !windowTabs.isClosed
+                                    && windowTabs.selectedPage == tab.workspaceID && !commandPanelPresented
+                            })
                             .buttonStyle(.plain)
                             .padding(.horizontal, 8)
                             .padding(.leading, trafficLightClearance)

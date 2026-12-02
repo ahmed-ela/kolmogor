@@ -76,6 +76,8 @@ struct WebUISnapshot: Codable, Equatable, Sendable {
     let permissions: WebPermissionSnapshot
     let appearance: String
     let browserAddressPlacement: BrowserAddressPlacement
+    let browserTabLayout: String
+    let browserRailBehavior: String
     let accessMode: String
     let defaultThinkingEffort: String?
     let defaultModel: String
@@ -201,6 +203,8 @@ struct WebUISnapshot: Codable, Equatable, Sendable {
         permissions = WebPermissionSnapshot(state.automationPermissions)
         appearance = state.appearance.rawValue
         browserAddressPlacement = state.browserAddressPlacement
+        browserTabLayout = state.usesVerticalBrowserTabs ? "vertical" : "horizontal"
+        browserRailBehavior = state.keepsVerticalBrowserTabsExpanded ? "pinned" : "hover"
         accessMode = state.accessMode.rawValue
         defaultThinkingEffort = state.defaultThinkingEffort
         defaultModel = state.defaultModel

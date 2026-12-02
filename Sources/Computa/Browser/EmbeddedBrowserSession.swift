@@ -29,6 +29,7 @@ final class EmbeddedBrowserTab: Identifiable {
     fileprivate(set) var documentID = UUID()
     /// Invalidates full-document navigation receipts; SPA route changes preserve it.
     fileprivate(set) var documentGeneration = UUID()
+    fileprivate(set) var siteConnection = BrowserSiteConnection.unknown
     fileprivate(set) var error: String?
     fileprivate(set) var isWebInspectorEnabled = false
     fileprivate(set) var isWebInspectorAvailable = false
@@ -92,7 +93,7 @@ final class EmbeddedBrowserSession {
     @ObservationIgnored var savedLoginsVaultOverrideForTesting: BrowserSavedLogins?
     @ObservationIgnored private var dismissedAutofillDocuments: [UUID: UUID] = [:]
     @ObservationIgnored private var rememberedLoginUsernames: [UUID: (origin: String, username: String)] = [:]
-    @ObservationIgnored private var neverSaveOriginsInMemory: Set<String> = []
+    private var neverSaveOriginsInMemory: Set<String> = []
 
     var savedLoginsVault: BrowserSavedLogins? {
         savedLoginsVaultOverrideForTesting ?? workspaceProfileID.map(BrowserSavedLogins.forProfile)
@@ -202,6 +203,41 @@ final class EmbeddedBrowserSession {
         guard let pending = pendingLoginSave else { return }
         addNeverSaveOrigin(pending.origin)
         pendingLoginSave = nil
+    }
+
+    /// Bind site controls to the settled document in an ordinary human tab, not
+    /// to an address currently being typed, a model page, or a previous origin.
+    func siteDocument(tabID: UUID) -> BrowserSiteDocument? {
+        guard let entry = entries[tabID], entry.isAvailableToBrowserTools, !entry.isToolOwned,
+              !entry.tab.isLoading, !entry.view.isLoading, entry.tab.error == nil,
+              entry.recoveryCommittedGeneration == entry.tab.documentGeneration,
+              let url = entry.view.url, url == entry.tab.url else { return nil }
+        return BrowserSiteDocument(tabID: tabID, documentID: entry.tab.documentID, url: url)
+    }
+
+    func setSitePasswordPrompts(_ enabled: Bool, for site: BrowserSiteDocument) {
+        guard siteDocument(tabID: site.tabID) == site, let entry = entries[site.tabID],
+              entry.tab.siteConnection == .secure, let origin = BrowserSavedLogins.origin(for: site.url) else { return }
+        if enabled {
+            if let key = neverSaveOriginsKey {
+                defaults.set((defaults.stringArray(forKey: key) ?? []).filter { $0 != origin }, forKey: key)
+            }
+            neverSaveOriginsInMemory.remove(origin)
+        } else {
+            addNeverSaveOrigin(origin)
+            if pendingLoginSave?.origin == origin { pendingLoginSave = nil }
+        }
+    }
+
+    func siteDataSummary(for site: BrowserSiteDocument) async -> [String]? {
+        guard siteDocument(tabID: site.tabID) == site, let entry = entries[site.tabID] else { return nil }
+        // Read only WebKit's category names and group domains; never cookie or storage contents.
+        let types = BrowserSiteDocument.dataTypes
+        let records = await entry.view.configuration.websiteDataStore.dataRecords(ofTypes: Set(types.keys))
+        guard !Task.isCancelled, siteDocument(tabID: site.tabID) == site else { return nil }
+        return records.filter { site.includesDataGroup($0.displayName) }.map { record in
+            record.displayName + ": " + Set(record.dataTypes.compactMap { types[$0] }).sorted().joined(separator: ", ")
+        }.sorted()
     }
 
     fileprivate func receivedLoginMonitorMessage(_ message: WKScriptMessage) {
@@ -4298,6 +4334,7 @@ final class EmbeddedBrowserSession {
             entry.view.observe(\.title, options: [.new]) { _, _ in refresh() },
             entry.view.observe(\.url, options: [.new]) { _, _ in refresh() },
             entry.view.observe(\.isLoading, options: [.new]) { _, _ in refresh() },
+            entry.view.observe(\.hasOnlySecureContent, options: [.new]) { _, _ in refresh() },
             entry.view.observe(\.canGoBack, options: [.new]) { _, _ in refresh() },
             entry.view.observe(\.canGoForward, options: [.new]) { _, _ in refresh() },
         ]
@@ -4330,6 +4367,11 @@ final class EmbeddedBrowserSession {
             updatePopupAddress(entry.popupPinNavigation.address(view.url), for: entry)
         }
         entry.tab.isLoading = view.isLoading
+        if !entry.isModelOwned && !entry.isToolOwned {
+            entry.tab.siteConnection = BrowserSiteConnection.classify(url: view.url,
+                settled: !view.isLoading && entry.tab.error == nil && entry.recoveryCommittedGeneration == entry.tab.documentGeneration,
+                trusted: view.serverTrust != nil, onlySecureContent: view.hasOnlySecureContent)
+        }
         entry.tab.canGoBack = view.canGoBack
         entry.tab.canGoForward = view.canGoForward
         if changedLocation && !committedNavigation { checkSetupLanding(tabID: id) }
