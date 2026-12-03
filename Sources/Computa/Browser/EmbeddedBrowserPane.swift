@@ -172,6 +172,7 @@ struct EmbeddedBrowserPane: View {
     @State private var addressTypedQuery = ""
     @State private var addressEdited = false
     @State private var suppressInlineAutofill = false
+    @State private var acceptedAddressInput: String?
     @State private var addressSuggestions = ChromeProfileLibrary.Results()
     @State private var recentHistory: [ChromeProfileLibrary.Suggestion] = []
     @State private var selectedSuggestionIndex: Int?
@@ -232,8 +233,8 @@ struct EmbeddedBrowserPane: View {
                                                  for: addressTypedQuery, limit: 6)
     }
 
-    private var inlineAddressCompletionMatch: (completed: String, suggestion: ChromeProfileLibrary.Suggestion)? {
-        guard addressFocused, addressEdited, !suppressInlineAutofill, selectedSuggestionIndex == nil else { return nil }
+    private var inlineAddressCompletionMatch: ChromeProfileLibrary.InlineMatch? {
+        guard addressFocused, addressEdited, acceptedAddressInput == nil, !suppressInlineAutofill, selectedSuggestionIndex == nil else { return nil }
         return ChromeProfileLibrary.inlineCompletionMatch(for: addressTypedQuery, from: visibleAddressSuggestions)
     }
 
@@ -1074,18 +1075,26 @@ struct EmbeddedBrowserPane: View {
                         placeholder: "Search or enter a website address",
                         typedPrefix: addressTypedQuery,
                         inlineCompletion: inlineAddressCompletion,
+                        selectedCompletion: {
+                            let items = visibleAddressSuggestions
+                            guard let index = selectedSuggestionIndex, items.indices.contains(index) else { return nil }
+                            return items[index].url.absoluteString
+                        },
                         protectFocus: { field, active in
                             if let id = selectedTab?.id {
                                 session.protectCommandField(field, on: id, active: active)
                             }
                         },
                         onUserEdit: { value, isDeletion in
+                            acceptedAddressInput = nil
                             addressEdited = true
                             selectedSuggestionIndex = nil
                             suppressInlineAutofill = isDeletion
                             addressTypedQuery = value
                         },
                         onAcceptInlineCompletion: { accepted in
+                            let match = inlineAddressCompletionMatch
+                            acceptedAddressInput = match?.completed == accepted ? match?.navigationText : accepted
                             addressEdited = true
                             selectedSuggestionIndex = nil
                             suppressInlineAutofill = false
@@ -1157,7 +1166,7 @@ struct EmbeddedBrowserPane: View {
     private func anchoredAddressDropdown(at anchor: Anchor<CGRect>?) -> some View {
         let items = visibleAddressSuggestions
         let active = addressFocused && !isInteractionBlocked && !usesSidebarTabs
-        let showsDropdown = active && !items.isEmpty
+        let showsDropdown = active && acceptedAddressInput == nil && !items.isEmpty
         let pendingSave = (!active && !tabSearchActive && !isInteractionBlocked && !usesSidebarTabs
             && session.pendingLoginSave?.tabID == selectedTab?.id) ? session.pendingLoginSave : nil
         let autofillTab = (!active && !tabSearchActive && !isInteractionBlocked && !usesSidebarTabs && pendingSave == nil
@@ -1607,6 +1616,7 @@ struct EmbeddedBrowserPane: View {
     }
 
     private func clearAddressSuggestions() {
+        acceptedAddressInput = nil
         addressEdited = false
         addressTypedQuery = ""
         suppressInlineAutofill = false
@@ -1616,6 +1626,7 @@ struct EmbeddedBrowserPane: View {
     }
 
     private func moveSuggestionSelection(_ delta: Int) -> Bool {
+        acceptedAddressInput = nil
         let items = visibleAddressSuggestions
         let count = items.count
         guard count > 0 else { return false }
@@ -1783,20 +1794,14 @@ struct EmbeddedBrowserPane: View {
             navigate(to: visibleAddressSuggestions[index].url)
             return
         }
-        if let match = inlineAddressCompletionMatch, rawInput == match.completed {
-            if rawInput.lowercased().hasPrefix("http://") || rawInput.lowercased().hasPrefix("https://") {
-                if let url = try? EmbeddedBrowserURLPolicy.normalize(rawInput) {
-                    navigate(to: url)
-                    return
-                }
-            } else if let scheme = match.suggestion.url.scheme?.lowercased(), scheme == "http",
-                      let url = try? EmbeddedBrowserURLPolicy.normalize("http://" + rawInput) {
-                navigate(to: url)
-                return
-            }
+        let input: String
+        if let match = inlineAddressCompletionMatch, rawInput == match.completed || rawInput == addressTypedQuery {
+            input = match.navigationText
+        } else {
+            input = rawInput == addressTypedQuery ? acceptedAddressInput ?? rawInput : rawInput
         }
         do {
-            let url = try EmbeddedBrowserURLPolicy.normalize(rawInput)
+            let url = try EmbeddedBrowserURLPolicy.normalize(input)
             navigate(to: url)
         } catch { addressError = error.localizedDescription }
     }
@@ -2100,6 +2105,7 @@ private struct EmbeddedBrowserAddressField: NSViewRepresentable {
     let placeholder: String
     let typedPrefix: String
     let inlineCompletion: String?
+    let selectedCompletion: () -> String?
     var protectFocus: ((NSTextField, Bool) -> Void)?
     let onUserEdit: (String, Bool) -> Void
     let onAcceptInlineCompletion: (String) -> Void
@@ -2267,6 +2273,7 @@ private struct EmbeddedBrowserAddressField: NSViewRepresentable {
         }
 
         private func acceptInlineCompletion(_ completion: String, in textView: NSTextView) {
+            if textView.string != completion { textView.string = completion }
             textView.selectedRange = NSRange(location: completion.utf16.count, length: 0)
             activeInlineCompletion = nil
             lastTypedPrefix = completion
@@ -2287,11 +2294,9 @@ private struct EmbeddedBrowserAddressField: NSViewRepresentable {
                 pendingDeletion = true
                 return false
             case #selector(NSResponder.insertTab(_:)):
-                if let completion = hasActiveInlineSelection(in: textView) {
-                    acceptInlineCompletion(completion, in: textView)
-                    return true
-                }
-                return parent.onMoveSelection(1)
+                guard let completion = parent.selectedCompletion() ?? hasActiveInlineSelection(in: textView) else { return false }
+                acceptInlineCompletion(completion, in: textView)
+                return true
             case #selector(NSResponder.insertBacktab(_:)):
                 return parent.onMoveSelection(-1)
             case #selector(NSResponder.moveRight(_:)):

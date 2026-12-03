@@ -401,10 +401,22 @@ struct ChromeProfileLibrary: Sendable {
         return raw
     }
 
+    struct InlineMatch {
+        let completed: String
+        let suggestion: Suggestion
+
+        // Navigate to the address shown, not a hidden path from the history row.
+        // Keep the original protocol when the field omits it (including after Tab).
+        var navigationText: String {
+            if completed.lowercased().hasPrefix("http://") || completed.lowercased().hasPrefix("https://") { return completed }
+            return (suggestion.url.scheme ?? "https") + "://" + completed
+        }
+    }
+
     /// Compute Safari/Chrome-style inline host/path autofill for an address bar prefix,
     /// returning both the completed display text (preserving the user's exact typed prefix)
     /// and the matched history/bookmark suggestion.
-    static func inlineCompletionMatch(for query: String, from suggestions: [Suggestion]) -> (completed: String, suggestion: Suggestion)? {
+    static func inlineCompletionMatch(for query: String, from suggestions: [Suggestion]) -> InlineMatch? {
         guard !query.isEmpty, !query.contains(where: \.isWhitespace) else { return nil }
         let lowerQuery = query.lowercased()
         let wantsScheme = lowerQuery.hasPrefix("https://") || lowerQuery.hasPrefix("http://")
@@ -438,7 +450,7 @@ struct ChromeProfileLibrary: Sendable {
                 let lowerCandidate = candidate.lowercased()
                 if lowerCandidate.hasPrefix(lowerQuery), candidate.count > query.count {
                     let suffixStart = candidate.index(candidate.startIndex, offsetBy: query.count)
-                    return (query + String(candidate[suffixStart...]), suggestion)
+                    return InlineMatch(completed: query + String(candidate[suffixStart...]), suggestion: suggestion)
                 }
             }
         }

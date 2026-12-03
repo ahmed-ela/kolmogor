@@ -6,6 +6,77 @@ import XCTest
 
 final class EmbeddedBrowserPaneStateTests: XCTestCase {
     @MainActor
+    func testAddressSuggestionEnterOpensAndTabOnlyFillsInBothLayouts() async throws {
+        let site = try InitialRequestHTTPFixture(finalStatus: 200, finalHTML: "<title>Address keys fixture</title>")
+        defer { site.stop() }
+        let url = try await site.start().appendingPathComponent("human/final")
+        let shown = String(url.absoluteString.dropFirst("http://".count))
+        for palette in [false, true] {
+            for selectRow in [false, true] {
+                for useTab in [false, true] {
+                    let scenario = "palette=\(palette) row=\(selectRow) tab=\(useTab)"
+                    let prefs = isolatedTestPreferences()
+                    let session = try makePersistentBrowserTestSession(profileID: UUID(), defaults: prefs)
+                    defer { session.shutdown() }
+                    let library = try XCTUnwrap(session.historyLibrary)
+                    try library.recordVisit(url: url, title: "Address keys fixture", typed: true)
+                    let state = AppState(tasks: [], preferences: prefs, browserSession: session)
+                    let id = try session.createTab()
+                    let tab = try XCTUnwrap(session.humanTab(id: id))
+                    state.selectWorkspaceTab(.browser(tab.workspaceID))
+                    let web = try XCTUnwrap(session.webView(for: id))
+                    let root = palette
+                        ? AnyView(BrowserAddressPalette(state: state, window: state.workspaceTabs, tab: tab, focusRequest: 1, close: {}))
+                        : AnyView(EmbeddedBrowserPane(session: session, onCloseTab: { _ in }, onClose: {}))
+                    let host = NSHostingView(rootView: root)
+                    let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 640, height: 420),
+                                          styleMask: [.titled], backing: .buffered, defer: false)
+                    window.isReleasedWhenClosed = false
+                    window.contentView = host
+                    defer { window.close() }
+                    await settleLayout(host)
+                    let field = try XCTUnwrap(nativeViews(in: host).compactMap { $0 as? NSTextField }
+                        .first { $0.identifier?.rawValue == "browser-address" })
+                    field.selectText(nil) // This fixture window is never ordered on screen.
+                    let editor = try XCTUnwrap(field.currentEditor() as? NSTextView)
+                    let initialURL = web.url
+                    let prefix = String(shown.dropLast(3))
+                    editor.insertText(prefix, replacementRange: editor.selectedRange())
+                    for _ in 0..<100 where editor.string != shown {
+                        try await Task.sleep(for: .milliseconds(15))
+                    }
+                    XCTAssertEqual(editor.string, shown, scenario)
+                    XCTAssertEqual(editor.selectedRange(), NSRange(location: prefix.utf16.count, length: 3), scenario)
+                    if selectRow {
+                        editor.doCommand(by: #selector(NSResponder.moveDown(_:)))
+                        await settleLayout(host)
+                    }
+                    var destination = url
+                    if useTab {
+                        editor.doCommand(by: #selector(NSResponder.insertTab(_:)))
+                        await settleLayout(host)
+                        let expected = selectRow ? url.absoluteString : shown
+                        XCTAssertEqual(editor.string, expected, scenario)
+                        XCTAssertEqual(editor.selectedRange(), NSRange(location: expected.utf16.count, length: 0), scenario)
+                        XCTAssertTrue(window.firstResponder === editor, scenario)
+                        XCTAssertEqual(web.url, initialURL, "Tab must not navigate: " + scenario)
+                        if selectRow {
+                            editor.insertText("#edited", replacementRange: editor.selectedRange())
+                            XCTAssertEqual(editor.string, expected + "#edited", scenario)
+                            destination = try XCTUnwrap(URL(string: url.absoluteString + "#edited"))
+                        }
+                    }
+                    editor.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+                    let loaded = await waitForScriptBool(on: web, script: "document.title === 'Address keys fixture'")
+                    XCTAssertTrue(loaded, scenario)
+                    XCTAssertEqual(web.url, destination, scenario)
+                    XCTAssertFalse(window.isVisible)
+                }
+            }
+        }
+    }
+
+    @MainActor
     func testSpacesSidebarOffscreenMenuArrowsSwipeAndIsolation() async throws {
         let prefs = isolatedTestPreferences()
         let session = EmbeddedBrowserSession(persistent: false, defaults: prefs)
