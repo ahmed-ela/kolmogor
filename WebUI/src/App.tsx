@@ -414,7 +414,7 @@ function PromptQueue({ task }: { task: TaskSnapshot }) {
           const locked = item.status === 'sending';
           const canRetry = item.status === 'failed' && item.deliveryUncertain === false;
           const canSend = item.deliveryUncertain !== true &&
-            (task.canStartQueuedTurn || (item.status === 'queued' && task.canSteer));
+            (task.canStartQueuedTurn || (!item.imageAttachment && item.status === 'queued' && task.canSteer));
           const editing = !locked && editDraft?.id === item.id;
           const canMoveUp = !locked && !editing && index > 0 && task.queuedPrompts[index - 1]?.status !== 'sending';
           const canMoveDown = !locked && !editing && index < task.queuedPrompts.length - 1;
@@ -469,7 +469,7 @@ function PromptQueue({ task }: { task: TaskSnapshot }) {
                 </div>
               ) : (
                 <div className="queue-item-copy">
-                  <span className="queue-item-text">{item.text}</span>
+                  <span className="queue-item-text">{item.imageAttachment && <strong>Image · </strong>}{item.text}</span>
                   <span className={`queue-item-status ${item.status === 'failed' ? 'tone-red' : item.status === 'sending' ? 'tone-blue' : ''}`}>
                     {queueStatusLabel(item)}
                   </span>
@@ -503,7 +503,7 @@ function PromptQueue({ task }: { task: TaskSnapshot }) {
                       </Button>
                     </DropdownMenuTrigger>
                     <DropdownMenuContent align="end" className="queue-menu-content">
-                      {task.canSteer && item.status === 'queued' ? (
+                      {task.canSteer && !item.imageAttachment && item.status === 'queued' ? (
                         <>
                           <DropdownMenuItem onSelect={() => post({ action: 'steerQueuedPrompt', taskID: task.id, id: item.id })}>
                             <Icon name="steer" size={14} /> Steer into current turn
@@ -577,12 +577,12 @@ function Composer({
     post({ action: 'prepareWebsiteModel', taskID: task.id });
   };
   const queueActive = task.queuedPrompts.length > 0;
-  const willQueue = task.isBusy || queueActive || (!imageDraft && task.queuePaused);
+  const willQueue = task.isBusy || queueActive || task.queuePaused;
   const selectedModel = snapshot.modelOptions.find((option) => option.id === task.model);
   const savingMemory = !imageDraft && !!memoryCommand(value);
-  const canSubmit = !pending && (imageDraft ? !!imageDraft.url && !willQueue && (!value.trim() || isValidPrompt(value)) : isValidPrompt(value))
+  const canSubmit = !pending && (imageDraft ? !!imageDraft.url && (!value.trim() || isValidPrompt(value)) : isValidPrompt(value))
     && (savingMemory || willQueue || task.modelSelectable && availableForNewPrompt(task.model, snapshot));
-  const primaryAction = savingMemory ? 'send' : imageDraft && task.status === 'Running' ? 'stop'
+  const primaryAction = savingMemory ? 'send'
     : composerPrimaryAction(task.status === 'Running', imageDraft ? 'Image' : value, willQueue);
   const stopsTask = primaryAction === 'stop';
   useEffect(() => {
@@ -606,7 +606,7 @@ function Composer({
       <div className="composer-shell">
         {imageDraft && <div className="composer-image">
           {imageDraft.url && <img src={imageDraft.url} alt="Attached image" />}
-          <span>{imageDraft.error ?? (!imageDraft.url ? 'Reading image…' : willQueue ? 'Image ready · send when this turn finishes' : 'Image attached')}</span>
+          <span>{imageDraft.error ?? (!imageDraft.url ? 'Reading image…' : willQueue ? 'Image attached · Enter to queue on this Mac' : 'Image attached')}</span>
           <button type="button" aria-label="Remove image" disabled={pending} onClick={removeImage}>×</button>
         </div>}
         <Textarea
@@ -614,7 +614,7 @@ function Composer({
           id="task-prompt"
           value={value}
           rows={2}
-          placeholder={task.canSteer && task.activeActivityGroupID ? 'Enter to queue · ⌘Enter to steer this turn' : task.isBusy ? 'Type your next message to queue it…' : 'Ask a question, paste an image, or drop it in chat…'}
+          placeholder={imageDraft && willQueue ? 'Add an optional caption · Enter to queue' : task.canSteer && task.activeActivityGroupID ? 'Enter to queue · ⌘Enter to steer this turn' : task.isBusy ? 'Type your next message to queue it…' : 'Ask a question, paste an image, or drop it in chat…'}
           aria-label="Task prompt"
           maxLength={200000}
           onFocus={prepareWebsiteModel}
@@ -854,7 +854,11 @@ function Conversation({ snapshot, task, draftState }: { snapshot: AppSnapshot; t
     if (memory) {
       action = { action: 'changeAgentMemory', taskID: task.id, requestID, ...memory, forget: false, draft };
     } else if (imageDraft) {
-      if (!imageDraft.url || task.isBusy || task.queuedPrompts.length || mode === 'steer') return;
+      if (!imageDraft.url) return;
+      if (mode === 'steer') {
+        setSubmissionErrors(current => ({ ...current, [task.id]: 'Images start a new turn. Press Enter to queue this image.' }));
+        return;
+      }
       action = { action: 'submitImagePrompt', taskID: task.id, modelID: task.model, requestID, prompt, image: imageDraft.url };
     } else if (mode === 'steer') {
       if (!task.canSteer || !task.activeActivityGroupID) {

@@ -288,6 +288,8 @@ final class AppState {
     var promptReceipts: [PromptReceipt] = []
     @ObservationIgnored private var promptReceiptRevision: UInt64 = 0
     @ObservationIgnored private var imageRequests = Set<UUID>()
+    // Ephemeral AppState instances without a queue store (e.g. previews and tests).
+    @ObservationIgnored private var transientQueueImages = [UUID: ChatInputImage]()
     @ObservationIgnored private var memoryRequests = Set<UUID>()
     @ObservationIgnored private var acceptedPromptRequests: [String: (taskID: String, digest: Data, steeringInto: String?)] = [:]
     // Diagnostic metadata belongs to an exact FIFO item, never to whichever
@@ -3565,8 +3567,8 @@ final class AppState {
         if promptReceipts.count > 64 { promptReceipts.removeFirst(promptReceipts.count - 64) }
     }
 
-    // Image drafts stay local until explicit Send. Do not put pixels into the
-    // text-only durable/synced follow-up queue or silently send just the caption.
+    // The same validated action serves Send and Queue. Busy state is authoritative
+    // here, not in the (possibly one revision behind) composer.
     func acceptImagePrompt(prompt: String, dataURL: String, taskID: String, modelID: String, requestID: String) async {
         guard let id = UUID(uuidString: requestID), imageRequests.insert(id).inserted else { return }
         if LocalModelCatalog.isWebBrowser(modelID) {
@@ -3577,13 +3579,37 @@ final class AppState {
         guard runtime != nil, selectedTaskID == taskID, selectedModel == modelID,
               !isShuttingDown, !approvalGateBlocksInteraction, !isReviewPresented, presentedSheet == nil,
               !isAPIProvidersPresented, primaryBrowserID == nil, !workspaceTabs.isBrowserExpanded,
-              !isBusy(taskID: taskID), queuedPrompts[taskID]?.isEmpty != false,
-              validatedPrompt(prompt) != nil, let image = ChatInputImage(dataURL: dataURL),
-              dispatchingQueueTaskIDs.insert(taskID).inserted else {
+              validatedPrompt(prompt) != nil, let image = ChatInputImage(dataURL: dataURL) else {
             recordPromptReceipt(requestID, taskID: taskID, accepted: false,
-                error: "Image not sent. Check the selected chat, wait for an idle turn, and use a PNG or JPEG up to 8 MB and 32 megapixels.")
+                error: "Image not sent. Check the selected chat and use a PNG or JPEG up to 8 MB and 32 megapixels.")
             return
         }
+        if isBusy(taskID: taskID) || queuedPrompts[taskID]?.isEmpty == false ||
+            pausedQueueTaskIDs.contains(taskID) || dispatchingQueueTaskIDs.contains(taskID) {
+            let attachment = QueuedPrompt.ImageAttachment(id: id, mime: image.mimeType, modelID: modelID)
+            do {
+                if let store = queuedPromptStore {
+                    try store.stageImage(image, id: id)
+                } else {
+                    guard transientQueueImages.values.reduce(image.data.count, { $0 + $1.data.count }) <= QueuedPromptStore.maximumImageBytes
+                    else { throw QueuedPromptStore.Failure.invalid }
+                    transientQueueImages[id] = image
+                }
+                guard enqueuePrompt(prompt: prompt, taskID: taskID, attachment: attachment) else {
+                    throw QueuedPromptStore.Failure.invalid
+                }
+            } catch {
+                transientQueueImages.removeValue(forKey: id)
+                recordPromptReceipt(requestID, taskID: taskID, accepted: false,
+                    error: "Could not save the image to this Mac’s queue. Check free space or remove a queued attachment and try again.")
+                return
+            }
+            if composerDrafts[taskID]?.trimmingCharacters(in: .whitespacesAndNewlines) == prompt { composerDrafts.removeValue(forKey: taskID) }
+            recordPromptReceipt(requestID, taskID: taskID, accepted: true)
+            scheduleQueueDrain(taskID: taskID)
+            return
+        }
+        dispatchingQueueTaskIDs.insert(taskID)
         let result = await submitDelivery(prompt: prompt, toTaskID: taskID, image: image, imageModel: modelID)
         dispatchingQueueTaskIDs.remove(taskID)
         switch result {
@@ -3597,18 +3623,23 @@ final class AppState {
         if result.wasDelivered { scheduleQueueDrain(taskID: taskID) }
     }
 
-    private func enqueuePrompt(prompt rawPrompt: String, taskID: String) -> Bool {
+    private func enqueuePrompt(prompt rawPrompt: String, taskID: String, attachment: QueuedPrompt.ImageAttachment? = nil) -> Bool {
         guard let prompt = validatedPrompt(rawPrompt), !isShuttingDown, registerSubmittedTask(taskID) else { return false }
         retireWebsiteModelSelections()
-        if queuedPrompts[taskID, default: []].isEmpty && !isBusy(taskID: taskID) {
+        if attachment == nil && queuedPrompts[taskID, default: []].isEmpty && !isBusy(taskID: taskID) {
             pausedQueueTaskIDs.remove(taskID)
         }
-        let item = QueuedPrompt(text: prompt)
+        var item = QueuedPrompt(text: prompt)
+        item.imageAttachment = attachment
         queuedPrompts[taskID, default: []].append(item)
         if queuedDispatchProfiles.count < 64, let profile = WebsiteDispatchProfile.matching(taskID: taskID) {
             queuedDispatchProfiles[item.id] = profile
         }
-        persistQueuedPrompts(for: taskID)
+        if !persistQueuedPrompts(for: taskID), attachment != nil {
+            queuedPrompts[taskID]?.removeAll { $0.id == item.id }
+            queuedDispatchProfiles.removeValue(forKey: item.id)
+            return false
+        }
         return true
     }
 
@@ -3783,7 +3814,7 @@ final class AppState {
         guard canStartQueuedTurn(taskID: taskID),
               item.status == .queued || (item.status == .failed && item.deliveryUncertain == false)
         else { return false }
-        claimQueuedTurn(taskID: taskID, index: index)
+        guard claimQueuedTurn(taskID: taskID, index: index) else { return false }
         Task { @MainActor in await deliverQueuedTurn(taskID: taskID, item: item) }
         return true
     }
@@ -3799,7 +3830,7 @@ final class AppState {
     private func claimSteer(taskID: String, id: String) -> SteerSubmission? {
         guard canSteer(taskID: taskID),
               let index = editableQueueIndex(taskID: taskID, id: id),
-              let item = queuedPrompts[taskID]?[index], item.status == .queued else { return nil }
+              let item = queuedPrompts[taskID]?[index], item.status == .queued, item.imageAttachment == nil else { return nil }
         return reserveSteer(taskID: taskID, item: item, index: index)
     }
 
@@ -3878,23 +3909,35 @@ final class AppState {
               !dispatchingQueueTaskIDs.contains(taskID),
               !pausedQueueTaskIDs.contains(taskID),
               let item = queuedPrompts[taskID]?.first, item.status == .queued else { return }
-        claimQueuedTurn(taskID: taskID, index: 0)
+        guard claimQueuedTurn(taskID: taskID, index: 0) else { return }
         await deliverQueuedTurn(taskID: taskID, item: item)
     }
 
-    private func claimQueuedTurn(taskID: String, index: Int) {
+    private func claimQueuedTurn(taskID: String, index: Int) -> Bool {
+        guard let item = queuedPrompts[taskID]?[index] else { return false }
         dispatchingQueueTaskIDs.insert(taskID)
         queuedPrompts[taskID]?[index].status = .sending
         queuedPrompts[taskID]?[index].error = nil
-        persistQueuedPrompts(for: taskID)
+        if !persistQueuedPrompts(for: taskID), item.imageAttachment != nil {
+            dispatchingQueueTaskIDs.remove(taskID)
+            failQueuedPrompt(taskID: taskID, id: item.id, message: "Could not save the queue. The image was not sent.", deliveryUncertain: false)
+            return false
+        }
+        return true
     }
 
     private func deliverQueuedTurn(taskID: String, item: QueuedPrompt) async {
         let profile = queuedDispatchProfiles.removeValue(forKey: item.id)
         profile?.mark(.queueEntered)
         defer { profile?.mark(.queueExited) }
-        let delivery = await WebsiteDispatchProfile.$current.withValue(profile) {
-            await submitDelivery(prompt: item.text, toTaskID: taskID)
+        let delivery: PromptDelivery = await WebsiteDispatchProfile.$current.withValue(profile) {
+            if let attachment = item.imageAttachment {
+                guard let image = queuedPromptStore?.readImage(attachment) ?? transientQueueImages[attachment.id] else {
+                    return .notDelivered("The queued image is missing or unreadable. Reattach it in a new message.")
+                }
+                return await submitDelivery(prompt: item.text, toTaskID: taskID, image: image, imageModel: attachment.modelID)
+            }
+            return await submitDelivery(prompt: item.text, toTaskID: taskID)
         }
         let delivered = delivery.wasDelivered
         if delivered {
@@ -3947,8 +3990,9 @@ final class AppState {
         }
     }
 
-    private func persistQueuedPrompts(for taskID: AgentTask.ID) {
-        guard let key = canonicalQueueKey(for: taskID) else { return }
+    @discardableResult
+    private func persistQueuedPrompts(for taskID: AgentTask.ID) -> Bool {
+        guard let key = canonicalQueueKey(for: taskID) else { return false }
         restoredUnpausedQueueKeys.remove(key)
         let prompts = queuedPrompts[taskID] ?? []
         let paused = !prompts.isEmpty && pausedQueueTaskIDs.contains(taskID)
@@ -3959,10 +4003,19 @@ final class AppState {
             paused: paused,
             updatedAtMs: max(nowMs, previousMs + 1)
         )
+        let previous = persistedQueueRecords
         persistedQueueRecords[key] = record
         persistedQueueRecords = QueuedPromptStore.pruned(persistedQueueRecords)
-        writePersistedQueueStore()
+        guard writePersistedQueueStore() else {
+            persistedQueueRecords = previous
+            return false
+        }
+        if !transientQueueImages.isEmpty {
+            let kept = Set(persistedQueueRecords.values.flatMap { $0.prompts.compactMap { $0.imageAttachment?.id } })
+            transientQueueImages = transientQueueImages.filter { kept.contains($0.key) }
+        }
         scheduleServerQueueSync(canonicalKey: key)
+        return true
     }
 
     func rebindPersistedQueue(draftID: AgentTask.ID, threadID: String, from previousThread: String? = nil) {
@@ -4033,7 +4086,7 @@ final class AppState {
             guard let self, let transport = self.queueSyncTransport,
                   let latest = self.persistedQueueRecords[canonicalKey] else { return }
             do {
-                try await transport.syncQueue(chatID: canonicalKey, queue: latest)
+                try await transport.syncQueue(chatID: canonicalKey, queue: latest.forWorkspaceSync)
             } catch is CancellationError {
                 return
             } catch WorkspaceQueueSyncError.signedOut, WorkspaceQueueSyncError.sessionExpired {
@@ -4064,6 +4117,9 @@ final class AppState {
         let recovered = QueuedPromptStore.normalizeForRecovery(remote).records
         for (key, remoteQueue) in recovered {
             let localRecord = persistedQueueRecords[key]
+            // Remote clients have only a paused, text-only projection. Do not
+            // replace the authoritative local queue while it owns an attachment.
+            if localRecord?.prompts.contains(where: { $0.imageAttachment != nil }) == true { continue }
             let localUpdated = localRecord?.updatedAtMs ?? 0
             if remoteQueue.updatedAtMs > localUpdated {
                 let matchingTask = tasks.first { QueuedPromptStore.canonicalKey($0.runtimeThreadID ?? $0.id) == key }

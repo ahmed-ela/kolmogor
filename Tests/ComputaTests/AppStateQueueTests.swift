@@ -6,6 +6,29 @@ import XCTest
 final class AppStateQueueTests: XCTestCase {
     private let taskID = "queue-task"
 
+    private let pngURL = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jH1sAAAAASUVORK5CYII="
+
+    func testBusyChatQueuesImageThenDeliversOriginalOnce() async throws {
+        let (state, runtime) = fixture(running: true)
+        let request = UUID().uuidString
+        for _ in 0..<2 {
+            await state.acceptImagePrompt(prompt: "Inspect this", dataURL: pngURL, taskID: taskID,
+                                          modelID: state.tasks[0].model, requestID: request)
+        }
+        XCTAssertEqual(queueText(state), ["Inspect this"])
+        let immediate = await runtime.submissions
+        XCTAssertTrue(immediate.isEmpty)
+        guard !queueText(state).isEmpty else { return }
+        state.apply(.taskStatusChanged(taskID: taskID, status: .completed))
+        try await waitForSubmissionCount(1, runtime: runtime)
+        await settleScheduledWork()
+        let images = await runtime.images
+        let calls = await runtime.submissions
+        XCTAssertEqual(images.map(\.dataURL), [pngURL])
+        XCTAssertEqual(calls.map(\.prompt), ["Inspect this"])
+        XCTAssertTrue(queueText(state).isEmpty)
+    }
+
     func testBusyTaskQueuesTrimmedMessagesWithoutSendingOrChangingTranscript() async {
         let (state, runtime) = fixture(running: true)
         let accepted = await state.submitOrQueue(prompt: "  First\nfollow-up  ", toTaskID: taskID)

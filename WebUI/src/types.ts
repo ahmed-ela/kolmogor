@@ -93,6 +93,7 @@ export interface ReviewState {
 export type QueuedPromptStatus = 'queued' | 'editing' | 'sending' | 'failed';
 
 export interface QueuedPromptSnapshot {
+  imageAttachment?: { id: string; mime: string; modelID: string };
   id: string;
   text: string;
   status: QueuedPromptStatus;

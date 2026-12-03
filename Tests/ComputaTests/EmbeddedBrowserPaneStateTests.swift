@@ -1305,6 +1305,27 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
         XCTAssertEqual(images.map(\.data), [pixels.data])
         XCTAssertEqual(starts.map(\.taskID), [task.id])
         XCTAssertEqual(starts.map(\.prompt), ["Please inspect the attached image."])
+        // The first turn is still running. A second image-only paste must
+        // offer Queue (not Stop), accept Return, and wait for a new turn.
+        XCTAssertTrue(web.performKeyEquivalent(with: key))
+        let canQueue = await waitForScriptBool(on: web, script: """
+            document.querySelector('.composer-image img')?.naturalWidth === 3 &&
+            document.querySelector('.composer-action[aria-label="Queue prompt"]')?.disabled === false
+            """)
+        XCTAssertTrue(canQueue)
+        guard canQueue else { return }
+        _ = try await web.evaluateJavaScript("""
+            document.querySelector('#task-prompt').dispatchEvent(new KeyboardEvent('keydown', {key:'Enter', bubbles:true, cancelable:true})); true
+            """)
+        let queued = await waitForScriptBool(on: web, script: "!document.querySelector('.composer-image') && !!document.querySelector('.prompt-queue')")
+        XCTAssertTrue(queued)
+        XCTAssertEqual(state.queuedPrompts[task.id]?.count, 1)
+        let whileBusy = await runtime.images
+        XCTAssertEqual(whileBusy.count, 1)
+        state.apply(.taskStatusChanged(taskID: task.id, status: .completed))
+        for _ in 0..<100 where await runtime.images.count < 2 { try await Task.sleep(for: .milliseconds(10)) }
+        let afterCompletion = await runtime.images
+        XCTAssertEqual(afterCompletion.map(\.data), [pixels.data, pixels.data])
         XCTAssertFalse(window.isVisible)
     }
 
