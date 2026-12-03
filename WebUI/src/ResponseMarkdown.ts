@@ -18,7 +18,7 @@ function safeLink(href: string): string | null {
 type Preview = (href: string) => string | null;
 type ImageContext = { task: string; entry: string };
 
-function previews(context?: ImageContext): Preview {
+export function previews(context?: ImageContext): Preview {
   const embedded = chatPngBudget();
   let remaining = 4;
   return href => {
@@ -119,14 +119,16 @@ function renderToken(token: Token, preview: Preview): OctaneNode {
     }
 }
 
-export function ResponseMarkdown({ text, contentRef, imageContext }: { text: string; contentRef?: { current: HTMLDivElement | null }; imageContext?: ImageContext }): ElementDescriptor {
+export function markdownContent(text: string, preview: Preview): OctaneNode {
   // Parsing the complete body removes presentation-only blank-line tokens. Raw
   // runtime/state/inspector text is never rewritten, and code whitespace survives.
-  let children: OctaneNode;
   try {
-    children = renderTokens(Lexer.lex(text, { gfm: true, breaks: false }), previews(imageContext));
+    return renderTokens(Lexer.lex(text, { gfm: true, breaks: false }), preview);
   } catch {
-    children = element('p', text, { className: 'response-plain-text' });
+    return element('p', text, { className: 'response-plain-text' });
   }
-  return element('div', children, { className: 'assistant-copy', ref: contentRef });
+}
+
+export function ResponseMarkdown({ text, contentRef, imageContext }: { text: string; contentRef?: { current: HTMLDivElement | null }; imageContext?: ImageContext }): ElementDescriptor {
+  return element('div', markdownContent(text, previews(imageContext)), { className: 'assistant-copy', ref: contentRef });
 }

@@ -3,6 +3,26 @@ import XCTest
 
 final class AppStateStreamingTests: XCTestCase {
     @MainActor
+    func testLiveLaneIsPerTaskAndNotRestrictedToLastTimelineRow() {
+        let a = makeTask(id: "first"), b = makeTask(id: "second")
+        let state = AppState(tasks: [a, b], preferences: isolatedTestPreferences())
+        var deltas: [AppState.ReplyAppend] = []
+        let subscription = state.replyAppends.sink { deltas.append($0) }
+        defer { subscription.cancel() }
+        state.apply(.assistantMessageDelta(taskID: a.id, itemID: "same", delta: "🐈"))
+        state.apply(.assistantMessageDelta(taskID: b.id, itemID: "same", delta: "b"))
+        state.apply(.assistantMessageDelta(taskID: a.id, itemID: "same", delta: "2"))
+        state.apply(.assistantMessageDelta(taskID: b.id, itemID: "same", delta: "3"))
+        state.apply(.timelineEntryAppended(taskID: a.id, entry: .init(kind: .system, title: "Side event", body: "note")))
+        state.apply(.assistantMessageDelta(taskID: a.id, itemID: "same", delta: "4"))
+        state.apply(.assistantMessageDelta(taskID: a.id, itemID: "same", delta: "5"))
+        XCTAssertEqual(deltas.map(\.task), [a.id,b.id,a.id])
+        XCTAssertEqual(deltas.map(\.offset), [4,1,6])
+        XCTAssertEqual(deltas.map(\.index), [0,0,0])
+        XCTAssertEqual(state.tasks.first?.entries.first?.body, "🐈245")
+    }
+
+    @MainActor
     func testChunksAreVisibleImmediatelyInOneStableEntryWithExactWhitespace() throws {
         let task = makeTask(id: "first")
         let state = AppState(tasks: [task], preferences: isolatedTestPreferences())

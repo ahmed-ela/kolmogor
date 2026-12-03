@@ -1,4 +1,5 @@
 import AutomationCore
+import Combine
 import CryptoKit
 import Foundation
 import Observation
@@ -120,7 +121,22 @@ final class AppState {
     private static let defaultModelPreferenceKey = "LocalCodex.defaultModelID"
     private static let accessModePreferenceKey = "HeyDash.accessMode"
 
-    var tasks: [AgentTask]
+    // One canonical transcript. Structural edits invalidate normal observers; a
+    // continuation of an already visible answer only invalidates its text sink.
+    @ObservationIgnored private var taskStorage: [AgentTask]
+    private var taskGraphRevision: UInt64 = 0
+    var tasks: [AgentTask] {
+        get { _ = taskGraphRevision; return taskStorage }
+        set { taskStorage = newValue; taskGraphRevision &+= 1 }
+        _modify { defer { taskGraphRevision &+= 1 }; yield &taskStorage }
+    }
+    struct ReplyAppend {
+        let task: String, item: String, text: String
+        let index: Int
+        let offset: Int // UTF-8 bytes in the canonical text before this append
+    }
+    @ObservationIgnored let replyAppends = PassthroughSubject<ReplyAppend, Never>()
+    @ObservationIgnored private var replyAnchor: [String: (item: String, index: Int)] = [:]
     private(set) var savedChats: [SavedChatSummary] = []
     func removeSavedChats(matching lowerIDs: Set<String>) {
         savedChats.removeAll { lowerIDs.contains($0.id.lowercased()) }
@@ -407,7 +423,7 @@ final class AppState {
             return draft.task(id: id)
         }
         restoredWorkspaceDraftIDs = Set(drafts.map(\.id))
-        self.tasks = tasks + recovered + drafts
+        self.taskStorage = tasks + recovered + drafts
         waitingForWorkspaceHistory = tasks.isEmpty
         for window in workspaceWindows.all {
             if !tasks.isEmpty {
@@ -2814,6 +2830,7 @@ final class AppState {
     private func replaceTasks(with newTasks: [AgentTask],
                               preservingMessageDraftsFor retainedTaskIDs: Set<AgentTask.ID>,
                               preserveEmptySelection: Bool) {
+        replyAnchor.removeAll()
         // A newer authoritative snapshot supersedes any pending startup load,
         // including deletions of IDs absent from that load's original baseline.
         taskSnapshotRevision &+= 1
@@ -2882,6 +2899,11 @@ final class AppState {
     }
 
     private func applyRuntimeEvent(_ event: AgentRuntimeEvent) {
+        // Independent turns may interleave. Only a boundary in this task
+        // invalidates its lane (e.g. a reasoning segment restarting).
+        if case .assistantMessageDelta = event {} else if let id = event.workspaceTaskID {
+            replyAnchor.removeValue(forKey: id)
+        }
         switch event {
         case .websiteSessionCleanupUpdated(let receipt):
             guard !isShuttingDown, receipt.isValid else { return }
@@ -3043,11 +3065,24 @@ final class AppState {
                   !discardedAssistantItemIDs[taskID, default: []].contains(itemID),
                   let index = tasks.firstIndex(where: { $0.id == taskID }),
                   activeTurnTaskIDs.contains(taskID) || tasks[index].status == .running else { return }
+            if let anchor = replyAnchor[taskID], anchor.item == itemID, provisionalAssistantItemIDs[taskID]?.contains(itemID) == true,
+               selectedTaskID != taskID || selectedEntryID == itemID,
+               taskStorage[index].entries.indices.contains(anchor.index),
+               taskStorage[index].entries[anchor.index].id == itemID, taskStorage[index].entries[anchor.index].isStreaming {
+                let offset = taskStorage[index].entries[anchor.index].body.utf8.count
+                taskStorage[index].entries[anchor.index].body.append(contentsOf: delta)
+                taskStorage[index].updatedAt = .now
+                replyAppends.send(.init(task: taskID, item: itemID, text: delta, index: anchor.index, offset: offset))
+                return
+            }
+            let slot: Int
             if let entryIndex = tasks[index].entries.firstIndex(where: { $0.id == itemID }) {
                 guard provisionalAssistantItemIDs[taskID, default: []].contains(itemID),
                       tasks[index].entries[entryIndex].kind == .assistant else { return }
                 tasks[index].entries[entryIndex].body += delta
+                slot = entryIndex
             } else {
+                slot = tasks[index].entries.count
                 tasks[index].entries.append(TimelineEntry(
                     id: itemID, kind: .assistant, title: "Kolmogor", body: delta, isStreaming: true,
                     activityGroupID: activeActivityGroupID(for: taskID), assistantPhase: assistantItemPhases[taskID]?[itemID]
@@ -3057,6 +3092,11 @@ final class AppState {
             pauseReasoningStreaming(taskID: taskID, taskIndex: index)
             tasks[index].updatedAt = .now
             if selectedTaskID == taskID { selectedEntryID = itemID }
+            // A whitespace-only draft has no row yet. Its first visible chunk,
+            // item boundaries, phase changes and reasoning transitions are structural.
+            if !taskStorage[index].entries[slot].body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                replyAnchor[taskID] = (itemID, slot)
+            }
 
         case .assistantMessagesDiscarded(let taskID):
             discardAssistantDrafts(taskID: taskID)

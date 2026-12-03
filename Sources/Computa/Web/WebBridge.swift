@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import Foundation
 import WebKit
 
@@ -28,6 +29,10 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKScriptMessageHandlerW
     private weak var webView: WKWebView?
     private var latestSnapshot: WebUISnapshot?
     private var nextRevision: UInt64 = 0
+    private var replySubscription: AnyCancellable?
+    private var inFlight = false
+    private var fullPending = false
+    private var pendingAppend: (task: String, item: String, offset: Int, text: String)?
     var onComposerReady: ((UUID) -> Void)?
     var onThreadTitleBounds: ((String, CGRect?) -> Void)?
     private var pageIsReady = false
@@ -55,6 +60,8 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKScriptMessageHandlerW
         self.consumeLauncherChat = consumeLauncherChat
         self.showAccessModeSettings = showAccessModeSettings
         self.openPrivacySettings = openPrivacySettings
+        super.init()
+        replySubscription = state.replyAppends.sink { [weak self] append in self?.receive(append) }
     }
 
     private static func workspaceTab(_ value: Any?) -> WorkspaceTabID? {
@@ -219,7 +226,6 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKScriptMessageHandlerW
 
         guard latestSnapshot != contentSnapshot else { return }
         latestSnapshot = contentSnapshot
-        nextRevision &+= 1
         Self.diagnostic("snapshot revision=\(nextRevision) tasks=\(contentSnapshot.tasks.count) ready=\(pageIsReady)")
         pushLatestSnapshotIfReady()
     }
@@ -776,18 +782,70 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKScriptMessageHandlerW
     }
 
     private func pushLatestSnapshotIfReady() {
-        guard pageIsReady, var snapshot = latestSnapshot, let webView else { return }
+        fullPending = true
+        pendingAppend = nil
+        pump()
+    }
+
+    private func receive(_ append: AppState.ReplyAppend) {
+        guard pageIsReady, !fullPending, let latestSnapshot, latestSnapshot.selectedTaskID == append.task,
+              let entries = latestSnapshot.tasks.first(where: { $0.id == append.task })?.entries,
+              entries.indices.contains(append.index), entries[append.index].id == append.item,
+              entries[append.index].isStreaming else { return }
+        if let pending = pendingAppend {
+            guard pending.item == append.item, pending.task == append.task,
+                  pending.offset + pending.text.utf8.count == append.offset else { pushLatestSnapshotIfReady(); return }
+            pendingAppend?.text.append(contentsOf: append.text)
+        } else { pendingAppend = (append.task, append.item, append.offset, append.text) }
+        pump()
+    }
+
+    // One WK IPC in flight per window. During backpressure adjacent chunks
+    // concatenate; an authoritative snapshot supersedes all pending chunks.
+    private func pump() {
+        guard !inFlight, pageIsReady, let webView else { return }
+        if !fullPending {
+            guard let p = pendingAppend else { return }
+            pendingAppend = nil
+            inFlight = true
+            webView.callAsyncJavaScript("return window.__localCodexAppendReply?.(rev, task, item, offset, text) === true",
+                arguments: ["rev": nextRevision, "task": p.task, "item": p.item, "offset": p.offset, "text": p.text],
+                in: nil, in: .page) { [weak self] result in
+                    guard let self else { return }
+                    self.inFlight = false
+                    if (try? result.get()) as? Bool != true { self.fullPending = true }
+                    self.pump()
+                }
+            return
+        }
+        guard var snapshot = latestSnapshot else { return }
+        fullPending = false
+        pendingAppend = nil
+        // A shell may become ready or resume after the last structural edit.
+        // Hydrate from the same canonical buffer used for finalization and recovery.
+        if let id = snapshot.selectedTaskID, let i = snapshot.tasks.firstIndex(where: { $0.id == id }),
+           let live = state?.tasks.first(where: { $0.id == id })?.entries {
+            for j in snapshot.tasks[i].entries.indices where snapshot.tasks[i].entries[j].isStreaming {
+                if live.indices.contains(j), live[j].isStreaming, live[j].id == snapshot.tasks[i].entries[j].id {
+                    snapshot.tasks[i].entries[j].body = live[j].body
+                }
+            }
+        }
+        nextRevision &+= 1
         snapshot.revision = nextRevision
         snapshot.nativeSidebarControls = webView.window?.styleMask.contains(.titled) == true
-
         do {
             let data = try JSONEncoder().encode(snapshot)
+            inFlight = true
             webView.callAsyncJavaScript(
                 "window.__localCodexReceiveState?.(JSON.parse(json))",
                 arguments: ["json": String(decoding: data, as: UTF8.self)],
                 in: nil,
                 in: .page
             ) { [weak self] result in
+                guard let self else { return }
+                self.inFlight = false
+                self.pump()
                 guard Self.diagnosticsEnabled else { return }
                 switch result {
                 case .success: Self.diagnostic("snapshot applied revision=\(snapshot.revision)")
@@ -795,7 +853,7 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKScriptMessageHandlerW
                     let value = error as NSError
                     Self.diagnostic("snapshot failed domain=\(value.domain) code=\(value.code)")
                 }
-                self?.diagnosePage(webView)
+                self.diagnosePage(webView)
             }
         } catch {
             assertionFailure("Could not send the Kolmogor web snapshot: \(error)")
