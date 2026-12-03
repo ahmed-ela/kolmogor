@@ -68,7 +68,18 @@ export function workspaceItems(snapshot: AppSnapshot, search: string): Item[] {
     if (prior.has(item.ref.id.toLowerCase())) return false;
     return !item.task || item.task.status !== 'Draft' || item.task.hasBoundThread || Boolean(snapshot.agentNames?.[item.ref.id]);
   });
-  const items = open.concat(closed.sort((a, b) => b.updatedAt - a.updatedAt));
+  let items: Item[];
+  if (!snapshot.mixesBrowserTabsInSidebar && snapshot.agentRailOrder) {
+    const remaining = new Map([...open, ...closed].map(item => [item.ref.id.toLowerCase(), item]));
+    items = [];
+    for (const id of snapshot.agentRailOrder) {
+      const key = id.toLowerCase(), item = remaining.get(key);
+      if (item) { items.push(item); remaining.delete(key); }
+    }
+    items.push(...remaining.values());
+  } else {
+    items = open.concat(closed.sort((a, b) => b.updatedAt - a.updatedAt));
+  }
   return items.filter(item => item.searchText.toLocaleLowerCase().includes(needle));
 }
 
@@ -244,16 +255,17 @@ export function WorkspaceSidebar({ snapshot, search, setSearch, nativeHost, post
           setRenaming({ id: item.ref.id, name: item.title });
         };
         const showTabButtons = !editing && item.open && !collapsed && Boolean(snapshot.mixesBrowserTabsInSidebar);
+        const movable = item.open || (agents && nativeHost);
         const allowContextMenu = nativeHost && (item.open || (!snapshot.mixesBrowserTabsInSidebar && item.ref.kind === 'agent'));
         return <div key={keyOf(item.ref)} className="workspace-tab-row" data-pinned={item.pinned ? 'true' : undefined}
-          data-drag-id={item.ref.id} data-drag-kind={item.ref.kind} draggable={item.open && !editing}
+          data-drag-id={item.ref.id} data-drag-kind={item.ref.kind} draggable={movable && !editing}
           onContextMenu={event => {
             if (!allowContextMenu || editing) return;
             event.preventDefault();
             post({ action: 'showWorkspaceTabMenu', tab: item.ref });
           }}
           onDragStart={event => {
-            if (!item.open || editing) return;
+            if (!movable || editing) return;
             if (nativeHost) {
               event.preventDefault();
               post({ action: 'beginWorkspaceTabDrag', tab: item.ref });

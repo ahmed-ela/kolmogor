@@ -53,6 +53,7 @@ struct WebUISnapshot: Codable, Equatable, Sendable {
     var draftHandoff: WorkspaceTabs.DraftHandoff?
     var sidebarDropTarget: Bool?
     let workspaceOrder: [WorkspaceTabID]
+    let agentRailOrder: [String]?
     struct SpaceLabel: Codable, Equatable, Sendable { let id: UUID; let name: String }
     let workspaceSpaces: [SpaceLabel]
     let currentSpaceID: UUID
@@ -123,6 +124,7 @@ struct WebUISnapshot: Codable, Equatable, Sendable {
         let spaceAgents = Set((includesLibrary ? window.spaces.dropFirst().flatMap(\.members) : Array(window.activeSpace.members))
             .filter { $0.kind == .agent }.map { $0.id.lowercased() })
         func visibleAgent(_ id: String) -> Bool { includesLibrary != spaceAgents.contains(id.lowercased()) }
+        agentRailOrder = mixesBrowserTabsInSidebar ? nil : window.agentRailOrder.filter(visibleAgent)
         let open = Set(workspaceOrder)
         workspacePinnedCount = mixesBrowserTabsInSidebar ? state.workspaceTabs.pinnedTabs.filter(open.contains).count : 0
         workspaceBrowsers = mixesBrowserTabsInSidebar ? state.browserSession.workspaceBrowserTabs.filter { open.contains(.browser($0.workspaceID)) }.map {

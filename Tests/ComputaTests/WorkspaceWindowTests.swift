@@ -845,12 +845,42 @@ final class WorkspaceWindowTests: XCTestCase {
         XCTAssertTrue(other.order.isEmpty)
     }
 
+    func testAgentSelectionAndActivityPreserveManualRailOrderAcrossRelaunch() throws {
+        let prefs = isolatedTestPreferences()
+        let session = EmbeddedBrowserSession(persistent: false, defaults: prefs)
+        defer { session.shutdown() }
+        let tasks = ["A", "B", "C", "D"].enumerated().map { i, id in
+            AgentTask(id: id, runtimeThreadID: id, title: id, summary: "", status: .completed,
+                      updatedAt: Date(timeIntervalSince1970: Double(50 - i)), workspace: "", model: "local")
+        }
+        let state = AppState(tasks: tasks, preferences: prefs, browserSession: session)
+        let rail = state.workspaceTabs
+        let original = tasks.map(\.id)
+        XCTAssertEqual(rail.agentRailOrder, original)
+        state.selectSidebarChat("D")
+        var updated = tasks[2]
+        updated.updatedAt = .now
+        state.apply(.taskUpserted(updated))
+        XCTAssertEqual(rail.agentRailOrder, original)
+        XCTAssertTrue(rail.moveAgentRow("C", relativeTo: "A", after: false))
+        XCTAssertFalse(rail.order.contains(.agent("C")), "Moving a history row must not open it")
+        for id in ["C", "A", "D", "B"] { state.selectSidebarChat(id) }
+        let expected = ["C", "A", "B", "D"]
+        XCTAssertEqual(WebUISnapshot(state: state).agentRailOrder, expected)
+        XCTAssertEqual(state.openAgentTabs.map(\.id), expected)
+        let other = EmbeddedBrowserSession(persistent: false, defaults: prefs)
+        defer { other.shutdown() }
+        let restored = AppState(tasks: Array(tasks.reversed()), preferences: prefs, browserSession: other)
+        XCTAssertEqual(WebUISnapshot(state: restored).agentRailOrder, expected)
+    }
+
     func testControlBracketShortcutsTargetOnlyAgentsInTheirSpaceAndWindow() throws {
         for layout in [WorkspaceLayout.chatListWithSidePane, .mixedTabsWithSidePane, .mixedTabs] {
             let prefs = isolatedTestPreferences()
             let session = EmbeddedBrowserSession(persistent: false, defaults: prefs)
             defer { session.shutdown() }
-            let agents = (0..<3).map { AgentTask(title: "Fixture \($0)", summary: "", status: .completed, workspace: "", model: "local") }
+            let agents = (0..<3).map { AgentTask(title: "Fixture \($0)", summary: "", status: .completed,
+                updatedAt: Date(timeIntervalSince1970: Double(100 - $0)), workspace: "", model: "local") }
             let state = AppState(tasks: agents, preferences: prefs, browserSession: session, workspaceLayout: layout)
             let tabs = state.workspaceTabs
             let keys = agents.map { WorkspaceTabID.agent($0.id) }
