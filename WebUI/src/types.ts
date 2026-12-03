@@ -333,5 +333,6 @@ declare global {
       };
     };
     __localCodexReceiveState?: (snapshot: AppSnapshot) => void;
+    __localCodexAppendReply?: (revision: number, task: string, item: string, offset: number, delta: string) => boolean;
   }
 }

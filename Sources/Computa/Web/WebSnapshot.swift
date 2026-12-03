@@ -74,7 +74,7 @@ struct WebUISnapshot: Codable, Equatable, Sendable {
     let restoringAgents: [String: String]?
     let savedChatSelection: AppState.SavedChatSelection?
     let newAgentDraft: WebTaskSnapshot?
-    let tasks: [WebTaskSnapshot]
+    var tasks: [WebTaskSnapshot]
     let pendingApprovalCount: Int
     let connection: WebConnectionSnapshot
     let permissions: WebPermissionSnapshot
@@ -291,7 +291,7 @@ struct WebTaskSnapshot: Codable, Equatable, Sendable {
     let hasUnreadCompletion: Bool
     let unreadCompletionID: String?
     let branch: String?
-    let entries: [WebEntrySnapshot]
+    var entries: [WebEntrySnapshot]
 
     init(
         _ task: AgentTask,
@@ -395,7 +395,7 @@ struct WebEntrySnapshot: Codable, Equatable, Sendable {
     let id: String
     let kind: String
     let title: String
-    let body: String
+    var body: String
     let timestamp: TimeInterval
     let workedForSeconds: TimeInterval?
     let isStreaming: Bool

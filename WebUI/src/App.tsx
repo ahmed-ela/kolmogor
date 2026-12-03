@@ -25,6 +25,8 @@ import { CodexCLIUsage, SelectedCLIUsage, codexModelBuckets, isCodexCLIModel } f
 import { WebsiteSessionCleanupControl } from './WebsiteSessionCleanupControl';
 import { fileChangeSummary } from './reviewDiff';
 import { ResponseMarkdown } from './ResponseMarkdown';
+import { liveReply } from './liveReply';
+import { LiveReplySurface } from './LiveReplySurface';
 import { updateWithResponseSelection } from './responseSelection';
 import { ActivityDisclosure, activityLabel } from './ActivityDisclosure';
 import { activityDisclosureOpen, activityTimeline, systemMessageText, type ActivityGroup, type ConversationEntry } from './activityTimeline';
@@ -226,7 +228,7 @@ function UserMessage({ entry, selected }: { entry: EntrySnapshot; selected: bool
   );
 }
 
-type MessageRowProps = Pick<ConversationEntry, 'id' | 'kind' | 'body' | 'title' | 'timestamp' | 'workedForSeconds'> & {
+type MessageRowProps = Pick<ConversationEntry, 'id' | 'kind' | 'body' | 'title' | 'timestamp' | 'workedForSeconds' | 'isStreaming'> & {
   taskID: string;
   selected: boolean;
   hideAnswerDuration?: boolean;
@@ -265,11 +267,13 @@ function MessageRow({ selected, taskID, hideAnswerDuration = false, ...entry }: 
     >
       {!hideAnswerDuration && entry.workedForSeconds != null && Number.isFinite(entry.workedForSeconds) && entry.workedForSeconds >= 0
         ? <div className="assistant-metadata">Worked for {formatWorkedFor(entry.workedForSeconds)}</div> : null}
-      <ResponseMarkdown text={entry.body} contentRef={response}
-        imageContext={typeof location !== 'undefined' && location.protocol === 'localcodex-app:' ? { task: taskID, entry: entry.id } : undefined} />
+      {entry.isStreaming
+        ? <LiveReplySurface task={taskID} item={entry.id} body={entry.body} contentRef={response} />
+        : <ResponseMarkdown text={entry.body} contentRef={response}
+          imageContext={typeof location !== 'undefined' && location.protocol === 'localcodex-app:' ? { task: taskID, entry: entry.id } : undefined} />}
       <MessageActions timestamp={entry.timestamp} label="Copy response" copy={async () => {
         if (!response.current) throw new Error('Response is unavailable');
-        await copyText(entry.body, response.current.innerHTML);
+        await copyText(liveReply.body(taskID, entry.id) ?? entry.body, response.current.innerHTML);
       }} />
     </article>
   );
@@ -728,6 +732,7 @@ const TranscriptRows = memo(function TranscriptRows({ rows, taskID, selectedID, 
   return <>{rows.map(row => {
     if (row.kind === 'entry') return <TimelineEntry key={row.entry.id} taskID={taskID} id={row.entry.id} kind={row.entry.kind}
       title={row.entry.title} body={row.entry.body} timestamp={row.entry.timestamp} workedForSeconds={row.entry.workedForSeconds}
+      isStreaming={row.entry.isStreaming}
       selected={selectedID === row.entry.id} hideAnswerDuration={row.hideAnswerMetadata} />;
     const g = row.group, key = taskID + ':' + g.id;
     const open = activityDisclosureOpen(g.isRunning, g.hasFinalAnswer, overrides[key]);
@@ -971,7 +976,9 @@ function Inspector({ snapshot, task }: { snapshot: AppSnapshot; task: TaskSnapsh
                 <div><dt>Time</dt><dd>{clockTime(entry.timestamp)}</dd></div>
                 {entry.tool ? <div><dt>Tool</dt><dd className="mono">{entry.tool.name}</dd></div> : null}
               </dl>
-              <div className="inspector-event-copy">{entry.body}</div>
+              {entry.kind === 'assistant' && entry.isStreaming
+                ? <LiveReplySurface plain task={task.id} item={entry.id} body={entry.body} />
+                : <div className="inspector-event-copy">{entry.body}</div>}
               {entry.tool && snapshot.showToolPayloads ? (
                 <div className="inspector-payload"><span>Input</span><pre>{entry.tool.input}</pre></div>
               ) : null}
@@ -1222,16 +1229,22 @@ export function App() {
     selectedTask?.hasUnreadCompletion, selectedTask?.status, selectedTask?.isBusy]);
 
   useEffect(() => {
+    let revision = -1;
     const receive = (next: AppSnapshot) => {
+      if (next.revision < revision) return;
+      revision = next.revision;
       updateWithResponseSelection(currentSnapshot.current, next, () => {
+        liveReply.baseline(next);
         setSnapshot(current => !current || next.revision >= current.revision ? next : current);
       });
     };
     if (import.meta.env.DEV && !nativeHost) return installPreviewBridge(receive);
     window.__localCodexReceiveState = receive;
+    window.__localCodexAppendReply = liveReply.append.bind(liveReply);
     post({ action: 'ready' });
     return () => {
       delete window.__localCodexReceiveState;
+      delete window.__localCodexAppendReply;
     };
   }, []);
 

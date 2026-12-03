@@ -1346,6 +1346,97 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
     }
 
     @MainActor
+    func testLongNativePublicAnswerDoesNotResendHistoryWhileTyping() async throws {
+        let session = EmbeddedBrowserSession(persistent: false, defaults: isolatedTestPreferences())
+        let line = "A paragraph with **emphasis**, a [reference](https://example.com), and \u{60}inline code\u{60}. "
+        var task = AgentTask(title: "Live public reply", summary: "", status: .running, workspace: "", model: "local")
+        for i in 0..<180 {
+            task.entries.append(.init(kind: .user, title: "You", body: "Question \(i)"))
+            task.entries.append(.init(kind: .assistant, title: "Assistant", body: String(repeating: line + "\n\n", count: 8)))
+        }
+        let state = AppState(tasks: [task], preferences: isolatedTestPreferences(), browserSession: session)
+        state.apply(.assistantMessageDelta(taskID: task.id, itemID: "live", delta: String(repeating: line + "\n\n", count: 220) + "start"))
+        let host = NSHostingView(rootView: WebWorkspaceView(state: state))
+        let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 1000, height: 680), styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer { window.close(); session.shutdown() }
+        await settleLayout(host)
+        let web = try XCTUnwrap(nativeViews(in: host).compactMap { $0 as? WKWebView }.first {
+            $0.configuration.urlSchemeHandler(forURLScheme: WebUIResourceLocator.scheme) != nil
+        })
+        let ready = await waitForScriptBool(on: web, script: "!!document.querySelector('[data-entry-id=\"live\"] .assistant-copy')")
+        XCTAssertTrue(ready); guard ready else { return }
+        _ = try await web.evaluateJavaScript("""
+            window.fullFrames = 0; window.historyRows = 0;
+            window.originalComposer = document.querySelector('#task-prompt');
+            window.composerTop = window.originalComposer.getBoundingClientRect().top;
+            const receive = window.__localCodexReceiveState;
+            window.__localCodexReceiveState = s => {
+                window.fullFrames++; window.historyRows += s.tasks.find(t=>t.id===s.selectedTaskID)?.entries.length ?? 0;
+                return receive(s);
+            }; true
+            """)
+        var measurements = [Double]()
+        for n in 0..<24 {
+            let start = ProcessInfo.processInfo.systemUptime
+            state.apply(.assistantMessageDelta(taskID: task.id, itemID: "live", delta: " token\(n)."))
+            host.layoutSubtreeIfNeeded()
+            _ = try await web.evaluateJavaScript("""
+                (()=>{const f=document.querySelector('#task-prompt'); f.setRangeText('x',f.value.length,f.value.length,'end');
+                f.dispatchEvent(new Event('input',{bubbles:true})); return f.getBoundingClientRect().height;})()
+                """)
+            measurements.append((ProcessInfo.processInfo.systemUptime - start) * 1000)
+            try await Task.sleep(for: .milliseconds(18))
+        }
+        let delivered = await waitForScriptBool(on: web, script: "document.querySelector('[data-entry-id=\"live\"] .assistant-copy').textContent.endsWith('token23.')")
+        XCTAssertTrue(delivered)
+        let data = try await web.evaluateJavaScript("[window.fullFrames,window.historyRows,document.querySelector('#task-prompt').value]")
+        let metrics = try XCTUnwrap(data as? [Any])
+        print("LIVE_REPLY_INPUT fullFrames=\(metrics[0]) historyRows=\(metrics[1]) p95ms=\(measurements.sorted()[22]) maxMs=\(measurements.max() ?? 0)")
+        XCTAssertEqual(metrics[0] as? Int, 0, "A pure public-answer append must not retransmit the workspace")
+        XCTAssertLessThan(measurements.sorted()[22], 33.4, "95% of composer round trips should fit in two 60Hz frames")
+        XCTAssertEqual(metrics[2] as? String, String(repeating: "x", count: 24))
+        let stableEditor = try await web.evaluateJavaScript("""
+            document.querySelector('#task-prompt') === window.originalComposer &&
+            window.originalComposer.selectionStart === 24 && window.originalComposer.selectionEnd === 24 &&
+            Math.abs(window.originalComposer.getBoundingClientRect().top - window.composerTop) < 1
+            """)
+        XCTAssertEqual(stableEditor as? Bool, true, "The editor, caret and composer position must stay put as the answer grows")
+        // The bridge may have one append in WebKit and one pending contiguous
+        // suffix. A producer burst must neither grow its IPC backlog nor lose text.
+        _ = try await web.evaluateJavaScript("""
+            window.appendCalls = 0;
+            window.savedAppend = window.__localCodexAppendReply;
+            window.__localCodexAppendReply = (...args) => { window.appendCalls++; return window.savedAppend(...args); };
+            window.firstParagraph = document.querySelector('[data-entry-id="live"] strong'); true
+            """)
+        for _ in 0..<256 {
+            state.apply(.assistantMessageDelta(taskID: task.id, itemID: "live", delta: "🐈"))
+        }
+        let burst = await waitForScriptBool(on: web, script: """
+            document.querySelector('[data-entry-id="live"] .assistant-copy').textContent.endsWith('🐈'.repeat(256)) &&
+            !!window.firstParagraph && window.firstParagraph === document.querySelector('[data-entry-id="live"] strong')
+            """)
+        XCTAssertTrue(burst)
+        let calls = try await web.evaluateJavaScript("window.appendCalls") as? Int
+        XCTAssertLessThanOrEqual(try XCTUnwrap(calls), 2)
+        // A stale web baseline must recover from canonical native state, not
+        // replay tokens, clear the user's draft or reissue a provider prompt.
+        _ = try await web.evaluateJavaScript("window.__localCodexAppendReply = () => { window.__localCodexAppendReply = window.savedAppend; return false; }; true")
+        state.apply(.assistantMessageDelta(taskID: task.id, itemID: "live", delta: " recovered"))
+        let recovered = await waitForScriptBool(on: web, script: """
+            window.fullFrames === 1 &&
+            document.querySelector('[data-entry-id="live"] .assistant-copy').textContent.endsWith('🐈'.repeat(256) + ' recovered') &&
+            document.querySelector('#task-prompt').value === 'x'.repeat(24)
+            """)
+        XCTAssertTrue(recovered)
+        state.apply(.timelineEntryAppended(taskID: task.id, entry: .init(id: "live", kind: .assistant, title: "Assistant", body: "Authoritative **done**.")))
+        let finalized = await waitForScriptBool(on: web, script: "document.querySelector('[data-entry-id=\"live\"] strong')?.textContent==='done'")
+        XCTAssertTrue(finalized)
+    }
+
+    @MainActor
     func testTypingDuringStreamingDoesNotRebuildUnchangedHistory() async throws {
         let prefs = isolatedTestPreferences()
         let session = EmbeddedBrowserSession(persistent: false, defaults: prefs)
