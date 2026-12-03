@@ -619,6 +619,48 @@ final class WorkspaceWindowTests: XCTestCase {
         XCTAssertFalse(next.tasks.contains { $0.id == removed })
     }
 
+    func testBrowserExpansionSurvivesRelaunchPerWindowAndCanBeCleared() throws {
+        let prefs = isolatedTestPreferences(), profile = UUID()
+        let session = try makePersistentBrowserTestSession(profileID: profile, defaults: prefs)
+        defer { session.shutdown() }
+        let state = AppState(tasks: [], preferences: prefs, browserSession: session)
+        let main = state.workspaceWindows.primary, other = state.workspaceWindows.createTemporary()
+        for window in [main, other] {
+            try state.workspaceWindows.withWindow(window) {
+                _ = try session.createTab()
+                state.isBrowserPresented = true
+            }
+        }
+        state.workspaceWindows.withWindow(other) {
+            state.toggleBrowserExpansion()
+            state.isTaskSidebarCollapsed = false // expanded browser, visible agent rail
+        }
+        let next = try makePersistentBrowserTestSession(profileID: profile, defaults: prefs)
+        defer { next.shutdown() }
+        let restored = AppState(tasks: [], preferences: prefs, browserSession: next)
+        let a = restored.workspaceWindows.primary, b = try XCTUnwrap(restored.workspaceWindows.temporary.first)
+        XCTAssertEqual([a.id, b.id], [main.id, other.id])
+        XCTAssertEqual(a.selectedPage, main.selectedPage)
+        XCTAssertEqual(b.selectedPage, other.selectedPage)
+        XCTAssertNil(a.expandedBrowserRailCollapsed)
+        XCTAssertTrue(a.browserSidePaneOpen)
+        XCTAssertEqual(b.expandedBrowserRailCollapsed, false)
+        guard b.isBrowserExpanded else { return }
+        restored.workspaceWindows.withWindow(a) {
+            restored.isBrowserPresented = false
+            restored.toggleBrowserExpansion()
+        }
+        restored.workspaceWindows.withWindow(b) { restored.toggleBrowserExpansion() }
+        // No quit or extra tab change is needed to commit the choice.
+        let again = WorkspaceWindows(defaults: prefs)
+        XCTAssertEqual(again.primary.expandedBrowserRailCollapsed, true)
+        XCTAssertFalse(again.primary.browserSidePaneOpen, "Remember the layout underneath expansion")
+        XCTAssertFalse(again.primary.browserIsPrimary)
+        let split = try XCTUnwrap(again.temporary.first)
+        XCTAssertNil(split.expandedBrowserRailCollapsed)
+        XCTAssertTrue(split.browserSidePaneOpen)
+    }
+
     func testRestoredWindowsPreservePaneChoiceWithoutRevivingDeletedAgents() throws {
         let prefs = isolatedTestPreferences(), primary = UUID(), second = UUID()
         let snapshot = SavedWorkspace(windows: [
@@ -631,8 +673,10 @@ final class WorkspaceWindowTests: XCTestCase {
         prefs.set(try JSONEncoder().encode(snapshot), forKey: "Computa.Workspace.OpenTabs.v2")
         let windows = WorkspaceWindows(defaults: prefs)
         XCTAssertFalse(windows.primary.browserSidePaneOpen)
+        XCTAssertFalse(windows.primary.isBrowserExpanded, "Snapshots without an expansion field retain their ordinary layout")
         let restored = try XCTUnwrap(windows.temporary.first)
         XCTAssertTrue(restored.browserSidePaneOpen)
+        XCTAssertFalse(restored.isBrowserExpanded)
         XCTAssertTrue(restored.order.isEmpty)
         XCTAssertNil(restored.selectedTaskID)
         XCTAssertTrue(restored.temporaryDraftIDs.isEmpty)
