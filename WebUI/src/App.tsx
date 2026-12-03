@@ -18,6 +18,7 @@ import { type DraftImage, useConversationDrafts } from './conversationDrafts';
 import { WorkspaceSidebar, sidebarIsCompact } from './WorkspaceSidebar';
 import { copyText } from './clipboard';
 import { ReviewPanel } from './ReviewPanel';
+import { ChatFind } from './ChatFind';
 import { ModelLabel, ModelSelector } from './ModelSelector';
 import { CodexCLIUsage, SelectedCLIUsage, codexModelBuckets, isCodexCLIModel } from './CodexCLIUsage';
 import { WebsiteSessionCleanupControl } from './WebsiteSessionCleanupControl';
@@ -843,6 +844,8 @@ function Conversation({ snapshot, task, draftState }: { snapshot: AppSnapshot; t
         post({ action: 'toggleReview' });
         requestAnimationFrame(() => document.getElementById('task-prompt')?.focus());
       }} /></div>
+      {!snapshot.isReviewPresented && !snapshot.isSettingsPresented && !snapshot.primaryBrowserID && !snapshot.isBrowserExpanded && !snapshot.pendingApprovalCount
+        && <ChatFind key={task.id} taskID={task.id} content={contentRef} />}
       <div className="conversation-scroll" id="conversation-scroll" ref={scrollRef}
         hidden={Boolean(snapshot.isReviewPresented)}
         onScroll={(event) => {

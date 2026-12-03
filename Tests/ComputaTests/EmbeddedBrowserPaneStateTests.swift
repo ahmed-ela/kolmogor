@@ -387,6 +387,102 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
     }
 
     @MainActor
+    func testCommandFFindsOnlyInFocusedConversationOrHumanPage() async throws {
+        let prefs = isolatedTestPreferences()
+        let session = EmbeddedBrowserSession(persistent: false, defaults: prefs)
+        defer { session.shutdown() }
+        let task = AgentTask(title: "SidebarOnly", summary: "", status: .completed, workspace: "/tmp", model: "local",
+            entries: [.init(kind: .user, title: "User", body: "AgentNeedle one"),
+                      .init(kind: .assistant, title: "Agent", body: "Agent**Needle** two; literal [a.b]")])
+        let state = AppState(tasks: [task], preferences: prefs, browserSession: session)
+        let page = try session.createTab()
+        state.selectTask(task.id)
+        state.isBrowserPresented = true
+        let host = NSHostingView(rootView: WebWorkspaceView(state: state))
+        let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 1200, height: 720), styleMask: [.titled, .resizable, .fullSizeContentView],
+                              backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer { window.close() }
+        await settleLayout(host)
+        let chat = try XCTUnwrap(nativeViews(in: host).compactMap { $0 as? WKWebView }.first {
+            $0.configuration.urlSchemeHandler(forURLScheme: WebUIResourceLocator.scheme) != nil
+        })
+        let browser = try XCTUnwrap(session.webView(for: page))
+        browser.loadHTMLString("<title>Find fixture</title><p>BrowserNeedle</p><div style='height:3500px'></div><p>BrowserNeedle again</p>", baseURL: nil)
+        func require(_ web: WKWebView, _ script: String, line: UInt = #line) async throws {
+            let ok = await waitForScriptBool(on: web, script: script)
+            XCTAssertTrue(ok, script, line: line)
+            if !ok { throw CocoaError(.coderInvalidValue) }
+        }
+        try await require(browser, "document.title === 'Find fixture'")
+        try await require(chat, "document.querySelector('.assistant-copy')?.textContent.includes('AgentNeedle')")
+        let key = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0,
+            windowNumber: window.windowNumber, context: nil, characters: "f", charactersIgnoringModifiers: "f", isARepeat: false, keyCode: 3))
+        XCTAssertTrue(window.makeFirstResponder(chat))
+        XCTAssertTrue(state.windowHosting.handleReservedBrowserShortcut(key))
+        try await require(chat, "document.activeElement.matches('.chat-find input')")
+        func chatQuery(_ query: String) async throws {
+            _ = try await chat.callAsyncJavaScript("const f=document.querySelector('.chat-find input'); f.value=q; f.dispatchEvent(new Event('input',{bubbles:true})); return true",
+                                                  arguments: ["q":query], in: nil, contentWorld: .page)
+        }
+        let label = "document.querySelector('.chat-find [aria-live]')?.textContent"
+        try await chatQuery("agentneedle")
+        try await require(chat, "\(label) === '1 of 2' && CSS.highlights.get('agent-find-active').size === 1")
+        _ = try await chat.evaluateJavaScript("document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true})); true")
+        try await require(chat, "\(label) === '2 of 2'")
+        _ = try await chat.evaluateJavaScript("document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',shiftKey:true,bubbles:true})); true")
+        try await require(chat, "\(label) === '1 of 2'")
+        for absent in ["SidebarOnly", "BrowserNeedle"] {
+            try await chatQuery(absent)
+            try await require(chat, "\(label) === 'No matches'")
+        }
+        try await chatQuery("[a.b]")
+        try await require(chat, "\(label) === '1 of 1'")
+        _ = try await chat.evaluateJavaScript("document.querySelector('.assistant-copy p').append(document.createTextNode(' [a.b]')); true")
+        try await require(chat, "\(label) === '1 of 2'")
+
+        XCTAssertTrue(window.makeFirstResponder(browser))
+        XCTAssertTrue(state.windowHosting.handleReservedBrowserShortcut(key))
+        try await require(chat, "!document.querySelector('.chat-find') && !CSS.highlights.has('agent-find-active')")
+        func findField(_ id: String) -> NSTextField? { nativeViews(in: host).first { $0.identifier?.rawValue == id } as? NSTextField }
+        let field = try XCTUnwrap(findField("browser-page-find"))
+        let status = try XCTUnwrap(findField("browser-page-find-status"))
+        XCTAssertIdentical(window.firstResponder, field.currentEditor())
+        func checkPage(_ text: String, _ expected: String) async {
+            field.stringValue = text
+            field.delegate?.controlTextDidChange?(.init(name: NSControl.textDidChangeNotification, object: field))
+            for _ in 0..<80 where status.stringValue != expected { try? await Task.sleep(for: .milliseconds(25)) }
+            XCTAssertEqual(status.stringValue, expected)
+        }
+        await checkPage("AgentNeedle", "No matches")
+        await checkPage("browserneedle", "Found")
+        XCTAssertTrue(state.windowHosting.handleReservedBrowserShortcut(key))
+        let editor = try XCTUnwrap(field.currentEditor() as? NSTextView)
+        XCTAssertEqual(editor.selectedRange(), NSRange(location: 0, length: "browserneedle".utf16.count))
+        let next = try XCTUnwrap(nativeViews(in: host).compactMap { $0 as? NSButton }.first { $0.toolTip == "Next match" })
+        next.performClick(nil)
+        try await require(browser, "window.scrollY > 1000")
+        let previous = try XCTUnwrap(nativeViews(in: host).compactMap { $0 as? NSButton }.first { $0.toolTip == "Previous match" })
+        previous.performClick(nil)
+        try await require(browser, "window.scrollY < 1000")
+        editor.doCommand(by: #selector(NSResponder.cancelOperation(_:)))
+        XCTAssertNil(findField("browser-page-find"))
+        let address = try XCTUnwrap(findField("browser-address"))
+        XCTAssertTrue(window.makeFirstResponder(address))
+        XCTAssertTrue(state.windowHosting.handleReservedBrowserShortcut(key))
+        XCTAssertNotNil(findField("browser-page-find"), "A browser address editor belongs to the page, not the chat.")
+        XCTAssertTrue(window.makeFirstResponder(chat))
+        XCTAssertTrue(state.windowHosting.handleReservedBrowserShortcut(key))
+        try await require(chat, "document.activeElement.matches('.chat-find input') && document.activeElement.value === ''")
+        XCTAssertNil(findField("browser-page-find"))
+        _ = try await chat.evaluateJavaScript("document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true})); true")
+        try await require(chat, "!document.querySelector('.chat-find')")
+        state.presentedSheet = .settings
+        XCTAssertFalse(state.windowHosting.handleReservedBrowserShortcut(key))
+    }
+
+    @MainActor
     func testAgentPaneShortcutRoundTripInOffscreenBrowserWindow() async throws {
         let prefs = isolatedTestPreferences()
         let session = EmbeddedBrowserSession(persistent: false, defaults: prefs)

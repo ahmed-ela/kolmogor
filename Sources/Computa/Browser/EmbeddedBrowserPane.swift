@@ -2008,11 +2008,41 @@ private struct EmbeddedBrowserPageHost: NSViewRepresentable {
 }
 
 @MainActor
-private final class EmbeddedBrowserPageContainer: NSView {
+final class EmbeddedBrowserPageContainer: NSView {
     private weak var session: EmbeddedBrowserSession?
     private var mountedTabID: UUID?
     private weak var mountedWebView: WKWebView?
     private var interactionBlocked = false
+    private var findBar: PageFindBar?
+    private var pageURL: URL?
+
+    @discardableResult
+    func showPageFind() -> Bool {
+        guard !interactionBlocked, let web = mountedWebView, web.superview === self, let window else { return false }
+        if findBar == nil {
+            let bar = PageFindBar(web: web) { [weak self] in self?.closePageFind(restoreFocus: true) }
+            findBar = bar
+            addSubview(bar, positioned: .above, relativeTo: web)
+            bar.translatesAutoresizingMaskIntoConstraints = false
+            NSLayoutConstraint.activate([
+                bar.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
+                bar.topAnchor.constraint(equalTo: topAnchor, constant: 4),
+                bar.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: 4)
+            ])
+        }
+        guard let field = findBar?.field else { return false }
+        window.makeFirstResponder(field)
+        field.selectText(nil)
+        return true
+    }
+
+    func closePageFind(restoreFocus: Bool = false) {
+        guard let bar = findBar else { return }
+        bar.dismiss()
+        bar.removeFromSuperview()
+        findBar = nil
+        if restoreFocus, let web = mountedWebView, web.superview === self { window?.makeFirstResponder(web) }
+    }
 
     func update(session: EmbeddedBrowserSession, tabID: UUID, webView: WKWebView, interactionBlocked: Bool) {
         if mountedWebView !== webView {
@@ -2023,6 +2053,8 @@ private final class EmbeddedBrowserPageContainer: NSView {
             mountedWebView = webView
         }
         self.interactionBlocked = interactionBlocked
+        if interactionBlocked || pageURL != webView.url || webView.superview !== self { closePageFind() }
+        pageURL = webView.url
         if interactionBlocked { relinquishPageFocus() }
     }
 
@@ -2040,6 +2072,7 @@ private final class EmbeddedBrowserPageContainer: NSView {
     }
 
     func detach() {
+        closePageFind()
         relinquishPageFocus()
         if let mountedTabID { session?.detachPresentedTab(mountedTabID, from: self) }
         mountedWebView = nil
@@ -2053,6 +2086,102 @@ private final class EmbeddedBrowserPageContainer: NSView {
         // Approval settlement and human hide/switch can relinquish focus, but
         // ordinary browser rendering must not acquire it.
         window?.makeFirstResponder(nil)
+    }
+}
+
+/// Search the human page with WebKit's native engine (including frames), not injected page scripts.
+@MainActor
+private final class PageFindBar: NSStackView, NSTextFieldDelegate {
+    let field = NSTextField()
+    private let status = NSTextField(labelWithString: "")
+    private weak var web: WKWebView?
+    private let close: () -> Void
+    private var revision = 0
+    private var pending: Task<Void, Never>?
+
+    init(web: WKWebView, close: @escaping () -> Void) {
+        self.web = web
+        self.close = close
+        super.init(frame: .zero)
+        orientation = .horizontal
+        spacing = 4
+        edgeInsets = NSEdgeInsets(top: 5, left: 7, bottom: 5, right: 7)
+        wantsLayer = true
+        layer?.cornerRadius = 7
+        field.identifier = .init("browser-page-find")
+        field.placeholderString = "Find on page"
+        field.setAccessibilityLabel("Find on page")
+        field.usesSingleLineMode = true
+        field.delegate = self
+        addArrangedSubview(field)
+        let width = field.widthAnchor.constraint(equalToConstant: 144)
+        width.priority = .defaultHigh
+        width.isActive = true
+        status.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        status.identifier = .init("browser-page-find-status")
+        addArrangedSubview(status)
+        for (symbol, title, action) in [("chevron.up", "Previous match", #selector(previousMatch)),
+                                        ("chevron.down", "Next match", #selector(nextMatch)),
+                                        ("xmark", "Close Find", #selector(closeFind))] {
+            let button = NSButton(title: title, target: self, action: action)
+            if let image = NSImage(systemSymbolName: symbol, accessibilityDescription: title) {
+                button.image = image
+                button.imagePosition = .imageOnly
+            }
+            button.bezelStyle = .accessoryBarAction
+            button.toolTip = title
+            button.setAccessibilityLabel(title)
+            addArrangedSubview(button)
+        }
+    }
+    required init?(coder: NSCoder) { nil }
+    override func updateLayer() {
+        super.updateLayer()
+        layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
+        layer?.borderWidth = 1
+        layer?.borderColor = NSColor.separatorColor.cgColor
+    }
+    override var wantsUpdateLayer: Bool { true }
+    func controlTextDidChange(_ notification: Notification) {
+        pending?.cancel()
+        revision += 1
+        status.stringValue = ""
+        pending = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(80))
+            guard !Task.isCancelled else { return }
+            self?.search(backwards: false)
+        }
+    }
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+        if selector == #selector(NSResponder.cancelOperation(_:)) { close(); return true }
+        if selector == #selector(NSResponder.insertNewline(_:)) || selector == #selector(NSResponder.insertLineBreak(_:))
+            || selector == #selector(NSResponder.insertNewlineIgnoringFieldEditor(_:)) {
+            search(backwards: NSApp.currentEvent?.modifierFlags.contains(.shift) == true)
+            return true
+        }
+        return false
+    }
+    @objc private func nextMatch() { search(backwards: false) }
+    @objc private func previousMatch() { search(backwards: true) }
+    @objc private func closeFind() { close() }
+    private func search(backwards: Bool) {
+        pending?.cancel()
+        guard let web, web.superview === superview, superview != nil else { return }
+        revision += 1
+        let expected = revision, text = field.stringValue
+        let options = WKFindConfiguration()
+        options.backwards = backwards
+        options.caseSensitive = false
+        options.wraps = true
+        web.find(text, configuration: options) { [weak self] result in
+            guard let self, revision == expected else { return }
+            status.stringValue = text.isEmpty ? "" : result.matchFound ? "Found" : "No matches"
+        }
+    }
+    func dismiss() {
+        pending?.cancel()
+        revision += 1
+        if let web, web.superview === superview { web.find("") { _ in } }
     }
 }
 

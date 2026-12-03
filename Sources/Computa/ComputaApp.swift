@@ -142,6 +142,7 @@ struct WorkspaceCommands: Commands {
     var body: some Commands {
         let tabNavigationInBrowserPane = reservesBrowserShortcuts
         let navigationTabs = state.commandTabs(inBrowserPane: tabNavigationInBrowserPane)
+        let agentTabs = state.openAgentTabs
         CommandGroup(replacing: .newItem) {
             Button("New Window") { open(.window) }
                 .keyboardShortcut("n", modifiers: .command)
@@ -176,6 +177,13 @@ struct WorkspaceCommands: Commands {
                 NSApp.sendAction(#selector(NSWindow.performClose(_:)), to: nil, from: nil)
             }
             .keyboardShortcut("w", modifiers: tabWorkspace == nil ? .command : [.command, .shift])
+        }
+        CommandGroup(after: .textEditing) {
+            Button("Find in Focused Pane…") {
+                tabWorkspace?.windowHosting.findInFocusedPane(in: NSApp.keyWindow)
+            }
+            .keyboardShortcut("f", modifiers: .command)
+            .disabled(workspaceUnavailable || tabWorkspace == nil || browserPageCommandsAllowed != true)
         }
         CommandGroup(after: .toolbar) {
             Button(sidebarCollapsed == true ? "Expand Sidebar" : "Collapse Sidebar") {
@@ -282,6 +290,19 @@ struct WorkspaceCommands: Commands {
                     .keyboardShortcut("]", modifiers: [.command, .control, .shift])
             }
             .disabled(workspaceUnavailable || tabWorkspace == nil || browserPageCommandsAllowed != true || navigationTabs.count < 2)
+            Group {
+                Button("Select Previous Agent Tab") { tabWorkspace?.performAgentTabShortcut(.previous, moving: false) }
+                    .keyboardShortcut("[", modifiers: [.control, .shift])
+                Button("Select Next Agent Tab") { tabWorkspace?.performAgentTabShortcut(.next, moving: false) }
+                    .keyboardShortcut("]", modifiers: [.control, .shift])
+                Button("Move Agent Tab Up") { tabWorkspace?.performAgentTabShortcut(.previous, moving: true) }
+                    .keyboardShortcut("[", modifiers: [.control, .option, .shift])
+                    .disabled(agentTabs.count < 2)
+                Button("Move Agent Tab Down") { tabWorkspace?.performAgentTabShortcut(.next, moving: true) }
+                    .keyboardShortcut("]", modifiers: [.control, .option, .shift])
+                    .disabled(agentTabs.count < 2)
+            }
+            .disabled(workspaceUnavailable || tabWorkspace == nil || browserPageCommandsAllowed != true || agentTabs.isEmpty)
             Menu(tabNavigationInBrowserPane ? "Select Browser Tab" : "Select Tab") {
                 ForEach(1...9, id: \.self) { number in
                     Button(number == 9 ? "Last Tab" : "Tab \(number)") {

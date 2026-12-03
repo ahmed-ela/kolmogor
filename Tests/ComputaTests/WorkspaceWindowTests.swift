@@ -770,6 +770,96 @@ final class WorkspaceWindowTests: XCTestCase {
         XCTAssertTrue(other.order.isEmpty)
     }
 
+    func testControlBracketShortcutsTargetOnlyAgentsInTheirSpaceAndWindow() throws {
+        for layout in [WorkspaceLayout.chatListWithSidePane, .mixedTabsWithSidePane, .mixedTabs] {
+            let prefs = isolatedTestPreferences()
+            let session = EmbeddedBrowserSession(persistent: false, defaults: prefs)
+            defer { session.shutdown() }
+            let agents = (0..<3).map { AgentTask(title: "Fixture \($0)", summary: "", status: .completed, workspace: "", model: "local") }
+            let state = AppState(tasks: agents, preferences: prefs, browserSession: session, workspaceLayout: layout)
+            let tabs = state.workspaceTabs
+            let keys = agents.map { WorkspaceTabID.agent($0.id) }
+            let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 320, height: 220),
+                                  styleMask: [.titled], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            let view = WKWebView()
+            window.contentView = view
+            state.windowHosting.attach(window, tabs: tabs, sidebar: view, width: { 200 })
+            defer { window.close() }
+            func route(_ chars: String, _ mods: NSEvent.ModifierFlags) throws -> Bool {
+                let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: mods,
+                    timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: chars,
+                    charactersIgnoringModifiers: chars, isARepeat: false, keyCode: ["[", "{"].contains(chars) ? 33 : 30))
+                return state.windowHosting.handleReservedBrowserShortcut(event)
+            }
+            let select: NSEvent.ModifierFlags = [.control, .shift]
+            let move: NSEvent.ModifierFlags = [.control, .option, .shift]
+            for key in keys { tabs.close(key) }
+            tabs.open(keys[0], atEnd: true)
+            let p = try XCTUnwrap(state.newWorkspaceBrowserTab())
+            tabs.open(keys[1], atEnd: true)
+            let q = try XCTUnwrap(state.newWorkspaceBrowserTab())
+            tabs.open(keys[2], atEnd: true)
+            state.selectTask(agents[0].id)
+            let before = tabs.order
+            let pages = state.windowBrowserTabs.map(\.workspaceID)
+            XCTAssertEqual(Set(pages), Set([p, q]))
+            let page = state.displayedBrowserTab?.id
+
+            XCTAssertTrue(try route("{", select))
+            XCTAssertEqual(state.selectedTaskID, agents[2].id, "Selection wraps to the last agent")
+            XCTAssertTrue(try route("]", select))
+            XCTAssertEqual(state.selectedTaskID, agents[0].id)
+            XCTAssertTrue(try route("[", move))
+            XCTAssertEqual(tabs.order, before, "Moving at the upper edge must not wrap")
+            XCTAssertTrue(try route("}", move))
+            XCTAssertEqual(state.openAgentTabs, [keys[1], keys[0], keys[2]])
+            XCTAssertEqual(state.selectedTaskID, agents[0].id)
+            for index in before.indices where before[index].kind == .browser {
+                XCTAssertEqual(tabs.order[index], before[index])
+            }
+            XCTAssertTrue(try route("{", move))
+            XCTAssertEqual(tabs.order, before)
+            XCTAssertEqual(state.windowBrowserTabs.map(\.workspaceID), pages)
+            XCTAssertEqual(state.displayedBrowserTab?.id, page)
+            XCTAssertFalse(try route("[", [.control, .option]))
+            XCTAssertFalse(try route("]", [.command, .control, .shift, .option]))
+            if layout == .chatListWithSidePane {
+                XCTAssertTrue(try route("{", [.command, .shift]))
+                XCTAssertTrue(try route("}", [.command, .control, .shift]))
+                XCTAssertEqual(state.openAgentTabs, keys, "Command chords still act on browser tabs")
+                XCTAssertEqual(state.selectedTaskID, agents[0].id)
+            } else {
+                state.setWorkspaceTabPinned(keys[0], pinned: true)
+                let pinned = tabs.order
+                XCTAssertTrue(try route("]", move))
+                XCTAssertEqual(tabs.order, pinned)
+                state.setWorkspaceTabPinned(keys[0], pinned: false)
+            }
+            let mainSpace = tabs.activeSpace.id
+            let second = try XCTUnwrap(state.createSpace(named: "Other"))
+            XCTAssertTrue(try route("]", select))
+            XCTAssertNil(state.selectedTaskID, "An empty space cannot select across spaces")
+            state.selectSpace(mainSpace)
+            state.moveTab(keys[1], toSpace: second)
+            state.selectTask(agents[0].id)
+            XCTAssertTrue(try route("]", select))
+            XCTAssertEqual(state.selectedTaskID, agents[2].id)
+            let hiddenSlot = tabs.order.firstIndex(of: keys[1])
+            XCTAssertTrue(try route("[", move))
+            XCTAssertEqual(tabs.order.firstIndex(of: keys[1]), hiddenSlot)
+            tabs.presentedSheet = .settings
+            XCTAssertFalse(try route("]", select))
+            XCTAssertEqual(state.selectedTaskID, agents[2].id)
+            tabs.presentedSheet = nil
+            let other = state.workspaceWindows.createTemporary()
+            state.focusWorkspace(other)
+            XCTAssertTrue(try route("]", select))
+            XCTAssertEqual(tabs.presentedTaskID, agents[0].id)
+            XCTAssertNil(other.presentedTaskID, "Route by event window, not the last focused workspace")
+        }
+    }
+
     func testBrowserTabShortcutsTraverseAndJumpAcrossTwentyTabs() throws {
         let prefs = isolatedTestPreferences()
         let session = EmbeddedBrowserSession(persistent: false, defaults: prefs)
