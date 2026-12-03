@@ -1380,7 +1380,7 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
         }
         state.startRuntimeIfNeeded()
         do {
-            try await require("!!document.querySelector('[data-section=saved]') && document.querySelector('.task-list')?.scrollHeight >= 1717 * 28")
+            try await require("!document.querySelector('[data-section=saved]') && document.querySelector('nav[aria-label=Agents]')?.scrollHeight >= 1717 * 28")
             _ = try await web.evaluateJavaScript("const field = document.querySelector('#task-search'); field.value = 'Saved chat'; field.dispatchEvent(new Event('input', {bubbles:true})); true")
             try await require("document.querySelector('nav[aria-label=Agents]')?.scrollHeight >= 1717 * 28")
             XCTAssertEqual(state.tasks.count + state.savedChats.count, 1717)
@@ -1411,7 +1411,10 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
             _ = try await web.evaluateJavaScript("document.querySelector('.no-task-view button').click(); true")
             try await require("document.querySelector('main.workspace')?.textContent.includes('Transcript for Saved chat 1717') === true")
             try await require("document.querySelectorAll('.task-row').length === 1 && !!document.querySelector('.task-row[aria-current=page]')")
-            _ = try await web.evaluateJavaScript("document.querySelector('.workspace-close').click(); true")
+            // The dedicated agent rail has no inline Close button. Close the
+            // open tab through the workspace, then reopen its row in the UI.
+            let selectedID = try XCTUnwrap(state.selectedTaskID)
+            state.closeWorkspaceTab(.agent(selectedID))
             try await require("!!document.querySelector('.task-row:not([aria-current])') && !document.querySelector('.workspace-close')")
             _ = try await web.evaluateJavaScript("document.querySelector('.task-row').click(); true")
             try await require("document.querySelector('main.workspace')?.textContent.includes('Transcript for Saved chat 1717') === true")

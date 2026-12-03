@@ -175,7 +175,8 @@ test('agent library includes saved conversations before search and keeps empty c
     const html = renderToStaticMarkup(h(WorkspaceSidebar, {
       snapshot: {...snapshot, isTaskSidebarCollapsed: compact}, search: '', nativeHost: true, setSearch: () => {}, post: () => {},
     })).html;
-    expect(html).toContain('Saved agents');
+    expect(html).not.toContain('Saved agents');
+    expect(html).not.toContain('sidebar-section-heading');
     expect(html.match(/data-tab-kind="agent"/g)).toHaveLength(3);
     expect(html).not.toContain('data-tab-kind="browser"');
   }
