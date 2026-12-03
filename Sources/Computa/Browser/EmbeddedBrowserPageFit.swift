@@ -63,10 +63,24 @@ final class EmbeddedBrowserPageFit: NSObject, WKScriptMessageHandler {
         }
     }
 
-    private static let measureScript = """
+    // CSS propagates the body's overflow to the viewport only when both root
+    // axes are visible. A clipped viewport is not a wide document: editors,
+    // maps and other apps deliberately scroll/virtualize their own contents.
+    private static let viewportPolicy = """
+    function ownsViewport() {
+        const root = document.documentElement, body = document.body;
+        if (!root || !body) return false;
+        const html = getComputedStyle(root);
+        const viewport = html.overflowX === 'visible' && html.overflowY === 'visible' ? getComputedStyle(body) : html;
+        const clipped = v => v === 'hidden' || v === 'clip';
+        return clipped(viewport.overflowX) && clipped(viewport.overflowY);
+    }
+    """
+
+    private static let measureScript = viewportPolicy + "\n" + """
     const root = document.documentElement, body = document.body;
     if (document.contentType !== 'text/html' || !root || !body || !innerWidth ||
-        parseFloat(getComputedStyle(root).zoom) !== 1) return 1;
+        ownsViewport() || parseFloat(getComputedStyle(root).zoom) !== 1) return 1;
     const inverse = Math.max(1, innerWidth / paneWidth);
     const viewport = root.clientWidth / inverse;
     // Measure the page at its natural width even when WebKit is already zoomed out.
@@ -85,19 +99,31 @@ final class EmbeddedBrowserPageFit: NSObject, WKScriptMessageHandler {
     }
     """
 
-    private static let observeScript = """
+    private static let observeScript = viewportPolicy + "\n" + """
     if (globalThis.fitOwner === handler) return;
     globalThis.stopPageFit?.();
     if (document.contentType !== 'text/html' || !document.documentElement) return;
-    let timer, body;
+    let timer, body, head, clipped;
     function schedule() {
         if (timer !== undefined) return;
         timer = setTimeout(() => {
             timer = undefined;
-            if (body !== document.body) {
-                if (body) sizes.unobserve(body);
+            const next = ownsViewport();
+            if (body !== document.body || head !== document.head || clipped !== next) {
+                if (body !== document.body && body) sizes.unobserve(body);
                 body = document.body;
+                head = document.head;
+                clipped = next;
                 if (body) sizes.observe(body);
+                changes.disconnect();
+                changes.observe(document.documentElement, {subtree: !clipped, childList: true, attributes: true,
+                    attributeFilter: ['style', 'class', 'hidden']});
+                if (clipped) {
+                    // Ignore virtual pages, cursors and annotations during scroll.
+                    // Keep watching the shell so exiting the editor restores fit.
+                    if (body) changes.observe(body, {attributes:true, attributeFilter:['style','class','hidden']});
+                    if (head) changes.observe(head, {subtree:true, childList:true, characterData:true, attributes:true});
+                }
             }
             window.webkit.messageHandlers[handler].postMessage(null);
         }, 32);
@@ -105,16 +131,16 @@ final class EmbeddedBrowserPageFit: NSObject, WKScriptMessageHandler {
     const sizes = new ResizeObserver(schedule);
     sizes.observe(document.documentElement);
     const changes = new MutationObserver(schedule);
-    changes.observe(document.documentElement, {subtree: true, childList: true, attributes: true, attributeFilter: ['style', 'class', 'hidden']});
+    const loaded = event => { if (!clipped || document.head?.contains(event.target)) schedule(); };
     window.addEventListener('resize', schedule);
-    document.addEventListener('load', schedule, true);
+    document.addEventListener('load', loaded, true);
     function stop() {
         clearTimeout(timer);
         sizes.disconnect();
         changes.disconnect();
         window.removeEventListener('resize', schedule);
         window.removeEventListener('pagehide', stop);
-        document.removeEventListener('load', schedule, true);
+        document.removeEventListener('load', loaded, true);
         delete globalThis.stopPageFit;
         delete globalThis.fitOwner;
     }
