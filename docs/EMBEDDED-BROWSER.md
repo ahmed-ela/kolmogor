@@ -46,6 +46,10 @@ Selection wraps at either end. Add **Control** to move the selected tab one
 position instead. **⌘W** closes the selected tab.
 If it was the last tab, or the window was already empty, **⌘W** closes that window.
 
+Selecting an agent opens its conversation **in place**. Replies and other
+activity do not sort the agent sidebar. Drag a row to rearrange it, even if its
+conversation is closed; the new order is kept on relaunch.
+
 For just the agent tabs in the current space, use **Control-Shift-[** or
 **Control-Shift-]** to select the previous or next agent, wrapping at the ends.
 Add **Option** to move the selected agent one slot up or down instead. Moving

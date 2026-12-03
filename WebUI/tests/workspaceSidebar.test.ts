@@ -182,6 +182,23 @@ test('agent library includes saved conversations before search and keeps empty c
   }
 });
 
+test('opening or updating an agent does not rearrange the dedicated rail or search results', () => {
+  const snapshot = { ...fixture(), mixesBrowserTabsInSidebar: false, agentRailOrder: ['b','a','c'] };
+  const original = snapshot.tasks[0];
+  snapshot.tasks = ['a','b'].map(id => ({ ...original, id, title: 'Agent ' + id }));
+  snapshot.savedChats = [{id: 'c', title: 'Agent c', updatedAt: 0, workspace: '/'}];
+  snapshot.workspaceOrder = [{kind:'agent', id:'a'}];
+  const rows = (search = '') => workspaceItems(snapshot, search).map(item => item.ref.id);
+  expect(rows()).toEqual(['b','a','c']);
+  snapshot.tasks.unshift({...original, id: 'c', title: 'Agent c', updatedAt: Number.MAX_SAFE_INTEGER});
+  snapshot.workspaceOrder.unshift({kind:'agent',id:'c'});
+  snapshot.selectedTaskID = 'c';
+  expect(rows()).toEqual(['b','a','c']);
+  expect(rows('agent')).toEqual(['b','a','c']);
+  snapshot.agentRailOrder = ['c','b','a'];
+  expect(rows()).toEqual(['c','b','a']);
+});
+
 test('agent and browser rows retain order, selection, icons and activity in both widths', () => {
   const snapshot = fixture();
   const [active, idle] = snapshot.tasks;

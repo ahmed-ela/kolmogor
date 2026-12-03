@@ -196,6 +196,7 @@ export interface AppSnapshot {
   draftHandoff?: { id: string; drafts: Record<string, string> };
   sidebarDropTarget?: boolean;
   workspaceOrder?: WorkspaceTab[];
+  agentRailOrder?: string[];
   workspaceSpaces?: { id: string; name: string }[];
   currentSpaceID?: string;
   workspacePinnedCount?: number;

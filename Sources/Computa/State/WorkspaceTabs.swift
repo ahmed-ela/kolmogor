@@ -50,6 +50,8 @@ struct SavedWorkspace: Codable, Equatable {
         var temporaryDraftIDs: Set<String>?
         var spaces: [WorkspaceSpace]? = nil
         var activeSpace: UUID? = nil
+        // Includes historical rows without opening their tabs or loading their transcripts.
+        var agentRailOrder: [String]? = nil
     }
     var windows: [Window]? = nil
     var focusedWindow: UUID? = nil
@@ -139,6 +141,7 @@ struct SavedWorkspace: Codable, Equatable {
         windows = windows?.map { savedWindow in
             var window = savedWindow
             window.order = window.order.filter(keep)
+            window.agentRailOrder?.removeAll { deleted.contains($0.lowercased()) }
             if let spaces = window.spaces {
                 window.spaces = spaces.map { space in
                     var copy = space
@@ -217,6 +220,7 @@ final class WorkspaceTabs {
     @ObservationIgnored private(set) var saved: SavedWorkspace?
     @ObservationIgnored var onChange: (() -> Void)?
     private(set) var order: [WorkspaceTabID]
+    private(set) var agentRailOrder: [String] = []
     var spaces = [WorkspaceSpace(name: "Main")]
     var activeIndex = 0
     var activeSpace: WorkspaceSpace { spaces[activeIndex] }
@@ -326,6 +330,7 @@ final class WorkspaceTabs {
         family = primary.family
         defaults = nil
         profiles = primary.profiles
+        agentRailOrder = primary.agentRailOrder
         onChange = primary.onChange
         order = []
         hasSavedAgents = true
@@ -333,6 +338,7 @@ final class WorkspaceTabs {
 
     func restore(_ layout: SavedWorkspace.Window, pins: Set<WorkspaceTabID>) {
         order = layout.order
+        agentRailOrder = layout.agentRailOrder ?? []
         if let saved = layout.spaces, !saved.isEmpty, Set(saved.map(\.id)).count == saved.count {
             spaces = saved
             activeIndex = saved.firstIndex { $0.id == layout.activeSpace } ?? 0
@@ -351,6 +357,45 @@ final class WorkspaceTabs {
         return selectedTaskID.map(WorkspaceTabID.agent)
     }
 
+    /// Seed from the pre-upgrade list once. Afterwards activity and open/closed
+    /// state only affect row content, never the position of an existing ID.
+    func rememberAgentRows(tasks: [AgentTask], savedChats: [SavedChatSummary]) {
+        var known = Set(agentRailOrder)
+        var fresh = order.compactMap { tab in
+            tab.kind == .agent && known.insert(tab.id).inserted ? tab.id : nil
+        }
+        var history: [(String, TimeInterval)] = []
+        for t in tasks where known.insert(t.id).inserted { history.append((t.id, t.updatedAt.timeIntervalSince1970)) }
+        for t in savedChats where known.insert(t.id).inserted { history.append((t.id, t.updatedAt)) }
+        fresh += history.sorted { $0.1 > $1.1 }.map(\.0)
+        if !fresh.isEmpty { agentRailOrder.append(contentsOf: fresh) }
+    }
+
+    /// Only an intentional drop uses this path. A historical row can be moved
+    /// without opening a runtime thread. Preserve browser and other-space slots.
+    @discardableResult
+    func moveAgentRow(_ id: String, relativeTo target: String?, after: Bool) -> Bool {
+        guard let from = agentRailOrder.firstIndex(of: id), id != target,
+              spaceIndex(for: .agent(id)) == activeIndex else { return false }
+        if let target {
+            guard agentRailOrder.contains(target), spaceIndex(for: .agent(target)) == activeIndex,
+                  pinnedTabs.contains(.agent(id)) == pinnedTabs.contains(.agent(target)) else { return false }
+        }
+        agentRailOrder.remove(at: from)
+        let index = target.flatMap { agentRailOrder.firstIndex(of: $0) }.map { $0 + (after ? 1 : 0) } ?? agentRailOrder.count
+        agentRailOrder.insert(id, at: index)
+        let rank = Dictionary(agentRailOrder.enumerated().map { ($1, $0) }, uniquingKeysWith: min)
+        let pinned = pinnedTabs.contains(.agent(id))
+        let slots = order.indices.filter { i in
+            let tab = order[i]
+            return tab.kind == .agent && spaceIndex(for: tab) == activeIndex && (i < pinnedCount) == pinned
+        }
+        let arranged = slots.map { order[$0] }.sorted { rank[$0.id, default: .max] < rank[$1.id, default: .max] }
+        for (i, tab) in zip(slots, arranged) { order[i] = tab }
+        onChange?()
+        return true
+    }
+
     /// Mutate both sides of a transfer before the primary snapshot is written.
     func removeTransferred(_ tabs: Set<WorkspaceTabID>) {
         guard !tabs.isEmpty else { return }
@@ -367,6 +412,18 @@ final class WorkspaceTabs {
         order.insert(contentsOf: tabs.filter { !pinned.contains($0) }, at: max(index, pinnedCount))
         order.insert(contentsOf: pins, at: min(index, pinnedCount))
         pinnedCount += pins.count
+        if !agentRailOrder.isEmpty {
+            let ids = tabs.filter { $0.kind == .agent }.map(\.id)
+            if !ids.isEmpty {
+                let moving = Set(ids)
+                agentRailOrder.removeAll(where: moving.contains)
+                let anchor = target.flatMap { order.firstIndex(of: $0) }.flatMap {
+                    order[$0...].first { $0.kind == .agent && !moving.contains($0.id) }
+                }
+                let slot = anchor.flatMap { agentRailOrder.firstIndex(of: $0.id) } ?? agentRailOrder.count
+                agentRailOrder.insert(contentsOf: ids, at: slot)
+            }
+        }
         let moved = Set(tabs)
         if activeIndex != 0 { spaces[activeIndex].members.formUnion(moved) }
         recentlyClosed.removeAll { moved.contains($0.content.tab) }
@@ -399,7 +456,7 @@ final class WorkspaceTabs {
         return nil
     }
 
-    func open(_ tab: WorkspaceTabID, atEnd: Bool = false, in space: Int? = nil) {
+    func open(_ tab: WorkspaceTabID, atEnd: Bool = false, in space: Int? = nil, keepAgentSlot: Bool = false) {
         guard !order.contains(tab), tab.kind != .agent || !deletedAgentIDs.contains(tab.id.lowercased()) else { return }
         register(tab, in: space ?? toolSpaceIndex)
         // Both the explicit reopen command and opening a closed chat from Search consume its entry.
@@ -408,6 +465,12 @@ final class WorkspaceTabs {
         if let record, record.pinned {
             order.insert(tab, at: min(record.sectionIndex, pinnedCount))
             pinnedCount += 1
+        } else if keepAgentSlot, tab.kind == .agent {
+            // Match the already-visible rail instead of promoting a history row
+            // to the front just because its transcript is now open.
+            let later = agentRailOrder.firstIndex(of: tab.id).map { Set(agentRailOrder.suffix(from: $0 + 1)) } ?? []
+            let slot = order.indices.dropFirst(pinnedCount).first { order[$0].kind == .agent && later.contains(order[$0].id) }
+            order.insert(tab, at: slot ?? order.count)
         } else if let record {
             order.insert(tab, at: min(pinnedCount + record.sectionIndex, order.count))
         } else if atEnd {
@@ -467,6 +530,7 @@ final class WorkspaceTabs {
         let normalized = ids.map { $0.lowercased() }.filter { !$0.isEmpty }
         guard !normalized.isEmpty else { return }
         deletedAgentIDs.formUnion(normalized)
+        agentRailOrder.removeAll { deletedAgentIDs.contains($0.lowercased()) }
         for id in normalized {
             recentlyClosed.removeAll { record in
                 if case .agent(let closedID) = record.content { return closedID.lowercased() == id }
@@ -479,6 +543,7 @@ final class WorkspaceTabs {
     /// Repair the tab reference if the process exited between saving a thread binding and saving preferences.
     func restoreBinding(draft: String, thread: String) {
         guard draft != thread else { return }
+        if let i = agentRailOrder.firstIndex(of: draft) { agentRailOrder[i] = thread }
         if let index = order.firstIndex(of: .agent(draft)) { order[index] = .agent(thread) }
         replaceSpaceReference(.agent(draft), with: .agent(thread))
         if selectedTaskID == draft { selectedTaskID = thread }
@@ -501,6 +566,7 @@ final class WorkspaceTabs {
         agents.removeValue(forKey: task.id.lowercased())
         agents[newID.lowercased()] = agent
         order[index] = .agent(newID)
+        if let i = agentRailOrder.firstIndex(of: task.id) { agentRailOrder[i] = newID }
         replaceSpaceReference(.agent(task.id), with: .agent(newID))
         // AppState publishes selection and saves the complete replacement together.
     }
@@ -518,6 +584,11 @@ final class WorkspaceTabs {
               (from < pinnedCount) == (to < pinnedCount) else { return }
         order.remove(at: from)
         order.insert(tab, at: to)
+        if tab.kind == .agent, target.kind == .agent,
+           let a = agentRailOrder.firstIndex(of: tab.id), let b = agentRailOrder.firstIndex(of: target.id) {
+            agentRailOrder.remove(at: a)
+            agentRailOrder.insert(tab.id, at: b)
+        }
         onChange?()
     }
 
@@ -528,6 +599,9 @@ final class WorkspaceTabs {
               let from = order.firstIndex(of: tab), let to = order.firstIndex(of: neighbor),
               (from < pinnedCount) == (to < pinnedCount) else { return }
         order.swapAt(from, to)
+        if let a = agentRailOrder.firstIndex(of: tab.id), let b = agentRailOrder.firstIndex(of: neighbor.id) {
+            agentRailOrder.swapAt(a, b)
+        }
         onChange?()
     }
 
@@ -542,6 +616,11 @@ final class WorkspaceTabs {
             if let thread = task.runtimeThreadID { localForThread[AgentTask.identityKey(thread)] = task.id }
         }
         let hadOpenAgents = order.contains { $0.kind == .agent }
+        if !agentRailOrder.isEmpty {
+            var unique = Set<String>()
+            let local = agentRailOrder.map { localForThread[AgentTask.identityKey($0)] ?? $0 }.filter { unique.insert($0).inserted }
+            if local != agentRailOrder { agentRailOrder = local }
+        }
         var seen = Set<WorkspaceTabID>()
         func restored(_ tab: WorkspaceTabID) -> WorkspaceTabID? {
             let local = tab.kind == .browser || ids.contains(tab.id)
@@ -722,7 +801,12 @@ extension AppState {
         inBrowserPane ? windowBrowserTabs.map { .browser($0.workspaceID) } : openWorkspaceTabs
     }
 
-    var openAgentTabs: [WorkspaceTabID] { openWorkspaceTabs.filter { $0.kind == .agent } }
+    var openAgentTabs: [WorkspaceTabID] {
+        let tabs = openWorkspaceTabs.filter { $0.kind == .agent }
+        guard !mixesBrowserTabsInSidebar else { return tabs }
+        let open = Set(tabs)
+        return workspaceTabs.agentRailOrder.map(WorkspaceTabID.agent).filter(open.contains)
+    }
 
     func performAgentTabShortcut(_ direction: TabDirection, moving: Bool) {
         guard !isShuttingDown, !workspaceTabs.isClosed, !approvalGateBlocksInteraction,

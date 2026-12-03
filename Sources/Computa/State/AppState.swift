@@ -559,6 +559,9 @@ final class AppState {
         let pins = pinnedTabs.compactMap { references[$0] }
         let order = pins + regularTabs.compactMap { references[$0] }
         let layouts = windows.map { window in
+            if !mixesBrowserTabsInSidebar {
+                window.rememberAgentRows(tasks: tasks, savedChats: savedChats)
+            }
             let order = window.order.compactMap { references[$0] }
             let visible = window.visibleOrder.compactMap { references[$0] }
             let agent = window.selectedTaskID.flatMap { references[.agent($0)] }
@@ -571,7 +574,8 @@ final class AppState {
                                          browserIsPrimary: page != nil && (window.browserIsPrimary || agent == nil),
                                          frame: window.frame, showsBrowserPane: window.browserSidePaneOpen,
                                          temporaryDraftIDs: temporaryIDs.isEmpty ? nil : temporaryIDs,
-                                         spaces: window.savedSpaces(references), activeSpace: window.spaces.count > 1 ? window.activeSpace.id : nil)
+                                         spaces: window.savedSpaces(references), activeSpace: window.spaces.count > 1 ? window.activeSpace.id : nil,
+                                         agentRailOrder: window.agentRailOrder.isEmpty ? nil : window.agentRailOrder.map { byID[$0]?.runtimeThreadID ?? $0 })
         }
         let active = layouts.first { $0.id == workspaceWindows.focused.id } ?? layouts.first
         let temporaryKeys = Set(temporaryDrafts.map { $0.lowercased() })
@@ -1486,7 +1490,7 @@ final class AppState {
             }
         }
         workspaceTabs.browserIsPrimary = false
-        if let id { workspaceTabs.open(.agent(id)) }
+        if let id { workspaceTabs.open(.agent(id), keepAgentSlot: !mixesBrowserTabsInSidebar) }
         updateSelectedConversation(id, acknowledging: true)
     }
 
@@ -2840,6 +2844,7 @@ final class AppState {
                 }
                 tasks.insert(inserted, at: 0)
                 rehydratePersistedQueues(preservingExisting: true)
+                if !mixesBrowserTabsInSidebar && !workspaceTabs.order.contains(.agent(task.id)) { saveWorkspace() }
             }
             retireWebsiteModelSelections()
             if workspaceTabs.order.contains(.agent(task.id)) { saveWorkspace() }

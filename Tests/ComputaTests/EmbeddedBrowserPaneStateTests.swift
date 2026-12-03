@@ -1423,6 +1423,12 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
             let threadID = try XCTUnwrap(opened.runtimeThreadID)
             XCTAssertEqual(try reads().filter { $0 == threadID }.count, 2)
             XCTAssertEqual(try reads().count, 102)
+            // Clear the search after reopening. The oldest row must still be
+            // last in the complete virtualized list, not first among open tabs.
+            _ = try await web.evaluateJavaScript("document.querySelector('.clear-search').click(); true")
+            try await require("document.querySelector('.task-list').scrollHeight >= 1717 * 28")
+            _ = try await web.evaluateJavaScript("document.querySelector('.task-list').scrollTop = document.querySelector('.task-list').scrollHeight; true")
+            try await require("Array.from(document.querySelectorAll('.task-row')).at(-1)?.getAttribute('aria-label') === 'Saved chat 1717'")
         } catch {
             _ = await state.shutdownRuntime()
             throw error

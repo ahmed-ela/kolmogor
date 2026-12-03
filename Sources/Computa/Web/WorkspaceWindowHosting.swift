@@ -29,7 +29,7 @@ final class WorkspaceWindowHosting: NSObject {
             return window.convertToScreen(sidebar.convert(rect, to: nil))
         }
 
-        func row(at point: CGPoint) async -> WorkspaceTabID? {
+        func row(at point: CGPoint) async -> (tab: WorkspaceTabID, after: Bool)? {
             guard let window, let sidebar else { return nil }
             let local = sidebar.convert(window.convertPoint(fromScreen: point), from: nil)
             let y = sidebar.isFlipped ? local.y : sidebar.bounds.height - local.y
@@ -41,8 +41,7 @@ final class WorkspaceWindowHosting: NSObject {
                 """, arguments: ["x": local.x, "y": y], in: nil, contentWorld: .page)
             guard let fields = result as? [String], fields.count == 3, let kind = WorkspaceTabID.Kind(rawValue: fields[0]) else { return nil }
             let row = WorkspaceTabID(kind: kind, id: fields[1])
-            guard fields[2] == "after", let index = tabs.order.firstIndex(of: row) else { return row }
-            return tabs.order.dropFirst(index + 1).first
+            return (row, fields[2] == "after")
         }
     }
 
@@ -531,12 +530,15 @@ final class WorkspaceWindowHosting: NSObject {
 
     func beginTabDrag(_ tab: WorkspaceTabID, from tabs: WorkspaceTabs, sidebar: WKWebView) {
         guard let state, let host = hosts[tabs.id], host.sidebar === sidebar,
-              state.canTransferTabs(from: tabs, to: tabs), tabs.order.contains(tab),
+              state.canTransferTabs(from: tabs, to: tabs),
+              tabs.order.contains(tab) || (!state.mixesBrowserTabsInSidebar && tab.kind == .agent
+                && tabs.agentRailOrder.contains(tab.id) && tabs.spaceIndex(for: tab) == tabs.activeIndex),
               NSEvent.pressedMouseButtons & 1 != 0 else { return }
         track(.tab(tab), from: host)
         let title: String
         if tab.kind == .agent {
-            title = state.tasks.first { $0.id == tab.id }.map { tabs.agent(for: $0)?.name ?? $0.title } ?? "Agent"
+            title = state.tasks.first { $0.id == tab.id }.map { tabs.agent(for: $0)?.name ?? $0.title }
+                ?? tabs.agent(forKey: tab.id)?.name ?? state.savedChats.first { $0.id == tab.id }?.title ?? "Agent"
         } else {
             title = state.browserSession.workspaceBrowserTabs.first { $0.workspaceID.uuidString == tab.id }?.title ?? "Browser tab"
         }
@@ -637,15 +639,26 @@ final class WorkspaceWindowHosting: NSObject {
             let sourceSpace = source.tabs.activeSpace.id, targetSpace = target.tabs.activeSpace.id
             Task { @MainActor in
                 let before: WorkspaceTabID?
+                var sidebarHit: (tab: WorkspaceTabID, after: Bool)?
+                let inSidebar = target.sidebarFrame?.contains(point) == true
                 if let anchor = browserAnchor(in: target, at: point), let tab = anchor.tab, let window = anchor.window {
                     let local = anchor.convert(window.convertPoint(fromScreen: point), from: nil)
                     if anchor.isAfterMidpoint(local), let index = target.tabs.order.firstIndex(of: tab) {
                         before = target.tabs.order.dropFirst(index + 1).first
                     } else { before = tab }
-                } else if target.sidebarFrame?.contains(point) == true { before = await target.row(at: point) }
-                else { before = nil }
+                } else if inSidebar {
+                    sidebarHit = await target.row(at: point)
+                    if let hit = sidebarHit, let index = target.tabs.order.firstIndex(of: hit.tab) {
+                        before = hit.after ? target.tabs.order.dropFirst(index + 1).first : hit.tab
+                    } else { before = nil }
+                } else { before = nil }
                 guard self.hosts[source.tabs.id] === source, self.hosts[target.tabs.id] === target,
                       source.tabs.activeSpace.id == sourceSpace, target.tabs.activeSpace.id == targetSpace else { return }
+                if case .tab(let tab) = drag, tab.kind == .agent, !state.mixesBrowserTabsInSidebar,
+                   target === source, inSidebar, state.canTransferTabs(from: source.tabs, to: target.tabs) {
+                    _ = source.tabs.moveAgentRow(tab.id, relativeTo: sidebarHit?.tab.id, after: sidebarHit?.after ?? false)
+                    return
+                }
                 let tabs: [WorkspaceTabID]
                 switch drag {
                 case .tab(let tab): tabs = [tab]
