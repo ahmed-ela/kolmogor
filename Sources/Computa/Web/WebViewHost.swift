@@ -428,6 +428,10 @@ private struct CodexWebView: NSViewRepresentable {
         webView.openBrowserTabSearch = openBrowserTabSearch
         webView.windowTabs = windowTabs
         webView.browserCommandsAllowed = sidebarControlsEnabled
+        context.coordinator.onThreadTitleBounds = { [weak webView] id, rect in
+            if let rect { webView?.threadTitle = (id, rect) }
+            else if webView?.threadTitle?.id == id { webView?.threadTitle = nil }
+        }
         context.coordinator.onComposerReady = { [weak webView] request in
             webView?.deliverComposerInput(for: request)
         }
@@ -496,6 +500,7 @@ private final class WindowConfiguredWebView: WKWebView, ChatPasteboardSource {
     // Only read on the user's paste gesture. Tests supply a private pasteboard.
     var pasteboardForImagePaste: () -> NSPasteboard = { .general }
     weak var windowTabs: WorkspaceTabs?
+    var threadTitle: (id: String, rect: CGRect)?
     var sidebarWidth = SidebarRail.expandedWidth
     var browserCommandsAllowed = true
     var openTabLauncher: (() -> Void)?
@@ -731,9 +736,15 @@ private final class WindowConfiguredWebView: WKWebView, ChatPasteboardSource {
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
-        // Route only the compose control through the chat pane; the rest of the title bar stays draggable.
+        // Keep the blank title bar draggable; only real controls participate in hit testing.
         if compose.superview != nil, !compose.isHidden, let superview, compose.frame.contains(convert(point, from: superview)) { return compose }
         if let window, let superview, superview.convert(point, to: nil).y >= window.contentLayoutRect.maxY {
+            if let title = threadTitle, let tabs = windowTabs, title.id == tabs.presentedTaskID,
+               !tabs.showsPrimaryBrowser, !tabs.isBrowserExpanded {
+                let local = convert(point, from: superview)
+                let css = CGPoint(x: local.x - bounds.minX, y: isFlipped ? local.y - bounds.minY : bounds.maxY - local.y)
+                if title.rect.contains(css) { return super.hitTest(point) }
+            }
             return nil
         }
         return super.hitTest(point)

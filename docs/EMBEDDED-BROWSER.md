@@ -34,9 +34,16 @@ Press **↓** to select **Agent**, **↑** to return to **Browser**, or **Esc** 
 dismiss the chooser. **Return** opens the selected destination. Text submitted
 on the Browser row searches Google. Text submitted on the Agent row becomes
 its first message using your selected model. Press **⌘⇧[** for the
-previous open tab and **⌘⇧]** for the next. Both follow the sidebar order across
-agent and browser tabs and wrap at either end. **⌘W** closes the selected tab.
+previous open tab and **⌘⇧]** for the next. In the default layout these cycle
+through browser tabs; in the mixed sidebar they follow its combined tab order.
+Selection wraps at either end. Add **Control** to move the selected tab one
+position instead. **⌘W** closes the selected tab.
 If it was the last tab, or the window was already empty, **⌘W** closes that window.
+
+For just the agent tabs in the current space, use **Control-Shift-[** or
+**Control-Shift-]** to select the previous or next agent, wrapping at the ends.
+Add **Option** to move the selected agent one slot up or down instead. Moving
+stops at the ends and at the pinned boundary; it never reorders browser tabs.
 
 Hover over an open agent or browser tab and click the pin to move it into **Pinned**
 at the top of the sidebar. Click **Unpin tab** to return it to the regular list.
@@ -48,6 +55,10 @@ between its tabs, or drag the window by its title bar onto that sidebar to move
 all its tabs in order. The source window closes after a merge. Closing a temporary
 window discards its open-tab layout. Tabs moved back to the main window reopen on
 the next launch. Sent conversations stay in agent history.
+
+Press **⌘F** to find text in the focused pane: the active conversation or the
+current browser page. **Return** and **Shift-Return** step forward and backward;
+**Escape** closes Find. Chat search excludes the sidebar and unsent drafts.
 
 Click the address bar once to select the entire URL. Type a web address or search term to replace it,
 then press **Return**. Click again within the selected URL to place the cursor and edit it.

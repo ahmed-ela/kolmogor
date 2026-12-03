@@ -248,6 +248,8 @@ export interface AppSnapshot {
 export type NativeAction =
   | {action: 'startFresh'; taskID: string}
   | {action: 'saveAgentSettings'; taskID: string; name: string; instructions: string}
+  | {action: 'renameAgent'; taskID: string; name: string}
+  | {action: 'threadTitleBounds'; taskID: string; rect?: {x: number; y: number; width: number; height: number}}
   | {action: 'changeAgentMemory'; taskID: string; requestID: string; scope: 'agent' | 'shared'; note: string; forget: boolean; draft?: string}
   | {action: 'pickAgentAvatar' | 'deleteAgentAvatar' | 'deleteAgent'; taskID: string}
   | {action: 'openAgentHistory'; taskID: string; conversationID: string}

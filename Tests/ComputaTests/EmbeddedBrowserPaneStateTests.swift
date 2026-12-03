@@ -6,6 +6,77 @@ import XCTest
 
 final class EmbeddedBrowserPaneStateTests: XCTestCase {
     @MainActor
+    func testAddressSuggestionEnterOpensAndTabOnlyFillsInBothLayouts() async throws {
+        let site = try InitialRequestHTTPFixture(finalStatus: 200, finalHTML: "<title>Address keys fixture</title>")
+        defer { site.stop() }
+        let url = try await site.start().appendingPathComponent("human/final")
+        let shown = String(url.absoluteString.dropFirst("http://".count))
+        for palette in [false, true] {
+            for selectRow in [false, true] {
+                for useTab in [false, true] {
+                    let scenario = "palette=\(palette) row=\(selectRow) tab=\(useTab)"
+                    let prefs = isolatedTestPreferences()
+                    let session = try makePersistentBrowserTestSession(profileID: UUID(), defaults: prefs)
+                    defer { session.shutdown() }
+                    let library = try XCTUnwrap(session.historyLibrary)
+                    try library.recordVisit(url: url, title: "Address keys fixture", typed: true)
+                    let state = AppState(tasks: [], preferences: prefs, browserSession: session)
+                    let id = try session.createTab()
+                    let tab = try XCTUnwrap(session.humanTab(id: id))
+                    state.selectWorkspaceTab(.browser(tab.workspaceID))
+                    let web = try XCTUnwrap(session.webView(for: id))
+                    let root = palette
+                        ? AnyView(BrowserAddressPalette(state: state, window: state.workspaceTabs, tab: tab, focusRequest: 1, close: {}))
+                        : AnyView(EmbeddedBrowserPane(session: session, onCloseTab: { _ in }, onClose: {}))
+                    let host = NSHostingView(rootView: root)
+                    let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 640, height: 420),
+                                          styleMask: [.titled], backing: .buffered, defer: false)
+                    window.isReleasedWhenClosed = false
+                    window.contentView = host
+                    defer { window.close() }
+                    await settleLayout(host)
+                    let field = try XCTUnwrap(nativeViews(in: host).compactMap { $0 as? NSTextField }
+                        .first { $0.identifier?.rawValue == "browser-address" })
+                    field.selectText(nil) // This fixture window is never ordered on screen.
+                    let editor = try XCTUnwrap(field.currentEditor() as? NSTextView)
+                    let initialURL = web.url
+                    let prefix = String(shown.dropLast(3))
+                    editor.insertText(prefix, replacementRange: editor.selectedRange())
+                    for _ in 0..<100 where editor.string != shown {
+                        try await Task.sleep(for: .milliseconds(15))
+                    }
+                    XCTAssertEqual(editor.string, shown, scenario)
+                    XCTAssertEqual(editor.selectedRange(), NSRange(location: prefix.utf16.count, length: 3), scenario)
+                    if selectRow {
+                        editor.doCommand(by: #selector(NSResponder.moveDown(_:)))
+                        await settleLayout(host)
+                    }
+                    var destination = url
+                    if useTab {
+                        editor.doCommand(by: #selector(NSResponder.insertTab(_:)))
+                        await settleLayout(host)
+                        let expected = selectRow ? url.absoluteString : shown
+                        XCTAssertEqual(editor.string, expected, scenario)
+                        XCTAssertEqual(editor.selectedRange(), NSRange(location: expected.utf16.count, length: 0), scenario)
+                        XCTAssertTrue(window.firstResponder === editor, scenario)
+                        XCTAssertEqual(web.url, initialURL, "Tab must not navigate: " + scenario)
+                        if selectRow {
+                            editor.insertText("#edited", replacementRange: editor.selectedRange())
+                            XCTAssertEqual(editor.string, expected + "#edited", scenario)
+                            destination = try XCTUnwrap(URL(string: url.absoluteString + "#edited"))
+                        }
+                    }
+                    editor.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+                    let loaded = await waitForScriptBool(on: web, script: "document.title === 'Address keys fixture'")
+                    XCTAssertTrue(loaded, scenario)
+                    XCTAssertEqual(web.url, destination, scenario)
+                    XCTAssertFalse(window.isVisible)
+                }
+            }
+        }
+    }
+
+    @MainActor
     func testSpacesSidebarOffscreenMenuArrowsSwipeAndIsolation() async throws {
         let prefs = isolatedTestPreferences()
         let session = EmbeddedBrowserSession(persistent: false, defaults: prefs)
@@ -313,6 +384,102 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
         XCTAssertFalse(state.isBrowserPresented)
         XCTAssertEqual(session.workspaceBrowserTabs.count, 2)
         XCTAssertNotNil(session.humanTab(id: second))
+    }
+
+    @MainActor
+    func testCommandFFindsOnlyInFocusedConversationOrHumanPage() async throws {
+        let prefs = isolatedTestPreferences()
+        let session = EmbeddedBrowserSession(persistent: false, defaults: prefs)
+        defer { session.shutdown() }
+        let task = AgentTask(title: "SidebarOnly", summary: "", status: .completed, workspace: "/tmp", model: "local",
+            entries: [.init(kind: .user, title: "User", body: "AgentNeedle one"),
+                      .init(kind: .assistant, title: "Agent", body: "Agent**Needle** two; literal [a.b]")])
+        let state = AppState(tasks: [task], preferences: prefs, browserSession: session)
+        let page = try session.createTab()
+        state.selectTask(task.id)
+        state.isBrowserPresented = true
+        let host = NSHostingView(rootView: WebWorkspaceView(state: state))
+        let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 1200, height: 720), styleMask: [.titled, .resizable, .fullSizeContentView],
+                              backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer { window.close() }
+        await settleLayout(host)
+        let chat = try XCTUnwrap(nativeViews(in: host).compactMap { $0 as? WKWebView }.first {
+            $0.configuration.urlSchemeHandler(forURLScheme: WebUIResourceLocator.scheme) != nil
+        })
+        let browser = try XCTUnwrap(session.webView(for: page))
+        browser.loadHTMLString("<title>Find fixture</title><p>BrowserNeedle</p><div style='height:3500px'></div><p>BrowserNeedle again</p>", baseURL: nil)
+        func require(_ web: WKWebView, _ script: String, line: UInt = #line) async throws {
+            let ok = await waitForScriptBool(on: web, script: script)
+            XCTAssertTrue(ok, script, line: line)
+            if !ok { throw CocoaError(.coderInvalidValue) }
+        }
+        try await require(browser, "document.title === 'Find fixture'")
+        try await require(chat, "document.querySelector('.assistant-copy')?.textContent.includes('AgentNeedle')")
+        let key = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0,
+            windowNumber: window.windowNumber, context: nil, characters: "f", charactersIgnoringModifiers: "f", isARepeat: false, keyCode: 3))
+        XCTAssertTrue(window.makeFirstResponder(chat))
+        XCTAssertTrue(state.windowHosting.handleReservedBrowserShortcut(key))
+        try await require(chat, "document.activeElement.matches('.chat-find input')")
+        func chatQuery(_ query: String) async throws {
+            _ = try await chat.callAsyncJavaScript("const f=document.querySelector('.chat-find input'); f.value=q; f.dispatchEvent(new Event('input',{bubbles:true})); return true",
+                                                  arguments: ["q":query], in: nil, contentWorld: .page)
+        }
+        let label = "document.querySelector('.chat-find [aria-live]')?.textContent"
+        try await chatQuery("agentneedle")
+        try await require(chat, "\(label) === '1 of 2' && CSS.highlights.get('agent-find-active').size === 1")
+        _ = try await chat.evaluateJavaScript("document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true})); true")
+        try await require(chat, "\(label) === '2 of 2'")
+        _ = try await chat.evaluateJavaScript("document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',shiftKey:true,bubbles:true})); true")
+        try await require(chat, "\(label) === '1 of 2'")
+        for absent in ["SidebarOnly", "BrowserNeedle"] {
+            try await chatQuery(absent)
+            try await require(chat, "\(label) === 'No matches'")
+        }
+        try await chatQuery("[a.b]")
+        try await require(chat, "\(label) === '1 of 1'")
+        _ = try await chat.evaluateJavaScript("document.querySelector('.assistant-copy p').append(document.createTextNode(' [a.b]')); true")
+        try await require(chat, "\(label) === '1 of 2'")
+
+        XCTAssertTrue(window.makeFirstResponder(browser))
+        XCTAssertTrue(state.windowHosting.handleReservedBrowserShortcut(key))
+        try await require(chat, "!document.querySelector('.chat-find') && !CSS.highlights.has('agent-find-active')")
+        func findField(_ id: String) -> NSTextField? { nativeViews(in: host).first { $0.identifier?.rawValue == id } as? NSTextField }
+        let field = try XCTUnwrap(findField("browser-page-find"))
+        let status = try XCTUnwrap(findField("browser-page-find-status"))
+        XCTAssertIdentical(window.firstResponder, field.currentEditor())
+        func checkPage(_ text: String, _ expected: String) async {
+            field.stringValue = text
+            field.delegate?.controlTextDidChange?(.init(name: NSControl.textDidChangeNotification, object: field))
+            for _ in 0..<80 where status.stringValue != expected { try? await Task.sleep(for: .milliseconds(25)) }
+            XCTAssertEqual(status.stringValue, expected)
+        }
+        await checkPage("AgentNeedle", "No matches")
+        await checkPage("browserneedle", "Found")
+        XCTAssertTrue(state.windowHosting.handleReservedBrowserShortcut(key))
+        let editor = try XCTUnwrap(field.currentEditor() as? NSTextView)
+        XCTAssertEqual(editor.selectedRange(), NSRange(location: 0, length: "browserneedle".utf16.count))
+        let next = try XCTUnwrap(nativeViews(in: host).compactMap { $0 as? NSButton }.first { $0.toolTip == "Next match" })
+        next.performClick(nil)
+        try await require(browser, "window.scrollY > 1000")
+        let previous = try XCTUnwrap(nativeViews(in: host).compactMap { $0 as? NSButton }.first { $0.toolTip == "Previous match" })
+        previous.performClick(nil)
+        try await require(browser, "window.scrollY < 1000")
+        editor.doCommand(by: #selector(NSResponder.cancelOperation(_:)))
+        XCTAssertNil(findField("browser-page-find"))
+        let address = try XCTUnwrap(findField("browser-address"))
+        XCTAssertTrue(window.makeFirstResponder(address))
+        XCTAssertTrue(state.windowHosting.handleReservedBrowserShortcut(key))
+        XCTAssertNotNil(findField("browser-page-find"), "A browser address editor belongs to the page, not the chat.")
+        XCTAssertTrue(window.makeFirstResponder(chat))
+        XCTAssertTrue(state.windowHosting.handleReservedBrowserShortcut(key))
+        try await require(chat, "document.activeElement.matches('.chat-find input') && document.activeElement.value === ''")
+        XCTAssertNil(findField("browser-page-find"))
+        _ = try await chat.evaluateJavaScript("document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true})); true")
+        try await require(chat, "!document.querySelector('.chat-find')")
+        state.presentedSheet = .settings
+        XCTAssertFalse(state.windowHosting.handleReservedBrowserShortcut(key))
     }
 
     @MainActor
@@ -1064,6 +1231,83 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
         XCTAssertEqual(starts.map(\.taskID), [task.id])
         XCTAssertEqual(starts.map(\.prompt), ["Please inspect the attached image."])
         XCTAssertFalse(window.isVisible)
+    }
+
+    @MainActor
+    func testTypingDuringStreamingDoesNotRebuildUnchangedHistory() async throws {
+        let prefs = isolatedTestPreferences()
+        let session = EmbeddedBrowserSession(persistent: false, defaults: prefs)
+        let task = AgentTask(title: "Typing fixture", summary: "", status: .running, workspace: "", model: "local")
+        let state = AppState(tasks: [task], preferences: prefs, browserSession: session)
+        let host = NSHostingView(rootView: WebWorkspaceView(state: state))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1000, height: 680),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host // Offscreen fixture: no focus, global input, or provider request.
+        defer { window.close(); session.shutdown() }
+        await settleLayout(host)
+        let web = try XCTUnwrap(nativeViews(in: host).compactMap { $0 as? WKWebView }.first {
+            $0.configuration.urlSchemeHandler(forURLScheme: WebUIResourceLocator.scheme) != nil
+        })
+        let ready = await waitForScriptBool(on: web, script: "!!document.querySelector('#task-prompt')")
+        XCTAssertTrue(ready)
+        let json = try JSONEncoder().encode(WebUISnapshot(state: state))
+        let result = try await web.callAsyncJavaScript(#"""
+            const snapshot = JSON.parse(json), task = snapshot.tasks.find(t => t.id === snapshot.selectedTaskID);
+            const history = 96, samples = 20, stamp = 1700000000;
+            const line = 'A paragraph with **emphasis**, a [link](https://example.com), and `inline code`.';
+            task.entries = Array.from({length: history}, (_, i) => ({
+              id: 'old-' + i, kind: 'assistant', title: 'Assistant', timestamp: stamp + i,
+              body: 'Answer ' + i + '\n\n' + Array(6).fill(line).join('\n\n')
+            }));
+            task.entries.push({id:'live', kind:'assistant', title:'Assistant', body:'Streaming', isStreaming:true, timestamp:stamp+history});
+            snapshot.revision = 100000;
+            const send = () => { snapshot.revision++; window.__localCodexReceiveState(structuredClone(snapshot)); };
+            const pause = ms => new Promise(r => setTimeout(r, ms));
+            // Hidden WebKit windows clamp timers to ~1s. A posted task measures
+            // how long the event loop is unavailable, not the background timer policy.
+            const channel = new MessageChannel();
+            const turn = () => new Promise(resolve => {
+              channel.port1.onmessage = resolve;
+              channel.port2.postMessage(0);
+            });
+            send();
+            for (let i=0; i<100 && !document.querySelector('[data-entry-id="live"]'); i++) await pause(10);
+            if (!document.querySelector('[data-entry-id="old-95"]')) throw Error('Fixture history did not mount');
+            const fmt = Date.prototype.toLocaleTimeString;
+            let oldFormats = 0;
+            Date.prototype.toLocaleTimeString = function(...args) {
+              if (+this >= stamp*1000 && +this < (stamp+history)*1000) oldFormats++;
+              return fmt.apply(this,args);
+            };
+            try {
+              const measure = async streaming => {
+                const delays = [];
+                for (let n=0; n<samples; n++) {
+                  const due = performance.now();
+                  const input = turn();
+                  if (streaming) { task.entries.at(-1).body += ' chunk'; send(); }
+                  await input;
+                  delays.push(performance.now()-due);
+                  const field = document.querySelector('#task-prompt');
+                  field.value += 'x';
+                  field.dispatchEvent(new Event('input',{bubbles:true}));
+                  await turn();
+                }
+                return delays.sort((a,b)=>a-b)[Math.ceil(samples*0.95)-1];
+              };
+              const idle = await measure(false);
+              oldFormats = 0;
+              const stream = await measure(true);
+              return {idle,stream,oldFormats, draft:document.querySelector('#task-prompt').value,
+                live:document.querySelector('[data-entry-id="live"] .assistant-copy').textContent};
+            } finally { Date.prototype.toLocaleTimeString = fmt; channel.port1.close(); channel.port2.close(); }
+            """#, arguments: ["json": String(decoding: json, as: UTF8.self)], in: nil, contentWorld: .page)
+        let metrics = try XCTUnwrap(result as? [String: Any])
+        print("Typing fixture (ms late, p95): idle=\(metrics["idle"] ?? "?") streaming=\(metrics["stream"] ?? "?") historical time formats=\(metrics["oldFormats"] ?? "?")")
+        XCTAssertEqual(metrics["draft"] as? String, String(repeating: "x", count: 40))
+        XCTAssertEqual(metrics["live"] as? String, "Streaming" + String(repeating: " chunk", count: 20))
+        XCTAssertEqual(metrics["oldFormats"] as? Int, 0, "Updating one answer must not render settled messages again")
     }
 
     @MainActor
@@ -2523,8 +2767,10 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
                 """)
             XCTAssertTrue(titleAligned, "Match the browser tab row height and keep 14.5px workspace text")
 
-            let blankTitlebar = NSPoint(x: 300, y: trafficLight.midY)
-            let dragTarget = try XCTUnwrap(frameView.hitTest(frameView.convert(blankTitlebar, from: nil)))
+            let blankX = try await chat.evaluateJavaScript("document.querySelector('.thread-title').getBoundingClientRect().right + 12")
+            let blankTitlebar = chat.convert(NSPoint(x: try XCTUnwrap(blankX as? CGFloat), y: 0), to: nil)
+            let blankDragPoint = NSPoint(x: blankTitlebar.x, y: trafficLight.midY)
+            let dragTarget = try XCTUnwrap(frameView.hitTest(frameView.convert(blankDragPoint, from: nil)))
             XCTAssertTrue(dragTarget.mouseDownCanMoveWindow)
             XCTAssertFalse(dragTarget === chat || dragTarget.isDescendant(of: chat))
 
@@ -3018,6 +3264,85 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
                 XCTAssertTrue(replaced, "A revised answer must not select unrelated text")
             }
         }
+    }
+
+    @MainActor
+    func testDoubleClickAgentTitleAndTabSelectAllForInlineRename() async throws {
+        let task = AgentTask(title: "Rename fixture", summary: "", status: .completed, workspace: "/tmp", model: "local")
+        let other = AgentTask(title: "Second agent", summary: "", status: .completed, workspace: "/tmp", model: "local")
+        let state = AppState(tasks: [task, other], preferences: isolatedTestPreferences(), browserSession: EmbeddedBrowserSession(persistent: false))
+        state.selectTask(task.id)
+        state.isTaskSidebarCollapsed = false
+        let host = NSHostingView(rootView: WebWorkspaceView(state: state))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1100, height: 700),
+                              styleMask: [.titled, .closable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer { window.close(); state.browserSession.shutdown() }
+        _ = try state.renameAgent(id: task.id, name: "Original name", instructions: "Keep these instructions")
+        await settleLayout(host)
+        let web = try XCTUnwrap(nativeViews(in: host).compactMap { $0 as? WKWebView }.first {
+            $0.configuration.urlSchemeHandler(forURLScheme: WebUIResourceLocator.scheme) != nil
+        })
+        func require(_ condition: String, line: UInt = #line) async throws {
+            let ok = await waitForScriptBool(on: web, script: condition)
+            XCTAssertTrue(ok, condition, line: line)
+            if !ok { throw CocoaError(.coderInvalidValue) }
+        }
+        let title = "document.querySelector('.thread-title')"
+        let row = "document.querySelector('[data-drag-id=\"\(task.id)\"] .task-row')"
+        let rowName = "\(row)?.querySelector('.task-row-title')?.textContent"
+        try await require("\(title)?.textContent.trim() === 'Original name' && !!\(row)")
+        let center = try await web.evaluateJavaScript("(() => { const r = \(title).getBoundingClientRect(); return [r.x+r.width/2,r.y+r.height/2] })()")
+        let xy = try XCTUnwrap(center as? [CGFloat])
+        let local = NSPoint(x: xy[0], y: web.isFlipped ? xy[1] : web.bounds.maxY - xy[1])
+        let frame = try XCTUnwrap(host.superview)
+        // NSView.hitTest accepts a point in the receiver's superview coordinates.
+        let hit = try XCTUnwrap(frame.hitTest(frame.convert(local, from: web)))
+        XCTAssertTrue(hit === web || hit.isDescendant(of: web), "A physical title click must reach WebKit, not window dragging.")
+        let blank = try XCTUnwrap(frame.hitTest(frame.convert(NSPoint(x: local.x + 120, y: local.y), from: web)))
+        XCTAssertFalse(blank === web || blank.isDescendant(of: web))
+        XCTAssertTrue(blank.mouseDownCanMoveWindow)
+        func gesture(_ target: String, double: Bool) async throws {
+            _ = try await web.evaluateJavaScript("\(target).dispatchEvent(new MouseEvent('click',{bubbles:true,detail:1})); true")
+            if double {
+                _ = try await web.evaluateJavaScript("\(target).dispatchEvent(new MouseEvent('click',{bubbles:true,detail:2})); \(target).dispatchEvent(new MouseEvent('dblclick',{bubbles:true,detail:2})); true")
+            }
+        }
+        let field = "document.activeElement"
+        func replace(_ old: String, with new: String, key: String) async throws {
+            try await require("\(field).matches('.inline-agent-name') && \(field).value === '\(old)' && \(field).selectionStart === 0 && \(field).selectionEnd === \(field).value.length")
+            _ = try await web.evaluateJavaScript("\(field).setRangeText('\(new)', \(field).selectionStart, \(field).selectionEnd, 'end'); \(field).dispatchEvent(new Event('input',{bubbles:true})); \(field).dispatchEvent(new KeyboardEvent('keydown',{key:'\(key)',bubbles:true})); true")
+        }
+        try await gesture(title, double: false)
+        try await require("!document.querySelector('.inline-agent-name')")
+        try await gesture(title, double: true)
+        try await replace("Original name", with: "From header", key: "Enter")
+        try await require("\(title)?.textContent.trim() === 'From header' && \(rowName) === 'From header'")
+        try await gesture(row, double: true)
+        try await replace("From header", with: "Discard this", key: "Escape")
+        try await require("\(title)?.textContent.trim() === 'From header' && \(rowName) === 'From header'")
+        state.isTaskSidebarCollapsed = true
+        try await require("\(row)?.classList.contains('agent-rail-button')")
+        try await gesture(row, double: true)
+        try await replace("From header", with: "From tab", key: "Enter")
+        try await require("\(title)?.textContent.trim() === 'From tab' && \(rowName) === 'From tab'")
+        try await gesture(title, double: true)
+        try await require("\(field).matches('.inline-agent-name')")
+        _ = try await web.evaluateJavaScript("\(field).value = 'Save on blur'; true")
+        // Neither incoming snapshots nor edits made elsewhere may clobber an active name edit.
+        _ = try state.renameAgent(id: task.id, name: "From tab", instructions: "Updated instructions")
+        state.appearance = .dark
+        try await require("document.documentElement.dataset.appearance === 'dark' && \(field).value === 'Save on blur'")
+        _ = try await web.evaluateJavaScript("\(field).blur(); true")
+        try await require("\(title)?.textContent.trim() === 'Save on blur' && \(rowName) === 'Save on blur'")
+        XCTAssertEqual(state.workspaceTabs.agent(for: task)?.instructions, "Updated instructions")
+        let otherRow = "document.querySelector('[data-drag-id=\"\(other.id)\"] .task-row')"
+        try await require("!!\(otherRow) && \(otherRow).getAttribute('aria-current') !== 'page'")
+        try await gesture(otherRow, double: true)
+        try await replace("Second agent", with: "Renamed second agent", key: "Enter")
+        try await require("\(title)?.textContent.trim() === 'Renamed second agent' && \(rowName) === 'Save on blur'")
+        XCTAssertEqual(state.workspaceTabs.agent(for: other)?.name, "Renamed second agent")
     }
 
     @MainActor

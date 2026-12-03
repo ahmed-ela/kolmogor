@@ -449,6 +449,12 @@ export function installPreviewBridge(receive: (snapshot: AppSnapshot) => void): 
           promptReceipts: [...(snapshot.promptReceipts ?? []).slice(-63), {id:action.requestID, taskID:task.id, accepted}]});
         return;
       }
+      case 'renameAgent': {
+        const old = profiles.get(action.taskID) ?? { instructions: '', history: [] };
+        profiles.set(action.taskID, { ...old, name: action.name });
+        publish(snapshot);
+        return;
+      }
       case 'saveAgentSettings': {
         const task = selectedTask();
         if (!task || task.id !== action.taskID || !action.name.trim()) return;

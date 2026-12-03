@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'octane';
+import { memo, useEffect, useMemo, useRef, useState } from 'octane';
 import { Button } from '@octanejs/shadcn/Button';
 import { Textarea } from '@octanejs/shadcn/Textarea';
 import { NativeSelect, NativeSelectOption } from '@octanejs/shadcn/NativeSelect';
@@ -13,11 +13,13 @@ import {
 import { Icon } from './Icon';
 import { agentAvatarURL } from './AgentAvatar';
 import { AgentMenu } from './AgentMenu';
+import { ThreadTitle } from './InlineAgentName';
 import { memoryCommand } from './agentMemory';
 import { type DraftImage, useConversationDrafts } from './conversationDrafts';
 import { WorkspaceSidebar, sidebarIsCompact } from './WorkspaceSidebar';
 import { copyText } from './clipboard';
 import { ReviewPanel } from './ReviewPanel';
+import { ChatFind } from './ChatFind';
 import { ModelLabel, ModelSelector } from './ModelSelector';
 import { CodexCLIUsage, SelectedCLIUsage, codexModelBuckets, isCodexCLIModel } from './CodexCLIUsage';
 import { WebsiteSessionCleanupControl } from './WebsiteSessionCleanupControl';
@@ -114,7 +116,7 @@ function TaskToolbar({ task, snapshot, allowFresh, rowHeight }: { snapshot: AppS
   return (
     <header className="task-toolbar" style={rowHeight ? { height: `${rowHeight}px` } : undefined}>
       <div className="toolbar-title-block">
-        {task ? <strong>{snapshot.agentNames?.[task.id] || (task.title === 'Untitled task' ? 'New agent' : task.title)}</strong>
+        {task ? <ThreadTitle key={task.id} id={task.id} name={snapshot.agentNames?.[task.id] || (task.title === 'Untitled task' ? 'New agent' : task.title)} post={post} />
           : snapshot.savedChatSelection?.restoringTitle && <strong>{snapshot.savedChatSelection.restoringTitle}</strong>}
       </div>
       <div className="toolbar-actions">
@@ -224,15 +226,17 @@ function UserMessage({ entry, selected }: { entry: EntrySnapshot; selected: bool
   );
 }
 
-function TimelineEntry({
-  entry,
-  selected,
-  hideAnswerDuration = false,
-}: {
-  entry: ConversationEntry;
+type MessageRowProps = Pick<ConversationEntry, 'id' | 'kind' | 'body' | 'title' | 'timestamp' | 'workedForSeconds'> & {
   selected: boolean;
   hideAnswerDuration?: boolean;
-}) {
+};
+
+// Native snapshots decode into fresh objects even when only one answer grew.
+// Pass only rendered values so typing or a delta cannot invalidate settled rows.
+const TimelineEntry = memo(MessageRow);
+const ActivityMarkdown = memo(ResponseMarkdown);
+
+function MessageRow({ selected, hideAnswerDuration = false, ...entry }: MessageRowProps) {
   const response = useRef<HTMLDivElement | null>(null);
   if (entry.kind === 'assistant' && !entry.body.trim()) return null;
   if (entry.kind === 'user') return <UserMessage entry={entry} selected={selected} />;
@@ -835,7 +839,7 @@ function Conversation({ snapshot, task, draftState }: { snapshot: AppSnapshot; t
     document.getElementById('task-prompt')?.focus();
     post({ action: 'launcherChatReady', taskID: task.id, requestID: launch.id });
   }, [snapshot.launcherChat?.id, snapshot.launcherChat?.taskID, task.id, snapshot.pendingApprovalCount, snapshot.isSettingsPresented, snapshot.primaryBrowserID, snapshot.isBrowserExpanded]);
-  const rows = activityTimeline(task);
+  const rows = useMemo(() => activityTimeline(task), [task]);
   return (
     <div ref={chatRef} className={`conversation-column ${rows.length === 0 && !snapshot.isReviewPresented ? 'is-empty' : ''} ${snapshot.isReviewPresented ? 'is-reviewing' : ''}`}>
       <div className="review-host" hidden={!snapshot.isReviewPresented}><ReviewPanel taskID={task.id} review={snapshot.review} busy={task.isBusy} post={post} onFeedback={(text) => {
@@ -843,6 +847,8 @@ function Conversation({ snapshot, task, draftState }: { snapshot: AppSnapshot; t
         post({ action: 'toggleReview' });
         requestAnimationFrame(() => document.getElementById('task-prompt')?.focus());
       }} /></div>
+      {!snapshot.isReviewPresented && !snapshot.isSettingsPresented && !snapshot.primaryBrowserID && !snapshot.isBrowserExpanded && !snapshot.pendingApprovalCount
+        && <ChatFind key={task.id} taskID={task.id} content={contentRef} />}
       <div className="conversation-scroll" id="conversation-scroll" ref={scrollRef}
         hidden={Boolean(snapshot.isReviewPresented)}
         onScroll={(event) => {
@@ -858,7 +864,8 @@ function Conversation({ snapshot, task, draftState }: { snapshot: AppSnapshot; t
             </div>
           ) : (
             rows.map((row) => {
-              if (row.kind === 'entry') return <TimelineEntry key={row.entry.id} entry={row.entry}
+              if (row.kind === 'entry') return <TimelineEntry key={row.entry.id} id={row.entry.id} kind={row.entry.kind}
+                title={row.entry.title} body={row.entry.body} timestamp={row.entry.timestamp} workedForSeconds={row.entry.workedForSeconds}
                 selected={snapshot.selectedEntryID === row.entry.id}
                 hideAnswerDuration={row.hideAnswerMetadata} />;
               const group = row.group;
@@ -873,7 +880,7 @@ function Conversation({ snapshot, task, draftState }: { snapshot: AppSnapshot; t
                   {entry.kind === 'tool'
                     ? <ToolDetails entry={entry} showPayload={snapshot.showToolPayloads} />
                     : entry.kind === 'system' ? <div className="system-message"><div><strong>{entry.title}</strong><p>{entry.body}</p></div></div>
-                    : <ResponseMarkdown text={entry.body} />}
+                    : <ActivityMarkdown text={entry.body} />}
                 </div>)}
               </ActivityDisclosure>;
             })

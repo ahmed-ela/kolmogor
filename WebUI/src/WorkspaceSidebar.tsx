@@ -1,7 +1,8 @@
-import { useLayoutEffect, useMemo, useRef } from 'octane';
+import { useLayoutEffect, useMemo, useRef, useState } from 'octane';
 import { Button } from '@octanejs/shadcn/Button';
 import { AgentAvatar, agentAvatarURL } from './AgentAvatar';
 import { Icon } from './Icon';
+import { InlineAgentName } from './InlineAgentName';
 import { useSidebarWindow } from './sidebarWindow';
 import { TaskActivityIndicator } from './TaskActivityIndicator';
 import { displayedConversationID } from './completionAcknowledgment';
@@ -92,6 +93,7 @@ export function WorkspaceSidebar({ snapshot, search, setSearch, nativeHost, post
   snapshot: AppSnapshot; search: string; setSearch: (value: string) => void; nativeHost: boolean; post: Action; onNewChat?: () => void;
 }) {
   const dragging = useRef<WorkspaceTab | null>(null);
+  const [renaming, setRenaming] = useState<{id: string; name: string} | null>(null);
   const tabList = useRef<HTMLElement | null>(null);
   const collapsed = sidebarIsCompact(snapshot);
   const spaces = snapshot.workspaceSpaces ?? [];
@@ -237,17 +239,23 @@ export function WorkspaceSidebar({ snapshot, search, setSearch, nativeHost, post
         const selected = keyOf(item.ref) === selectedTab;
         const label = status ? item.title + (status === 'working' ? ' — Working' : ' — Ready to read') : item.title;
         const pinLabel = item.pinned ? 'Unpin tab' : item.browser?.pinIsTemporary ? 'Pin tab for this session' : 'Pin tab';
-        const showTabButtons = item.open && !collapsed && Boolean(snapshot.mixesBrowserTabsInSidebar);
+        const editing = item.ref.kind === 'agent' && renaming?.id === item.ref.id;
+        const beginRename = () => {
+          if (item.ref.kind !== 'agent') return;
+          if (snapshot.isTaskSidebarCollapsed) post({ action: 'setTaskSidebarCollapsed', collapsed: false });
+          setRenaming({ id: item.ref.id, name: item.title });
+        };
+        const showTabButtons = !editing && item.open && !collapsed && Boolean(snapshot.mixesBrowserTabsInSidebar);
         const allowContextMenu = nativeHost && (item.open || (!snapshot.mixesBrowserTabsInSidebar && item.ref.kind === 'agent'));
         return <div key={keyOf(item.ref)} className="workspace-tab-row" data-pinned={item.pinned ? 'true' : undefined}
-          data-drag-id={item.ref.id} data-drag-kind={item.ref.kind} draggable={item.open}
+          data-drag-id={item.ref.id} data-drag-kind={item.ref.kind} draggable={item.open && !editing}
           onContextMenu={event => {
-            if (!allowContextMenu) return;
+            if (!allowContextMenu || editing) return;
             event.preventDefault();
             post({ action: 'showWorkspaceTabMenu', tab: item.ref });
           }}
           onDragStart={event => {
-            if (!item.open) return;
+            if (!item.open || editing) return;
             if (nativeHost) {
               event.preventDefault();
               post({ action: 'beginWorkspaceTabDrag', tab: item.ref });
@@ -259,10 +267,19 @@ export function WorkspaceSidebar({ snapshot, search, setSearch, nativeHost, post
           onDragEnd={() => { dragging.current = null; }}
           onDragOver={event => { if (item.open && dragging.current) event.preventDefault(); }}
           onDrop={event => { event.preventDefault(); if (item.open && dragging.current) post({ action: 'moveWorkspaceTab', tab: dragging.current, target: item.ref }); dragging.current = null; }}>
-          <Button variant="ghost" className={'task-row' + (item.browser ? '' : ' task-row-chat') + (collapsed ? ' agent-rail-button' : '') + (selected ? ' selected' : '')}
+          {editing && renaming ? <InlineAgentName id={item.ref.id} original={renaming.name} post={post} done={() => setRenaming(null)} />
+          : <Button variant="ghost" className={'task-row' + (item.browser ? '' : ' task-row-chat') + (collapsed ? ' agent-rail-button' : '') + (selected ? ' selected' : '')}
             aria-label={label} title={label} data-agent-status={status}
-            data-tab-kind={item.ref.kind} aria-current={selected ? 'page' : undefined} onClick={() => select(item)}
+            data-tab-kind={item.ref.kind} aria-current={selected ? 'page' : undefined}
+            onClick={event => { if (event.detail < 2) select(item); }}
+            onDoubleClick={beginRename}
             onKeyDown={event => {
+              if (event.key === 'F2' && item.ref.kind === 'agent') {
+                event.preventDefault();
+                if (!selected) select(item);
+                beginRename();
+                return;
+              }
               if (!item.open || !event.altKey || !['ArrowUp','ArrowDown'].includes(event.key)) return;
               event.preventDefault(); const neighbor = rows[start + index + (event.key === 'ArrowUp' ? -1 : 1)];
               if (typeof neighbor !== 'string' && neighbor?.open) post({ action: 'moveWorkspaceTab', tab: item.ref, target: neighbor.ref });
@@ -270,7 +287,7 @@ export function WorkspaceSidebar({ snapshot, search, setSearch, nativeHost, post
             {item.browser ? <SiteIcon tab={item.browser} /> : <AgentAvatar src={agentAvatarURL(snapshot, item.ref.id)} size={rail.iconSize} fullSizeGlyph={agents} />}
             {!collapsed && <span className="task-row-title">{item.title}</span>}
             {item.task && <TaskActivityIndicator task={item.task} status={status} overAvatar={collapsed && !item.browser} />}
-          </Button>
+          </Button>}
           {showTabButtons && <Button variant="ghost" size="icon-xs" className="workspace-pin"
             aria-label={pinLabel + ': ' + item.title} title={pinLabel}
             onClick={() => post({ action: 'setWorkspaceTabPinned', tab: item.ref, pinned: !item.pinned })}>

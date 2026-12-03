@@ -28,14 +28,31 @@ struct WorkspaceTabLauncher: View {
     @State private var text = ""
     @State private var selection = 0
     @State private var imported = ChromeProfileLibrary.Results()
-    private var places: [ChromeProfileLibrary.Suggestion] { imported.query == text ? imported.entries : [] }
+    @State private var suppressInline = false
+    @State private var acceptedMatch: ChromeProfileLibrary.InlineMatch?
+    private var places: [ChromeProfileLibrary.Suggestion] {
+        imported.query == text ? imported.entries : ChromeProfileLibrary.filterCached(imported.entries, for: text)
+    }
+    private var inlineMatch: ChromeProfileLibrary.InlineMatch? {
+        guard selection == 0, !suppressInline else { return nil }
+        return ChromeProfileLibrary.inlineCompletionMatch(for: text, from: places)
+    }
 
     var body: some View {
+        let displayedMatch = inlineMatch
         WorkspaceCommandPanel(width: 360) {
             WorkspaceCommandField(text: $text, placeholder: "Search Google or start an agent", label: "New tab",
-                                  identifier: "workspace-tab-launcher", protectFocus: protectFocus, move: { selection = min(max(0, selection + $0), 1 + places.count) },
+                                  identifier: "workspace-tab-launcher", typedPrefix: text, inlineCompletion: displayedMatch?.completed,
+                                  protectFocus: protectFocus, onUserEdit: { _, deletion in
+                                      acceptedMatch = nil
+                                      suppressInline = deletion
+                                  }, onAcceptInlineCompletion: { _ in
+                                      acceptedMatch = displayedMatch
+                                      suppressInline = true
+                                  }, move: { selection = min(max(0, selection + $0), 1 + places.count) },
                                   submit: { value in
                                       if selection == 1 { launch(.agent, value) }
+                                      else if selection == 0, let url = (acceptedMatch ?? inlineMatch)?.destination(for: value) { openPage(url) }
                                       else if value == text, places.indices.contains(selection - 2) { openPage(places[selection - 2].url) }
                                       else { launch(.browser, value) }
                                   }, cancel: cancel)
@@ -50,7 +67,7 @@ struct WorkspaceTabLauncher: View {
                 }
             }
             ForEach(Array(places.enumerated()), id: \.element.id) { index, place in
-                WorkspaceCommandRow(title: place.label, icon: Image(systemName: place.bookmark ? "bookmark" : "clock"), selected: selection == index + 2) {
+                WorkspaceCommandRow(title: place.label(for: text), icon: Image(systemName: place.bookmark ? "bookmark" : "clock"), selected: selection == index + 2) {
                     openPage(place.url)
                 }
             }
@@ -128,6 +145,9 @@ struct WorkspaceCommandField: NSViewRepresentable {
     var focusRequest: Int = 0
     var typedPrefix: String = ""
     var inlineCompletion: String? = nil
+    // An address field completes the selected URL on Tab; the general-purpose
+    // new-tab launcher keeps its existing Tab-to-cycle behavior.
+    var selectedURLCompletion: (() -> String?)? = nil
     var protectFocus: ((NSTextField, Bool) -> Void)?
     var onUserEdit: ((String, Bool) -> Void)? = nil
     var onAcceptInlineCompletion: ((String) -> Void)? = nil
@@ -200,6 +220,7 @@ struct WorkspaceCommandField: NSViewRepresentable {
         }
 
         private func acceptInlineCompletion(_ completion: String, in textView: NSTextView) {
+            if textView.string != completion { textView.string = completion }
             textView.selectedRange = NSRange(location: completion.utf16.count, length: 0)
             activeInlineCompletion = nil
             lastTypedPrefix = completion
@@ -219,10 +240,11 @@ struct WorkspaceCommandField: NSViewRepresentable {
                 pendingDeletion = true
                 return false
             case #selector(NSResponder.insertTab(_:)):
-                if let completion = hasActiveInlineSelection(in: textView) {
+                if let completion = field.selectedURLCompletion?() ?? hasActiveInlineSelection(in: textView) {
                     acceptInlineCompletion(completion, in: textView)
                     return true
                 }
+                if field.selectedURLCompletion != nil { return false }
                 field.move(1)
                 return true
             case #selector(NSResponder.insertBacktab(_:)):

@@ -520,6 +520,16 @@ final class WorkspaceTabs {
         onChange?()
     }
 
+    /// Exchange only the two visible agent slots. Interleaved pages and tabs from
+    /// other spaces retain their exact positions in the persisted window order.
+    func exchangeAgentSlots(_ tab: WorkspaceTabID, _ neighbor: WorkspaceTabID) {
+        guard tab.kind == .agent, neighbor.kind == .agent, tab != neighbor,
+              let from = order.firstIndex(of: tab), let to = order.firstIndex(of: neighbor),
+              (from < pinnedCount) == (to < pinnedCount) else { return }
+        order.swapAt(from, to)
+        onChange?()
+    }
+
     /// On upgrade, open the current conversation and any still-running agents.
     /// An explicitly empty saved workspace stays empty on the next launch.
     func initialAgent(in tasks: [AgentTask]) -> String? {
@@ -709,6 +719,27 @@ extension AppState {
 
     func commandTabs(inBrowserPane: Bool) -> [WorkspaceTabID] {
         inBrowserPane ? windowBrowserTabs.map { .browser($0.workspaceID) } : openWorkspaceTabs
+    }
+
+    var openAgentTabs: [WorkspaceTabID] { openWorkspaceTabs.filter { $0.kind == .agent } }
+
+    func performAgentTabShortcut(_ direction: TabDirection, moving: Bool) {
+        guard !isShuttingDown, !workspaceTabs.isClosed, !approvalGateBlocksInteraction,
+              presentedSheet == nil, !workspaceTabs.isAPIProvidersPresented else { return }
+        let tabs = openAgentTabs
+        guard !tabs.isEmpty else { return }
+        let index = workspaceTabs.presentedTaskID.flatMap { tabs.firstIndex(of: .agent($0)) }
+        if moving {
+            guard let index else { return }
+            let next = index + direction.rawValue
+            if tabs.indices.contains(next) { workspaceTabs.exchangeAgentSlots(tabs[index], tabs[next]) }
+        } else {
+            let next = index.map { ($0 + direction.rawValue + tabs.count) % tabs.count }
+                ?? (direction == .next ? 0 : tabs.count - 1)
+            if tabs[next] != selectedWorkspaceTab || workspaceTabs.isBrowserExpanded {
+                selectWorkspaceTab(tabs[next])
+            }
+        }
     }
 
     /// Moves the currently selected tab one slot backward (up/left) or forward (down/right),

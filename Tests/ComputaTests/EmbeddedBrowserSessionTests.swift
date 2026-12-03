@@ -5,6 +5,86 @@ import XCTest
 
 @MainActor
 final class EmbeddedBrowserSessionTests: XCTestCase {
+    func testBrowserPlainPasteShortcutMatchesOnlyCommandShiftV() throws {
+        func matches(_ flags: NSEvent.ModifierFlags, _ chars: String = "V", _ type: NSEvent.EventType = .keyDown) throws -> Bool {
+            let event = try XCTUnwrap(NSEvent.keyEvent(with: type, location: .zero, modifierFlags: flags, timestamp: 0,
+                windowNumber: 0, context: nil, characters: chars, charactersIgnoringModifiers: chars, isARepeat: false, keyCode: 9))
+            return BrowserPlainTextPaste.matches(event)
+        }
+        XCTAssertTrue(try matches([.command, .shift]))
+        XCTAssertTrue(try matches([.command, .shift, .capsLock], "v"))
+        XCTAssertFalse(try matches(.command, "v"))
+        XCTAssertFalse(try matches([.command, .option, .shift]))
+        XCTAssertFalse(try matches([.command, .control, .shift]))
+        XCTAssertFalse(try matches([.command, .shift], "Z"))
+        XCTAssertFalse(try matches([.command, .shift], "V", .keyUp))
+    }
+
+    // Opt in on a test Mac with an empty clipboard. Exercise WebKit's real editing
+    // commands in a private, never-ordered window, without posting system key events.
+    func testBrowserCommandShiftVPastesPlainText() async throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["KOLMOGOR_TEST_BROWSER_PASTE"] == "1")
+        let session = EmbeddedBrowserSession(persistent: false, defaults: isolatedTestPreferences())
+        defer { session.shutdown() }
+        let view = try XCTUnwrap(session.webView(for: try session.createTab()))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 480, height: 300),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        let host = try XCTUnwrap(window.contentView)
+        view.frame = host.bounds
+        host.addSubview(view)
+        defer { window.close() }
+        view.loadHTMLString("<div id='editor' contenteditable='true'></div>", baseURL: nil)
+        func waitFor(_ condition: String) async throws {
+            let deadline = ContinuousClock.now + .seconds(5)
+            repeat {
+                if (try? await view.evaluateJavaScript(condition) as? Bool) == true { return }
+                try await Task.sleep(for: .milliseconds(20))
+            } while ContinuousClock.now < deadline
+            let html = try await view.evaluateJavaScript("document.getElementById('editor')?.innerHTML ?? '<missing>'")
+            XCTFail("WebKit fixture never reached: " + condition + "; editor contained: " + String(describing: html))
+            throw URLError(.timedOut)
+        }
+        try await waitFor("!!document.getElementById('editor')")
+        XCTAssertTrue(window.makeFirstResponder(view))
+        _ = try await view.evaluateJavaScript("editor.focus(); true")
+
+        let board = NSPasteboard.general
+        try XCTSkipUnless(board.pasteboardItems?.isEmpty != false && (board.types ?? []).isEmpty,
+                          "Do not overwrite an existing clipboard")
+        let item = NSPasteboardItem()
+        let sample = "Kolmogor paste fixture"
+        XCTAssertTrue(item.setString(sample, forType: .string))
+        XCTAssertTrue(item.setString("<a href='https://example.invalid/'>Kolmogor paste fixture</a>", forType: .html))
+        board.clearContents()
+        XCTAssertTrue(board.writeObjects([item]))
+        let fixtureVersion = board.changeCount
+        defer { if board.changeCount == fixtureVersion { board.clearContents() } }
+
+        // Positive control: the same clipboard in the same rich editor actually carries a link.
+        XCTAssertTrue(view.tryToPerform(#selector(NSText.paste(_:)), with: nil))
+        try await waitFor("editor.textContent === 'Kolmogor paste fixture' && !!editor.querySelector('a')")
+        _ = try await view.evaluateJavaScript("editor.replaceChildren(); editor.focus(); true")
+        let key = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero,
+            modifierFlags: [.command, .shift], timestamp: 0, windowNumber: window.windowNumber,
+            context: nil, characters: "V", charactersIgnoringModifiers: "V", isARepeat: false, keyCode: 9))
+        XCTAssertTrue(window.performKeyEquivalent(with: key), "Focused browser must handle Command-Shift-V")
+        try await waitFor("editor.textContent === 'Kolmogor paste fixture' && !editor.querySelector('a')")
+        // The address and tab-search controls share this field editor. Do not send
+        // the paste to the page when one of these controls owns the selection.
+        let field = BrowserPasteTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 30))
+        host.addSubview(field)
+        field.stringValue = "replace me"
+        field.selectText(nil)
+        let editor = try XCTUnwrap(field.currentEditor() as? NSTextView)
+        XCTAssertTrue(window.firstResponder === editor)
+        XCTAssertTrue(window.performKeyEquivalent(with: key))
+        XCTAssertEqual(editor.string, sample)
+        let unchanged = try await view.evaluateJavaScript("document.querySelector('#editor').textContent")
+        XCTAssertEqual(unchanged as? String, sample)
+        XCTAssertEqual(board.changeCount, fixtureVersion, "Plain paste must not rewrite the clipboard")
+    }
+
     func testPinnedProviderSetupRestoresAtHomeStaysPrivateAndSupportsUndo() throws {
         let prefs = isolatedTestPreferences(), profile = UUID()
         registerKimiFixtureProfileForCleanup(profile)

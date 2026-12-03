@@ -25,17 +25,34 @@ struct ChromeProfileLibrary: Sendable {
         let url: URL
         let title: String
         let bookmark: Bool
+        var searchTerm: String? = nil
         var id: URL { url }
-        var label: String { url.host.map { title + " · " + $0 } ?? title }
+        func displayTitle(for prefix: String) -> String {
+            if let searchTerm, !prefix.isEmpty, searchTerm.localizedCaseInsensitiveContains(prefix) { return searchTerm }
+            return title
+        }
+        func label(for prefix: String) -> String {
+            let display = displayTitle(for: prefix)
+            return url.host.map { display + " · " + $0 } ?? display
+        }
+        var label: String { label(for: "") }
     }
     struct Counts: Equatable {
         var history = 0
         var bookmarks = 0
+        var shortcuts = 0
+        var skippedShortcuts = false
+        var historyWithSearchTerms = 0
         func summary(for categories: Categories) -> String {
             var parts: [String] = []
-            if categories.history { parts.append("\(history) history " + (history == 1 ? "entry" : "entries")) }
+            if categories.history {
+                let detail = historyWithSearchTerms > 0 ? " (\(historyWithSearchTerms) with search text)" : ""
+                parts.append("\(history) history " + (history == 1 ? "entry" : "entries") + detail)
+            }
             if categories.bookmarks { parts.append("\(bookmarks) " + (bookmarks == 1 ? "bookmark" : "bookmarks")) }
-            return "Imported or updated " + parts.joined(separator: " and ") + "."
+            if shortcuts > 0 { parts.append("\(shortcuts) address-bar " + (shortcuts == 1 ? "shortcut" : "shortcuts")) }
+            return "Imported or updated " + parts.joined(separator: " and ") + "." +
+                (skippedShortcuts ? " Chrome’s optional address-bar shortcuts could not be read." : "")
         }
     }
     enum Failure: LocalizedError {
@@ -117,6 +134,13 @@ struct ChromeProfileLibrary: Sendable {
     private static func recordableURL(_ url: URL) -> URL? {
         guard let safe = safeURL(url.absoluteString), !EmbeddedBrowserURLPolicy.isSignInAddress(safe) else { return nil }
         return safe
+    }
+
+    private static func usableTerm(_ raw: String) -> String? {
+        let term = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !term.isEmpty, term.utf8.count <= 2048,
+              !term.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else { return nil }
+        return term
     }
 
     private static func sanitizedTitle(_ raw: String?, for url: URL) -> String {
@@ -219,13 +243,28 @@ struct ChromeProfileLibrary: Sendable {
                 try save.bind(url.absoluteString, 1)
                 try save.bind(String(rows.text(1).prefix(2048)), 2)
                 try save.bindInt64(visitedChrome, 3)
-                try save.bind(String(rows.text(3).prefix(2048)), 4)
+                let search = Self.usableTerm(rows.text(3))
+                let term = search != nil && !EmbeddedBrowserURLPolicy.isSignInAddress(url) ? search : nil
+                try save.bind(term ?? "", 4)
                 try save.bindInt64(visitCount, 5)
                 try save.bindInt64(typedCount, 6)
                 try save.bindDouble(Self.unixTimestamp(fromChrome: visitedChrome), 7)
                 try save.write()
                 counts.history += 1
+                if term != nil { counts.historyWithSearchTerms += 1 }
             }
+        }
+        if categories.history {
+            // Some choices remembered by Chrome's address bar are not present in History.
+            // An absent/older/busy optional database must not discard a successful places import.
+            try target.execute("SAVEPOINT chrome_shortcuts")
+            do {
+                counts.shortcuts = try Self.importShortcuts(from: profile.folder, into: target)
+            } catch {
+                try target.execute("ROLLBACK TO chrome_shortcuts")
+                counts.skippedShortcuts = true
+            }
+            try target.execute("RELEASE chrome_shortcuts")
         }
         if categories.bookmarks {
             // Profiles signed in to Chrome keep synced bookmarks in AccountBookmarks and local ones in Bookmarks.
@@ -270,6 +309,48 @@ struct ChromeProfileLibrary: Sendable {
         }
         try target.execute("COMMIT")
         return counts
+    }
+
+    private static func importShortcuts(from folder: URL, into target: Connection) throws -> Int {
+        guard let file = try source("Shortcuts", in: folder) else { return 0 }
+        let snapshot = try ChromeDatabaseSnapshot.make(of: file, maxBytes: ChromeDatabaseSnapshot.maxJSONBytes)
+        defer { snapshot.remove() }
+        let db = try Connection(snapshot.database, readOnly: false, tuneJournal: false)
+        try db.execute("PRAGMA query_only=ON")
+        let rows = try db.statement("""
+            SELECT url,fill_into_edit,keyword,type,last_access_time,number_of_hits FROM omni_box_shortcuts
+            ORDER BY last_access_time DESC LIMIT 5000
+            """)
+        let save = try target.statement("""
+            INSERT INTO places(url,title,term,visited,typed_count,last_visit_at) VALUES(?,'',?,?,?,?)
+            ON CONFLICT(url) DO UPDATE SET
+                term = CASE WHEN places.term = '' THEN excluded.term ELSE places.term END,
+                visited = MAX(places.visited,excluded.visited),
+                typed_count = MAX(places.typed_count,excluded.typed_count),
+                last_visit_at = MAX(places.last_visit_at,excluded.last_visit_at)
+            """)
+        var count = 0
+        while try rows.next() {
+            guard let url = safeURL(rows.text(0)), !EmbeddedBrowserURLPolicy.isSignInAddress(url),
+                  let fill = usableTerm(rows.text(1)) else { continue }
+            // Chrome's serialized SEARCH_HISTORY match type is 7. Don't treat arbitrary
+            // actions, extension inputs, or keyword-mode commands as past searches.
+            let isSearch = sqlite3_column_int(rows.handle, 3) == 7 && !rows.text(2).isEmpty
+            if !isSearch {
+                let bare = strippedDisplayURL(url)
+                let variants = [url.absoluteString, bare, bare.hasPrefix("www.") ? String(bare.dropFirst(4)) : bare]
+                guard variants.contains(where: { $0 == fill || $0 == fill + "/" }) else { continue }
+            }
+            let visited = max(0, sqlite3_column_int64(rows.handle, 4))
+            try save.bind(url.absoluteString, 1)
+            try save.bind(isSearch ? fill : "", 2)
+            try save.bindInt64(visited, 3)
+            try save.bindInt64(min(10_000, max(1, sqlite3_column_int64(rows.handle, 5))), 4)
+            try save.bindDouble(unixTimestamp(fromChrome: visited), 5)
+            try save.write()
+            count += 1
+        }
+        return count
     }
 
     /// Record a committed human browser visit with frecency metadata (`visit_count`, `typed_count`, `last_visit_at`).
@@ -329,7 +410,7 @@ struct ChromeProfileLibrary: Sendable {
         let deleteHistory = try target.statement("DELETE FROM places WHERE url = ? AND bookmark IS NULL")
         try deleteHistory.bind(safe.absoluteString, 1)
         try deleteHistory.write()
-        let clearBookmarkVisits = try target.statement("UPDATE places SET visited = 0, visit_count = 0, typed_count = 0, last_visit_at = 0 WHERE url = ? AND bookmark IS NOT NULL")
+        let clearBookmarkVisits = try target.statement("UPDATE places SET term = '', visited = 0, visit_count = 0, typed_count = 0, last_visit_at = 0 WHERE url = ? AND bookmark IS NOT NULL")
         try clearBookmarkVisits.bind(safe.absoluteString, 1)
         try clearBookmarkVisits.write()
         try target.execute("COMMIT")
@@ -343,7 +424,7 @@ struct ChromeProfileLibrary: Sendable {
         defer { try? target.execute("ROLLBACK") }
         try Self.ensureSchema(in: target)
         try target.execute("DELETE FROM places WHERE bookmark IS NULL")
-        try target.execute("UPDATE places SET visited = 0, visit_count = 0, typed_count = 0, last_visit_at = 0 WHERE bookmark IS NOT NULL")
+        try target.execute("UPDATE places SET term = '', visited = 0, visit_count = 0, typed_count = 0, last_visit_at = 0 WHERE bookmark IS NOT NULL")
         try target.execute("COMMIT")
     }
 
@@ -401,11 +482,29 @@ struct ChromeProfileLibrary: Sendable {
         return raw
     }
 
-    /// Compute Safari/Chrome-style inline host/path autofill for an address bar prefix,
-    /// returning both the completed display text (preserving the user's exact typed prefix)
-    /// and the matched history/bookmark suggestion.
-    static func inlineCompletionMatch(for query: String, from suggestions: [Suggestion]) -> (completed: String, suggestion: Suggestion)? {
-        guard !query.isEmpty, !query.contains(where: \.isWhitespace) else { return nil }
+    struct InlineMatch {
+        let completed: String
+        let suggestion: Suggestion
+        let isSearch: Bool
+
+        // Navigate to the address shown, not a hidden path from the history row.
+        // Keep the original protocol when the field omits it (including after Tab).
+        var navigationText: String {
+            if isSearch { return suggestion.url.absoluteString }
+            if completed.lowercased().hasPrefix("http://") || completed.lowercased().hasPrefix("https://") { return completed }
+            return (suggestion.url.scheme ?? "https") + "://" + completed
+        }
+
+        /// Tab only edits the field. Only a later, unchanged submission may use this destination.
+        func destination(for input: String) -> URL? {
+            guard completed == input else { return nil }
+            return try? EmbeddedBrowserURLPolicy.normalize(navigationText)
+        }
+    }
+
+    static func inlineCompletionMatch(for query: String, from suggestions: [Suggestion]) -> InlineMatch? {
+        guard !query.isEmpty, query.first?.isWhitespace == false,
+              !query.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else { return nil }
         let lowerQuery = query.lowercased()
         let wantsScheme = lowerQuery.hasPrefix("https://") || lowerQuery.hasPrefix("http://")
         let wantsPath = wantsScheme
@@ -414,6 +513,11 @@ struct ChromeProfileLibrary: Sendable {
 
         for suggestion in suggestions {
             let url = suggestion.url
+            if let term = suggestion.searchTerm, let range = term.range(of: query, options: [.anchored, .caseInsensitive]),
+               range.upperBound < term.endIndex {
+                return InlineMatch(completed: query + term[range.upperBound...], suggestion: suggestion, isSearch: true)
+            }
+            guard !query.contains(where: \.isWhitespace) else { continue }
             guard let host = url.host, !host.isEmpty else { continue }
             let scheme = (url.scheme ?? "https").lowercased()
             let defaultPort = scheme == "http" ? 80 : 443
@@ -435,10 +539,8 @@ struct ChromeProfileLibrary: Sendable {
             }
 
             for candidate in candidates {
-                let lowerCandidate = candidate.lowercased()
-                if lowerCandidate.hasPrefix(lowerQuery), candidate.count > query.count {
-                    let suffixStart = candidate.index(candidate.startIndex, offsetBy: query.count)
-                    return (query + String(candidate[suffixStart...]), suggestion)
+                if let range = candidate.range(of: query, options: [.anchored, .caseInsensitive]), range.upperBound < candidate.endIndex {
+                    return InlineMatch(completed: query + candidate[range.upperBound...], suggestion: suggestion, isSearch: false)
                 }
             }
         }
@@ -460,9 +562,10 @@ struct ChromeProfileLibrary: Sendable {
         var seen = Set<URL>()
         let filtered = suggestions.compactMap { suggestion -> (Suggestion, Int)? in
             guard seen.insert(suggestion.url).inserted else { return nil }
-            let haystack = (suggestion.url.absoluteString + " " + suggestion.title).lowercased()
+            let haystack = (suggestion.url.absoluteString + " " + suggestion.title + " " + (suggestion.searchTerm ?? "")).lowercased()
             guard haystack.contains(lowerQuery) else { return nil }
-            return (suggestion, matchTier(queryLower: lowerQuery, url: suggestion.url, title: suggestion.title))
+            return (suggestion, max(matchTier(queryLower: lowerQuery, url: suggestion.url, title: suggestion.title),
+                                    suggestion.searchTerm?.lowercased().hasPrefix(lowerQuery) == true ? 2 : 0))
         }
         return filtered
             .sorted { lhs, rhs in
@@ -482,9 +585,13 @@ struct ChromeProfileLibrary: Sendable {
         let typedCol = columns.contains("typed_count") ? "typed_count" : "0"
         let lastVisitCol = columns.contains("last_visit_at") ? "last_visit_at" : "0.0"
         let rows = try db.statement("""
-            SELECT url,COALESCE(NULLIF(bookmark,''),NULLIF(title,''),url),bookmark IS NOT NULL,visited,\(visitCol),\(typedCol),\(lastVisitCol) FROM places
+            SELECT url,COALESCE(NULLIF(bookmark,''),NULLIF(title,''),url),bookmark IS NOT NULL,visited,\(visitCol),\(typedCol),\(lastVisitCol),term FROM places
             WHERE instr(lower(url || ' ' || COALESCE(bookmark,'') || ' ' || title || ' ' || term),lower(?)) > 0
             OR url IN (SELECT url FROM bookmark_locations WHERE instr(lower(folder || ' ' || title), lower(?1)) > 0)
+            ORDER BY CASE WHEN instr(lower(url),lower(?1))=1 OR
+                instr(lower(url),'://' || lower(?1))>0 OR instr(lower(url),'://www.' || lower(?1))>0 THEN 3
+                WHEN term != '' AND instr(lower(term),lower(?1))=1 THEN 2
+                WHEN bookmark IS NOT NULL THEN 1 ELSE 0 END DESC, 6 DESC, visited DESC, url
             LIMIT 250
             """)
         try rows.bind(query, 1)
@@ -505,8 +612,11 @@ struct ChromeProfileLibrary: Sendable {
             let visitCount = Int(sqlite3_column_int64(rows.handle, 4))
             let typedCount = Int(sqlite3_column_int64(rows.handle, 5))
             let lastVisitAt = sqlite3_column_double(rows.handle, 6)
-            let suggestion = Suggestion(url: url, title: title, bookmark: isBookmark)
-            let tier = Self.matchTier(queryLower: lowerQuery, url: url, title: title)
+            let storedTerm = Self.usableTerm(rows.text(7))
+            let term = storedTerm != nil && !EmbeddedBrowserURLPolicy.isSignInAddress(url) ? storedTerm : nil
+            let suggestion = Suggestion(url: url, title: title, bookmark: isBookmark, searchTerm: term)
+            let tier = max(Self.matchTier(queryLower: lowerQuery, url: url, title: title),
+                           term?.lowercased().hasPrefix(lowerQuery) == true ? 2 : 0)
             let score = Self.frecencyScore(visitCount: visitCount, typedCount: typedCount,
                                            lastVisitAt: lastVisitAt, visitedChrome: visited,
                                            bookmark: isBookmark, now: nowSeconds)
@@ -518,7 +628,15 @@ struct ChromeProfileLibrary: Sendable {
             if lhs.visited != rhs.visited { return lhs.visited > rhs.visited }
             return lhs.suggestion.url.absoluteString < rhs.suggestion.url.absoluteString
         }
-        return Array(ranked.prefix(limit).map(\.suggestion))
+        var shownTerms = Set<String>()
+        var result: [Suggestion] = []
+        for row in ranked {
+            if let term = row.suggestion.searchTerm?.lowercased(), term.hasPrefix(lowerQuery),
+               !shownTerms.insert(term).inserted { continue }
+            result.append(row.suggestion)
+            if result.count == limit { break }
+        }
+        return result
     }
 
     /// Return the top frequently visited distinct origins (for New Tab / empty state shortcuts).

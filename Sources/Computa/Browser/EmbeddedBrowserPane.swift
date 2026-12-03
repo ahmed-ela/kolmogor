@@ -2,6 +2,26 @@ import AppKit
 import SwiftUI
 import WebKit
 
+@MainActor
+enum BrowserPlainTextPaste {
+    static func matches(_ event: NSEvent) -> Bool {
+        event.type == .keyDown && event.charactersIgnoringModifiers?.lowercased() == "v"
+            && event.modifierFlags.intersection([.command, .control, .option, .shift]) == [.command, .shift]
+    }
+}
+
+/// Only the field currently being edited can consume the browser paste shortcut.
+@MainActor
+class BrowserPasteTextField: NSTextField {
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        guard BrowserPlainTextPaste.matches(event), let window, window.attachedSheet == nil,
+              let editor = currentEditor() as? NSTextView, window.firstResponder === editor,
+              editor.isEditable, !isHiddenOrHasHiddenAncestor else { return super.performKeyEquivalent(with: event) }
+        editor.pasteAsPlainText(self)
+        return true
+    }
+}
+
 /// The address pill and its insets define the top bar chrome (scaled +10% to 44pt).
 /// The right-side vertical browser tab rail retains its original 34pt tab sizing.
 enum BrowserChromeMetrics {
@@ -152,6 +172,7 @@ struct EmbeddedBrowserPane: View {
     @State private var addressTypedQuery = ""
     @State private var addressEdited = false
     @State private var suppressInlineAutofill = false
+    @State private var acceptedAddressInput: String?
     @State private var addressSuggestions = ChromeProfileLibrary.Results()
     @State private var recentHistory: [ChromeProfileLibrary.Suggestion] = []
     @State private var selectedSuggestionIndex: Int?
@@ -212,8 +233,8 @@ struct EmbeddedBrowserPane: View {
                                                  for: addressTypedQuery, limit: 6)
     }
 
-    private var inlineAddressCompletionMatch: (completed: String, suggestion: ChromeProfileLibrary.Suggestion)? {
-        guard addressFocused, addressEdited, !suppressInlineAutofill, selectedSuggestionIndex == nil else { return nil }
+    private var inlineAddressCompletionMatch: ChromeProfileLibrary.InlineMatch? {
+        guard addressFocused, addressEdited, acceptedAddressInput == nil, !suppressInlineAutofill, selectedSuggestionIndex == nil else { return nil }
         return ChromeProfileLibrary.inlineCompletionMatch(for: addressTypedQuery, from: visibleAddressSuggestions)
     }
 
@@ -1054,21 +1075,29 @@ struct EmbeddedBrowserPane: View {
                         placeholder: "Search or enter a website address",
                         typedPrefix: addressTypedQuery,
                         inlineCompletion: inlineAddressCompletion,
+                        selectedCompletion: {
+                            let items = visibleAddressSuggestions
+                            guard let index = selectedSuggestionIndex, items.indices.contains(index) else { return nil }
+                            return items[index].url.absoluteString
+                        },
                         protectFocus: { field, active in
                             if let id = selectedTab?.id {
                                 session.protectCommandField(field, on: id, active: active)
                             }
                         },
                         onUserEdit: { value, isDeletion in
+                            acceptedAddressInput = nil
                             addressEdited = true
                             selectedSuggestionIndex = nil
                             suppressInlineAutofill = isDeletion
                             addressTypedQuery = value
                         },
                         onAcceptInlineCompletion: { accepted in
+                            let match = inlineAddressCompletionMatch
+                            acceptedAddressInput = match?.completed == accepted ? match?.navigationText : accepted
                             addressEdited = true
                             selectedSuggestionIndex = nil
-                            suppressInlineAutofill = false
+                            suppressInlineAutofill = true
                             addressTypedQuery = accepted
                             address = accepted
                         },
@@ -1137,7 +1166,7 @@ struct EmbeddedBrowserPane: View {
     private func anchoredAddressDropdown(at anchor: Anchor<CGRect>?) -> some View {
         let items = visibleAddressSuggestions
         let active = addressFocused && !isInteractionBlocked && !usesSidebarTabs
-        let showsDropdown = active && !items.isEmpty
+        let showsDropdown = active && acceptedAddressInput == nil && !items.isEmpty
         let pendingSave = (!active && !tabSearchActive && !isInteractionBlocked && !usesSidebarTabs
             && session.pendingLoginSave?.tabID == selectedTab?.id) ? session.pendingLoginSave : nil
         let autofillTab = (!active && !tabSearchActive && !isInteractionBlocked && !usesSidebarTabs && pendingSave == nil
@@ -1409,7 +1438,7 @@ struct EmbeddedBrowserPane: View {
                         HStack(spacing: 8) {
                             cachedSiteIcon(for: suggestion, size: 15)
                             VStack(alignment: .leading, spacing: 1) {
-                                Text(suggestion.title)
+                                Text(suggestion.displayTitle(for: addressTypedQuery))
                                     .font(.system(size: 12.5, weight: (selected || isInlineTarget) ? .medium : .regular))
                                     .lineLimit(1)
                                 if let host = suggestion.url.host, host != suggestion.title {
@@ -1441,7 +1470,7 @@ struct EmbeddedBrowserPane: View {
                             navigate(to: suggestion.url)
                         }
                     }
-                    .accessibilityLabel(suggestion.label)
+                    .accessibilityLabel(suggestion.label(for: addressTypedQuery))
                     .accessibilityAddTraits((selected || isInlineTarget) ? .isSelected : [])
                     if !suggestion.bookmark, hovered || selected {
                         Button { removeHistoryEntry(suggestion.url) } label: {
@@ -1587,6 +1616,7 @@ struct EmbeddedBrowserPane: View {
     }
 
     private func clearAddressSuggestions() {
+        acceptedAddressInput = nil
         addressEdited = false
         addressTypedQuery = ""
         suppressInlineAutofill = false
@@ -1596,6 +1626,7 @@ struct EmbeddedBrowserPane: View {
     }
 
     private func moveSuggestionSelection(_ delta: Int) -> Bool {
+        acceptedAddressInput = nil
         let items = visibleAddressSuggestions
         let count = items.count
         guard count > 0 else { return false }
@@ -1763,20 +1794,14 @@ struct EmbeddedBrowserPane: View {
             navigate(to: visibleAddressSuggestions[index].url)
             return
         }
-        if let match = inlineAddressCompletionMatch, rawInput == match.completed {
-            if rawInput.lowercased().hasPrefix("http://") || rawInput.lowercased().hasPrefix("https://") {
-                if let url = try? EmbeddedBrowserURLPolicy.normalize(rawInput) {
-                    navigate(to: url)
-                    return
-                }
-            } else if let scheme = match.suggestion.url.scheme?.lowercased(), scheme == "http",
-                      let url = try? EmbeddedBrowserURLPolicy.normalize("http://" + rawInput) {
-                navigate(to: url)
-                return
-            }
+        let input: String
+        if let match = inlineAddressCompletionMatch, rawInput == match.completed || rawInput == addressTypedQuery {
+            input = match.navigationText
+        } else {
+            input = rawInput == addressTypedQuery ? acceptedAddressInput ?? rawInput : rawInput
         }
         do {
-            let url = try EmbeddedBrowserURLPolicy.normalize(rawInput)
+            let url = try EmbeddedBrowserURLPolicy.normalize(input)
             navigate(to: url)
         } catch { addressError = error.localizedDescription }
     }
@@ -1983,11 +2008,41 @@ private struct EmbeddedBrowserPageHost: NSViewRepresentable {
 }
 
 @MainActor
-private final class EmbeddedBrowserPageContainer: NSView {
+final class EmbeddedBrowserPageContainer: NSView {
     private weak var session: EmbeddedBrowserSession?
     private var mountedTabID: UUID?
     private weak var mountedWebView: WKWebView?
     private var interactionBlocked = false
+    private var findBar: PageFindBar?
+    private var pageURL: URL?
+
+    @discardableResult
+    func showPageFind() -> Bool {
+        guard !interactionBlocked, let web = mountedWebView, web.superview === self, let window else { return false }
+        if findBar == nil {
+            let bar = PageFindBar(web: web) { [weak self] in self?.closePageFind(restoreFocus: true) }
+            findBar = bar
+            addSubview(bar, positioned: .above, relativeTo: web)
+            bar.translatesAutoresizingMaskIntoConstraints = false
+            NSLayoutConstraint.activate([
+                bar.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
+                bar.topAnchor.constraint(equalTo: topAnchor, constant: 4),
+                bar.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: 4)
+            ])
+        }
+        guard let field = findBar?.field else { return false }
+        window.makeFirstResponder(field)
+        field.selectText(nil)
+        return true
+    }
+
+    func closePageFind(restoreFocus: Bool = false) {
+        guard let bar = findBar else { return }
+        bar.dismiss()
+        bar.removeFromSuperview()
+        findBar = nil
+        if restoreFocus, let web = mountedWebView, web.superview === self { window?.makeFirstResponder(web) }
+    }
 
     func update(session: EmbeddedBrowserSession, tabID: UUID, webView: WKWebView, interactionBlocked: Bool) {
         if mountedWebView !== webView {
@@ -1998,6 +2053,8 @@ private final class EmbeddedBrowserPageContainer: NSView {
             mountedWebView = webView
         }
         self.interactionBlocked = interactionBlocked
+        if interactionBlocked || pageURL != webView.url || webView.superview !== self { closePageFind() }
+        pageURL = webView.url
         if interactionBlocked { relinquishPageFocus() }
     }
 
@@ -2015,6 +2072,7 @@ private final class EmbeddedBrowserPageContainer: NSView {
     }
 
     func detach() {
+        closePageFind()
         relinquishPageFocus()
         if let mountedTabID { session?.detachPresentedTab(mountedTabID, from: self) }
         mountedWebView = nil
@@ -2028,6 +2086,102 @@ private final class EmbeddedBrowserPageContainer: NSView {
         // Approval settlement and human hide/switch can relinquish focus, but
         // ordinary browser rendering must not acquire it.
         window?.makeFirstResponder(nil)
+    }
+}
+
+/// Search the human page with WebKit's native engine (including frames), not injected page scripts.
+@MainActor
+private final class PageFindBar: NSStackView, NSTextFieldDelegate {
+    let field = NSTextField()
+    private let status = NSTextField(labelWithString: "")
+    private weak var web: WKWebView?
+    private let close: () -> Void
+    private var revision = 0
+    private var pending: Task<Void, Never>?
+
+    init(web: WKWebView, close: @escaping () -> Void) {
+        self.web = web
+        self.close = close
+        super.init(frame: .zero)
+        orientation = .horizontal
+        spacing = 4
+        edgeInsets = NSEdgeInsets(top: 5, left: 7, bottom: 5, right: 7)
+        wantsLayer = true
+        layer?.cornerRadius = 7
+        field.identifier = .init("browser-page-find")
+        field.placeholderString = "Find on page"
+        field.setAccessibilityLabel("Find on page")
+        field.usesSingleLineMode = true
+        field.delegate = self
+        addArrangedSubview(field)
+        let width = field.widthAnchor.constraint(equalToConstant: 144)
+        width.priority = .defaultHigh
+        width.isActive = true
+        status.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        status.identifier = .init("browser-page-find-status")
+        addArrangedSubview(status)
+        for (symbol, title, action) in [("chevron.up", "Previous match", #selector(previousMatch)),
+                                        ("chevron.down", "Next match", #selector(nextMatch)),
+                                        ("xmark", "Close Find", #selector(closeFind))] {
+            let button = NSButton(title: title, target: self, action: action)
+            if let image = NSImage(systemSymbolName: symbol, accessibilityDescription: title) {
+                button.image = image
+                button.imagePosition = .imageOnly
+            }
+            button.bezelStyle = .accessoryBarAction
+            button.toolTip = title
+            button.setAccessibilityLabel(title)
+            addArrangedSubview(button)
+        }
+    }
+    required init?(coder: NSCoder) { nil }
+    override func updateLayer() {
+        super.updateLayer()
+        layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
+        layer?.borderWidth = 1
+        layer?.borderColor = NSColor.separatorColor.cgColor
+    }
+    override var wantsUpdateLayer: Bool { true }
+    func controlTextDidChange(_ notification: Notification) {
+        pending?.cancel()
+        revision += 1
+        status.stringValue = ""
+        pending = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(80))
+            guard !Task.isCancelled else { return }
+            self?.search(backwards: false)
+        }
+    }
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+        if selector == #selector(NSResponder.cancelOperation(_:)) { close(); return true }
+        if selector == #selector(NSResponder.insertNewline(_:)) || selector == #selector(NSResponder.insertLineBreak(_:))
+            || selector == #selector(NSResponder.insertNewlineIgnoringFieldEditor(_:)) {
+            search(backwards: NSApp.currentEvent?.modifierFlags.contains(.shift) == true)
+            return true
+        }
+        return false
+    }
+    @objc private func nextMatch() { search(backwards: false) }
+    @objc private func previousMatch() { search(backwards: true) }
+    @objc private func closeFind() { close() }
+    private func search(backwards: Bool) {
+        pending?.cancel()
+        guard let web, web.superview === superview, superview != nil else { return }
+        revision += 1
+        let expected = revision, text = field.stringValue
+        let options = WKFindConfiguration()
+        options.backwards = backwards
+        options.caseSensitive = false
+        options.wraps = true
+        web.find(text, configuration: options) { [weak self] result in
+            guard let self, revision == expected else { return }
+            status.stringValue = text.isEmpty ? "" : result.matchFound ? "Found" : "No matches"
+        }
+    }
+    func dismiss() {
+        pending?.cancel()
+        revision += 1
+        if let web, web.superview === superview { web.find("") { _ in } }
     }
 }
 
@@ -2071,7 +2225,7 @@ final class EmbeddedModelRenderContainer: NSView {
 }
 
 @MainActor
-private struct EmbeddedBrowserAddressField: NSViewRepresentable {
+struct EmbeddedBrowserAddressField: NSViewRepresentable {
     @Binding var text: String
     @Binding var isFocused: Bool
     let focusRequest: Int
@@ -2080,6 +2234,7 @@ private struct EmbeddedBrowserAddressField: NSViewRepresentable {
     let placeholder: String
     let typedPrefix: String
     let inlineCompletion: String?
+    let selectedCompletion: () -> String?
     var protectFocus: ((NSTextField, Bool) -> Void)?
     let onUserEdit: (String, Bool) -> Void
     let onAcceptInlineCompletion: (String) -> Void
@@ -2087,7 +2242,7 @@ private struct EmbeddedBrowserAddressField: NSViewRepresentable {
     let onSubmit: (String) -> Void
     let onCancel: () -> Void
 
-    final class Field: NSTextField {
+    final class Field: BrowserPasteTextField {
         var fullAddress = ""
         var lastFocusRequest = 0
         var pendingFocusRequest = 0
@@ -2247,6 +2402,7 @@ private struct EmbeddedBrowserAddressField: NSViewRepresentable {
         }
 
         private func acceptInlineCompletion(_ completion: String, in textView: NSTextView) {
+            if textView.string != completion { textView.string = completion }
             textView.selectedRange = NSRange(location: completion.utf16.count, length: 0)
             activeInlineCompletion = nil
             lastTypedPrefix = completion
@@ -2267,11 +2423,9 @@ private struct EmbeddedBrowserAddressField: NSViewRepresentable {
                 pendingDeletion = true
                 return false
             case #selector(NSResponder.insertTab(_:)):
-                if let completion = hasActiveInlineSelection(in: textView) {
-                    acceptInlineCompletion(completion, in: textView)
-                    return true
-                }
-                return parent.onMoveSelection(1)
+                guard let completion = parent.selectedCompletion() ?? hasActiveInlineSelection(in: textView) else { return false }
+                acceptInlineCompletion(completion, in: textView)
+                return true
             case #selector(NSResponder.insertBacktab(_:)):
                 return parent.onMoveSelection(-1)
             case #selector(NSResponder.moveRight(_:)):
@@ -2455,7 +2609,7 @@ private struct BrowserTabSearchField: NSViewRepresentable {
     let onBlur: () -> Void
 
     @MainActor
-    final class Field: NSTextField {
+    final class Field: BrowserPasteTextField {
         var lastFocusRequest = 0
         var pendingFocusRequest = 0
         var lastProtectedTabID: UUID?

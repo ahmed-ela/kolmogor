@@ -5121,6 +5121,16 @@ private final class EmbeddedModelWebView: WKWebView {
     private func ownsResponder(_ responder: NSResponder) -> Bool {
         responder === self || (responder as? NSView)?.isDescendant(of: self) == true
     }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        let paste = #selector(NSTextView.pasteAsPlainText(_:))
+        guard BrowserPlainTextPaste.matches(event), !shouldProtectNativeFocus, !isHiddenOrHasHiddenAncestor,
+              let window, window.attachedSheet == nil, let responder = window.firstResponder,
+              ownsResponder(responder), responds(to: paste) else { return super.performKeyEquivalent(with: event) }
+        // Let WebKit paste into the focused document/frame. Don't read, convert or
+        // rewrite the system clipboard, or send its contents through JavaScript.
+        return tryToPerform(paste, with: self)
+    }
 }
 
 @MainActor

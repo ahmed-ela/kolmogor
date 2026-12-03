@@ -78,6 +78,7 @@ struct BrowserAddressPalette: View {
     @State private var typedQuery = ""
     @State private var edited = false
     @State private var suppressInlineAutofill = false
+    @State private var acceptedAddressInput: String?
     @State private var selectedIndex = 0
     @State private var error: String?
     @State private var imported = ChromeProfileLibrary.Results()
@@ -110,18 +111,19 @@ struct BrowserAddressPalette: View {
         return ChromeProfileLibrary.filterCached(imported.entries, for: typedQuery, limit: 6)
     }
 
-    private var inlineCompletion: String? {
-        guard edited, !suppressInlineAutofill, selectedIndex == 0 else { return nil }
-        return ChromeProfileLibrary.inlineCompletion(for: typedQuery, from: matchedPlaces)
+    private var inlineMatch: ChromeProfileLibrary.InlineMatch? {
+        guard edited, acceptedAddressInput == nil, !suppressInlineAutofill, selectedIndex == 0 else { return nil }
+        return ChromeProfileLibrary.inlineCompletionMatch(for: typedQuery, from: matchedPlaces)
     }
 
     private func rows(for text: String) -> [Row] {
         let query = text.trimmingCharacters(in: .whitespacesAndNewlines)
         var rows: [Row] = []
         if !query.isEmpty {
-            let url = try? EmbeddedBrowserURLPolicy.normalize(query)
+            let displayed = inlineMatch?.completed ?? query
+            let url = try? EmbeddedBrowserURLPolicy.normalize(displayed)
             let search = url != nil && url == (try? EmbeddedBrowserURLPolicy.searchURL(for: query))
-            rows.append(Row(id: .navigate, title: search ? "Search Google for “\(query)”" : "Go to \(query)",
+            rows.append(Row(id: .navigate, title: search ? "Search Google for “\(query)”" : "Go to \(displayed)",
                             symbol: search ? "magnifyingglass" : "arrow.up.right"))
         }
         func matches(_ candidate: String) -> Bool { query.isEmpty || candidate.localizedCaseInsensitiveContains(query) }
@@ -134,7 +136,7 @@ struct BrowserAddressPalette: View {
         }
         let places = imported.query == text ? imported.entries : ChromeProfileLibrary.filterCached(imported.entries, for: text, limit: 6)
         for place in places {
-            rows.append(Row(id: .importedPage(place.url), title: place.label, symbol: place.bookmark ? "bookmark" : "clock"))
+            rows.append(Row(id: .importedPage(place.url), title: place.label(for: text), symbol: place.bookmark ? "bookmark" : "clock"))
         }
         if tab.canGoBack && matches("Back") { rows.append(Row(id: .back, title: "Back", symbol: "chevron.left")) }
         if tab.canGoForward && matches("Forward") { rows.append(Row(id: .forward, title: "Forward", symbol: "chevron.right")) }
@@ -144,7 +146,8 @@ struct BrowserAddressPalette: View {
     }
 
     var body: some View {
-        let choices = rows(for: text)
+        let displayedQuery = text
+        let choices = acceptedAddressInput == nil ? rows(for: displayedQuery) : []
         let field = WorkspaceCommandField(text: Binding(get: { text }, set: { value in
                 text = value
                 selectedIndex = 0
@@ -152,32 +155,50 @@ struct BrowserAddressPalette: View {
             }), placeholder: "Search or enter a website address",
                 label: "Website address", identifier: "browser-address", focusRequest: focusRequest,
                 typedPrefix: typedQuery,
-                inlineCompletion: inlineCompletion,
+                inlineCompletion: inlineMatch?.completed,
+                selectedURLCompletion: {
+                    guard text == displayedQuery, choices.indices.contains(selectedIndex) else { return nil }
+                    switch choices[selectedIndex].id {
+                    case .importedPage(let url): return url.absoluteString
+                    case .switchTab(let id):
+                        return state.browserSession.workspaceBrowserTabs.first { $0.workspaceID == id }?.url?.absoluteString
+                    default: return nil
+                    }
+                },
                 protectFocus: { state.browserSession.protectCommandField($0, on: tab.id, active: $1) },
                 onUserEdit: { value, isDeletion in
+                    acceptedAddressInput = nil
                     edited = true
                     suppressInlineAutofill = isDeletion
                     typedQuery = value
                 },
                 onAcceptInlineCompletion: { accepted in
+                    let match = inlineMatch
+                    acceptedAddressInput = match?.completed == accepted ? match?.navigationText : accepted
                     edited = true
-                    suppressInlineAutofill = false
                     typedQuery = accepted
                     text = accepted
                 },
-                move: { selectedIndex = min(max(0, selectedIndex + $0), max(0, choices.count - 1)) },
+                move: { delta in
+                    acceptedAddressInput = nil
+                    selectedIndex = min(max(0, selectedIndex + delta), max(0, rows(for: text).count - 1))
+                },
                 submit: { value in
-                    if selectedIndex == 0, let completion = inlineCompletion, value == completion {
+                    if let acceptedAddressInput, value == typedQuery {
+                        perform(.navigate, acceptedAddressInput)
+                    } else if text == displayedQuery, value == displayedQuery || selectedIndex > 0,
+                              choices.indices.contains(selectedIndex), choices[selectedIndex].id != .navigate {
+                        perform(choices[selectedIndex].id, value)
+                    } else if let match = inlineMatch, value == match.completed || value == typedQuery {
+                        perform(.navigate, match.navigationText)
+                    } else if !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         perform(.navigate, value)
-                        return
                     }
-                    let current = rows(for: value)
-                    if let row = current.dropFirst(value == text ? selectedIndex : 0).first { perform(row.id, value) }
                 }, cancel: close)
         let suggestions = VStack(alignment: .leading, spacing: 4) {
             ForEach(Array(choices.enumerated()), id: \.element.id) { index, row in
                 WorkspaceCommandRow(title: row.title, icon: Image(systemName: row.symbol), selected: selectedIndex == index) {
-                    perform(row.id, text)
+                    perform(row.id, row.id == .navigate ? inlineMatch?.navigationText ?? text : text)
                 }
             }
             if let error { Text(error).foregroundStyle(.secondary).padding(.horizontal, 8) }

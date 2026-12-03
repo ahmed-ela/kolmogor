@@ -12,6 +12,7 @@ final class WorkspaceWindowHosting: NSObject {
         let tabs: WorkspaceTabs
         let width: () -> CGFloat
         let browserCommandsAllowed: () -> Bool
+        var lastClickInBrowser = false
         init(_ window: NSWindow, _ sidebar: WKWebView, _ tabs: WorkspaceTabs,
              width: @escaping () -> CGFloat, browserCommandsAllowed: @escaping () -> Bool) {
             self.window = window
@@ -229,15 +230,23 @@ final class WorkspaceWindowHosting: NSObject {
         case focusAddress
         case searchTabs
         case toggleAgentPane
+        case agentTab(AppState.TabDirection, moving: Bool)
+        case find
 
         static func match(_ event: NSEvent) -> Self? {
             guard event.type == .keyDown else { return nil }
             let mods = event.modifierFlags
                 .intersection(.deviceIndependentFlagsMask)
                 .subtracting([.capsLock, .numericPad, .function])
-            guard mods.contains(.command), !mods.contains(.option) else { return nil }
-
             let chars = event.charactersIgnoringModifiers ?? ""
+            if mods == [.control, .shift] || mods == [.control, .option, .shift] {
+                switch chars {
+                case "[", "{": return .agentTab(.previous, moving: mods.contains(.option))
+                case "]", "}": return .agentTab(.next, moving: mods.contains(.option))
+                default: return nil
+                }
+            }
+            guard mods.contains(.command), !mods.contains(.option) else { return nil }
             if mods == [.command, .control, .shift] {
                 switch chars {
                 case "[", "{": return .moveTabPrevious
@@ -266,6 +275,7 @@ final class WorkspaceWindowHosting: NSObject {
             case "[": return .navigateBack
             case "]": return .navigateForward
             case "w": return .closeTab
+            case "f": return .find
             case "r": return .reloadPage
             case "+", "=": return .zoom(.zoomIn)
             case "-": return .zoom(.zoomOut)
@@ -278,8 +288,15 @@ final class WorkspaceWindowHosting: NSObject {
 
     private func installShortcutMonitorIfNeeded() {
         guard shortcutMonitor == nil else { return }
-        shortcutMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+        shortcutMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .leftMouseDown]) { [weak self] event in
             guard let self else { return event }
+            if event.type == .leftMouseDown {
+                // Toolbar buttons and noneditable page text don't always become first responder.
+                if let window = event.window, let host = self.host(for: window), let chat = host.sidebar {
+                    host.lastClickInBrowser = !chat.bounds.contains(chat.convert(event.locationInWindow, from: nil))
+                }
+                return event
+            }
             return self.handleReservedBrowserShortcut(event) ? nil : event
         }
     }
@@ -304,8 +321,40 @@ final class WorkspaceWindowHosting: NSObject {
         state.workspaceWindows.withWindow(host.tabs) { state.toggleAgentPane() }
     }
 
+    @discardableResult
+    func findInFocusedPane(in window: NSWindow?) -> Bool {
+        guard let window, let state, let host = shortcutHost(in: window), let chat = host.sidebar else { return false }
+        return state.workspaceWindows.withWindow(host.tabs) {
+            let page = state.shouldPresentBrowserPane ? state.displayedBrowserTab.flatMap { state.browserSession.webView(for: $0.id) } : nil
+            // A leased or hidden page is not a user-visible browser target.
+            let container = page?.superview as? EmbeddedBrowserPageContainer
+            let responder = window.firstResponder as? NSView
+            let owner = (responder as? NSTextView).flatMap { $0.isFieldEditor ? $0.delegate as? NSView : nil } ?? responder
+            let browserOnly = host.tabs.isBrowserExpanded || host.tabs.showsPrimaryBrowser
+            let wantsPage: Bool
+            if browserOnly { wantsPage = true }
+            else if let owner, let container, owner === container || owner.isDescendant(of: container) { wantsPage = true }
+            else if let owner, ["browser-address", "browser-tab-search"].contains(owner.identifier?.rawValue ?? "") { wantsPage = true }
+            else if let owner, owner === chat || owner.isDescendant(of: chat) { wantsPage = false }
+            else { wantsPage = host.lastClickInBrowser && state.shouldPresentBrowserPane }
+            if wantsPage {
+                guard let container, container.window === window, !container.isHiddenOrHasHiddenAncestor, container.showPageFind() else { return false }
+                if WebUIResourceLocator.contains(chat.url) {
+                    chat.evaluateJavaScript("document.dispatchEvent(new Event('kolmogor-end-chat-find'))", completionHandler: nil)
+                }
+                return true
+            }
+            guard let id = host.tabs.presentedTaskID, chat.window === window, WebUIResourceLocator.contains(chat.url) else { return false }
+            container?.closePageFind()
+            window.makeFirstResponder(chat)
+            chat.callAsyncJavaScript("document.dispatchEvent(new CustomEvent('kolmogor-find-in-chat', {detail: id}))",
+                                     arguments: ["id": id], in: nil, in: .page, completionHandler: nil)
+            return true
+        }
+    }
+
     /// Intercept reserved shortcuts before chat/webpage WebViews. Only the
-    /// agent-pane command is layout-independent.
+    /// agent commands are layout-independent.
     @discardableResult
     func handleReservedBrowserShortcut(_ event: NSEvent) -> Bool {
         guard let state, let shortcut = ReservedBrowserShortcut.match(event),
@@ -314,11 +363,17 @@ final class WorkspaceWindowHosting: NSObject {
         else { return false }
 
         return state.workspaceWindows.withWindow(host.tabs) {
-            guard shortcut == .toggleAgentPane || state.tabNavigationTargetsBrowserPane else { return false }
             switch shortcut {
+            case .agentTab(let direction, let moving):
+                state.performAgentTabShortcut(direction, moving: moving)
+                return true
+            case .find:
+                return findInFocusedPane(in: window)
             case .toggleAgentPane:
                 if !event.isARepeat { state.toggleAgentPane() }
                 return true
+            case _ where !state.tabNavigationTargetsBrowserPane:
+                return false
             case .previousTab:
                 state.selectAdjacentWorkspaceTab(.previous, inBrowserPane: true)
                 return true

@@ -25,6 +25,8 @@ enum ChromeProfileImport {
                 }
                 Toggle("Browsing and search history", isOn: $categories.history)
                 Toggle("Bookmarks", isOn: $categories.bookmarks)
+                Text("In the address bar, type part of a previous search or saved URL. Press Tab to complete it, then Return to open it.")
+                    .font(.callout).foregroundStyle(.secondary)
                 Toggle("Saved passwords", isOn: $categories.passwords)
                 if categories.passwords {
                     Picker("Passwords", selection: $categories.passwordSource) {
