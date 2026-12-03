@@ -73,9 +73,7 @@ export function workspaceItems(snapshot: AppSnapshot, search: string): Item[] {
 }
 
 // Headings occupy one row so shortcuts, virtual scrolling and the compact rail share the same geometry.
-function sidebarRows(items: Item[], showLibrary: boolean): (Item | 'pinned' | 'tabs' | 'saved')[] {
-  const firstSaved = showLibrary ? items.findIndex(item => !item.open) : -1;
-  if (firstSaved >= 0) return [...sidebarRows(items.slice(0, firstSaved), false), 'saved', ...items.slice(firstSaved)];
+function sidebarRows(items: Item[]): (Item | 'pinned' | 'tabs')[] {
   if (!items[0]?.pinned) return items;
   const firstRegular = items.findIndex(item => !item.pinned);
   if (firstRegular === -1) return ['pinned', ...items];
@@ -107,7 +105,7 @@ export function WorkspaceSidebar({ snapshot, search, setSearch, nativeHost, post
   };
   const viewedChat = displayedConversationID(snapshot);
   const items = useMemo(() => workspaceItems(snapshot, search), [snapshot, search]);
-  const rows = useMemo(() => sidebarRows(items, !snapshot.mixesBrowserTabsInSidebar), [items, snapshot.mixesBrowserTabsInSidebar]);
+  const rows = useMemo(() => sidebarRows(items), [items]);
   const agents = !snapshot.mixesBrowserTabsInSidebar;
   const rail = snapshot.sidebarRail ?? (agents
     ? { width: 42, iconCenter: 21, expandedWidth: 160 * 34 / 26 + 8, tile: 34, spacing: 4, iconSize: 14 * 34 / 26, radius: 7 * 34 / 26 }
@@ -228,7 +226,7 @@ export function WorkspaceSidebar({ snapshot, search, setSearch, nativeHost, post
       {start > 0 && <div aria-hidden="true" style={{ height: start * sidebarRowHeight + 'px' }} />}
       {rows.slice(start, end).map((item,index) => {
         if (typeof item === 'string') {
-          const heading = item === 'saved' ? 'Saved agents' : item === 'pinned' ? 'Pinned' : snapshot.mixesBrowserTabsInSidebar ? 'Tabs' : 'Agents';
+          const heading = item === 'pinned' ? 'Pinned' : 'Tabs';
           const dividerOnly = item === 'tabs' && snapshot.mixesBrowserTabsInSidebar;
           return <h2 key={item} className="sidebar-section-heading" data-section={item} title={dividerOnly ? undefined : heading}>
             {item === 'pinned' && <Icon name="pin" size={13} />}
