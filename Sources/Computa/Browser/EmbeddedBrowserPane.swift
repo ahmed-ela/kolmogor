@@ -1006,7 +1006,7 @@ struct EmbeddedBrowserPane: View {
                                         workspace.state.setWorkspaceTabPinned(ref, pinned: !pinned)
                                     }
                                 }
-                                if workspace.tabs.spaces.count > 1 {
+                                if workspace.tabs.spacesEnabled && workspace.tabs.spaces.count > 1 {
                                     Menu("Move to Space") {
                                         ForEach(workspace.tabs.spaces.filter { $0.id != workspace.tabs.activeSpace.id }) { space in
                                             Button(space.name) {

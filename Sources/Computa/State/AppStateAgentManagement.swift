@@ -496,7 +496,7 @@ extension AppState {
         markDeletedAgentsAndRetireHandoffs(allIDs)
 
         if selectedTaskID == nil && !workspaceTabs.showsNewAgent {
-            let nextID = openWorkspaceTabs.first(where: { $0.kind == .agent })?.id ?? (workspaceTabs.spaces.count == 1 ? tasks.first?.id : nil)
+            let nextID = openWorkspaceTabs.first(where: { $0.kind == .agent })?.id ?? (!workspaceTabs.spacesEnabled || workspaceTabs.spaces.count == 1 ? tasks.first?.id : nil)
             updateSelectedConversation(nextID, acknowledging: false)
         }
         saveWorkspace()

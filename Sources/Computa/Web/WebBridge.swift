@@ -140,7 +140,7 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKScriptMessageHandlerW
     private func tabMenu(for tab: WorkspaceTabID) -> NSMenu {
         let menu = NSMenu()
         guard let state, let view = webView, view.window != nil else { return menu }
-        if windowTabs.spaces.count > 1 && (windowTabs.visibleOrder.contains(tab) ||
+        if windowTabs.spacesEnabled && windowTabs.spaces.count > 1 && (windowTabs.visibleOrder.contains(tab) ||
             (windowTabs.activeIndex == 0 && tab.kind == .agent && state.workspaceWindows.owner(of: tab) == nil && state.tasks.contains(where: { $0.id == tab.id }))) {
             let entry = NSMenuItem(title: "Move to Space", action: nil, keyEquivalent: "")
             let destinations = NSMenu()

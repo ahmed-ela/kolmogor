@@ -13,8 +13,8 @@ final class WorkspaceWindows {
     private(set) var focused: WorkspaceTabs
     @TaskLocal private static var scope: WorkspaceTabs?
 
-    init(defaults: UserDefaults, firstMessages: [FirstMessageStore.Record] = []) {
-        let primary = WorkspaceTabs(defaults: defaults, firstMessages: firstMessages)
+    init(defaults: UserDefaults, firstMessages: [FirstMessageStore.Record] = [], spacesEnabled: Bool = WorkspaceFeatures.spaces) {
+        let primary = WorkspaceTabs(defaults: defaults, firstMessages: firstMessages, spacesEnabled: spacesEnabled)
         self.primary = primary
         focused = primary
         restoredWindowIDs = primary.saved?.windows?.map(\.id) ?? []

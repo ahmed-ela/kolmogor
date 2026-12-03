@@ -532,7 +532,7 @@ final class WorkspaceWindowHosting: NSObject {
         guard let state, let host = hosts[tabs.id], host.sidebar === sidebar,
               state.canTransferTabs(from: tabs, to: tabs),
               tabs.order.contains(tab) || (!state.mixesBrowserTabsInSidebar && tab.kind == .agent
-                && tabs.agentRailOrder.contains(tab.id) && tabs.spaceIndex(for: tab) == tabs.activeIndex),
+                && tabs.agentRailOrder.contains(tab.id) && tabs.isInVisibleSpace(tab)),
               NSEvent.pressedMouseButtons & 1 != 0 else { return }
         track(.tab(tab), from: host)
         let title: String

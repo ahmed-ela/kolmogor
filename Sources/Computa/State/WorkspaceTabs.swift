@@ -1,6 +1,11 @@
 import Foundation
 import Observation
 
+enum WorkspaceFeatures {
+    // Release switch, not a user preference. Existing memberships stay on disk.
+    static let spaces = false
+}
+
 enum BrowserAddressPlacement: String, Codable {
     case titleBar, sidebar
 }
@@ -229,6 +234,7 @@ final class WorkspaceTabs {
     @ObservationIgnored var onChange: (() -> Void)?
     private(set) var order: [WorkspaceTabID]
     private(set) var agentRailOrder: [String] = []
+    let spacesEnabled: Bool
     var spaces = [WorkspaceSpace(name: "Main")]
     var activeIndex = 0
     var activeSpace: WorkspaceSpace { spaces[activeIndex] }
@@ -239,12 +245,17 @@ final class WorkspaceTabs {
     func spaceIndex(for tab: WorkspaceTabID) -> Int {
         spaces.indices.dropFirst().first { spaces[$0].members.contains(tab) } ?? 0
     }
+    // Only flatten human-facing navigation. Membership still scopes background
+    // browser tools and is retained if a later release turns Spaces back on.
+    func isInVisibleSpace(_ tab: WorkspaceTabID) -> Bool {
+        !spacesEnabled || spaceIndex(for: tab) == activeIndex
+    }
     func register(_ tab: WorkspaceTabID, in index: Int) {
         for i in spaces.indices.dropFirst() where spaces[i].members.contains(tab) { spaces[i].members.remove(tab) }
         if index != 0 { spaces[index].members.insert(tab) }
     }
     var visibleOrder: [WorkspaceTabID] {
-        spaces.count == 1 ? order : order.filter { spaceIndex(for: $0) == activeIndex }
+        !spacesEnabled || spaces.count == 1 ? order : order.filter { isInVisibleSpace($0) }
     }
     func rememberSpace() {
         spaces[activeIndex].agent = selectedTaskID
@@ -312,7 +323,8 @@ final class WorkspaceTabs {
         didSet { if oldValue != browserIsPrimary { onChange?() } }
     }
 
-    init(defaults: UserDefaults, firstMessages: [FirstMessageStore.Record] = []) {
+    init(defaults: UserDefaults, firstMessages: [FirstMessageStore.Record] = [], spacesEnabled: Bool = WorkspaceFeatures.spaces) {
+        self.spacesEnabled = spacesEnabled
         family = UUID()
         self.defaults = defaults
         let original = defaults.data(forKey: Self.snapshotKey).flatMap { try? JSONDecoder().decode(SavedWorkspace.self, from: $0) }
@@ -334,6 +346,7 @@ final class WorkspaceTabs {
     }
 
     init(temporaryFor primary: WorkspaceTabs, id: UUID = UUID()) {
+        spacesEnabled = primary.spacesEnabled
         self.id = id
         family = primary.family
         defaults = nil
@@ -356,6 +369,16 @@ final class WorkspaceTabs {
         temporaryDraftIDs = layout.temporaryDraftIDs ?? []
         selectedTaskID = layout.selectedAgent
         selectedPage = layout.selectedPage
+        if layout.spaces != nil {
+            // An empty former Space need not leave the unified window blank.
+            // Conversely a unified selection may be outside the group on re-enable.
+            if selectedTaskID.map({ !isInVisibleSpace(.agent($0)) }) ?? !spacesEnabled {
+                selectedTaskID = visibleOrder.first { $0.kind == .agent }?.id
+            }
+            if selectedPage.map({ !isInVisibleSpace(.browser($0)) }) ?? !spacesEnabled {
+                selectedPage = visibleOrder.first { $0.kind == .browser }.flatMap { UUID(uuidString: $0.id) }
+            }
+        }
         browserIsPrimary = layout.browserIsPrimary
         browserSidePaneOpen = layout.showsBrowserPane ?? false
     }
@@ -384,9 +407,9 @@ final class WorkspaceTabs {
     @discardableResult
     func moveAgentRow(_ id: String, relativeTo target: String?, after: Bool) -> Bool {
         guard let from = agentRailOrder.firstIndex(of: id), id != target,
-              spaceIndex(for: .agent(id)) == activeIndex else { return false }
+              isInVisibleSpace(.agent(id)) else { return false }
         if let target {
-            guard agentRailOrder.contains(target), spaceIndex(for: .agent(target)) == activeIndex,
+            guard agentRailOrder.contains(target), isInVisibleSpace(.agent(target)),
                   pinnedTabs.contains(.agent(id)) == pinnedTabs.contains(.agent(target)) else { return false }
         }
         agentRailOrder.remove(at: from)
@@ -396,7 +419,7 @@ final class WorkspaceTabs {
         let pinned = pinnedTabs.contains(.agent(id))
         let slots = order.indices.filter { i in
             let tab = order[i]
-            return tab.kind == .agent && spaceIndex(for: tab) == activeIndex && (i < pinnedCount) == pinned
+            return tab.kind == .agent && isInVisibleSpace(tab) && (i < pinnedCount) == pinned
         }
         let arranged = slots.map { order[$0] }.sorted { rank[$0.id, default: .max] < rank[$1.id, default: .max] }
         for (i, tab) in zip(slots, arranged) { order[i] = tab }
@@ -640,7 +663,7 @@ final class WorkspaceTabs {
         let pins = pinnedTabs.compactMap(restored)
         order = pins + order.dropFirst(pinnedCount).compactMap(restored)
         pinnedCount = pins.count
-        if defaults != nil && spaces.count == 1 && (!hasSavedAgents || (hadOpenAgents && !order.contains { $0.kind == .agent })) {
+        if defaults != nil && (!spacesEnabled || spaces.count == 1) && (!hasSavedAgents || (hadOpenAgents && !order.contains { $0.kind == .agent })) {
             let seed = tasks.filter { $0.id == tasks.first?.id || $0.status == .running }
             order.insert(contentsOf: seed.map { .agent($0.id) }, at: pinnedCount)
         }
@@ -654,7 +677,7 @@ final class WorkspaceTabs {
 
 extension AppState {
     var canChangeSpace: Bool {
-        !isShuttingDown && !workspaceTabs.isClosed && !approvalGateBlocksInteraction &&
+        workspaceTabs.spacesEnabled && !isShuttingDown && !workspaceTabs.isClosed && !approvalGateBlocksInteraction &&
             presentedSheet == nil && !workspaceTabs.isAPIProvidersPresented && !transferringWorkspaceTabs
     }
 
@@ -957,7 +980,7 @@ extension AppState {
 
     private var lastClosedTab: WorkspaceTabs.ClosedTab? {
         workspaceTabs.recentlyClosed.last { record in
-            guard record.spaceID == workspaceTabs.activeSpace.id else { return false }
+            guard !workspaceTabs.spacesEnabled || record.spaceID == workspaceTabs.activeSpace.id else { return false }
             switch record.content {
             case .agent(let id): return mixesBrowserTabsInSidebar && tasks.contains { $0.id == id }
             case .browser: return true
