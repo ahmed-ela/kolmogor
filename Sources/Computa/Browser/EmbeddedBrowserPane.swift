@@ -1097,7 +1097,7 @@ struct EmbeddedBrowserPane: View {
                             acceptedAddressInput = match?.completed == accepted ? match?.navigationText : accepted
                             addressEdited = true
                             selectedSuggestionIndex = nil
-                            suppressInlineAutofill = false
+                            suppressInlineAutofill = true
                             addressTypedQuery = accepted
                             address = accepted
                         },
@@ -1438,7 +1438,7 @@ struct EmbeddedBrowserPane: View {
                         HStack(spacing: 8) {
                             cachedSiteIcon(for: suggestion, size: 15)
                             VStack(alignment: .leading, spacing: 1) {
-                                Text(suggestion.title)
+                                Text(suggestion.displayTitle(for: addressTypedQuery))
                                     .font(.system(size: 12.5, weight: (selected || isInlineTarget) ? .medium : .regular))
                                     .lineLimit(1)
                                 if let host = suggestion.url.host, host != suggestion.title {
@@ -1470,7 +1470,7 @@ struct EmbeddedBrowserPane: View {
                             navigate(to: suggestion.url)
                         }
                     }
-                    .accessibilityLabel(suggestion.label)
+                    .accessibilityLabel(suggestion.label(for: addressTypedQuery))
                     .accessibilityAddTraits((selected || isInlineTarget) ? .isSelected : [])
                     if !suggestion.bookmark, hovered || selected {
                         Button { removeHistoryEntry(suggestion.url) } label: {
@@ -2225,7 +2225,7 @@ final class EmbeddedModelRenderContainer: NSView {
 }
 
 @MainActor
-private struct EmbeddedBrowserAddressField: NSViewRepresentable {
+struct EmbeddedBrowserAddressField: NSViewRepresentable {
     @Binding var text: String
     @Binding var isFocused: Bool
     let focusRequest: Int

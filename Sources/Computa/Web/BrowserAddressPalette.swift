@@ -136,7 +136,7 @@ struct BrowserAddressPalette: View {
         }
         let places = imported.query == text ? imported.entries : ChromeProfileLibrary.filterCached(imported.entries, for: text, limit: 6)
         for place in places {
-            rows.append(Row(id: .importedPage(place.url), title: place.label, symbol: place.bookmark ? "bookmark" : "clock"))
+            rows.append(Row(id: .importedPage(place.url), title: place.label(for: text), symbol: place.bookmark ? "bookmark" : "clock"))
         }
         if tab.canGoBack && matches("Back") { rows.append(Row(id: .back, title: "Back", symbol: "chevron.left")) }
         if tab.canGoForward && matches("Forward") { rows.append(Row(id: .forward, title: "Forward", symbol: "chevron.right")) }
