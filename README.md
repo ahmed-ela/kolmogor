@@ -22,6 +22,6 @@ You can keep an agent tab for each project. Use **+** below the chats in the lef
 
 To ask an image-capable model about a picture, press **⌘V** in chat or drop a PNG or JPEG anywhere in the conversation. Check the preview, optionally add a question, then press **Send**. Pasting or dropping never sends by itself. Attach one image at a time (up to 8 MiB and 32 megapixels). Website chat connections currently accept text only.
 
-If the agent is busy, press **Enter** or **Queue** to add the picture and its caption to **Up next**. They stay together, even after a restart. Queued pictures are stored on this Mac, not synced to other devices. They start a new turn rather than interrupting the current one.
+If the agent is busy, press **Enter** or **Queue** to add the picture and its caption to **Up next**. They stay together, even after a restart. Queued pictures are stored on this Mac, not synced to other devices. By default they wait for a new turn. To send a picture into the current turn instead, expand **Up next** and choose **Send**. This requires a runtime that supports both images and live steering; it does not stop or restart the agent.
 
 Chat replies can show up to four still PNG previews. An assistant can save a PNG in the chat's workspace and reply with Markdown such as `![Sleep redesign](daywake-sleep-concept.png)` (up to 8 MiB and 8 megapixels). Embedded PNG data URLs still work up to 256 KiB and 2 megapixels. Remote URLs, absolute paths, and paths outside the workspace are not loaded.

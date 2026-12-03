@@ -130,6 +130,7 @@ export interface TaskSnapshot {
   manualRestartTurnID?: string;
   canStartQueuedTurn: boolean;
   canSteer: boolean;
+  supportsImageSteering?: boolean;
   isBusy: boolean;
   hasUnreadCompletion: boolean;
   unreadCompletionID?: string;

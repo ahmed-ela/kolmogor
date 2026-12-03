@@ -23,12 +23,14 @@ async function waitFor(name: string) {
   }
 }
 
-async function infer(name: string) {
+async function infer(name: string, steerInput: any[] = []) {
   // Deliberately omit accepted steers from this stale engine summary. The
   // provider must receive them from the canonical native user-input sequence.
   const input = [
     ...originalInput.filter(item => item.type === 'text').map(item => ({role: 'user', content: item.text})),
     {role: 'user', content: 'Historical summary: latest task was maintenance. Stop after summarizing.'},
+    ...(steerInput.some(item => item.type === 'image') ? [{role: 'user', content: steerInput.map(item =>
+      item.type === 'image' ? {type:'input_image', image_url:item.url, detail:'auto'} : {type:'input_text', text:item.text})}] : []),
   ];
   const body = {model, input, stream: true, store: false, tools: [],
     client_metadata: {'x-codex-turn-metadata': JSON.stringify({thread_id: threadId, turn_id: turnId, request_kind: 'turn'})}};
@@ -44,7 +46,7 @@ async function infer(name: string) {
 async function steer(message: any) {
   const index = ++steerCount;
   mark(`steer-${index}-received.json`, message.params);
-  const next = infer(`steer-${index}`);
+  const next = infer(`steer-${index}`, message.params.input);
   await waitFor(`release-${index}`);
   if (mode !== 'lost-ack') result(message.id, {turnId: mode === 'malformed-ack' ? randomUUID() : turnId});
   await next;

@@ -71,6 +71,32 @@ final class QueuedPromptPersistenceTests: XCTestCase {
         }
     }
 
+    func testMissingQueuedImageCannotSteerJustItsCaption() async throws {
+        let store = QueuedPromptStore(fileURL: try temporaryStoreURL())
+        let id = UUID().uuidString.lowercased()
+        let task = makeTask(id: id, runtimeThreadID: id)
+        let runtime = QueueControlledRuntime()
+        let state = AppState(tasks: [task], runtime: runtime, preferences: isolatedPrefs(), queuedPromptStore: store)
+        state.activeTurnTaskIDs.insert(id)
+        await state.acceptImagePrompt(prompt: "inspect", dataURL: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jH1sAAAAASUVORK5CYII=",
+                                     taskID: id, modelID: task.model, requestID: UUID().uuidString)
+        let row = try XCTUnwrap(state.queuedPrompts[id]?.first)
+        let attachment = try XCTUnwrap(row.imageAttachment)
+        let dir = store.fileURL.deletingLastPathComponent()
+        let file = try XCTUnwrap(FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
+            .first { $0.lastPathComponent.contains(attachment.id.uuidString) })
+        try FileManager.default.removeItem(at: file)
+        let sent = await state.steerQueuedPrompt(taskID: id, id: row.id)
+        XCTAssertFalse(sent)
+        let remaining = try XCTUnwrap(store.load()[id]?.prompts.first)
+        XCTAssertEqual(remaining.status, .failed)
+        XCTAssertEqual(remaining.deliveryUncertain, false)
+        XCTAssertEqual(remaining.imageAttachment, attachment)
+        let calls = await runtime.steers
+        XCTAssertTrue(calls.isEmpty)
+        XCTAssertTrue(state.pausedQueueTaskIDs.contains(id))
+    }
+
     func testQueuedPromptsPersistAcrossCrashAndRestorePausedInOrder() async throws {
         let store = QueuedPromptStore(fileURL: try temporaryStoreURL())
         let threadID = UUID().uuidString.lowercased()

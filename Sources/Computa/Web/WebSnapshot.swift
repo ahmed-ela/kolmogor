@@ -200,6 +200,7 @@ struct WebUISnapshot: Codable, Equatable, Sendable {
                 manualRestartTurnID: state.manualRestartTurnID(for: task.id),
                 canStartQueuedTurn: state.canStartQueuedTurn(taskID: task.id),
                 canSteer: state.canSteer(taskID: task.id),
+                supportsImageSteering: state.supportsImageSteering(modelID: task.model),
                 isBusy: state.isBusy(taskID: task.id),
                 websiteSessionCleanupAvailable: state.canRetryWebsiteSessionCleanup(taskID: task.id),
                 websiteSessionCleanupInProgress: state.websiteSessionCleanupTaskIDs.contains(task.id),
@@ -279,6 +280,7 @@ struct WebTaskSnapshot: Codable, Equatable, Sendable {
     let manualRestartTurnID: String?
     let canStartQueuedTurn: Bool
     let canSteer: Bool
+    let supportsImageSteering: Bool
     let isBusy: Bool
     let websiteSessionCleanupAvailable: Bool
     let websiteSessionCleanupInProgress: Bool
@@ -301,6 +303,7 @@ struct WebTaskSnapshot: Codable, Equatable, Sendable {
         manualRestartTurnID: String? = nil,
         canStartQueuedTurn: Bool = false,
         canSteer: Bool = false,
+        supportsImageSteering: Bool = false,
         isBusy: Bool = false,
         websiteSessionCleanupAvailable: Bool = false,
         websiteSessionCleanupInProgress: Bool = false,
@@ -328,6 +331,7 @@ struct WebTaskSnapshot: Codable, Equatable, Sendable {
         self.manualRestartTurnID = manualRestartTurnID
         self.canStartQueuedTurn = canStartQueuedTurn
         self.canSteer = canSteer
+        self.supportsImageSteering = supportsImageSteering
         self.isBusy = isBusy
         self.websiteSessionCleanupAvailable = websiteSessionCleanupAvailable
         self.websiteSessionCleanupInProgress = websiteSessionCleanupInProgress
@@ -346,6 +350,7 @@ struct WebTaskSnapshot: Codable, Equatable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case id, title, summary, status, statusTone, updatedAt, workspace, model, thinkingEffort, modelSelectable, hasBoundThread
         case queuedPrompts, queuePaused, canStartQueuedTurn, canSteer, isBusy, websiteSessionCleanupAvailable
+        case supportsImageSteering
         case interruptedTurnID, manualRestartTurnID
         case websiteSessionCleanupInProgress, websiteSessionCleanupOutcome, websiteSessionCleanupReceiptSaved
         case activeTurnStartedAt, activeActivityGroupID, hasUnreadCompletion, unreadCompletionID, branch, entries
@@ -370,6 +375,7 @@ struct WebTaskSnapshot: Codable, Equatable, Sendable {
         manualRestartTurnID = try values.decodeIfPresent(String.self, forKey: .manualRestartTurnID)
         canStartQueuedTurn = try values.decodeIfPresent(Bool.self, forKey: .canStartQueuedTurn) ?? false
         canSteer = try values.decode(Bool.self, forKey: .canSteer)
+        supportsImageSteering = try values.decodeIfPresent(Bool.self, forKey: .supportsImageSteering) ?? false
         isBusy = try values.decode(Bool.self, forKey: .isBusy)
         websiteSessionCleanupAvailable = try values.decode(Bool.self, forKey: .websiteSessionCleanupAvailable)
         websiteSessionCleanupInProgress = try values.decode(Bool.self, forKey: .websiteSessionCleanupInProgress)

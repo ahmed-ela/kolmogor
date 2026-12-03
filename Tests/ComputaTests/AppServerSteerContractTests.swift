@@ -36,6 +36,16 @@ final class AppServerSteerContractTests: XCTestCase {
         }
     }
 
+    func testImageSteerUsesOriginalBytesAndExpectedTurnInOneRequest() throws {
+        let url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jH1sAAAAASUVORK5CYII="
+        let image = try XCTUnwrap(ChatInputImage(dataURL: url))
+        let request = try AppServerSteerRequest(prompt: "inspect", image: image, threadID: "thread", expectedTurnID: "active")
+        XCTAssertEqual(request.parameters["expectedTurnId"] as? String, "active")
+        XCTAssertEqual(request.parameters["input"] as? [[String: String]], [
+            ["type": "text", "text": "inspect"], ["type": "image", "url": url]
+        ])
+    }
+
     func testSteerRejectsWhitespaceOnlyInput() {
         for prompt in ["", " \t\n "] {
             XCTAssertThrowsError(try AppServerSteerRequest(
