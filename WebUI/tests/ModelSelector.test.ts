@@ -132,6 +132,17 @@ describe('website model selectors', () => {
     }
   });
 
+  test('a restored chat names its saved model while the provider catalog is unavailable', async () => {
+    const model = 'cli/codex/model/fixture-exact';
+    const html = renderToStaticMarkup(h(ModelSelector, {
+      model, thinkingEffort: 'high', boundToRuntime: true, options: [], label: 'Task model',
+      setups: [{ route: 'cli/codex', name: 'Codex CLI', connected: false }], onSelect: () => {},
+    })).html;
+    expect(html).toContain('Task model: ' + model);
+    expect(html).toContain('High');
+    expect(await attributesBySelector(html, '[role="menuitemradio"]', 'data-value')).toEqual([]);
+  });
+
   test('a bound CLI chat allows switching across all providers and preserves nested model IDs', async () => {
     const setups = [
       { route: 'cli/opencode', name: 'OpenCode', connected: true },

@@ -239,7 +239,7 @@ extension AppState {
         var chat = try await runtime.readSavedChat(saved.id)
         guard !isShuttingDown else { throw AgentManagementError.unavailable }
         stitchModelSwitchHistory(onto: &chat)
-        if chat.runtimeThreadID != nil { boundModelByTask[chat.id] = chat.model }
+        restoreThreadSelection(&chat)
         if !tasks.contains(where: { $0.id == chat.id }) { tasks.append(chat) }
         removeSavedChats(matching: [saved.id.lowercased(), chat.id.lowercased()])
         selectTask(chat.id)

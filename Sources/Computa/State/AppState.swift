@@ -245,6 +245,7 @@ final class AppState {
     var defaultModel: String
     private(set) var defaultThinkingEffort: String?
     private var threadThinkingSelections: [String: SavedWorkspace.ThinkingSelection] = [:]
+    private var threadModelSelections: [String: SavedWorkspace.ModelSelection] = [:]
     private(set) var websiteModelChoices: [WebsiteModelChoice]
     private(set) var websiteModeChoices: [WebsiteModeChoice]
     private(set) var apiProviders: [APIProviderDefinition] = []
@@ -393,6 +394,7 @@ final class AppState {
         let recovered = localRecords.map(\.restoredTask).filter { local in !tasks.contains { $0.id == local.id } }
         let snapshot = workspaceWindows.primary.saved
         threadThinkingSelections = snapshot?.thinkingSelections ?? [:]
+        threadModelSelections = snapshot?.modelSelections ?? [:]
         let existingIDs = Set((tasks + recovered).map(\.id))
         let savedDrafts = snapshot?.drafts ?? [:]
         let openIDs = workspaceWindows.all.flatMap(\.order).filter { $0.kind == .agent }.map(\.id)
@@ -414,6 +416,11 @@ final class AppState {
             window.selectedEntryID = self.tasks.first { $0.id == window.selectedTaskID }?.entries.last?.id
         }
         rehydratePersistedQueues(preservingExisting: false)
+        for index in self.tasks.indices where self.tasks[index].runtimeThreadID != nil {
+            var task = self.tasks[index]
+            restoreThreadSelection(&task)
+            self.tasks[index] = task
+        }
         retireWebsiteModelSelections()
         apiProviderSettings = APIProviderSettings(preferences: preferences,
             listModels: { provider, key in
@@ -519,9 +526,6 @@ final class AppState {
             self?.requestProviderSignInRecovery(candidate)
         }
         loadModelSwitchRecords()
-        for task in self.tasks where task.runtimeThreadID != nil {
-            boundModelByTask[task.id] = task.model
-        }
         if !tasks.isEmpty { saveWorkspace() }
     }
 
@@ -533,6 +537,7 @@ final class AppState {
         // Attaching the first native window reports its frame before agent history arrives.
         // Preserve the fresh-profile history bootstrap until there is a real layout to save.
         if waitingForWorkspaceHistory, workspaceTabs.saved == nil, windows.count == 1,
+           workspaceTabs.deletedAgentIDs.isEmpty, threadModelSelections.isEmpty,
            windows[0].order.isEmpty, windows[0].spaces.count == 1, windows[0].activeSpace.name == "Main" { return }
         let regularTabs = windows.flatMap { $0.order.dropFirst($0.pinnedCount) }
         let pinnedTabs = windows.flatMap(\.pinnedTabs)
@@ -596,7 +601,7 @@ final class AppState {
             }
         }
         let deletedIDs = workspaceTabs.deletedAgentIDs.sorted()
-        workspaceTabs.save(SavedWorkspace(windows: layouts, focusedWindow: active?.id, thinkingSelections: threadThinkingSelections.isEmpty ? nil : threadThinkingSelections, agents: profiles.isEmpty ? nil : profiles, openAgentTitles: titles.isEmpty ? nil : titles, deletedAgentIDs: deletedIDs.isEmpty ? nil : deletedIDs, order: order,
+        workspaceTabs.save(SavedWorkspace(windows: layouts, focusedWindow: active?.id, thinkingSelections: threadThinkingSelections.isEmpty ? nil : threadThinkingSelections, modelSelections: threadModelSelections.isEmpty ? nil : threadModelSelections, agents: profiles.isEmpty ? nil : profiles, openAgentTitles: titles.isEmpty ? nil : titles, deletedAgentIDs: deletedIDs.isEmpty ? nil : deletedIDs, order: order,
             pinnedCount: pins.isEmpty ? nil : pins.count, selectedAgent: active?.selectedAgent, drafts: drafts,
             browserProfile: pages.isEmpty ? nil : browserSession.workspaceProfileID,
             pages: pages, selectedPage: active?.selectedPage, browserIsPrimary: active?.browserIsPrimary == true,
@@ -1476,7 +1481,7 @@ final class AppState {
                 guard chat.id == id else { throw CocoaError(.coderReadCorrupt) }
                 guard !isShuttingDown, taskSelectionRevision == revision, savedChatSelection?.id == id else { return }
                 stitchModelSwitchHistory(onto: &chat)
-                if chat.runtimeThreadID != nil { boundModelByTask[chat.id] = chat.model }
+                restoreThreadSelection(&chat)
                 if !tasks.contains(where: { $0.id == id }) { tasks.append(chat) }
                 savedChats.removeAll { $0.id == id }
                 selectTask(id)
@@ -1575,7 +1580,7 @@ final class AppState {
         let previousQueueThread = modelSwitchRecord(for: tasks[index])?.pendingSourceThreadID
         rebindPersistedQueue(draftID: taskID, threadID: stable, from: previousQueueThread)
         rebindModelSwitchRecord(taskID: taskID, threadID: stable)
-        rememberThreadThinkingSelection(tasks[index])
+        rememberThreadSelection(tasks[index])
         bindFirstMessage(taskID: taskID, threadID: stable)
         saveWorkspace()
         return true
@@ -1878,19 +1883,21 @@ final class AppState {
         preferences.set(modelID, forKey: Self.defaultModelPreferenceKey)
     }
 
-    private func rememberThreadThinkingSelection(_ task: AgentTask) {
+    private func rememberThreadSelection(_ task: AgentTask) {
         guard let thread = task.runtimeThreadID else { return }
+        threadModelSelections[thread.lowercased()] = .init(model: task.model, threadModel: boundModelByTask[task.id] ?? task.model)
         threadThinkingSelections[thread.lowercased()] = task.thinkingEffort.map { .init(model: task.model, effort: $0) }
     }
 
-    private func restoreThinkingSelection(_ task: inout AgentTask) {
-        guard let thread = task.runtimeThreadID, let saved = threadThinkingSelections[thread.lowercased()],
-              saved.model == task.model
-                || (InstalledCodexCLI.slug(saved.model) != nil && InstalledCodexCLI.slug(task.model) != nil)
-                || (ProviderCLI(modelID: saved.model) != nil && ProviderCLI(modelID: saved.model) == ProviderCLI(modelID: task.model))
-        else { return }
-        task.model = saved.model
-        task.thinkingEffort = saved.effort
+    func restoreThreadSelection(_ task: inout AgentTask) {
+        guard let key = task.runtimeThreadID?.lowercased() else { return }
+        let choice = threadModelSelections[key], effort = threadThinkingSelections[key]
+        // Picking another provider is not a thread migration. Only the next
+        // submission may perform the handoff, using the original backend.
+        if boundModelByTask[task.id] == nil { boundModelByTask[task.id] = choice?.threadModel ?? task.model }
+        guard let selected = choice?.model ?? effort?.model else { return }
+        task.model = selected
+        task.thinkingEffort = effort?.model == selected ? effort?.effort : nil
     }
 
     @discardableResult
@@ -1921,10 +1928,14 @@ final class AppState {
         }
         rememberDefaultModel(modelID, thinkingEffort: thinkingEffort)
         let changedModel = tasks[index].model != modelID
-        guard changedModel || tasks[index].thinkingEffort != thinkingEffort else { return true }
+        let changedEffort = tasks[index].thinkingEffort != thinkingEffort
         tasks[index].thinkingEffort = thinkingEffort
         tasks[index].model = modelID
-        rememberThreadThinkingSelection(tasks[index])
+        rememberThreadSelection(tasks[index])
+        if !changedModel && !changedEffort {
+            saveWorkspace()
+            return true
+        }
         if var record = firstMessages[taskID.lowercased()], tasks[index].runtimeThreadID == nil {
             record.metadata = .init(tasks[index])
             saveFirstMessage(record, taskID: taskID)
@@ -2549,7 +2560,8 @@ final class AppState {
         guard let index = tasks.firstIndex(where: { $0.id == restored.id }),
               tasks[index] == candidate.snapshot, candidate.snapshot.status == .waiting, restored.status == .waiting,
               restored.restartInterruptedTurnID == receipt.turnID, !isBusy(taskID: restored.id),
-              candidate.snapshot.model == receipt.model || restored.restartModelFromReceipt == true,
+              candidate.snapshot.model == receipt.model || (restored.restartModelFromReceipt == true
+                && threadModelSelections[receipt.threadID.lowercased()] == nil && threadThinkingSelections[receipt.threadID.lowercased()] == nil),
               receipt.accessMode == .fullAccess || accessMode == .askEveryTime,
               let work = Self.interruptedWork(in: restored, digest: receipt.requestDigest) else { return }
         tasks[index].model = receipt.model
@@ -2717,6 +2729,10 @@ final class AppState {
             deleted.contains($0.value.localID.uuidString.lowercased()) || deleted.contains($0.value.id.lowercased())
         }
         workspaceTabs.markAgentsDeleted(ids + matches.values.flatMap { [$0.localID.uuidString, $0.id] })
+        for key in workspaceTabs.deletedAgentIDs {
+            threadModelSelections.removeValue(forKey: key)
+            threadThinkingSelections.removeValue(forKey: key)
+        }
         for key in matches.keys { firstMessages.removeValue(forKey: key) }
         for localID in Set(matches.values.map(\.localID)) {
             do { try runtime?.firstMessageStore?.remove(localID) }
@@ -2801,10 +2817,7 @@ final class AppState {
             var restored = task
             if restored.runtimeThreadID == nil { restored.runtimeThreadID = priorThreads[task.id] }
             stitchModelSwitchHistory(onto: &restored)
-            restoreThinkingSelection(&restored)
-            if restored.runtimeThreadID != nil, boundModelByTask[restored.id] == nil {
-                boundModelByTask[restored.id] = restored.model
-            }
+            restoreThreadSelection(&restored)
             return restored
         }
         waitingForWorkspaceHistory = false
@@ -2894,18 +2907,13 @@ final class AppState {
                     rebindModelSwitchRecord(taskID: task.id, threadID: thread)
                 }
                 stitchModelSwitchHistory(onto: &replacement)
-                restoreThinkingSelection(&replacement)
-                if replacement.runtimeThreadID != nil, boundModelByTask[task.id] == nil {
-                    boundModelByTask[task.id] = replacement.model
-                }
+                restoreThreadSelection(&replacement)
                 tasks[index] = replacement
             } else {
                 guard !task.matchesAnyAgentID(in: modelSwitchSupersededIDs()) else { return }
                 var inserted = task
                 stitchModelSwitchHistory(onto: &inserted)
-                if inserted.runtimeThreadID != nil, boundModelByTask[inserted.id] == nil {
-                    boundModelByTask[inserted.id] = inserted.model
-                }
+                restoreThreadSelection(&inserted)
                 tasks.insert(inserted, at: 0)
                 rehydratePersistedQueues(preservingExisting: true)
                 if !mixesBrowserTabsInSidebar && !workspaceTabs.order.contains(.agent(task.id)) { saveWorkspace() }

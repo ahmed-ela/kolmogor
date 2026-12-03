@@ -115,7 +115,7 @@ function ThinkingEffortSubmenu({ option, selected, effort, disabled, onSelect }:
 }
 
 type CLISetupOperation = Extract<NativeAction, { action: 'manageCLISetup' }>['operation'];
-export function ModelSelector({ options, model, thinkingEffort, label, disabled = false, className,
+export function ModelSelector({ options, model, thinkingEffort, label, disabled = false, className, boundToRuntime = false,
   setups = [], canConnect = false, onConnect, onCLISetup, onRefresh, onSelect }: { boundToRuntime?: boolean; options: ModelOption[]; setups?: ModelProviderSetup[];
   onRefresh?: (action: WebsiteModelsRefreshAction) => void; canConnect?: boolean; onConnect?: (route: string) => void; onCLISetup?: (route: string, operation: CLISetupOperation) => void; model: string; label: string; disabled?: boolean;
   thinkingEffort?: string; className?: string; onSelect: (model: string, effort?: string) => void }) {
@@ -125,7 +125,8 @@ export function ModelSelector({ options, model, thinkingEffort, label, disabled 
     ? (selected.thinkingEfforts?.length ? 'Choose effort' : 'Reselect model')
     : displayedEffort && effortLabel(displayedEffort);
   const groups = groupModelOptions(options, model, setups);
-  const needsSelection = setups.length > 0 && (!selected || selected.available === false || selected.selectable === false);
+  const unavailable = setups.length > 0 && (!selected || selected.available === false || selected.selectable === false);
+  const needsSelection = unavailable && !(boundToRuntime && model);
   const setupLabel = groups.some(group => group.options.some(option => option.available !== false)) ? 'Choose model' : 'Connect a provider';
   const [open, setOpen] = useState(false);
   useEffect(() => { if (disabled) setOpen(false); }, [disabled]);
@@ -144,6 +145,7 @@ export function ModelSelector({ options, model, thinkingEffort, label, disabled 
           aria-label={`${label}: ${needsSelection ? setupLabel : selected ? fullModelLabel(selected) : model}${!needsSelection && effortText ? ", " + effortText + " thinking effort" : ""}`} title={selected?.detail ?? model}>
           {needsSelection ? <span>{setupLabel}</span> : <ModelLabel model={model} option={selected} group={groups.find((group) => group.options.some((option) => option.id === model))} />}
           {!needsSelection && effortText && <span className="model-effort-value">{effortText}</span>}
+          {unavailable && !needsSelection && <span className="model-effort-value">Unavailable</span>}
           <span className="model-selector-chevron"><Icon name="chevron" size={12} /></span>
         </Button>
       </DropdownMenuTrigger>
