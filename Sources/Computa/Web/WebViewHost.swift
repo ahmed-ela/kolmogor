@@ -166,7 +166,8 @@ struct WebWorkspaceView: View {
             reservesWindowTitlebar: windowAddress,
             showsNewTabButton: state.workspaceLayout.allowsBrowserSidePane,
             titlebarLeadingInset: titlebarAddress || windowTabs.isBrowserExpanded ? max(0, trafficLightClearance - sidebarWidth) : 0,
-            titlebarTrailingInset: topInset > 0 && state.workspaceLayout.allowsBrowserSidePane ? BrowserTitlebarToggle.width : 0,
+            titlebarTrailingInset: topInset > 0 && state.workspaceLayout.allowsBrowserSidePane
+                ? BrowserTitlebarToggle(state: state, tabs: windowTabs).width : 0,
             isInteractionBlocked: state.approvalGateBlocksInteraction || commandPanelPresented,
             canLoadModels: state.canRefreshWebsiteModels,
             modelSetupStatus: state.websiteModelSetupStatus(for:),
@@ -506,6 +507,7 @@ private struct CodexWebView: NSViewRepresentable {
         shell?.discardStaleComposerInput()
         shell?.sidebarWidth = railWidth
         shell?.browserCommandsAllowed = sidebarControlsEnabled
+        shell?.resizeBrowserTitlebarControls()
         shell?.trackSidebar(width: snapshot.isTaskSidebarCollapsed && sidebarControlsEnabled ? railWidth : 0)
         webView.needsLayout = true
         context.coordinator.update(snapshot: snapshot)
@@ -723,6 +725,15 @@ private final class WindowConfiguredWebView: WKWebView, ChatPasteboardSource {
         addSubview(compose)
     }
 
+    func resizeBrowserTitlebarControls() {
+        guard let state, let windowTabs,
+              let view = titlebarControls.first(where: { $0.layoutAttribute == .right })?.view else { return }
+        // AppKit sizes an accessory from its initial frame. Keep that frame and
+        // the address bar's reserved inset in sync when a window gains/loses a rail.
+        let width = BrowserTitlebarToggle(state: state, tabs: windowTabs).width
+        if view.frame.width != width { view.setFrameSize(NSSize(width: width, height: view.frame.height)) }
+    }
+
     func trackSidebar(width: CGFloat) {
         guard width != trackedWidth else { return }
         trackedWidth = width
@@ -755,7 +766,7 @@ private final class WindowConfiguredWebView: WKWebView, ChatPasteboardSource {
         let buttonWidth: CGFloat = 31
         let buttonHeight: CGFloat = 24
         let top = BrowserChromeMetrics.headerHeight(nativeInset: height, scaled: state.workspaceLayout.allowsBrowserSidePane) / 2 - buttonHeight / 2
-        let trailing = windowTabs.browserSidePaneOpen ? 6 : BrowserTitlebarToggle.width + 4
+        let trailing = windowTabs.browserSidePaneOpen ? 6 : BrowserTitlebarToggle(state: state, tabs: windowTabs).width + 4
         compose.frame = NSRect(x: bounds.maxX - trailing - buttonWidth,
                                y: isFlipped ? bounds.minY + top : bounds.maxY - top - buttonHeight,
                                width: buttonWidth, height: buttonHeight)
@@ -870,7 +881,6 @@ private final class WindowConfiguredWebView: WKWebView, ChatPasteboardSource {
 }
 
 private struct BrowserTitlebarToggle: View {
-    static let width: CGFloat = 71
     #if SWIFT_PACKAGE
     // Command-line SwiftPM copies the SVG without compiling the asset catalog.
     private static let globe: Image = {
@@ -883,6 +893,11 @@ private struct BrowserTitlebarToggle: View {
     #endif
     let state: AppState
     let tabs: WorkspaceTabs
+
+    private var showsRailToggle: Bool {
+        state.usesVerticalBrowserTabs && tabs.presentsBrowserSidePane && !tabs.showsPrimaryBrowser
+    }
+    var width: CGFloat { showsRailToggle ? 104 : 71 } // extra 31pt target + 2pt spacing
 
     var body: some View {
         HStack(spacing: 2) {
@@ -899,10 +914,29 @@ private struct BrowserTitlebarToggle: View {
             .accessibilityIdentifier("browser-expand-toggle")
             .accessibilityLabel(tabs.isBrowserExpanded ? "Restore previous layout" : "Expand browser")
             .help(tabs.isBrowserExpanded ? "Restore previous layout" : "Expand browser to fill the window")
+            if showsRailToggle { railToggle }
             browserToggle
         }
         .disabled(tabs.presentedSheet != nil || tabs.isAPIProvidersPresented || state.approvalGateBlocksInteraction)
-        .frame(width: Self.width, alignment: .leading)
+        .frame(width: width, alignment: .leading)
+    }
+
+    private var railToggle: some View {
+        let pinned = state.keepsVerticalBrowserTabsExpanded
+        return Button {
+            state.keepsVerticalBrowserTabsExpanded.toggle()
+        } label: {
+            Image(systemName: "sidebar.right")
+                .font(.system(size: 15, weight: .medium))
+                .foregroundStyle(pinned ? Color.accentColor : .secondary)
+                .frame(width: 31, height: 24)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.borderless)
+        .accessibilityIdentifier("browser-tab-rail-expand")
+        .accessibilityLabel(pinned ? "Collapse browser tab bar" : "Keep browser tab bar expanded")
+        .accessibilityValue(pinned ? "Kept expanded" : "Expands on hover")
+        .help(pinned ? "Collapse browser tab bar; expand on hover" : "Keep browser tab bar expanded")
     }
 
     private var browserToggle: some View {

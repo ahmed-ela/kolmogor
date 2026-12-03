@@ -19,7 +19,11 @@ retain their [separate qualification gates](../TODO.md#embedded-browser-agent-co
 
 ## Using browser tabs
 
-In a window with a browser side pane, click **Expand browser**, immediately left of the globe.
+With vertical browser tabs, click the sidebar icon immediately left of the globe to
+**Keep browser tab bar expanded**. Click it again to collapse the bar to icons until
+you hover over it. This is the same preference as **Settings → Vertical tab bar**.
+
+To give the page the whole window, click the separate **Expand browser** arrows in the title bar.
 The chat is hidden and the agent list shrinks to its icon rail. Hover over the rail to see
 the chat names; move away to collapse it again, or choose a chat to return to it. Click
 **Restore previous layout** to leave this mode without changing tabs or entering macOS full screen.
