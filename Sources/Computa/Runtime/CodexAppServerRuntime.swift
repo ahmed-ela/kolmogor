@@ -1619,6 +1619,7 @@ private extension CodexAppServerRuntime {
         private var isStartingServer = false
         private var isShuttingDown = false
         private var isPreparingCommandShutdown = false
+        private var shutdownCompletions: AsyncStream<AgentRestartStore.Turn>.Continuation?
         private var serverGeneration = UUID()
         private var shutdownTask: Task<RuntimeShutdownReport, Never>?
         private var visualGrounderPreparationTask: Task<Void, Never>?
@@ -2057,7 +2058,7 @@ private extension CodexAppServerRuntime {
             // Revoke desktop authority before awaiting owned command cleanup.
             for taskID in Array(computerV2Sessions.keys) { discardComputerV2Session(taskID: taskID, trigger: .shutdown) }
             let task = Task {
-                await self.prepareCommandShutdown()
+                await self.prepareCommandShutdown(restarting: candidates)
                 self.isShuttingDown = true
                 self.serverFailed(RuntimeError.serverStopped)
                 let report = await self.finishShutdown()
@@ -2080,7 +2081,10 @@ private extension CodexAppServerRuntime {
         }
         #endif
 
-        private func prepareCommandShutdown() async {
+        private func prepareCommandShutdown(restarting candidates: [AgentRestartStore.Turn]) async {
+            let completions = AsyncStream<AgentRestartStore.Turn>.makeStream()
+            shutdownCompletions = completions.continuation
+            defer { shutdownCompletions = nil; completions.continuation.finish() }
             for cleanup in Array(manualWebCleanupTasks.values) { _ = await cleanup.value }
             let deadline = ContinuousClock.now.advanced(by: .seconds(10))
             for cleanup in Array(terminalCommandCleanups.values) { _ = await cleanup.task.value }
@@ -2101,6 +2105,24 @@ private extension CodexAppServerRuntime {
                 } catch {
                     childCleanupIssues.append("Background command termination unconfirmed: " + error.localizedDescription)
                 }
+            }
+            // turn/interrupt acknowledges the request, not the saved terminal
+            // turn. Stopping the child at that ACK can strand an inProgress
+            // rollout that cold recovery correctly refuses to run twice.
+            let pending = candidates.filter { turnIdentity.activeTurnID(for: $0.taskID) == $0.turnID }
+            guard !pending.isEmpty else { return }
+            let until = min(deadline, ContinuousClock.now.advanced(by: .seconds(2)))
+            await withTaskGroup(of: Void.self) { group in
+                group.addTask {
+                    var remaining = pending
+                    for await turn in completions.stream {
+                        remaining.removeAll { $0 == turn }
+                        if remaining.isEmpty { return }
+                    }
+                }
+                group.addTask { try? await Task.sleep(until: until, clock: .continuous) }
+                _ = await group.next()
+                group.cancelAll()
             }
         }
 
@@ -4167,6 +4189,7 @@ private extension CodexAppServerRuntime {
                            Set(receipt.cliCompletedItems ?? []).isSubset(of: parsed.completedItems), turnIdentity.activeTurnID(for: taskID) == nil {
                             tasks[index].status = .waiting
                             tasks[index].restartInterruptedTurnID = candidate
+                            tasks[index].restartRequiresReceipt = true
                             tasks[index].restartModelFromReceipt = tasksWithUnknownPersistedModel.contains(taskID)
                         }
                     } else if tasks[index].status == .waiting, let interrupted = parsed.restartInterruptedTurnID {
@@ -4507,6 +4530,9 @@ private extension CodexAppServerRuntime {
             case "turn/completed":
                 let turn = params["turn"] as? [String: Any]
                 guard turnIdentity.complete(taskID: taskID, turnID: turn?["id"] as? String) else { return }
+                if let turnID = turn?["id"] as? String {
+                    shutdownCompletions?.yield(.init(taskID: taskID, threadID: threadID, turnID: turnID))
+                }
                 try? invalidateCrashRecovery(taskID)
                 if let turnID = turn?["id"] as? String {
                     for entry in fileChangeTranscripts[taskID]?.finishUnconfirmed(turnID: turnID) ?? [] {

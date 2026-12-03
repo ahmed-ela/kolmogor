@@ -139,6 +139,8 @@ The app checks the saved turn and tool outcomes before continuing. Pending appro
 
 Queued follow-ups are separate from the interrupted turn. After relaunch they start paused. If the same chat accepts its continuation and its queue was running before quit, the queue can send its next message after that turn finishes. A manually paused queue, a queue with a failed or uncertain send, or a queue without a confirmed continuation stays paused for review. A “running” status by itself is not confirmation.
 
+If the runtime confirms an interrupted request but no automatic handoff was saved, **Continue current request** resumes that request in the same conversation. It does not send the first queued message. **Start queued messages** and each message’s Send action are separate, explicit choices. If Kolmogor cannot verify the interruption or its tool outcomes it will not offer a one-click continuation.
+
 Website and API models using the bundled engine save a checkpoint while waiting for a model reply. Kolmogor removes it from disk before passing the reply to the engine for execution. After an unexpected exit, an eligible agent can continue from its last confirmed step, including after a model switch.
 
 For installed Codex CLI and reloadable ACP sessions (such as Claude Code or Antigravity), Kolmogor checks that the old process group is gone. Codex must corroborate the latest unfinished turn and settled tool results. ACP must replay the matching request and the same confirmed tool IDs; missing history, a possibly final reply, or an uncertain action leaves continuation to you. Pending approvals and host-tool invocations are not replayed.

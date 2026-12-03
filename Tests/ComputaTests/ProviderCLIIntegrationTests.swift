@@ -478,6 +478,7 @@ final class ProviderCLIIntegrationTests: XCTestCase {
             elif method=="session/load": session=p["sessionId"]; result={}
             elif method=="session/prompt":
                 word=p["prompt"][0]["text"]; pending=m["id"]
+                with (Path(__file__).parent/"dispatch.jsonl").open("a") as f: f.write(json.dumps([session,word])+"\n")
                 if word in ("safe","unconfirmed","noack","manual"):
                     if word in ("safe","unconfirmed"):
                         with (Path(__file__).parent/word).open("a") as f: f.write("one\n")
@@ -536,6 +537,81 @@ final class ProviderCLIIntegrationTests: XCTestCase {
             XCTAssertEqual(try String(contentsOf: root.appendingPathComponent(word), encoding: .utf8), "one\n")
         }
         _ = await fresh.shutdown()
+        try await Self.verifyQuitWhileThinkingAndQueued(usingFixtureAt: root)
+    }
+
+    /// Use the shipping AppState -> SelectableCodexRuntime -> ACP subprocess path,
+    /// destroy the host, and reopen against the same disposable on-disk state.
+    @MainActor
+    private static func verifyQuitWhileThinkingAndQueued(usingFixtureAt root: URL) async throws {
+        var config = CodexAppServerRuntime.Configuration.localQwen
+        config.codexHomePath = root.appendingPathComponent("relaunch-home").path
+        config.workspacePath = root.path
+        let suiteName = "ComputaTests.QuitRecovery." + UUID().uuidString
+        let prefs = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { prefs.removePersistentDomain(forName: suiteName) }
+        prefs.set("askEveryTime", forKey: "HeyDash.accessMode")
+        let queue = QueuedPromptStore(fileURL: root.appendingPathComponent("private-queue/queue.json"))
+        let id = UUID().uuidString
+        let log = root.appendingPathComponent("dispatch.jsonl")
+        func rows() throws -> [[String]] {
+            try Data(contentsOf: log).split(separator: 10).map { try JSONDecoder().decode([String].self, from: Data($0)) }
+        }
+        let priorCount = try rows().count
+        func launch() -> AppState {
+            let runtime = SelectableCodexRuntime(configuration: config, providerCLISearchDirectories: [root.path, "/usr/bin"])
+            let state = AppState(tasks: [], runtime: runtime, preferences: prefs, queuedPromptStore: queue)
+            state.startRuntimeIfNeeded()
+            return state
+        }
+        func wait(_ description: @autoclosure () -> String, _ condition: () throws -> Bool) async throws {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(20))
+            while try !condition() {
+                if ContinuousClock.now >= deadline { throw AgentCLIError.protocolError("Relaunch fixture timed out: " + description()) }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+        }
+        do {
+            let state = launch()
+            do {
+                try await wait("initial connection: " + String(describing: state.connectionState)) {
+                    if case .connected = state.connectionState { return true }; return false
+                }
+                state.tasks.append(.init(id: id, title: "Thinking", summary: "", status: .draft,
+                    workspace: root.path, model: ProviderCLI.antigravity.modelID, entries: []))
+                let accepted = await state.submit(prompt: "safe", toTaskID: id)
+                XCTAssertTrue(accepted)
+                try await wait("initial tool receipt: " + String(describing: state.tasks.last?.entries.map(\.title))) {
+                    state.tasks.first(where: { $0.id == id })?.entries.contains(where: { $0.toolEvent?.status == .succeeded }) == true
+                }
+                let queued = await state.submitOrQueue(prompt: "after original finishes", toTaskID: id)
+                XCTAssertTrue(queued)
+                let saved = try XCTUnwrap(queue.load()[id.lowercased()])
+                XCTAssertFalse(saved.paused)
+                XCTAssertEqual(saved.prompts.map(\.text), ["after original finishes"])
+            } catch { _ = await state.shutdownRuntime(); throw error }
+            let report = await state.shutdownRuntime()
+            XCTAssertTrue(report.succeeded, report.issues.description)
+            XCTAssertEqual(report.interruptedTurns.map(\.threadID), [id])
+        }
+        let reopened = launch()
+        do {
+            try await wait("restored status: " + String(describing: reopened.tasks.map(\.status))
+                + ", entries: " + String(describing: reopened.tasks.first?.entries.map(\.title))
+                + ", additional dispatches: " + String((try? rows().count - priorCount) ?? -1)) {
+                try rows().count >= priorCount + 3 && reopened.tasks.first(where: { $0.id == id })?.status == .completed
+            }
+            let dispatches = Array(try rows().dropFirst(priorCount))
+            XCTAssertEqual(dispatches.count, 3)
+            XCTAssertEqual(Set(dispatches.map { $0[0] }).count, 1, "The provider session must not change")
+            XCTAssertEqual(dispatches.first?[1], "safe")
+            XCTAssertTrue(dispatches[1][1].hasPrefix(AgentRestartStore.continuation))
+            XCTAssertTrue(dispatches[1][1].contains("Synthetic write"))
+            XCTAssertEqual(dispatches.last?[1], "after original finishes")
+            XCTAssertEqual(try String(contentsOf: root.appendingPathComponent("safe"), encoding: .utf8), "one\none\n")
+            XCTAssertTrue(reopened.queuedPrompts[id]?.isEmpty == true)
+        } catch { _ = await reopened.shutdownRuntime(); throw error }
+        _ = await reopened.shutdownRuntime()
     }
 
     @MainActor

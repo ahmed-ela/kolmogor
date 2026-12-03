@@ -391,6 +391,18 @@ final class RuntimeStreamingTests: XCTestCase {
         }
     }
 
+    func testQuitDuringThinkingAllowsEngineToPersistItsInterruptedTurnAfterRPCAcknowledgement() async throws {
+        try await withHarness(scenario: "quit-during-thinking") { harness in
+            try await harness.submit()
+            try await self.waitFor("thinking turn") { harness.audit.measuredTokens == 1_000 }
+            let report = await harness.runtime.shutdown()
+            XCTAssertTrue(report.succeeded, report.issues.description)
+            XCTAssertEqual(report.interruptedTurns.count, 1)
+            XCTAssertTrue(harness.markerExists("interruption-persisted"),
+                          "A turn/interrupt RPC reply is not the durable terminal turn event")
+        }
+    }
+
     func testTerminalCommandFailureCleansOwnedSessionBeforePublishingItsOutcome() async throws {
         for scenario in ["command-terminal-error", "command-terminal-failed", "command-terminal-interrupted"] {
             let expectedStatus: TaskStatus = scenario == "command-terminal-interrupted" ? .waiting : .failed

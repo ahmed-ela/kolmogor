@@ -133,6 +133,7 @@ actor ProviderCLIChats {
                        && $0.turnID == turn && $0.model == row.task.model }) {
                     row.task.status = .waiting
                     row.task.restartInterruptedTurnID = turn
+                    row.task.restartRequiresReceipt = true
                     row.task.entries += (row.crashTools ?? [:]).values.sorted { $0.timestamp < $1.timestamp }
                 } else {
                     row.task.status = .failed
@@ -422,6 +423,7 @@ actor ProviderCLIChats {
             var task = saved?.task ?? AgentTask(id: id, runtimeThreadID: id, title: String(prompt.prefix(72)),
                 summary: prompt, status: .running, workspace: directory.path, model: modelID, entries: [])
             task.restartInterruptedTurnID = nil
+            task.restartRequiresReceipt = nil
             task.model = modelID
             task.status = .running
             task.updatedAt = .now

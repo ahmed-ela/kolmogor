@@ -1062,6 +1062,46 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
     }
 
     @MainActor
+    func testContinueControlInChatDispatchesOriginalWorkNotQueuedFollowUp() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let queue = QueuedPromptStore(fileURL: root.appendingPathComponent("queue.json"))
+        let id = UUID().uuidString.lowercased()
+        var row = AgentTask(id: id, runtimeThreadID: id, title: "Example", summary: "", status: .waiting,
+            workspace: "/synthetic", model: "model", entries: [.init(kind: .user, title: "You", body: "Current work", turnID: "t1")])
+        row.restartInterruptedTurnID = "t1"
+        try queue.save([id: .init(prompts: [.init(text: "Follow-up")], paused: true, updatedAtMs: 1)])
+        let runtime = RestartTestRuntime(store: .init(directory: root.appendingPathComponent("receipts")), rows: [row])
+        let session = EmbeddedBrowserSession(persistent: false)
+        let state = AppState(tasks: [], runtime: runtime, preferences: isolatedTestPreferences(), queuedPromptStore: queue, browserSession: session)
+        await state.startRuntime()
+        state.selectTask(id)
+        let host = NSHostingView(rootView: WebWorkspaceView(state: state))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1000, height: 680), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer { window.close() }
+        await settleLayout(host)
+        let chat = try XCTUnwrap(nativeViews(in: host).compactMap { $0 as? WKWebView }.first {
+            $0.configuration.urlSchemeHandler(forURLScheme: WebUIResourceLocator.scheme) != nil
+        })
+        let control = "Array.from(document.querySelectorAll('.composer-zone button')).find(b => b.textContent.trim() === 'Continue current request')"
+        let visible = await waitForScriptBool(on: chat, script: "Boolean(" + control + ") && !document.querySelector('.queue-resume-button')")
+        XCTAssertTrue(visible)
+        if visible {
+            _ = try await chat.evaluateJavaScript(control + ".click(); true")
+            let consumed = await waitForScriptBool(on: chat, script: "!(" + control + ")")
+            XCTAssertTrue(consumed)
+            let calls = await runtime.submissions
+            XCTAssertEqual(calls.map(\.authority), ["Current work"])
+            XCTAssertEqual(calls.map(\.prompt), [AgentRestartStore.continuation])
+            XCTAssertEqual(state.queuedPrompts[id]?.map(\.text), ["Follow-up"])
+            XCTAssertTrue(state.pausedQueueTaskIDs.contains(id), "An explicit queue pause survives the click")
+        }
+        _ = await state.shutdownRuntime()
+    }
+
+    @MainActor
     func testSendNowInSecondQueueRowAfterErrorStartsOnlyThatPrompt() async throws {
         try await verifySecondQueueRow(afterFailure: true)
     }

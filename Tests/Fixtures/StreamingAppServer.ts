@@ -143,6 +143,10 @@ input.on('line', line => {
       }
       result(request.id, { turn: { id: turnId, status: 'inProgress' } });
       notify('turn/started', { turn: { id: turnId, status: 'inProgress' } });
+      if (scenario === 'quit-during-thinking') {
+        fence(turnId, 1_000);
+        break;
+      }
       if (scenario.startsWith('command-terminal-prior') && turnCount > 1) {
         command(turnId, 'inProgress', { processId: '4322' }, 'command-item-two');
         fence(turnId, 1_002);
@@ -391,6 +395,14 @@ input.on('line', line => {
       break;
     }
     case 'turn/interrupt': {
+      if (scenario === 'quit-during-thinking') {
+        result(request.id); // Request accepted; the rollout has not been finalized yet.
+        setTimeout(() => {
+          mark('interruption-persisted');
+          completeTurn(currentTurn, 'interrupted');
+        }, 350);
+        break;
+      }
       if (scenario === 'command-raced-stop') {
         completeTurn(currentTurn);
         emit({ id: request.id, error: { code: -32600, message: 'No active turn to interrupt.' } });
