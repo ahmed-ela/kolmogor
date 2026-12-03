@@ -21,9 +21,11 @@ describe('unified activity disclosure', () => {
     expect(html).toContain('Working…');
     expect(html).toContain('aria-label="Activity"');
     expect(html).toContain('aria-live="off"');
-    expect(html).toContain('<strong>Reasoning</strong>');
-    expect(html).toContain('&lt;script&gt;');
-    expect(html).not.toMatch(/<script\b/);
+    expect(html).not.toContain('<strong>Reasoning</strong>');
+    const expanded = render(group(), true);
+    expect(expanded).toContain('<strong>Reasoning</strong>');
+    expect(expanded).toContain('&lt;script&gt;');
+    expect(expanded).not.toMatch(/<script\b/);
   });
   test('final answer remains collapsed while the turn is still running', () => {
     expect(render(group({ hasFinalAnswer: true }))).not.toMatch(/<details[^>]*\sopen(?:=|\s|>)/);
@@ -40,7 +42,7 @@ describe('unified activity disclosure', () => {
     expect(html).not.toContain('Thoughts');
   });
   test('a new live turn has one waiting placeholder before its first activity', () => {
-    expect(render(group({ entries: [] }))).toContain('Preparing response…');
+    expect(render(group({ entries: [] }), true)).toContain('Preparing response…');
   });
   test('the supplied clock replaces the fallback and stays inside the clickable header', () => {
     const Clock = () => h('span', { className: 'reasoning-label', children: 'Working for 12s' });

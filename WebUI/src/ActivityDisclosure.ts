@@ -33,7 +33,7 @@ export function ActivityDisclosure({ group, time, manualOpen, onOpenChange, labe
             h('span', { className: 'message-time', children: time })],
         }),
         h('div', { className: 'activity-body', role: 'region', 'aria-label': 'Activity', 'aria-live': 'off',
-          children: group.entries.length ? children : h('span', { className: 'activity-placeholder', children: 'Preparing response…' }) }),
+          children: !open ? null : group.entries.length ? children : h('span', { className: 'activity-placeholder', children: 'Preparing response…' }) }),
       ],
     }),
   });
