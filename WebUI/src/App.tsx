@@ -367,9 +367,9 @@ function PromptQueue({ task }: { task: TaskSnapshot }) {
     >
       <div className="queue-header">
         <div><strong>Up next</strong><span>{task.queuedPrompts.length}</span>{!expanded && editDraft && <span>Editing</span>}</div>
-        {task.queuePaused ? (
+        {task.queuePaused && !task.interruptedTurnID ? (
           <Button variant="outline" size="sm" className="queue-resume-button" onClick={() => post({ action: 'resumeQueue', taskID: task.id })}>
-            <Icon name="resume" size={13} /> Resume queue
+            <Icon name="resume" size={13} /> {task.isBusy ? 'Run queue after this turn' : 'Start queued messages'}
           </Button>
         ) : null}
         <button type="button" className="queue-disclosure" aria-controls={listID} aria-expanded={expanded}
@@ -385,7 +385,8 @@ function PromptQueue({ task }: { task: TaskSnapshot }) {
             ? 'Delivery is uncertain and may already have happened. Review this message before resuming or resending.'
             : hasFailure
               ? 'The message was not sent. After fixing the error, send one message or resume the queue.'
-              : 'The queue is paused. Send one message or resume the queue.'}</span>
+              : task.interruptedTurnID ? 'Your follow-ups are still queued. Sending a queued message starts a different request.'
+                : 'The queue is paused. Starting it sends the next queued message.'}</span>
         </div>
       ) : null}
       <div id={listID} className="queue-list" hidden={!expanded}
@@ -596,6 +597,9 @@ function Composer({
   return (
     <div className="composer-zone">
       <WebsiteSessionCleanupControl task={task} blocked={snapshot.pendingApprovalCount > 0} post={post} />
+      {task.manualRestartTurnID && <Button variant="outline" size="sm" onClick={() => {
+        if (task.manualRestartTurnID) post({ action: 'continueInterruptedRequest', taskID: task.id, turnID: task.manualRestartTurnID });
+      }}><Icon name="resume" size={13} /> Continue current request</Button>}
       {task.queuedPrompts.length > 0 && <PromptQueue key={task.id} task={task} />}
       <div className="composer-shell">
         {imageDraft && <div className="composer-image">

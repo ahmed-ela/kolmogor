@@ -125,6 +125,8 @@ export interface TaskSnapshot {
   entries: EntrySnapshot[];
   queuedPrompts: QueuedPromptSnapshot[];
   queuePaused: boolean;
+  interruptedTurnID?: string;
+  manualRestartTurnID?: string;
   canStartQueuedTurn: boolean;
   canSteer: boolean;
   isBusy: boolean;
@@ -284,6 +286,7 @@ export type NativeAction =
   | { action: 'moveQueuedPrompt'; taskID: string; id: string; beforeID: string | null }
   | { action: 'sendQueuedPrompt' | 'steerQueuedPrompt'; taskID: string; id: string }
   | { action: 'resumeQueue'; taskID: string }
+  | { action: 'continueInterruptedRequest'; taskID: string; turnID: string }
   | { action: 'toggleInspector' }
   | { action: 'setTaskSidebarPeeked'; peeked: boolean }
   | { action: 'setTaskSidebarCollapsed'; collapsed: boolean }

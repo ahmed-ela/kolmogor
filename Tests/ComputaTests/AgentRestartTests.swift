@@ -4,6 +4,74 @@ import XCTest
 
 @MainActor
 final class AgentRestartTests: XCTestCase {
+    func testQuitRecoveryContinuesRuntimeRequestDespiteDisplayOnlyFirstMessageHistory() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = AgentRestartStore(directory: root.appendingPathComponent("restart"))
+        let first = FirstMessageStore(directory: root.appendingPathComponent("first"))
+        let queues = QueuedPromptStore(fileURL: root.appendingPathComponent("queue.json"))
+        let local = UUID(), id = UUID().uuidString.lowercased()
+        let request = "Finish the original calculation"
+        var row = AgentTask(id: id, runtimeThreadID: id, title: "Calculator", summary: "", status: .waiting,
+            workspace: "/synthetic", model: "model", entries: [.init(kind: .user, title: "You", body: request, turnID: "t1")])
+        row.restartInterruptedTurnID = "t1"
+        try first.save(.init(localID: local, threadID: id, metadata: .init(row), entries: [
+            .init(kind: .user, title: "You", body: "Earlier undelivered request"),
+            .init(kind: .system, title: "Prompt not delivered", body: ""),
+            .init(kind: .user, title: "You", body: request)]))
+        try queues.save([id: .init(prompts: [.init(text: "Separate follow-up")], paused: false, updatedAtMs: 1)])
+        try store.save(.init(threadID: id, turnID: "t1", model: "model", accessMode: .fullAccess,
+            requestDigest: AgentRestartStore.digest(request)))
+        let runtime = RestartTestRuntime(store: store, rows: [row], first: first)
+        let state = AppState(tasks: [], runtime: runtime, preferences: isolatedTestPreferences(), queuedPromptStore: queues)
+        await state.startRuntime()
+        let calls = await runtime.submissions
+        XCTAssertEqual(calls.map(\.authority), [request])
+        XCTAssertEqual(calls.map(\.prompt), [AgentRestartStore.continuation])
+        XCTAssertFalse(state.pausedQueueTaskIDs.contains(id))
+        XCTAssertEqual(state.tasks.first?.entries.filter { $0.kind == .user }.map(\.body),
+                       ["Earlier undelivered request", request], "Continuation is not a new human message")
+        XCTAssertEqual(state.queuedPrompts[id]?.map(\.text), ["Separate follow-up"])
+        _ = await state.shutdownRuntime()
+    }
+
+    func testResumeDoesNotDispatchQueueHeadOverAnInterruptedTurn() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = AgentRestartStore(directory: root.appendingPathComponent("restart"))
+        let queues = QueuedPromptStore(fileURL: root.appendingPathComponent("queue.json"))
+        let id = UUID().uuidString.lowercased()
+        var row = AgentTask(id: id, runtimeThreadID: id, title: "Example", summary: "", status: .waiting,
+            workspace: "/synthetic", model: "model", entries: [.init(kind: .user, title: "You", body: "Current work", turnID: "t1")])
+        row.restartInterruptedTurnID = "t1"
+        try queues.save([id: .init(prompts: [.init(text: "Separate follow-up")], paused: false, updatedAtMs: 1)])
+        let runtime = RestartTestRuntime(store: store, rows: [row])
+        let state = AppState(tasks: [], runtime: runtime, preferences: isolatedTestPreferences(), queuedPromptStore: queues)
+        await state.startRuntime()
+        _ = await state.resumeQueue(taskID: id)
+        let calls = await runtime.submissions
+        XCTAssertFalse(calls.contains { $0.prompt == "Separate follow-up" })
+        XCTAssertEqual(state.queuedPrompts[id]?.map(\.text), ["Separate follow-up"])
+        XCTAssertEqual(state.manualRestartTurnID(for: id), "t1")
+        let stale = await state.continueInterruptedRequest(taskID: id, turnID: "another-turn")
+        XCTAssertFalse(stale)
+        let continued = await state.continueInterruptedRequest(taskID: id, turnID: "t1")
+        XCTAssertTrue(continued)
+        let secondClick = await state.continueInterruptedRequest(taskID: id, turnID: "t1")
+        XCTAssertFalse(secondClick)
+        let resumed = await runtime.submissions
+        XCTAssertEqual(resumed.map(\.authority), ["Current work"])
+        XCTAssertEqual(resumed.map(\.prompt), [AgentRestartStore.continuation])
+        XCTAssertEqual(state.tasks.first?.entries.filter { $0.kind == .user }.map(\.body), ["Current work"])
+        XCTAssertEqual(state.queuedPrompts[id]?.map(\.text), ["Separate follow-up"])
+        state.apply(.taskStatusChanged(taskID: id, status: .completed))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        while state.queuedPrompts[id]?.isEmpty == false && ContinuousClock.now < deadline { await Task.yield() }
+        let finished = await runtime.submissions
+        XCTAssertEqual(finished.map(\.prompt), [AgentRestartStore.continuation, "Separate follow-up"])
+        _ = await state.shutdownRuntime()
+    }
+
     func testStitchedSwitchedAgentContinuesOnlyActiveBackendOnce() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -163,13 +231,16 @@ final class AgentRestartTests: XCTestCase {
     }
 }
 
-private actor RestartTestRuntime: AgentRuntimeClient {
+actor RestartTestRuntime: AgentRuntimeClient {
     nonisolated let providerName = "Restart fixture"
     nonisolated let restartStore: AgentRestartStore?
+    nonisolated let firstMessageStore: FirstMessageStore?
     let rows: [AgentTask]
     var submissions: [(id: String, prompt: String, authority: String?)] = []
 
-    init(store: AgentRestartStore, rows: [AgentTask]) { self.restartStore = store; self.rows = rows }
+    init(store: AgentRestartStore, rows: [AgentTask], first: FirstMessageStore? = nil) {
+        self.restartStore = store; self.rows = rows; self.firstMessageStore = first
+    }
     func loadTasks() async throws -> [AgentTask] { rows }
     nonisolated func events() -> AsyncStream<AgentRuntimeEvent> { AsyncStream { $0.finish() } }
     func submit(prompt: String, toTaskID id: String, modelID: String) async throws {

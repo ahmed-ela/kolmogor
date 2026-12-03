@@ -162,6 +162,7 @@ struct AgentTask: Identifiable, Hashable, Codable, Sendable {
     /// Latest turn for which the runtime can verify an interruption and settled tool state.
     var restartInterruptedTurnID: String?
     var restartModelFromReceipt: Bool?
+    var restartRequiresReceipt: Bool?
     var historyLoadError: String?
     var title: String
     var summary: String
@@ -220,6 +221,7 @@ struct AgentTask: Identifiable, Hashable, Codable, Sendable {
         )
         copy.restartInterruptedTurnID = restartInterruptedTurnID
         copy.restartModelFromReceipt = restartModelFromReceipt
+        copy.restartRequiresReceipt = restartRequiresReceipt
         copy.historyLoadError = historyLoadError
         return copy
     }

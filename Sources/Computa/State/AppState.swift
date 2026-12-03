@@ -48,6 +48,13 @@ final class AppState {
     @ObservationIgnored private var queuedPromptStoreLoaded = true
     @ObservationIgnored private var persistedQueueRecords: [String: QueuedPromptStore.TaskQueue] = [:]
     @ObservationIgnored private var restoredUnpausedQueueKeys: Set<String> = []
+    // Only cold, backend-confirmed interrupted turns can offer manual continuation.
+    // Keep the UI snapshot separate: local delivery notices aren't execution evidence.
+    private struct RestartCandidate {
+        let snapshot: AgentTask
+        let evidence: AgentTask
+    }
+    private var manualRestartCandidates: [String: RestartCandidate] = [:]
     @ObservationIgnored private var queueSyncTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var startupQueueSyncTask: Task<Void, Never>?
     private(set) var queuedPromptPersistenceFailed = false
@@ -2443,10 +2450,12 @@ final class AppState {
                 return key
             }
             let restartReceipts: [AgentRestartStore.Receipt]
-            do { restartReceipts = try runtime.restartStore?.pending() ?? [] }
+            let receiptsReadable: Bool
+            do { restartReceipts = try runtime.restartStore?.pending() ?? []; receiptsReadable = true }
             catch {
                 Self.unreadLog.error("Agent restart receipts could not be read")
                 restartReceipts = []
+                receiptsReadable = false
             }
             let savedSwitches = modelSwitchTranscriptStore.loadAll()
             let committedSuperseded = Set(savedSwitches.filter { $0.pendingSourceThreadID == nil }
@@ -2463,6 +2472,7 @@ final class AppState {
                 excluding: workspaceWindows.primary.deletedAgentIDs.union(committedSuperseded),
                 eagerFirstPage: eagerFirstPage)
             guard !Task.isCancelled, !isShuttingDown else { return }
+            var candidates: [String: RestartCandidate] = [:]
             if taskSnapshotRevision == snapshotRevisionBeforeLoading {
                 loadModelSwitchRecords(history: history.tasks)
                 let hidden = workspaceWindows.primary.deletedAgentIDs.union(modelSwitchSupersededIDs())
@@ -2473,17 +2483,30 @@ final class AppState {
                     stitchModelSwitchHistory(onto: &stitched)
                     return stitched
                 }
-                restoreStartupTasks(filteredTasks, replacing: tasksBeforeLoading,
+                let unchanged = restoreStartupTasks(filteredTasks, replacing: tasksBeforeLoading,
                                     selectionRevisionBeforeLoading: selectionRevisionBeforeLoading)
+                for evidence in filteredTasks where evidence.restartInterruptedTurnID != nil && unchanged.contains(evidence.id) {
+                    guard let thread = evidence.runtimeThreadID, evidence.historyLoadError == nil,
+                          let snapshot = tasks.first(where: { $0.id == evidence.id }) else { continue }
+                    candidates[thread] = RestartCandidate(snapshot: snapshot, evidence: evidence)
+                }
             }
             guard !Task.isCancelled, !isShuttingDown else { return }
             connectionState = .connected(provider: runtime.providerName)
             // Restore each eligible turn before idle model discovery can recycle a CLI.
+            let receiptThreads = Set(restartReceipts.map(\.threadID))
             if let store = runtime.restartStore {
                 for receipt in restartReceipts {
                     guard !isShuttingDown, !Task.isCancelled else { return }
-                    await resumeInterruptedAgent(receipt, store: store, loaded: history.tasks)
+                    // A temporary read failure isn't evidence that the turn is stale.
+                    if history.tasks.contains(where: { $0.runtimeThreadID == receipt.threadID && $0.historyLoadError != nil }) { continue }
+                    await resumeInterruptedAgent(receipt, store: store, candidate: candidates[receipt.threadID])
                 }
+            }
+            for (thread, candidate) in candidates where receiptsReadable && !receiptThreads.contains(thread) && candidate.evidence.restartModelFromReceipt != true
+                && candidate.evidence.restartRequiresReceipt != true && candidate.snapshot.model == candidate.evidence.model
+                && candidate.snapshot.status == .waiting && Self.interruptedWork(in: candidate.evidence, digest: nil) != nil {
+                manualRestartCandidates[candidate.snapshot.id] = candidate
             }
             restoredUnpausedQueueKeys.removeAll()
             startRemoteQueueSync()
@@ -2515,33 +2538,24 @@ final class AppState {
     }
 
     private func resumeInterruptedAgent(_ receipt: AgentRestartStore.Receipt, store: AgentRestartStore,
-                                        loaded: [AgentTask]) async {
-        // Compare the cold history with the current UI snapshot. A newer send, a
-        // model change, an uncertain tool, or a finished turn invalidates the handoff.
-        let restored = loaded.first { $0.runtimeThreadID == receipt.threadID }.map { raw in
-            var restored = raw
-            stitchModelSwitchHistory(onto: &restored)
-            restoreThinkingSelection(&restored)
-            return restored
-        }
+                                        candidate: RestartCandidate?) async {
         do { guard try store.claim(receipt) else { return } }
         catch {
             Self.unreadLog.error("Agent restart receipt could not be claimed")
             return
         }
-        guard let restored, let index = tasks.firstIndex(where: { $0.id == restored.id }),
-              tasks[index] == restored, restored.status == .waiting,
+        guard let candidate else { return }
+        let restored = candidate.evidence
+        guard let index = tasks.firstIndex(where: { $0.id == restored.id }),
+              tasks[index] == candidate.snapshot, candidate.snapshot.status == .waiting, restored.status == .waiting,
               restored.restartInterruptedTurnID == receipt.turnID, !isBusy(taskID: restored.id),
-              restored.model == receipt.model || restored.restartModelFromReceipt == true,
+              candidate.snapshot.model == receipt.model || restored.restartModelFromReceipt == true,
               receipt.accessMode == .fullAccess || accessMode == .askEveryTime,
-              let original = restored.entries.lastIndex(where: {
-                  $0.kind == .user && AgentRestartStore.digest($0.body) == receipt.requestDigest
-              }), let continuation = AgentRestartStore.continuation(for: restored.entries[original...]) else { return }
-        let request = restored.entries[original].body
+              let work = Self.interruptedWork(in: restored, digest: receipt.requestDigest) else { return }
         tasks[index].model = receipt.model
-        let accepted = await AgentRestartStore.$originalRequest.withValue(request) {
+        let accepted = await AgentRestartStore.$originalRequest.withValue(work.request.body) {
             await AgentRestartStore.$recoveringExternalTurn.withValue(receipt.cliProcessGroup == nil ? nil : receipt.turnID) {
-                await submit(prompt: continuation, toTaskID: restored.id)
+                await submitDelivery(prompt: work.continuation, toTaskID: restored.id, continuing: work.request.id).wasDelivered
             }
         }
         // A busy status alone is not proof that this particular turn resumed.
@@ -2550,6 +2564,55 @@ final class AppState {
               let key = QueuedPromptStore.canonicalKey(receipt.threadID), restoredUnpausedQueueKeys.contains(key),
               queuedPrompts[restored.id]?.isEmpty == false else { return }
         pausedQueueTaskIDs.remove(restored.id)
+        persistQueuedPrompts(for: restored.id)
+    }
+
+    private static func interruptedWork(in evidence: AgentTask, digest: String?) -> (request: TimelineEntry, continuation: String)? {
+        guard let turn = evidence.restartInterruptedTurnID,
+              let latest = evidence.entries.lastIndex(where: { $0.kind == .user }),
+              evidence.entries[latest].turnID == turn else { return nil }
+        var original = latest
+        if let digest {
+            // Across repeated relaunches only a chain of our exact continuation
+            // instructions may intervene, never a different human request.
+            guard let authority = evidence.entries.lastIndex(where: {
+                $0.kind == .user && AgentRestartStore.digest($0.body) == digest
+            }) else { return nil }
+            original = authority
+            for i in (authority + 1)..<(latest + 1) where evidence.entries[i].kind == .user {
+                guard evidence.entries[i].body == AgentRestartStore.continuation(for: evidence.entries[authority..<i]) else { return nil }
+            }
+        } else if evidence.entries[original].body.hasPrefix(AgentRestartStore.continuation) { return nil }
+        guard let continuation = AgentRestartStore.continuation(for: evidence.entries[original...]) else { return nil }
+        return (evidence.entries[original], continuation)
+    }
+
+    func manualRestartTurnID(for id: String) -> String? {
+        guard let candidate = manualRestartCandidates[id], !isShuttingDown, !isBusy(taskID: id),
+              case .connected = connectionState,
+              tasks.first(where: { $0.id == id }) == candidate.snapshot else { return nil }
+        return candidate.evidence.restartInterruptedTurnID
+    }
+
+    @discardableResult
+    func continueInterruptedRequest(taskID: String, turnID: String) async -> Bool {
+        guard manualRestartTurnID(for: taskID) == turnID, let candidate = manualRestartCandidates.removeValue(forKey: taskID),
+              let work = Self.interruptedWork(in: candidate.evidence, digest: nil) else { return false }
+        let key = canonicalQueueKey(for: taskID)
+        let before = key.flatMap { persistedQueueRecords[$0] }
+        // Without a durable receipt we don't know the previous permission mode.
+        // A human can continue the request, but cannot silently inherit Full Access.
+        let accepted = await AgentRestartStore.$originalRequest.withValue(work.request.body) {
+            await submitDelivery(prompt: work.continuation, toTaskID: taskID, continuing: work.request.id,
+                                 recoveryAccess: .askEveryTime).wasDelivered
+        }
+        if accepted, !isShuttingDown, activeTurnTaskIDs.contains(taskID), let key, let before,
+           !before.paused, !before.prompts.isEmpty, before == persistedQueueRecords[key],
+           before.prompts.allSatisfy({ $0.status == .queued }) {
+            pausedQueueTaskIDs.remove(taskID)
+            persistQueuedPrompts(for: taskID)
+        }
+        return accepted
     }
 
     func prepareWorkspaceForQuit() {
@@ -2691,7 +2754,7 @@ final class AppState {
     }
 
     private func restoreStartupTasks(_ loadedTasks: [AgentTask], replacing baseline: [AgentTask],
-                                     selectionRevisionBeforeLoading: UInt64) {
+                                     selectionRevisionBeforeLoading: UInt64) -> Set<String> {
         let baselineByID = Dictionary(uniqueKeysWithValues: baseline.map { ($0.id, $0) })
         let currentIDs = Set(tasks.map(\.id))
         let removedIDs = Set(baselineByID.keys).subtracting(currentIDs)
@@ -2710,6 +2773,7 @@ final class AppState {
         replaceTasks(with: restoredTasks, preservingMessageDraftsFor: changedIDs,
                      preserveEmptySelection: selectedTaskID == nil
                         && taskSelectionRevision != selectionRevisionBeforeLoading)
+        return Set(loadedTasks.map(\.id)).subtracting(changedIDs).subtracting(removedIDs)
     }
 
     func replaceTasks(with newTasks: [AgentTask]) {
@@ -3182,7 +3246,8 @@ final class AppState {
     }
 
     private func submitDelivery(prompt rawPrompt: String, toTaskID taskID: AgentTask.ID, image: ChatInputImage? = nil,
-                                imageModel: String? = nil) async -> PromptDelivery {
+                                imageModel: String? = nil, continuing originalEntryID: String? = nil,
+                                recoveryAccess: AccessMode? = nil) async -> PromptDelivery {
         let profile = WebsiteDispatchProfile.matching(taskID: taskID)
         profile?.mark(.deliveryEntered)
         let cleanupStarted = ContinuousClock.now
@@ -3222,6 +3287,9 @@ final class AppState {
         let task = tasks[index]
         guard image == nil || task.model == imageModel else { return .notDelivered("The selected model changed. Review the image before sending.") }
         let isHandoff = needsCrossProviderHandoff(for: task)
+        if originalEntryID != nil, isHandoff || task.runtimeThreadID == nil {
+            return .notDelivered("Cannot continue the interrupted request in a different thread.")
+        }
         let submitTaskID: String
         let displayPrompt: String
         let wirePrompt: String
@@ -3259,18 +3327,21 @@ final class AppState {
             }
         }
         websiteSessionCleanupReceipts.removeValue(forKey: taskID)
-        tasks[index].entries.append(entry)
+        manualRestartCandidates.removeValue(forKey: taskID)
+        tasks[index].restartInterruptedTurnID = nil
+        if originalEntryID == nil { tasks[index].entries.append(entry) }
         if AgentRestartStore.originalRequest == nil { tasks[index].summary = userText }
         tasks[index].status = .waiting
         tasks[index].updatedAt = .now
         if selectedTaskID == taskID {
-            selectedEntryID = entry.id
+            selectedEntryID = originalEntryID ?? entry.id
         }
 
         if let runtime {
             let modelID = tasks[index].model
+            let submissionAccess = recoveryAccess ?? accessMode
             activeTurnTimings[taskID] = ActiveTurnTiming(
-                userEntryID: entry.id, accessMode: accessMode,
+                userEntryID: originalEntryID ?? entry.id, accessMode: submissionAccess,
                 requestDigest: AgentRestartStore.digest(AgentRestartStore.originalRequest ?? displayPrompt),
                 startedAt: entry.timestamp
             )
@@ -3288,7 +3359,7 @@ final class AppState {
                 let memory = memories(for: task).context
                 try await AgentMemorySnapshot.$turnContext.withValue(memory) {
                     try await AgentRestartStore.$originalRequest.withValue(AgentRestartStore.originalRequest ?? (isHandoff ? userText : nil)) {
-                        try await runtime.submit(prompt: wirePrompt, image: image, toTaskID: submitTaskID, modelID: modelID, accessMode: accessMode, thinkingEffort: task.thinkingEffort)
+                        try await runtime.submit(prompt: wirePrompt, image: image, toTaskID: submitTaskID, modelID: modelID, accessMode: submissionAccess, thinkingEffort: task.thinkingEffort)
                     }
                 }
                 profile?.mark(.runtimeSubmitFinished)
@@ -3641,7 +3712,7 @@ final class AppState {
 
     @discardableResult
     func resumeQueue(taskID: String) async -> Bool {
-        guard !isShuttingDown, tasks.contains(where: { $0.id == taskID }),
+        guard !isShuttingDown, let task = tasks.first(where: { $0.id == taskID }), task.restartInterruptedTurnID == nil,
               !dispatchingQueueTaskIDs.contains(taskID), !steeringTaskIDs.contains(taskID)
         else { return false }
         pausedQueueTaskIDs.remove(taskID)

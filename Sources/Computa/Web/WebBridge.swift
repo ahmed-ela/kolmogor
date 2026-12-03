@@ -522,6 +522,11 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKScriptMessageHandlerW
             default: break
             }
 
+        case "continueInterruptedRequest":
+            guard Set(body.keys) == ["action", "taskID", "turnID"], let taskID = body["taskID"] as? String,
+                  let turnID = body["turnID"] as? String, state.manualRestartTurnID(for: taskID) == turnID else { return }
+            Task { @MainActor [weak state] in await state?.continueInterruptedRequest(taskID: taskID, turnID: turnID) }
+
         case "resumeQueue":
             guard let taskID = body["taskID"] as? String,
                   state.tasks.contains(where: { $0.id == taskID }) else { return }
