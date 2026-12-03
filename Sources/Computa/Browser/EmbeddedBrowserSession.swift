@@ -1305,6 +1305,7 @@ final class EmbeddedBrowserSession {
         // and popup tabs. Keep WebKit's own platform/engine user-agent prefix.
         configuration.applicationNameForUserAgent = EmbeddedBrowserIdentity.currentApplicationName
         let ownsLoginMonitor = !modelOwned && !toolOwned && popupOpenerTabID == nil
+        if !modelOwned && !toolOwned { EmbeddedBrowserFindHighlight.prepare(configuration.userContentController) }
         if ownsLoginMonitor {
             configuration.userContentController.addUserScript(WKUserScript(
                 source: BrowserLoginControls.loginMonitorScript,

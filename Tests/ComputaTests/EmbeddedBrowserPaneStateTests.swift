@@ -545,7 +545,13 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
             $0.configuration.urlSchemeHandler(forURLScheme: WebUIResourceLocator.scheme) != nil
         })
         let browser = try XCTUnwrap(session.webView(for: page))
-        browser.loadHTMLString("<title>Find fixture</title><p>BrowserNeedle</p><div style='height:3500px'></div><p>BrowserNeedle again</p>", baseURL: nil)
+        browser.loadHTMLString("""
+        <title>Find fixture</title><style>body{background:white;color:black}</style>
+        <p><span id='first'>BrowserNeedle</span></p><div style='height:3500px'></div>
+        <p><span id='second'>Browser<b>Needle</b></span> again</p>
+        <script>onmessage=e=>{if(e.data==='frame-ready')document.body.dataset.frameReady='yes'}</script>
+        <iframe id='child' sandbox='allow-scripts' style='border:0;width:230px;height:65px' srcdoc="<p>FrameNeedle</p><script>parent.postMessage('frame-ready','*')</script>"></iframe>
+        """, baseURL: URL(string: "https://find-fixture.example/"))
         func require(_ web: WKWebView, _ script: String, line: UInt = #line) async throws {
             let ok = await waitForScriptBool(on: web, script: script)
             XCTAssertTrue(ok, script, line: line)
@@ -562,9 +568,45 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
             _ = try await chat.callAsyncJavaScript("const f=document.querySelector('.chat-find input'); f.value=q; f.dispatchEvent(new Event('input',{bubbles:true})); return true",
                                                   arguments: ["q":query], in: nil, contentWorld: .page)
         }
+        // Check the compositor output at the actual hit, not a Find status or
+        // a registered Range. Keep the find field focused as it is when typing.
+        func paintedPixels(_ view: WKWebView, rectExpression: String) async throws -> Int {
+            let script = "(() => { const r=(" + rectExpression + "); return [r.x,r.y,r.width,r.height] })()"
+            let box = try await view.evaluateJavaScript(script) as? [Double]
+            let b = try XCTUnwrap(box)
+            let crop = WKSnapshotConfiguration()
+            crop.rect = CGRect(x: b[0], y: b[1], width: b[2], height: b[3]).integral.intersection(view.bounds)
+            guard !crop.rect.isEmpty else { XCTFail("Match is outside the viewport"); return 0 }
+            let image = try await view.takeSnapshot(configuration: crop)
+            let bitmap = try XCTUnwrap(NSBitmapImageRep(data: XCTUnwrap(image.tiffRepresentation)))
+            var count = 0
+            for y in 0..<bitmap.pixelsHigh {
+                for x in 0..<bitmap.pixelsWide {
+                    if let c = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB), c.alphaComponent > 0.8,
+                       max(c.redComponent, c.greenComponent, c.blueComponent) - min(c.redComponent, c.greenComponent, c.blueComponent) > 0.23 {
+                        count += 1
+                    }
+                }
+            }
+            return count
+        }
+        let activeRect = "[...CSS.highlights.get('agent-find-active')][0].getBoundingClientRect()"
+        // WebKit's find reply, frame selection signals and compositor commits
+        // are asynchronous. A result that never becomes visible still fails.
+        func settledPaint(_ view: WKWebView, _ expression: String, visible: Bool = true) async throws -> Int {
+            var pixels = 0
+            for _ in 0..<20 {
+                pixels = try await paintedPixels(view, rectExpression: expression)
+                if visible ? pixels > 50 : pixels < 10 { break }
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            return pixels
+        }
         let label = "document.querySelector('.chat-find [aria-live]')?.textContent"
         try await chatQuery("agentneedle")
         try await require(chat, "\(label) === '1 of 2' && CSS.highlights.get('agent-find-active').size === 1")
+        let chatPaint = try await paintedPixels(chat, rectExpression: activeRect)
+        XCTAssertGreaterThan(chatPaint, 50, "The current chat result must actually be painted")
         _ = try await chat.evaluateJavaScript("document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true})); true")
         try await require(chat, "\(label) === '2 of 2'")
         _ = try await chat.evaluateJavaScript("document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',shiftKey:true,bubbles:true})); true")
@@ -583,6 +625,7 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
         try await require(chat, "!document.querySelector('.chat-find') && !CSS.highlights.has('agent-find-active')")
         func findField(_ id: String) -> NSTextField? { nativeViews(in: host).first { $0.identifier?.rawValue == id } as? NSTextField }
         let field = try XCTUnwrap(findField("browser-page-find"))
+        _ = try await browser.evaluateJavaScript("CSS.highlights.set('site-owned', new Highlight()); true")
         let status = try XCTUnwrap(findField("browser-page-find-status"))
         XCTAssertIdentical(window.firstResponder, field.currentEditor())
         func checkPage(_ text: String, _ expected: String) async {
@@ -593,17 +636,38 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
         }
         await checkPage("AgentNeedle", "No matches")
         await checkPage("browserneedle", "Found")
+        let firstRect = "document.querySelector('#first').getBoundingClientRect()"
+        let firstPaint = try await settledPaint(browser, firstRect)
+        XCTAssertGreaterThan(firstPaint, 50, "A found browser result must stay visibly highlighted while typing")
+        XCTAssertIdentical(window.firstResponder, field.currentEditor())
         XCTAssertTrue(state.windowHosting.handleReservedBrowserShortcut(key))
         let editor = try XCTUnwrap(field.currentEditor() as? NSTextView)
         XCTAssertEqual(editor.selectedRange(), NSRange(location: 0, length: "browserneedle".utf16.count))
         let next = try XCTUnwrap(nativeViews(in: host).compactMap { $0 as? NSButton }.first { $0.toolTip == "Next match" })
         next.performClick(nil)
         try await require(browser, "window.scrollY > 1000")
+        let nextPaint = try await settledPaint(browser, "document.querySelector('#second').getBoundingClientRect()")
+        XCTAssertGreaterThan(nextPaint, 50, "The visible highlight must move to the next match")
         let previous = try XCTUnwrap(nativeViews(in: host).compactMap { $0 as? NSButton }.first { $0.toolTip == "Previous match" })
         previous.performClick(nil)
         try await require(browser, "window.scrollY < 1000")
+        let backPaint = try await settledPaint(browser, firstRect)
+        XCTAssertGreaterThan(backPaint, 50)
+        // A sandboxed frame has its own opaque origin. The parent cannot walk
+        // its DOM; the UI must paint WebKit's hit within that document.
+        try await require(browser, "document.body.dataset.frameReady === 'yes' && document.querySelector('#child').contentDocument === null")
+        await checkPage("FrameNeedle", "Found")
+        try await require(browser, "window.scrollY > 1000")
+        let frameRect = "document.querySelector('#child').getBoundingClientRect()"
+        let framePaint = try await settledPaint(browser, frameRect)
+        XCTAssertGreaterThan(framePaint, 50, "The selected match inside a cross-origin frame should be painted")
+        await checkPage("NothingHere", "No matches")
+        let cleared = try await settledPaint(browser, frameRect, visible: false)
+        XCTAssertLessThan(cleared, 10, "A failed search must not leave the previous match highlighted")
+        await checkPage("BrowserNeedle", "Found")
         editor.doCommand(by: #selector(NSResponder.cancelOperation(_:)))
         XCTAssertNil(findField("browser-page-find"))
+        try await require(browser, "CSS.highlights.has('site-owned') && ![...CSS.highlights.keys()].some(k => k.startsWith('kolmogor-find-'))")
         let address = try XCTUnwrap(findField("browser-address"))
         XCTAssertTrue(window.makeFirstResponder(address))
         XCTAssertTrue(state.windowHosting.handleReservedBrowserShortcut(key))
@@ -616,6 +680,36 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
         try await require(chat, "!document.querySelector('.chat-find')")
         state.presentedSheet = .settings
         XCTAssertFalse(state.windowHosting.handleReservedBrowserShortcut(key))
+    }
+
+    @MainActor
+    func testBrowserFindFrameSignalIsIsolatedAndSharedOnlyWhileNeeded() async throws {
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        EmbeddedBrowserFindHighlight.prepare(config.userContentController)
+        EmbeddedBrowserFindHighlight.prepare(config.userContentController)
+        XCTAssertEqual(config.userContentController.userScripts.count, 1)
+        let a = WKWebView(frame: .zero, configuration: config), b = WKWebView(frame: .zero, configuration: config)
+        a.loadHTMLString("<title>Find bridge fixture</title>", baseURL: nil)
+        let ready = await waitForScriptBool(on: a, script: "document.title === 'Find bridge fixture'")
+        XCTAssertTrue(ready)
+        let privateWorld = WKContentWorld.world(name: "kolmogor.human-page-find")
+        func hasPort(_ world: WKContentWorld) async throws -> Bool {
+            try await a.callAsyncJavaScript("return !!window.webkit?.messageHandlers?.kolmogorFindFrame",
+                                            arguments: [:], in: nil, contentWorld: world) as? Bool == true
+        }
+        let before = try await hasPort(privateWorld)
+        XCTAssertFalse(before)
+        let first = EmbeddedBrowserFindHighlight(a), second = EmbeddedBrowserFindHighlight(b)
+        let websiteAccess = try await hasPort(.page), whileFinding = try await hasPort(privateWorld)
+        XCTAssertFalse(websiteAccess)
+        XCTAssertTrue(whileFinding)
+        first.dismiss()
+        let stillActive = try await hasPort(privateWorld)
+        XCTAssertTrue(stillActive, "Closing one popup's Find must not break another on the same controller")
+        second.dismiss()
+        let after = try await hasPort(privateWorld)
+        XCTAssertFalse(after)
     }
 
     @MainActor

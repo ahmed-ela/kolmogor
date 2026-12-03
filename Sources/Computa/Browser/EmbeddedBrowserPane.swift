@@ -2125,18 +2125,21 @@ final class EmbeddedBrowserPageContainer: NSView {
     }
 }
 
-/// Search the human page with WebKit's native engine (including frames), not injected page scripts.
+/// Search with WebKit's native engine (including frames). The visual indicator
+/// follows its selection without making the webpage first responder.
 @MainActor
 private final class PageFindBar: NSStackView, NSTextFieldDelegate {
     let field = NSTextField()
     private let status = NSTextField(labelWithString: "")
     private weak var web: WKWebView?
+    private let highlight: EmbeddedBrowserFindHighlight
     private let close: () -> Void
     private var revision = 0
     private var pending: Task<Void, Never>?
 
     init(web: WKWebView, close: @escaping () -> Void) {
         self.web = web
+        highlight = EmbeddedBrowserFindHighlight(web)
         self.close = close
         super.init(frame: .zero)
         orientation = .horizontal
@@ -2180,6 +2183,7 @@ private final class PageFindBar: NSStackView, NSTextFieldDelegate {
     override var wantsUpdateLayer: Bool { true }
     func controlTextDidChange(_ notification: Notification) {
         pending?.cancel()
+        highlight.show(nil)
         revision += 1
         status.stringValue = ""
         pending = Task { @MainActor [weak self] in
@@ -2211,12 +2215,14 @@ private final class PageFindBar: NSStackView, NSTextFieldDelegate {
         options.wraps = true
         web.find(text, configuration: options) { [weak self] result in
             guard let self, revision == expected else { return }
+            highlight.show(result.matchFound && !text.isEmpty ? text : nil)
             status.stringValue = text.isEmpty ? "" : result.matchFound ? "Found" : "No matches"
         }
     }
     func dismiss() {
         pending?.cancel()
         revision += 1
+        highlight.dismiss()
         if let web, web.superview === superview { web.find("") { _ in } }
     }
 }
