@@ -199,6 +199,18 @@ describe('ResponseMarkdown', () => {
 
   const bluePixel = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYPj/HwADAgH/5ncLrgAAAABJRU5ErkJggg==';
   const embedded = 'data:image/png;base64,' + bluePixel;
+  test('only assistant workspace PNG references get a scoped local preview, with a shared four-image limit', () => {
+    const local = (text: string) => renderToStaticMarkup(ResponseMarkdown({ text, imageContext: { task: 't', entry: 'e' } })).html;
+    const reference = '![Daywake Sleep redesign](daywake-sleep-concept.png)';
+    expect(local(reference)).toContain('localcodex-app://ui/chat-preview?task=t&amp;entry=e&amp;path=daywake-sleep-concept.png');
+    expect(tags(render(reference), 'img')).toBe(0);
+    expect(tags(local('![ok](./renders/ui.png)'), 'img')).toBe(1);
+    for (const src of ['../secret.png', 'assets/../secret.png', '/tmp/x.png', '.private/x.png', 'file:///tmp/x.png',
+      'https://example.com/ui.png', '%2e%2e/x.png', '//example.com/x.png', 'x.svg', 'localcodex-app://ui/chat-preview']) {
+      expect(tags(local('![blocked](' + src + ')'), 'img')).toBe(0);
+    }
+    expect(tags(local([reference, reference, '![dot](' + embedded + ')', reference, reference].join('\n\n')), 'img')).toBe(4);
+  });
   const pixelBytes = atob(bluePixel);
   test('renders a self-contained PNG and preserves its accessible description', () => {
     const html = render(`![Proposed badge](${embedded})`);

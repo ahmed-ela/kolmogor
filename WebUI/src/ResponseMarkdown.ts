@@ -15,7 +15,27 @@ function safeLink(href: string): string | null {
   }
 }
 
-type Preview = ReturnType<typeof chatPngBudget>;
+type Preview = (href: string) => string | null;
+type ImageContext = { task: string; entry: string };
+
+function previews(context?: ImageContext): Preview {
+  const embedded = chatPngBudget();
+  let remaining = 4;
+  return href => {
+    if (!remaining) return null;
+    let src: string;
+    if (embedded(href)) src = href;
+    else {
+      const parts = href.replace(/^\.\//, '').split('/');
+      if (!context || parts.length > 8 || !/\.png$/i.test(href) ||
+          !parts.every(p => /^[a-z0-9_-][a-z0-9._-]{0,127}$/i.test(p))) return null;
+      const query = new URLSearchParams({ ...context, path: href });
+      src = 'localcodex-app://ui/chat-preview?' + query;
+    }
+    remaining--;
+    return src;
+  };
+}
 
 function tableCell(cell: Tokens.TableCell, heading: boolean, index: number, preview: Preview): ElementDescriptor {
   return element(heading ? 'th' : 'td', renderTokens(cell.tokens, preview), {
@@ -78,12 +98,14 @@ function renderToken(token: Token, preview: Preview): OctaneNode {
           ? element('a', label, { href, rel: 'noreferrer noopener', title: node.title ? decodeHTMLStrict(node.title) : undefined })
           : element('span', label);
       }
-      case 'image':
-        if (preview(node.href)) return element('img', null, {
-          src: node.href, alt: decodeHTMLStrict(node.text || 'Image preview'),
+      case 'image': {
+        const src = preview(node.href);
+        if (src) return element('img', null, {
+          src, alt: decodeHTMLStrict(node.text || 'Image preview'),
           className: 'chat-image-preview', loading: 'lazy', decoding: 'async',
         });
         return element('span', `[Image: ${node.text || 'image'}]`);
+      }
       case 'html':
         // The model is untrusted. Literal HTML remains escaped Octane text.
         return element(node.block ? 'p' : 'span', node.text);
@@ -97,12 +119,12 @@ function renderToken(token: Token, preview: Preview): OctaneNode {
     }
 }
 
-export function ResponseMarkdown({ text, contentRef }: { text: string; contentRef?: { current: HTMLDivElement | null } }): ElementDescriptor {
+export function ResponseMarkdown({ text, contentRef, imageContext }: { text: string; contentRef?: { current: HTMLDivElement | null }; imageContext?: ImageContext }): ElementDescriptor {
   // Parsing the complete body removes presentation-only blank-line tokens. Raw
   // runtime/state/inspector text is never rewritten, and code whitespace survives.
   let children: OctaneNode;
   try {
-    children = renderTokens(Lexer.lex(text, { gfm: true, breaks: false }), chatPngBudget());
+    children = renderTokens(Lexer.lex(text, { gfm: true, breaks: false }), previews(imageContext));
   } catch {
     children = element('p', text, { className: 'response-plain-text' });
   }
