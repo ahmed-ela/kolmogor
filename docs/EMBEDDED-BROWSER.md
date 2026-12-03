@@ -27,6 +27,8 @@ To give the page the whole window, click the separate **Expand browser** arrows 
 The chat is hidden and the agent list shrinks to its icon rail. Hover over the rail to see
 the chat names; move away to collapse it again, or choose a chat to return to it. Click
 **Restore previous layout** to leave this mode without changing tabs or entering macOS full screen.
+On relaunch, each window remembers whether its browser was expanded or split.
+Leaving expanded mode returns to that window’s previous layout.
 
 Press **⌘T** to open a browser tab in the current window, with its address selected.
 An expanded browser stays expanded. From chat, the browser opens alongside it. The panes start evenly split;

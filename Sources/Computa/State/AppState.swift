@@ -606,8 +606,9 @@ final class AppState {
                 ?? visible.first { $0.kind == .browser }.flatMap { UUID(uuidString: $0.id) }
             let temporaryIDs = window.temporaryDraftIDs.intersection(order.filter { $0.kind == .agent }.map(\.id))
             return SavedWorkspace.Window(id: window.id, order: order, selectedAgent: agent, selectedPage: page,
-                                         browserIsPrimary: page != nil && (window.browserIsPrimary || agent == nil),
+                                         browserIsPrimary: page != nil && (window.browserIsPrimary || (agent == nil && !window.isBrowserExpanded)),
                                          frame: window.frame, showsBrowserPane: window.browserSidePaneOpen,
+                                         expandedBrowserRailCollapsed: window.expandedBrowserRailCollapsed,
                                          temporaryDraftIDs: temporaryIDs.isEmpty ? nil : temporaryIDs,
                                          spaces: window.savedSpaces(references), activeSpace: window.spaces.count > 1 ? window.activeSpace.id : nil,
                                          agentRailOrder: window.agentRailOrder.isEmpty ? nil : window.agentRailOrder.map { byID[$0]?.runtimeThreadID ?? $0 })

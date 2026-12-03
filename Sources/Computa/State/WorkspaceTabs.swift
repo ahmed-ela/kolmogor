@@ -52,6 +52,9 @@ struct SavedWorkspace: Codable, Equatable {
         let browserIsPrimary: Bool
         let frame: CGRect?
         var showsBrowserPane: Bool? = nil
+        // Missing in older snapshots. nil = ordinary layout; false/true =
+        // expanded browser with the agent rail expanded/collapsed.
+        var expandedBrowserRailCollapsed: Bool? = nil
         var temporaryDraftIDs: Set<String>?
         var spaces: [WorkspaceSpace]? = nil
         var activeSpace: UUID? = nil
@@ -214,8 +217,10 @@ final class WorkspaceTabs {
     var requestedBalancedSplit: UUID?
     var savedChatSelection: AppState.SavedChatSelection?
     var isSidebarCollapsed = false
-    // nil outside browser expansion. Never store this window-local layout override in preferences.
-    var expandedBrowserRailCollapsed: Bool?
+    // Per-window presentation, separate from the ordinary sidebar preference.
+    var expandedBrowserRailCollapsed: Bool? {
+        didSet { if oldValue != expandedBrowserRailCollapsed { onChange?() } }
+    }
     var isBrowserExpanded: Bool { expandedBrowserRailCollapsed != nil }
     var effectiveSidebarCollapsed: Bool { expandedBrowserRailCollapsed ?? isSidebarCollapsed }
     var presentsBrowserSidePane: Bool { isBrowserExpanded || browserSidePaneOpen }
@@ -388,6 +393,7 @@ final class WorkspaceTabs {
         }
         browserIsPrimary = layout.browserIsPrimary
         browserSidePaneOpen = layout.showsBrowserPane ?? false
+        expandedBrowserRailCollapsed = layout.expandedBrowserRailCollapsed
     }
 
     var selection: WorkspaceTabID? {
