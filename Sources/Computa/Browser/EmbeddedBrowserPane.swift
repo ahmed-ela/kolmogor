@@ -461,8 +461,9 @@ struct EmbeddedBrowserPane: View {
             if let tab = selectedTab, let webView = session.webView(for: tab.id) {
                 ZStack {
                     EmbeddedBrowserPageHost(session: session, tabID: tab.id, webView: webView,
-                                            isInteractionBlocked: isInteractionBlocked)
-                    if tab.url == nil, !tab.isLoading, !tab.isPopup {
+                                            isInteractionBlocked: isInteractionBlocked,
+                                            isBorrowed: tab.isBorrowedForRendering)
+                    if !tab.isBorrowedForRendering, tab.url == nil, !tab.isLoading, !tab.isPopup {
                         emptyPage(hasTab: true)
                     }
                 }
@@ -1988,18 +1989,20 @@ private struct EmbeddedBrowserPageHost: NSViewRepresentable {
     let tabID: UUID
     let webView: WKWebView
     let isInteractionBlocked: Bool
+    let isBorrowed: Bool
 
     func makeNSView(context: Context) -> EmbeddedBrowserPageContainer {
         let view = EmbeddedBrowserPageContainer()
         // AppKit can include the surrounding split pane in a child's visibleRect
         // unless the page host clips at its own bounds.
         view.clipsToBounds = true
-        view.update(session: session, tabID: tabID, webView: webView, interactionBlocked: isInteractionBlocked)
+        updateNSView(view, context: context)
         return view
     }
 
     func updateNSView(_ view: EmbeddedBrowserPageContainer, context: Context) {
         view.update(session: session, tabID: tabID, webView: webView, interactionBlocked: isInteractionBlocked)
+        view.showBorrowedStatus(isBorrowed)
     }
 
     static func dismantleNSView(_ view: EmbeddedBrowserPageContainer, coordinator: ()) {
@@ -2015,6 +2018,29 @@ final class EmbeddedBrowserPageContainer: NSView {
     private var interactionBlocked = false
     private var findBar: PageFindBar?
     private var pageURL: URL?
+    private var borrowedStatus: NSTextField?
+
+    func showBorrowedStatus(_ show: Bool) {
+        guard show else {
+            borrowedStatus?.removeFromSuperview()
+            borrowedStatus = nil
+            return
+        }
+        guard borrowedStatus == nil else { return }
+        let label = NSTextField(wrappingLabelWithString: "An agent is using this tab. The page will return here when it finishes.")
+        label.identifier = .init("browser-borrowed-page-status")
+        label.alignment = .center
+        label.textColor = .secondaryLabelColor
+        label.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(label)
+        NSLayoutConstraint.activate([
+            label.centerXAnchor.constraint(equalTo: centerXAnchor),
+            label.centerYAnchor.constraint(equalTo: centerYAnchor),
+            label.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor, multiplier: 0.9),
+            label.widthAnchor.constraint(lessThanOrEqualToConstant: 360)
+        ])
+        borrowedStatus = label
+    }
 
     @discardableResult
     func showPageFind() -> Bool {
@@ -2081,6 +2107,7 @@ final class EmbeddedBrowserPageContainer: NSView {
     }
 
     func detach() {
+        showBorrowedStatus(false)
         closePageFind()
         relinquishPageFocus()
         if let mountedTabID { session?.detachPresentedTab(mountedTabID, from: self) }

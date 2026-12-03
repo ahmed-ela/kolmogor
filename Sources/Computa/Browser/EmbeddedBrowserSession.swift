@@ -24,6 +24,7 @@ final class EmbeddedBrowserTab: Identifiable {
     fileprivate(set) var title = "New tab"
     fileprivate(set) var url: URL?
     fileprivate(set) var isLoading = false
+    fileprivate(set) var isBorrowedForRendering = false
     fileprivate(set) var canGoBack = false
     fileprivate(set) var canGoForward = false
     fileprivate(set) var documentID = UUID()
@@ -632,7 +633,13 @@ final class EmbeddedBrowserSession {
         }
 
         weak var presentationHost: NSView?
-        var toolRenderLeases: Set<UUID> = []
+        var toolRenderLeases: Set<UUID> = [] {
+            didSet {
+                if !isModelOwned, !isToolOwned, oldValue.isEmpty != toolRenderLeases.isEmpty {
+                    tab.isBorrowedForRendering = !toolRenderLeases.isEmpty
+                }
+            }
+        }
         var frameBeforeToolRendering: (frame: NSRect, autoresizing: NSView.AutoresizingMask)?
         var needsBackgroundRendering: Bool { isModelOwned || isToolOwned || !toolRenderLeases.isEmpty }
         var shouldMountInBackground: Bool { needsBackgroundRendering && (presentationHost == nil || !toolRenderLeases.isEmpty) }
@@ -3024,13 +3031,16 @@ final class EmbeddedBrowserSession {
     }
 
     private func mountPresentedView(_ entry: Entry, in host: NSView) {
-        entry.view.removeFromSuperview()
+        let isMoving = entry.view.superview !== host
+        if isMoving { entry.view.removeFromSuperview() }
         entry.frameBeforeToolRendering = nil
         (entry.view as? EmbeddedModelWebView)?.protectsNativeFocus = entry.isModelOwned || entry.isToolOwned
         entry.view.frame = host.bounds
         entry.view.autoresizingMask = [.width, .height]
         (entry.view as? EmbeddedModelWebView)?.captureNativeFocus(in: host.window)
-        host.addSubview(entry.view)
+        // The page is the back plane. A re-presentation notification neither
+        // detaches a healthy page nor raises it over native controls like Find.
+        if isMoving { host.addSubview(entry.view, positioned: .below, relativeTo: nil) }
         entry.applyPresentedZoom()
     }
 
