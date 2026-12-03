@@ -232,6 +232,9 @@ struct WorkspaceCommands: Commands {
                     .keyboardShortcut("-", modifiers: .command)
                 Button("Actual Size") { zoom(.actualSize) }
                     .keyboardShortcut("0", modifiers: .command)
+                Button("Fit Page to Pane") {
+                    if let id = zoomTabID { tabWorkspace?.browserSession.fitPageToPane(tabID: id) }
+                }
             }
             .disabled(zoomTabID == nil)
             Button("Focus Browser Address") {

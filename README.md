@@ -12,6 +12,8 @@ When the browser fills the window, press **⇧⌘B** to bring back your agent co
 
 Under **Settings → Browser**, choose horizontal or vertical browser pane tabs. The address bar shortens HTTPS addresses at rest; select it to edit or copy the full URL. Hover over the address and choose the sliders button for connection details, the types of data WebKit stores for the site, and site-specific password prompt settings.
 
+Browser tabs start at 100%. Pages can reflow as the pane changes size, but cannot change Kolmogor’s zoom by changing their content. For a wide page, choose **View → Fit Page to Pane**: Kolmogor measures the page once and fits that width as you resize the pane. This fit ends when a new document loads or you use a zoom shortcut. **⌘0** returns to actual size.
+
 In **Settings → Import from Chrome…**, select your Chrome profile. **Browsing and search history** includes past searches and remembered address-bar shortcuts; **Bookmarks** includes local and synced bookmarks saved on this Mac. Type a search or URL prefix in the browser address bar, press **Return** to open the highlighted suggestion, or **Tab** to complete it and keep editing. Suggestions come from the local import, not a live Chrome or Google sync.
 
 In a regular agent chat, choose another connected model to continue the same conversation across providers. Kolmogor keeps its Codex CLI chats in a private profile while reusing your existing Codex CLI sign-in (`~/.codex/auth.json`) so you stay signed in without syncing chats.

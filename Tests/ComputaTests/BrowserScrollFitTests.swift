@@ -4,6 +4,137 @@ import XCTest
 @testable import Computa
 
 final class BrowserScrollFitTests: XCTestCase {
+    @MainActor func testResponsiveCanvasCannotDriveNativeZoomThroughItsOwnResizeEvents() async throws {
+        let session = EmbeddedBrowserSession(persistent: false)
+        defer { session.shutdown() }
+        let tab = try session.createTab()
+        let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 500, height: 600),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        try session.presentTab(tab, in: XCTUnwrap(window.contentView))
+        let web = try XCTUnwrap(session.webView(for: tab))
+        web.loadHTMLString("""
+            <!doctype html><style>body{margin:0}canvas{display:block}</style>
+            <main>Reader</main><canvas></canvas><script>
+            window.layoutCount=0;
+            window.layoutCanvas=()=>{ layoutCount++; document.querySelector('canvas').style.width=(innerWidth+96)+'px' };
+            addEventListener('resize',layoutCanvas);
+            </script>
+            """, baseURL: nil)
+        for _ in 0..<150 {
+            if (try? await web.evaluateJavaScript("typeof layoutCanvas === 'function' && document.readyState === 'complete'")) as? Bool == true { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        // One ordinary content change, no change to the native window and no human zoom command.
+        _ = try await web.evaluateJavaScript("layoutCanvas(); true")
+        var levels = [CGFloat]()
+        for _ in 0..<50 {
+            try await Task.sleep(for: .milliseconds(50))
+            if levels.last != web.pageZoom { levels.append(web.pageZoom) }
+        }
+        let layouts = try await web.evaluateJavaScript("layoutCount")
+        print("500pt pane, one canvas layout; observed zoom levels \(levels), page layout count \(layouts ?? 0)")
+        XCTAssertEqual(levels, [1], "A page must not be able to turn its own layout into repeated browser zoom commands")
+        XCTAssertEqual(web.bounds.width, 500, accuracy: 0.01)
+        // Even an explicitly fitted document cannot use its resize handler
+        // to negotiate a second, lower scale. Reinvoking Fit is idempotent.
+        session.fitPageToPane(tabID: tab)
+        let fitted = 500.0 / 596
+        for _ in 0..<100 {
+            if abs(web.pageZoom - fitted) < 0.002 { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertEqual(web.pageZoom, fitted, accuracy: 0.002)
+        session.fitPageToPane(tabID: tab)
+        _ = try await web.evaluateJavaScript("document.querySelector('canvas').style.width='2200px'; true")
+        try await Task.sleep(for: .milliseconds(250))
+        XCTAssertEqual(web.pageZoom, fitted, accuracy: 0.002)
+        window.setContentSize(.init(width: 450, height: 600))
+        for _ in 0..<100 {
+            if abs(web.pageZoom - 450.0/596) < 0.002 { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertEqual(web.pageZoom, 450.0/596, accuracy: 0.002)
+        XCTAssertFalse(window.isVisible)
+    }
+
+    @MainActor func testStaleFitCannotOverrideManualZoomOrLeakAcrossPresentationAndNavigation() async throws {
+        let session = EmbeddedBrowserSession(persistent: false)
+        defer { session.shutdown() }
+        let tab = try session.createTab()
+        let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 500, height: 600),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let host = try XCTUnwrap(window.contentView)
+        try session.presentTab(tab, in: host)
+        let web = try XCTUnwrap(session.webView(for: tab))
+        func ready(_ id: String) async throws {
+            for _ in 0..<150 {
+                if !web.isLoading, (try? await web.evaluateJavaScript("document.readyState==='complete' && document.body?.id==='\(id)'")) as? Bool == true { return }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTFail("Fixture \(id) did not load")
+        }
+        web.loadHTMLString("<!doctype html><body id=wide style='min-width:1000px;margin:0'>Wide</body>", baseURL: nil)
+        try await ready("wide")
+        session.changePageZoom(.zoomIn, tabID: tab)
+        session.fitPageToPane(tabID: tab)
+        session.changePageZoom(.zoomIn, tabID: tab)
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(web.pageZoom, 1.25, accuracy: 0.001, "A pending sample must lose to a newer manual command")
+        session.fitPageToPane(tabID: tab)
+        session.detachPresentedTab(tab, from: host)
+        try session.presentTab(tab, in: host)
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(web.pageZoom, 1.25, accuracy: 0.001, "A stale completion cannot install Fit on a reattached view")
+        session.fitPageToPane(tabID: tab)
+        for _ in 0..<100 {
+            if web.pageZoom == 0.5 { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertEqual(web.pageZoom, 0.5, accuracy: 0.001, "Explicit Fit measures at 100%, not the manual magnification")
+        web.loadHTMLString("<!doctype html><body id=next style='min-width:2000px'>Next</body>", baseURL: nil)
+        try await ready("next")
+        XCTAssertEqual(web.pageZoom, 1.25, accuracy: 0.001, "A new document inherits manual zoom, never the previous fit")
+        XCTAssertFalse(window.isVisible)
+    }
+
+    @MainActor func testResponsiveFitDoesNotFreezeViewportWidthOrChangeAuthorCSSZoom() async throws {
+        let session = EmbeddedBrowserSession(persistent: false)
+        defer { session.shutdown() }
+        let tab = try session.createTab()
+        let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 640, height: 540),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        try session.presentTab(tab, in: XCTUnwrap(window.contentView))
+        let web = try XCTUnwrap(session.webView(for: tab))
+        web.loadHTMLString("<!doctype html><body style='margin:0'><main style='width:100%'>Fluid</main></body>", baseURL: nil)
+        for _ in 0..<150 {
+            if !web.isLoading, (try? await web.evaluateJavaScript("!!document.querySelector('main')")) as? Bool == true { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        session.fitPageToPane(tabID: tab)
+        try await Task.sleep(for: .milliseconds(200))
+        for width in [320, 750, 410] {
+            window.setContentSize(.init(width: width, height: 540))
+            try await Task.sleep(for: .milliseconds(200))
+            XCTAssertEqual(web.pageZoom, 1)
+            let viewport = try await web.evaluateJavaScript("innerWidth")
+            XCTAssertEqual(viewport as? Int, width)
+        }
+        session.changePageZoom(.zoomIn, tabID: tab)
+        _ = try await web.evaluateJavaScript("document.documentElement.style.zoom='.8';true")
+        session.fitPageToPane(tabID: tab)
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(web.pageZoom, 1.1, accuracy: 0.001, "Unsupported measurements restore the prior manual choice")
+        let author = try await web.evaluateJavaScript("parseFloat(getComputedStyle(document.documentElement).zoom)")
+        XCTAssertEqual(try XCTUnwrap(author as? Double), 0.8, accuracy: 0.001)
+        XCTAssertFalse(window.isVisible)
+    }
+
     // A real, offscreen WebKit document. No network, input injection,
     // signed-in account or frontmost window is needed.
     @MainActor func testVirtualEditorScrollDoesNotChangeViewportOrRemeasurePage() async throws {
@@ -11,10 +142,11 @@ final class BrowserScrollFitTests: XCTestCase {
                               styleMask: .borderless, backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         let host = try XCTUnwrap(window.contentView)
-        let web = WKWebView(frame: host.bounds)
-        host.addSubview(web)
-        let fit = EmbeddedBrowserPageFit(view: web)
-        defer { fit.stop(); window.close() }
+        let session = EmbeddedBrowserSession(persistent: false)
+        defer { session.shutdown(); window.close() }
+        let tab = try session.createTab()
+        try session.presentTab(tab, in: host)
+        let web = try XCTUnwrap(session.webView(for: tab))
         web.loadHTMLString("""
         <!doctype html><style>
         html,body { height:100%;margin:0;overflow:hidden }
@@ -35,7 +167,6 @@ final class BrowserScrollFitTests: XCTestCase {
             if (try? await web.evaluateJavaScript("!!document.querySelector('article')")) as? Bool == true { break }
             try await Task.sleep(for: .milliseconds(25))
         }
-        fit.observeDocument()
         try await Task.sleep(for: .milliseconds(1100))
         let before = web.pageZoom
         _ = try await web.evaluateJavaScript("scroller.scrollTop=1200; true")
@@ -76,8 +207,7 @@ final class BrowserScrollFitTests: XCTestCase {
         }
         let reads = try await web.callAsyncJavaScript("return globalThis.widthReads", arguments: [:], in: nil, contentWorld: world)
         XCTAssertEqual(reads as? Int, 0)
-        // Same-document transitions: release the editor shell, fit an ordinary
-        // wide article, then reenter an editor via body-propagated overflow alone.
+        // A same-document transition must not claim control of the native zoom.
         _ = try await web.evaluateJavaScript("""
           document.querySelector('.marker')?.remove();
           document.documentElement.style.overflow='visible';
@@ -90,11 +220,16 @@ final class BrowserScrollFitTests: XCTestCase {
             }
             return false
         }
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(web.pageZoom, 1)
+        session.fitPageToPane(tabID: tab)
         let articleFits = try await settles(0.625)
-        XCTAssertTrue(articleFits, "Ordinary wide articles must still fit")
+        XCTAssertTrue(articleFits, "Ordinary wide articles can still be fitted explicitly")
         _ = try await web.evaluateJavaScript("document.body.style.overflow='hidden'; true")
-        let editorRestores = try await settles(1)
-        XCTAssertTrue(editorRestores, "The body-clipped editor must return to native scale")
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(web.pageZoom, 0.625, accuracy: 0.001, "Page CSS does not override the user's choice")
+        session.changePageZoom(.actualSize, tabID: tab)
+        XCTAssertEqual(web.pageZoom, 1)
         XCTAssertFalse(window.isVisible)
     }
 }

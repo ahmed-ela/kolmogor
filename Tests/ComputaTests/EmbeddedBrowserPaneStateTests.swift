@@ -4453,7 +4453,7 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
     }
 
     @MainActor
-    func testDesktopPageFitsAndReleasesScaleAsLayoutChanges() async throws {
+    func testExplicitDesktopFitTracksNativePaneNotChangingPageContents() async throws {
         let session = EmbeddedBrowserSession(persistent: false)
         defer { session.shutdown() }
         let id = try session.createTab()
@@ -4481,6 +4481,10 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
                     && document.elementFromPoint(r.x + r.width/2, r.y + r.height/2) === button;
             })()
             """
+        let natural = await waitForScriptBool(on: web, script: "document.readyState === 'complete' && document.body.classList.contains('desktop') && innerWidth === 423")
+        XCTAssertTrue(natural)
+        XCTAssertEqual(web.pageZoom, 1)
+        session.fitPageToPane(tabID: id)
         for width: CGFloat in [423, 360, 860, 520] {
             window.setContentSize(NSSize(width: width, height: 600))
             let fits = await waitForScriptBool(on: web, script: """
@@ -4490,9 +4494,8 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
         }
 
         _ = try await web.evaluateJavaScript("document.body.classList.remove('desktop')")
-        let responsive = await waitForScriptBool(on: web, script:
-            "innerWidth === 520 && \(rightEdgeWorks)")
-        XCTAssertTrue(responsive, "A nested horizontal scroller should keep its own overflow at normal page scale")
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(web.pageZoom, 520.0 / 780, accuracy: 0.002, "The fitted width is a snapshot, not a DOM subscription")
         _ = try await web.evaluateJavaScript("document.body.classList.add('desktop')")
         let refitted = await waitForScriptBool(on: web, script: "Math.abs(innerWidth - 780) <= 1 && \(rightEdgeWorks)")
         XCTAssertTrue(refitted)
@@ -4522,7 +4525,7 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
     }
 
     @MainActor
-    func testManualPageZoomOverridesAutomaticFitAndFollowsOnlyItsTab() async throws {
+    func testManualPageZoomOverridesExplicitFitAndFollowsOnlyItsTab() async throws {
         let session = EmbeddedBrowserSession(persistent: false)
         defer { session.shutdown() }
         let id = try session.createTab()
@@ -4534,6 +4537,9 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
         let pane = try XCTUnwrap(window.contentView)
         try session.presentTab(id, in: pane)
         web.loadHTMLString("<!doctype html><style>body{margin:0;min-width:800px}</style><main>Wide page</main>", baseURL: nil)
+        let ready = await waitForScriptBool(on: web, script: "document.readyState === 'complete' && !!document.querySelector('main')")
+        XCTAssertTrue(ready)
+        session.fitPageToPane(tabID: id)
         let fitted = await waitForScriptBool(on: web, script: "document.querySelector('main') && Math.abs(innerWidth - 800) <= 1")
         XCTAssertTrue(fitted)
         session.changePageZoom(.zoomIn, tabID: id)
@@ -4608,6 +4614,9 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
             addEventListener('resize', sizeInbox); sizeInbox();
             </script>
             """, baseURL: nil)
+        let ready = await waitForScriptBool(on: web, script: "document.readyState === 'complete' && !!document.querySelector('footer')")
+        XCTAssertTrue(ready)
+        session.fitPageToPane(tabID: id)
         for (width, height) in [(423, 527), (423, 700), (360, 527), (850, 600)] {
             window.setContentSize(NSSize(width: width, height: height))
             let scale = min(1, Double(width) / 780)

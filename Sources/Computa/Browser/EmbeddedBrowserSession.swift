@@ -10,8 +10,8 @@ final class EmbeddedBrowserTab: Identifiable {
     // The privileged sidebar receives this display handle, never a browser-tool target ID.
     let workspaceID: UUID
     fileprivate var isDormant = false
-    // An explicit 100% differs from automatic fitting. Keep the choice with the tab across WebKit view replacement.
-    fileprivate var userPageZoom: CGFloat?
+    // Only human zoom commands change this value; it follows the tab across view replacement.
+    fileprivate var userPageZoom: CGFloat = 1
     let isPopup: Bool
     fileprivate var popupDocumentURL: URL?
     var pinIsTemporary: Bool { isPopup && (setupProvider != nil || popupDocumentURL == nil) }
@@ -614,23 +614,21 @@ final class EmbeddedBrowserSession {
         var isRegularBrowserTab: Bool { !isModelOwned && tab.kimiProfileID == nil }
         var isDesktopHumanRecoverySource: Bool { isRegularBrowserTab && !isToolOwned && !tab.requestsMobileSite }
         var isAvailableToBrowserTools: Bool { isRegularBrowserTab && tab.setupProvider == nil }
-        private var pageFit: EmbeddedBrowserPageFit?
-        func fitPresentedPage(newDocument: Bool = false) {
-            guard let presentationHost, view.superview === presentationHost else { return }
-            if let zoom = tab.userPageZoom {
-                stopFittingPage(at: zoom)
-                return
-            }
-            guard isAvailableToBrowserTools, !isToolOwned, !tab.requestsMobileSite else { return }
-            if newDocument { stopFittingPage() }
-            if pageFit == nil { pageFit = EmbeddedBrowserPageFit(view: view) }
-            pageFit?.observeDocument()
+        var pageFit: EmbeddedBrowserPageFit = .manual
+        var isHumanPresented: Bool {
+            !isModelOwned && !isToolOwned && toolRenderLeases.isEmpty &&
+                presentationHost != nil && view.superview === presentationHost
         }
-
-        func stopFittingPage(at zoom: CGFloat = 1) {
-            pageFit?.stop()
-            pageFit = nil
-            if view.pageZoom != zoom { view.pageZoom = zoom }
+        func applyPresentedZoom() {
+            guard isHumanPresented, view.bounds.width > 0 else { return }
+            setWebZoom(pageFit.scale(paneWidth: view.bounds.width, manual: tab.userPageZoom))
+        }
+        func setWebZoom(_ zoom: CGFloat) {
+            if abs(view.pageZoom - zoom) > 0.0001 { view.pageZoom = zoom }
+        }
+        func discardDocumentFit() {
+            pageFit = .manual
+            applyPresentedZoom()
         }
 
         weak var presentationHost: NSView?
@@ -1342,6 +1340,11 @@ final class EmbeddedBrowserSession {
                           popupOpenerTabID: popupOpenerTabID, usesIsolatedChatGPTProfile: usesIsolatedChatGPTProfile,
                           ownsLoginMonitor: ownsLoginMonitor)
         entries[tab.id] = entry
+        (view as? EmbeddedModelWebView)?.nativeWidthChanged = { [weak entry] in
+            guard let entry, entry.pageFit != .manual else { return }
+            entry.pageFit.cancelMeasurement()
+            entry.applyPresentedZoom()
+        }
         tab.isDormant = false
         if waking == nil { tabs.append(tab) }
         // Inactive creation stays inactive, including the first inference tab.
@@ -1428,7 +1431,7 @@ final class EmbeddedBrowserSession {
             || entry.geminiDiagnosticIncident != nil {
             captureGeminiCAPTCHA(tabID: id, view: entry.view, trigger: .beforeClose)
         }
-        entry.stopFittingPage()
+        entry.pageFit = .manual
         entries.removeValue(forKey: id)
         entry.toolRenderLeases.removeAll()
         entry.frameBeforeToolRendering = nil
@@ -1553,11 +1556,33 @@ final class EmbeddedBrowserSession {
     }
 
     func changePageZoom(_ command: BrowserPageZoomCommand, tabID: UUID) {
-        guard let entry = entries[tabID], !entry.isModelOwned, !entry.isToolOwned,
-              let host = entry.presentationHost, entry.view.superview === host else { return }
-        let scale = command.scale(from: entry.tab.userPageZoom ?? entry.view.pageZoom)
-        entry.tab.userPageZoom = scale
-        entry.stopFittingPage(at: scale)
+        guard let entry = entries[tabID], entry.isHumanPresented else { return }
+        let current: CGFloat
+        if case .fitted = entry.pageFit { current = entry.view.pageZoom }
+        else { current = entry.tab.userPageZoom }
+        entry.tab.userPageZoom = command.scale(from: current)
+        entry.discardDocumentFit()
+    }
+
+    /// Capture a single natural layout in response to the menu command. The
+    /// website cannot request another measurement, even if it reacts to zoom
+    /// by resizing a canvas, loading content or crossing a media breakpoint.
+    func fitPageToPane(tabID: UUID) {
+        guard let entry = entries[tabID], entry.isHumanPresented, entry.view.bounds.width >= 1, !entry.view.isLoading,
+              entry.pageFit == .manual else { return }
+        let request = UUID(), document = entry.tab.documentGeneration
+        entry.pageFit = .measuring(request)
+        entry.applyPresentedZoom()
+        entry.view.callAsyncJavaScript(EmbeddedBrowserPageFit.measureWidth, arguments: [:],
+                                       in: nil, in: EmbeddedBrowserPageFit.world) { [weak entry] result in
+            guard let entry, entry.pageFit == .measuring(request) else { return }
+            entry.pageFit = .manual
+            if entry.isHumanPresented, entry.tab.documentGeneration == document, !entry.view.isLoading,
+               case let .success(value) = result, let width = value as? Double, width.isFinite, width > 0 {
+                entry.pageFit = .fitted(documentWidth: width)
+            }
+            entry.applyPresentedZoom()
+        }
     }
 
     func reload(tabID: UUID) {
@@ -2984,6 +3009,7 @@ final class EmbeddedBrowserSession {
         try wakeTabIfNeeded(id)
         let entry = try entry(id)
         guard !entry.isModelOwned else { throw Failure.modelTabPrivate }
+        if entry.presentationHost !== host { entry.pageFit.cancelMeasurement() }
         entry.presentationHost = host
         applyMemoryPolicy(to: entry)
         if !entry.toolRenderLeases.isEmpty {
@@ -3005,13 +3031,13 @@ final class EmbeddedBrowserSession {
         entry.view.autoresizingMask = [.width, .height]
         (entry.view as? EmbeddedModelWebView)?.captureNativeFocus(in: host.window)
         host.addSubview(entry.view)
-        entry.fitPresentedPage()
+        entry.applyPresentedZoom()
     }
 
     func detachPresentedTab(_ id: UUID, from host: NSView) {
         guard let entry = entries[id], entry.presentationHost === host else { return }
         if !entry.toolRenderLeases.isEmpty { rememberPresentedFrame(entry, host: host) }
-        entry.stopFittingPage()
+        entry.pageFit.cancelMeasurement()
         entry.presentationHost = nil
         if entry.view.superview === host { entry.view.removeFromSuperview() }
         if entry.needsBackgroundRendering { mountModelView(entry) }
@@ -3073,7 +3099,8 @@ final class EmbeddedBrowserSession {
 
     private func mountModelView(_ entry: Entry) {
         guard let host = modelRenderHost else { return }
-        entry.stopFittingPage()
+        entry.pageFit.cancelMeasurement()
+        entry.setWebZoom(1)
         if !entry.isModelOwned, !entry.isToolOwned, entry.frameBeforeToolRendering == nil {
             entry.frameBeforeToolRendering = (entry.view.frame, entry.view.autoresizingMask)
         }
@@ -4222,7 +4249,7 @@ final class EmbeddedBrowserSession {
         guard underPressure, idle, !entry.view.isLoading, entry.navigation == nil, entry.tab.error == nil,
               entry.view.backForwardList.backList.isEmpty, entry.view.backForwardList.forwardList.isEmpty,
               let url = entry.readOnlyResponse, url == entry.view.url, url == entry.restoreURL else { return }
-        entry.stopFittingPage()
+        entry.pageFit = .manual
         entry.observations.forEach { $0.invalidate() }
         entry.delegate.invalidate()
         entry.view.navigationDelegate = nil
@@ -4275,6 +4302,8 @@ final class EmbeddedBrowserSession {
     }
 
     private func prepareNavigation(_ entry: Entry, replacesDocument: Bool = false, claudeInitialStart: Bool = false) {
+        entry.pageFit.cancelMeasurement()
+        entry.applyPresentedZoom()
         entry.pendingCacheAdmission = nil
         entry.delegate.cancelCacheAdmission()
         entry.pendingConversationAdmission = nil
@@ -4772,7 +4801,6 @@ final class EmbeddedBrowserSession {
             }
         }
         if error == nil {
-            entry.fitPresentedPage()
             readFaviconIfNeeded(entry)
             recordHistoryVisitIfEligible(entry, view: view)
         } else {
@@ -4832,7 +4860,7 @@ final class EmbeddedBrowserSession {
             entry.toolPopupContext = nil
             entry.tab.isWebInspectorAvailable = entry.isAvailableToBrowserTools && !entry.isToolOwned
         }
-        entry.fitPresentedPage(newDocument: true)
+        entry.discardDocumentFit()
         refresh(tabID, view: view, committedNavigation: true)
         if !entry.isModelOwned && !entry.isToolOwned {
             entry.tab.hasLoginForm = false
@@ -4851,6 +4879,7 @@ final class EmbeddedBrowserSession {
 
     fileprivate func terminated(_ view: WKWebView, tabID: UUID) {
         guard let entry = entries[tabID], entry.view === view else { return }
+        entry.discardDocumentFit()
         revokeResponseCompletion(entry)
         removeGroqStatus(entry)
         removeQwenMarker(entry)
@@ -4875,6 +4904,12 @@ final class EmbeddedBrowserSession {
 /// the application's native first responder, including during reparenting.
 @MainActor
 private final class EmbeddedModelWebView: WKWebView {
+    var nativeWidthChanged: (() -> Void)?
+    override func setFrameSize(_ newSize: NSSize) {
+        let oldWidth = frame.width
+        super.setFrameSize(newSize)
+        if oldWidth != frame.width { nativeWidthChanged?() }
+    }
     /// Human tabs use normal WebKit focus until a render lease temporarily
     /// borrows the same view. Final release restores ordinary presentation.
     var protectsNativeFocus = true {
