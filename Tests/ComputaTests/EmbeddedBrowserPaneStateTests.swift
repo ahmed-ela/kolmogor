@@ -1329,12 +1329,16 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
         let json = try JSONEncoder().encode(WebUISnapshot(state: state))
         let result = try await web.callAsyncJavaScript(#"""
             const snapshot = JSON.parse(json), task = snapshot.tasks.find(t => t.id === snapshot.selectedTaskID);
-            const history = 96, samples = 20, stamp = 1700000000;
+            const history = count, samples = 20, stamp = 1700000000;
             const line = 'A paragraph with **emphasis**, a [link](https://example.com), and `inline code`.';
-            task.entries = Array.from({length: history}, (_, i) => ({
-              id: 'old-' + i, kind: 'assistant', title: 'Assistant', timestamp: stamp + i,
-              body: 'Answer ' + i + '\n\n' + Array(6).fill(line).join('\n\n')
-            }));
+            task.entries = Array.from({length: history}, (_, i) => [
+              {id:'user-'+i, kind:'user', title:'You', timestamp:stamp+i, body:'Request '+i},
+              {id:'reason-'+i, kind:'reasoning', title:'Activity', timestamp:stamp+i, body:line},
+              {id:'tool-'+i, kind:'tool', title:'Tool', timestamp:stamp+i, body:'',
+               tool:{name:'commandExecution',status:'Succeeded',tone:'green',summary:'Fixture result',input:'fixture',output:line}},
+              {id:'old-'+i, kind:'assistant', title:'Assistant', timestamp:stamp+i,
+               body:'Answer '+i+'\n\n'+Array(3).fill(line).join('\n\n')}
+            ]).flat();
             task.entries.push({id:'live', kind:'assistant', title:'Assistant', body:'Streaming', isStreaming:true, timestamp:stamp+history});
             snapshot.revision = 100000;
             const send = () => { snapshot.revision++; window.__localCodexReceiveState(structuredClone(snapshot)); };
@@ -1348,7 +1352,7 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
             });
             send();
             for (let i=0; i<100 && !document.querySelector('[data-entry-id="live"]'); i++) await pause(10);
-            if (!document.querySelector('[data-entry-id="old-95"]')) throw Error('Fixture history did not mount');
+            if (!document.querySelector('[data-entry-id="old-'+(history-1)+'"]')) throw Error('Fixture history did not mount');
             const fmt = Date.prototype.toLocaleTimeString;
             let oldFormats = 0;
             Date.prototype.toLocaleTimeString = function(...args) {
@@ -1363,23 +1367,34 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
                   const input = turn();
                   if (streaming) { task.entries.at(-1).body += ' chunk'; send(); }
                   await input;
-                  delays.push(performance.now()-due);
                   const field = document.querySelector('#task-prompt');
                   field.value += 'x';
                   field.dispatchEvent(new Event('input',{bubbles:true}));
                   await turn();
+                  delays.push(performance.now()-due);
                 }
                 return delays.sort((a,b)=>a-b)[Math.ceil(samples*0.95)-1];
               };
               const idle = await measure(false);
+              const idleFormats = oldFormats;
               oldFormats = 0;
               const stream = await measure(true);
-              return {idle,stream,oldFormats, draft:document.querySelector('#task-prompt').value,
+              const streamFormats = oldFormats;
+              const disclosure = document.querySelector('.reasoning-disclosure');
+              disclosure.querySelector('summary').click(); await turn();
+              const expanded = disclosure.open && disclosure.querySelector('.tool-title')?.textContent === 'Command';
+              disclosure.querySelector('summary').click(); await turn();
+              return {idle,stream,oldFormats:streamFormats,idleFormats,history,expanded,collapsed:!disclosure.open,
+                draft:document.querySelector('#task-prompt').value,
                 live:document.querySelector('[data-entry-id="live"] .assistant-copy').textContent};
             } finally { Date.prototype.toLocaleTimeString = fmt; channel.port1.close(); channel.port2.close(); }
-            """#, arguments: ["json": String(decoding: json, as: UTF8.self)], in: nil, contentWorld: .page)
+            """#, arguments: ["json": String(decoding: json, as: UTF8.self),
+                               "count": ProcessInfo.processInfo.environment["KOLMOGOR_SHORT_TYPING_FIXTURE"] == "1" ? 4 : 240], in: nil, contentWorld: .page)
         let metrics = try XCTUnwrap(result as? [String: Any])
-        print("Typing fixture (ms late, p95): idle=\(metrics["idle"] ?? "?") streaming=\(metrics["stream"] ?? "?") historical time formats=\(metrics["oldFormats"] ?? "?")")
+        print("Typing fixture \(metrics["history"] ?? "?") turns (ms, p95): idle=\(metrics["idle"] ?? "?") streaming=\(metrics["stream"] ?? "?") history formats idle=\(metrics["idleFormats"] ?? "?") streaming=\(metrics["oldFormats"] ?? "?")")
+        XCTAssertEqual(metrics["idleFormats"] as? Int, 0, "Editing the draft must not render settled activity")
+        XCTAssertEqual(metrics["expanded"] as? Bool, true, "A collapsed tool receipt remains accessible on demand")
+        XCTAssertEqual(metrics["collapsed"] as? Bool, true)
         XCTAssertEqual(metrics["draft"] as? String, String(repeating: "x", count: 40))
         XCTAssertEqual(metrics["live"] as? String, "Streaming" + String(repeating: " chunk", count: 20))
         XCTAssertEqual(metrics["oldFormats"] as? Int, 0, "Updating one answer must not render settled messages again")

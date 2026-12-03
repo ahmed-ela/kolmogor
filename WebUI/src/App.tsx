@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useRef, useState } from 'octane';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'octane';
 import { Button } from '@octanejs/shadcn/Button';
 import { Textarea } from '@octanejs/shadcn/Textarea';
 import { NativeSelect, NativeSelectOption } from '@octanejs/shadcn/NativeSelect';
@@ -27,7 +27,7 @@ import { fileChangeSummary } from './reviewDiff';
 import { ResponseMarkdown } from './ResponseMarkdown';
 import { updateWithResponseSelection } from './responseSelection';
 import { ActivityDisclosure, activityLabel } from './ActivityDisclosure';
-import { activityTimeline, systemMessageText, type ActivityGroup, type ConversationEntry } from './activityTimeline';
+import { activityDisclosureOpen, activityTimeline, systemMessageText, type ActivityGroup, type ConversationEntry } from './activityTimeline';
 import { formatWorkedFor } from './duration';
 import { displayedConversationID, observeDisplayedCompletion } from './completionAcknowledgment';
 import { previewSnapshot, installPreviewBridge } from './preview';
@@ -695,6 +695,46 @@ function ActivityClock({ group }: { group: ActivityGroup }) {
   return <span className="reasoning-label">{activityLabel(group, now)}</span>;
 }
 
+// Draft edits must not reconcile a chat's entire history. Native snapshots,
+// unlike drafts, do replace entry objects while a new reply is streaming.
+type OpenActivity = (key: string, value: boolean) => void;
+const HistoryActivity = memo(function HistoryActivity({ rowKey, id, timestamp, isRunning, hasFinalAnswer,
+  startedAt, workedForSeconds, entries, manualOpen, onOpen, selectedID, showPayloads }: {
+  rowKey: string; id: string; timestamp: number; isRunning: boolean; hasFinalAnswer: boolean;
+  startedAt?: number; workedForSeconds?: number; entries?: EntrySnapshot[]; manualOpen?: boolean;
+  onOpen: OpenActivity; selectedID?: string; showPayloads: boolean;
+}) {
+  const group = { id, timestamp, isRunning, hasFinalAnswer, startedAt, workedForSeconds, entries: entries ?? [] };
+  return <ActivityDisclosure group={group} time={clockTime(timestamp)} label={<ActivityClock group={group} />}
+    manualOpen={manualOpen} onOpenChange={open => onOpen(rowKey, open)}>
+    {entries?.map((entry) => <div key={entry.id}
+      className={`activity-step activity-${entry.kind} ${selectedID === entry.id ? 'selected' : ''}`}
+      onClick={() => post({ action: 'selectEntry', id: entry.id })}>
+      {entry.kind === 'tool'
+        ? <ToolDetails entry={entry} showPayload={showPayloads} />
+        : entry.kind === 'system' ? <div className="system-message"><div><strong>{entry.title}</strong><p>{entry.body}</p></div></div>
+        : <ActivityMarkdown text={entry.body} />}
+    </div>)}
+  </ActivityDisclosure>;
+});
+
+const TranscriptRows = memo(function TranscriptRows({ rows, taskID, selectedID, showPayloads, overrides, onOpen }: {
+  rows: ReturnType<typeof activityTimeline>; taskID: string; selectedID?: string; showPayloads: boolean;
+  overrides: Record<string, boolean>; onOpen: OpenActivity;
+}) {
+  return <>{rows.map(row => {
+    if (row.kind === 'entry') return <TimelineEntry key={row.entry.id} taskID={taskID} id={row.entry.id} kind={row.entry.kind}
+      title={row.entry.title} body={row.entry.body} timestamp={row.entry.timestamp} workedForSeconds={row.entry.workedForSeconds}
+      selected={selectedID === row.entry.id} hideAnswerDuration={row.hideAnswerMetadata} />;
+    const g = row.group, key = taskID + ':' + g.id;
+    const open = activityDisclosureOpen(g.isRunning, g.hasFinalAnswer, overrides[key]);
+    return <HistoryActivity key={'activity:' + key} rowKey={key} id={g.id} timestamp={g.timestamp}
+      isRunning={g.isRunning} hasFinalAnswer={g.hasFinalAnswer} startedAt={g.startedAt} workedForSeconds={g.workedForSeconds}
+      manualOpen={overrides[key]} onOpen={onOpen} entries={open ? g.entries : undefined}
+      selectedID={open ? selectedID : undefined} showPayloads={open && showPayloads} />;
+  })}</>;
+});
+
 function Conversation({ snapshot, task, draftState }: { snapshot: AppSnapshot; task: TaskSnapshot; draftState: ReturnType<typeof useConversationDrafts> }) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const contentRef = useRef<HTMLDivElement | null>(null);
@@ -762,6 +802,9 @@ function Conversation({ snapshot, task, draftState }: { snapshot: AppSnapshot; t
   }, [task.id, images, pendingSubmissions, snapshot.isSettingsPresented, snapshot.isReviewPresented,
       snapshot.primaryBrowserID, snapshot.isBrowserExpanded, snapshot.pendingApprovalCount]);
   const [activityOpenOverrides, setActivityOpenOverrides] = useState<Record<string, boolean>>({});
+  const onActivityOpen = useCallback<OpenActivity>((key, open) => {
+    setActivityOpenOverrides(current => ({ ...current, [key]: open }));
+  }, []);
 
   useEffect(() => {
     const scroll = scrollRef.current;
@@ -870,27 +913,8 @@ function Conversation({ snapshot, task, draftState }: { snapshot: AppSnapshot; t
               {showProjectFolderPicker && task.status === 'Draft' && task.entries.length === 0 && !task.isBusy ? <Button variant="outline" size="sm" className="choose-workspace-button" onClick={() => post({ action: 'chooseTaskWorkspace', taskID: task.id })}>Choose a project folder</Button> : null}
             </div>
           ) : (
-            rows.map((row) => {
-              if (row.kind === 'entry') return <TimelineEntry key={row.entry.id} taskID={task.id} id={row.entry.id} kind={row.entry.kind}
-                title={row.entry.title} body={row.entry.body} timestamp={row.entry.timestamp} workedForSeconds={row.entry.workedForSeconds}
-                selected={snapshot.selectedEntryID === row.entry.id}
-                hideAnswerDuration={row.hideAnswerMetadata} />;
-              const group = row.group;
-              const key = `${task.id}:${group.id}`;
-              return <ActivityDisclosure key={`activity:${key}`} group={group} time={clockTime(group.timestamp)}
-                label={<ActivityClock group={group} />}
-                manualOpen={activityOpenOverrides[key]}
-                onOpenChange={(open) => setActivityOpenOverrides((current) => ({ ...current, [key]: open }))}>
-                {group.entries.map((entry) => <div key={entry.id}
-                  className={`activity-step activity-${entry.kind} ${snapshot.selectedEntryID === entry.id ? 'selected' : ''}`}
-                  onClick={() => post({ action: 'selectEntry', id: entry.id })}>
-                  {entry.kind === 'tool'
-                    ? <ToolDetails entry={entry} showPayload={snapshot.showToolPayloads} />
-                    : entry.kind === 'system' ? <div className="system-message"><div><strong>{entry.title}</strong><p>{entry.body}</p></div></div>
-                    : <ActivityMarkdown text={entry.body} />}
-                </div>)}
-              </ActivityDisclosure>;
-            })
+            <TranscriptRows rows={rows} taskID={task.id} selectedID={snapshot.selectedEntryID}
+              showPayloads={snapshot.showToolPayloads} overrides={activityOpenOverrides} onOpen={onActivityOpen} />
           )}
         </div>
       </div>
