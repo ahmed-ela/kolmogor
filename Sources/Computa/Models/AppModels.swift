@@ -230,6 +230,12 @@ struct AgentTask: Identifiable, Hashable, Codable, Sendable {
 /// Unsent, app-session-local follow-ups. They are not transcript messages until
 /// dispatched, and cannot be edited or reordered while delivery is in flight.
 struct QueuedPrompt: Identifiable, Equatable, Codable, Sendable {
+    struct ImageAttachment: Codable, Equatable, Sendable {
+        let id: UUID
+        let mime: String
+        let modelID: String
+    }
+    var imageAttachment: ImageAttachment?
     enum Status: String, Codable, Sendable {
         case queued, editing, sending, failed
     }

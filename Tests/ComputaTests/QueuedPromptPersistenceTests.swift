@@ -31,6 +31,46 @@ final class QueuedPromptPersistenceTests: XCTestCase {
         return defaults
     }
 
+    func testQueuedImageRestoresLocallyAndNeverSendsJustItsCaption() async throws {
+        let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jH1sAAAAASUVORK5CYII="
+        for removeImage in [false, true] {
+            let store = QueuedPromptStore(fileURL: try temporaryStoreURL())
+            let id = UUID().uuidString.lowercased()
+            let task = makeTask(id: id, runtimeThreadID: id)
+            let state = AppState(tasks: [task], runtime: QueueControlledRuntime(), preferences: isolatedPrefs(), queuedPromptStore: store)
+            await state.acceptImagePrompt(prompt: "private caption", dataURL: png, taskID: id, modelID: task.model, requestID: UUID().uuidString)
+            let row = try XCTUnwrap(state.queuedPrompts[id]?.first)
+            let attachment = try XCTUnwrap(row.imageAttachment)
+            XCTAssertFalse(state.requestSteerQueuedPrompt(taskID: id, id: row.id))
+            XCTAssertTrue(state.editQueuedPrompt(taskID: id, id: row.id, prompt: "edited caption"))
+            _ = await state.submitOrQueue(prompt: "ordinary follow-up", toTaskID: id)
+            let record = try XCTUnwrap(store.load()[id])
+            XCTAssertEqual(record.forWorkspaceSync.prompts.map(\.text), ["ordinary follow-up"])
+            XCTAssertTrue(record.forWorkspaceSync.paused)
+            XCTAssertFalse(String(decoding: try JSONEncoder().encode(record), as: UTF8.self).contains("iVBOR"))
+            XCTAssertEqual(store.readImage(attachment)?.dataURL, png)
+            if removeImage {
+                let dir = store.fileURL.deletingLastPathComponent()
+                let file = try XCTUnwrap(FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
+                    .first { $0.lastPathComponent.contains(attachment.id.uuidString) })
+                try FileManager.default.removeItem(at: file)
+            }
+            let backend = QueueControlledRuntime()
+            let reopened = AppState(tasks: [makeTask(id: id, runtimeThreadID: id, status: .completed)],
+                                    runtime: backend, preferences: isolatedPrefs(), queuedPromptStore: store)
+            _ = await reopened.resumeQueue(taskID: id)
+            let images = await backend.images
+            let calls = await backend.submissions
+            XCTAssertEqual(images.map(\.dataURL), removeImage ? [] : [png])
+            XCTAssertEqual(calls.map(\.prompt), removeImage ? [] : ["edited caption"])
+            XCTAssertNil(store.readImage(attachment))
+            if removeImage {
+                XCTAssertEqual(reopened.queuedPrompts[id]?.first?.status, .failed)
+                XCTAssertTrue(reopened.pausedQueueTaskIDs.contains(id))
+            }
+        }
+    }
+
     func testQueuedPromptsPersistAcrossCrashAndRestorePausedInOrder() async throws {
         let store = QueuedPromptStore(fileURL: try temporaryStoreURL())
         let threadID = UUID().uuidString.lowercased()
@@ -281,6 +321,7 @@ final class QueuedPromptPersistenceTests: XCTestCase {
         let threadID = UUID().uuidString.lowercased()
         let firstState = AppState(
             tasks: [makeTask(id: threadID, runtimeThreadID: threadID, status: .running)],
+            runtime: QueueControlledRuntime(),
             preferences: isolatedPrefs(),
             queuedPromptStore: QueuedPromptStore(fileURL: try temporaryStoreURL()),
             queueSyncTransport: transport
@@ -289,8 +330,15 @@ final class QueuedPromptPersistenceTests: XCTestCase {
         let q2 = await firstState.submitOrQueue(prompt: "Second queued item", toTaskID: threadID)
         XCTAssertTrue(q1)
         XCTAssertTrue(q2)
+        await firstState.acceptImagePrompt(prompt: "local image caption",
+            dataURL: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jH1sAAAAASUVORK5CYII=",
+            taskID: threadID, modelID: firstState.tasks[0].model, requestID: UUID().uuidString)
+        XCTAssertNotNil(firstState.queuedPrompts[threadID]?.last?.imageAttachment)
         // Wait for serialized background POST to land on the real Node server.
         try await Task.sleep(for: .milliseconds(250))
+        let wire = try await transport.fetchQueues()
+        XCTAssertEqual(wire[threadID]?.prompts.map(\.text), ["Survives Mac wipe", "Second queued item"])
+        XCTAssertEqual(wire[threadID]?.paused, true)
 
         // Fresh Mac with an empty local queue store restores directly from the live Node server.
         let freshStore = QueuedPromptStore(fileURL: try temporaryStoreURL())

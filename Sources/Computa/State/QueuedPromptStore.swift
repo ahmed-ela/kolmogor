@@ -8,6 +8,12 @@ struct QueuedPromptStore: Sendable {
         var prompts: [QueuedPrompt]
         var paused: Bool
         var updatedAtMs: Int64
+
+        var forWorkspaceSync: Self {
+            guard prompts.contains(where: { $0.imageAttachment != nil }) else { return self }
+            let textOnly = prompts.filter { $0.imageAttachment == nil }
+            return Self(prompts: textOnly, paused: !textOnly.isEmpty, updatedAtMs: updatedAtMs)
+        }
     }
 
     private struct Envelope: Codable {
@@ -120,7 +126,7 @@ struct QueuedPromptStore: Sendable {
             bytes.append(contentsOf: buffer.prefix(count))
         }
         let envelope = try JSONDecoder().decode(Envelope.self, from: bytes)
-        guard envelope.schemaVersion == 1 else { throw Failure.invalid }
+        guard [1, 2].contains(envelope.schemaVersion) else { throw Failure.invalid }
         try Self.validate(envelope.tasks)
         return envelope.tasks
     }
@@ -130,10 +136,12 @@ struct QueuedPromptStore: Sendable {
         let bounded = Self.pruned(records)
         try Self.validate(bounded)
         // Refuse to overwrite an existing unreadable/corrupt store.
-        _ = try load()
+        let previous = try load()
+        let kept = Self.imageIDs(in: bounded)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
-        let data = try encoder.encode(Envelope(schemaVersion: 1, tasks: bounded))
+        // Older builds must refuse an image-bearing queue rather than submit just its text.
+        let data = try encoder.encode(Envelope(schemaVersion: kept.isEmpty ? 1 : 2, tasks: bounded))
         guard data.count <= Self.maximumBytes else { throw Failure.invalid }
         let directory = fileURL.deletingLastPathComponent()
         try FileManager.default.createDirectory(
@@ -170,6 +178,70 @@ struct QueuedPromptStore: Sendable {
               fsync(parent) == 0 else {
             throw Failure.filesystem
         }
+        for id in Self.imageIDs(in: previous).subtracting(kept) {
+            unlinkat(parent, imageName(id), 0)
+        }
+    }
+
+    private static func imageIDs(in records: [String: TaskQueue]) -> Set<UUID> {
+        Set(records.values.flatMap { $0.prompts.compactMap { $0.imageAttachment?.id } })
+    }
+
+    private var imagePrefix: String { "." + fileURL.lastPathComponent + ".image-" }
+    private func imageName(_ id: UUID) -> String { imagePrefix + id.uuidString }
+    static let maximumImageBytes = 64 * 1024 * 1024
+
+    // Pixels are never part of a snapshot, a remote queue, or a rewritten JSON manifest.
+    func stageImage(_ image: ChatInputImage, id: UUID) throws {
+        let kept = Self.imageIDs(in: try load())
+        let directory = fileURL.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        let parent = open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard parent >= 0 else { throw Failure.filesystem }
+        defer { close(parent) }
+        var info = stat()
+        guard fstat(parent, &info) == 0, info.st_uid == geteuid(), info.st_mode & 0o077 == 0 else {
+            throw Failure.filesystem
+        }
+        var total = Int64(image.data.count)
+        for name in try FileManager.default.contentsOfDirectory(atPath: directory.path) where name.hasPrefix(imagePrefix) {
+            guard let existing = UUID(uuidString: String(name.dropFirst(imagePrefix.count))), imageName(existing) == name else { continue }
+            if !kept.contains(existing) {
+                // A crash before manifest commit can leave a staged file; it is not a queued turn.
+                guard unlinkat(parent, name, 0) == 0 else { throw Failure.filesystem }
+            } else {
+                guard fstatat(parent, name, &info, AT_SYMLINK_NOFOLLOW) == 0, info.st_mode & S_IFMT == S_IFREG,
+                      info.st_size >= 0, info.st_size <= ChatInputImage.maximumBytes else { throw Failure.invalid }
+                total += info.st_size
+                guard total <= Self.maximumImageBytes else { throw Failure.invalid }
+            }
+        }
+        let name = imageName(id)
+        let output = openat(parent, name, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard output >= 0 else { throw Failure.filesystem }
+        let handle = FileHandle(fileDescriptor: output, closeOnDealloc: true)
+        do {
+            try handle.write(contentsOf: image.data)
+            try handle.synchronize()
+            try handle.close()
+            guard fsync(parent) == 0 else { throw Failure.filesystem }
+        } catch {
+            unlinkat(parent, name, 0)
+            throw error
+        }
+    }
+
+    func readImage(_ attachment: QueuedPrompt.ImageAttachment) -> ChatInputImage? {
+        let url = fileURL.deletingLastPathComponent().appendingPathComponent(imageName(attachment.id))
+        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid(),
+              info.st_nlink == 1, info.st_mode & 0o077 == 0, info.st_size > 0, info.st_size <= ChatInputImage.maximumBytes,
+              let bytes = try? handle.read(upToCount: ChatInputImage.maximumBytes + 1), bytes.count == info.st_size else { return nil }
+        return ChatInputImage(mime: attachment.mime, bytes: bytes)
     }
 
     private static func validate(_ records: [String: TaskQueue]) throws {
@@ -328,6 +400,7 @@ final class RemoteWorkspaceQueueTransport: WorkspaceQueueSyncTransport, @uncheck
         guard let uuid = UUID(uuidString: chatID) else { return }
         let cookie = try await requireCookie()
         var hasUncertain = false
+        let queue = queue.forWorkspaceSync
         let wireItems: [WireItem] = queue.prompts.map { item in
             switch item.status {
             case .sending:
