@@ -168,7 +168,7 @@ final class ChromeProfileLibraryTests: XCTestCase {
         value = prefix
         let pane = EmbeddedBrowserAddressField(text: Binding(get: { value }, set: { value = $0 }),
             isFocused: .constant(true), focusRequest: 0, protectOnFocusRequest: false, blurRequest: 0,
-            placeholder: "", typedPrefix: prefix, inlineCompletion: match.completed, onUserEdit: { _, _ in },
+            placeholder: "", typedPrefix: prefix, inlineCompletion: match.completed, selectedCompletion: { nil }, onUserEdit: { _, _ in },
             onAcceptInlineCompletion: { accepted = $0 == match.completed },
             onMoveSelection: { _ in movedOrSubmitted = true; return true }, onSubmit: { _ in movedOrSubmitted = true }, onCancel: {})
         editor.setSelectedRange(NSRange(location: prefix.utf16.count, length: match.completed.utf16.count - prefix.utf16.count))
