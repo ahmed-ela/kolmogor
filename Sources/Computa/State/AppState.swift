@@ -316,6 +316,7 @@ final class AppState {
         agentAvatarStore: AgentAvatarStore = .shared,
         modelSwitchTranscriptStore: ModelSwitchTranscriptStore = .shared,
         workspaceLayout: WorkspaceLayout = .chatListWithSidePane,
+        spacesEnabled: Bool = WorkspaceFeatures.spaces,
         websiteModelDiscovery: (@MainActor (String) async throws -> [WebsiteModelChoice])? = nil,
         websiteModeDiscovery: (@MainActor (String) async throws -> [WebsiteModeChoice])? = nil,
         cookieMaintenanceOnlyLaunch: Bool? = nil,
@@ -337,7 +338,7 @@ final class AppState {
         var localRecords: [FirstMessageStore.Record] = []
         do { localRecords = try runtime?.firstMessageStore?.load() ?? [] }
         catch { FirstMessageStore.log.error("Local first-message history could not be loaded.") }
-        workspaceWindows = WorkspaceWindows(defaults: preferences, firstMessages: localRecords)
+        workspaceWindows = WorkspaceWindows(defaults: preferences, firstMessages: localRecords, spacesEnabled: spacesEnabled)
         workspaceWindows.primary.isSidebarCollapsed = preferences.bool(forKey: Self.sidebarCollapsedKey)
         self.unreadCompletionStore = unreadCompletionStore
         do { unreadCompletions = try unreadCompletionStore?.load() ?? [:] }
@@ -438,7 +439,11 @@ final class AppState {
                     self.rememberDefaultModel(WebsiteModelCatalog.freshProfileDefaultModelID)
                 }
             })
-        if let snapshot, !self.cookieMaintenanceOnlyLaunch {
+        if var snapshot, !self.cookieMaintenanceOnlyLaunch {
+            let window = workspaceWindows.all.first { $0.id == snapshot.focusedWindow } ?? workspaceWindows.primary
+            if snapshot.windows?.first(where: { $0.id == window.id })?.spaces != nil {
+                snapshot.selectedPage = window.selectedPage
+            }
             self.browserSession.restoreWorkspacePages(snapshot)
             let restoredPrimary = snapshot.browserIsPrimary && self.browserSession.selectedTabID != nil
             if snapshot.windows == nil { workspaceTabs.browserIsPrimary = restoredPrimary }
@@ -1494,7 +1499,7 @@ final class AppState {
 
     func selectTask(_ id: AgentTask.ID?) {
         guard !workspaceTabs.isClosed, id.flatMap({ workspaceWindows.owner(of: .agent($0)) }).map({ $0 === workspaceTabs }) != false else { return }
-        if let id, workspaceTabs.order.contains(.agent(id)) {
+        if workspaceTabs.spacesEnabled, let id, workspaceTabs.order.contains(.agent(id)) {
             let index = workspaceTabs.spaceIndex(for: .agent(id))
             if index != workspaceTabs.activeIndex {
                 guard canChangeSpace else { return }

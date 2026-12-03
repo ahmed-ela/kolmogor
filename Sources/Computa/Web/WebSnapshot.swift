@@ -56,7 +56,7 @@ struct WebUISnapshot: Codable, Equatable, Sendable {
     let agentRailOrder: [String]?
     struct SpaceLabel: Codable, Equatable, Sendable { let id: UUID; let name: String }
     let workspaceSpaces: [SpaceLabel]
-    let currentSpaceID: UUID
+    let currentSpaceID: UUID?
     let workspacePinnedCount: Int
     let workspaceBrowsers: [WorkspaceBrowserSnapshot]
     let primaryBrowserID: String?
@@ -116,13 +116,13 @@ struct WebUISnapshot: Codable, Equatable, Sendable {
         sidebarDropTarget = state.workspaceTabs.isDropTarget ? true : nil
         workspaceOrder = state.openWorkspaceTabs
         let window = state.workspaceTabs
-        workspaceSpaces = window.spaces.map { SpaceLabel(id: $0.id, name: $0.name) }
-        currentSpaceID = window.activeSpace.id
+        workspaceSpaces = window.spacesEnabled ? window.spaces.map { SpaceLabel(id: $0.id, name: $0.name) } : []
+        currentSpaceID = window.spacesEnabled ? window.activeSpace.id : nil
         // Filter presentation, never the canonical task list or its queues. Legacy saved chats
         // stay discoverable in Main; secondary spaces show only their own conversations.
-        let includesLibrary = window.activeIndex == 0
-        let spaceAgents = Set((includesLibrary ? window.spaces.dropFirst().flatMap(\.members) : Array(window.activeSpace.members))
-            .filter { $0.kind == .agent }.map { $0.id.lowercased() })
+        let includesLibrary = !window.spacesEnabled || window.activeIndex == 0
+        let spaceAgents: Set<String> = window.spacesEnabled ? Set((includesLibrary ? window.spaces.dropFirst().flatMap(\.members) : Array(window.activeSpace.members))
+            .filter { $0.kind == .agent }.map { $0.id.lowercased() }) : []
         func visibleAgent(_ id: String) -> Bool { includesLibrary != spaceAgents.contains(id.lowercased()) }
         agentRailOrder = mixesBrowserTabsInSidebar ? nil : window.agentRailOrder.filter(visibleAgent)
         let open = Set(workspaceOrder)

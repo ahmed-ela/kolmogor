@@ -337,7 +337,7 @@ final class AppStateQueueTests: XCTestCase {
     }
 
     func testSpaceSwitchKeepsRunningTurnAndDrainsItsQueueInBackground() async throws {
-        let (state, runtime) = fixture(running: true)
+        let (state, runtime) = fixture(running: true, spacesEnabled: true)
         let home = state.workspaceTabs.activeSpace.id
         _ = await state.submitOrQueue(prompt: "Continue in the background", toTaskID: taskID)
         let other = try XCTUnwrap(state.createSpace(named: "Research"))
@@ -767,9 +767,9 @@ final class AppStateQueueTests: XCTestCase {
         XCTAssertEqual(state.selectedTask?.entries.map(\.kind), [.user, .assistant])
     }
 
-    private func fixture(running: Bool = false) -> (AppState, QueueControlledRuntime) {
+    private func fixture(running: Bool = false, spacesEnabled: Bool = WorkspaceFeatures.spaces) -> (AppState, QueueControlledRuntime) {
         let runtime = QueueControlledRuntime()
-        let state = AppState(tasks: [makeTask(id: taskID, running: running)], runtime: runtime, preferences: isolatedTestPreferences())
+        let state = AppState(tasks: [makeTask(id: taskID, running: running)], runtime: runtime, preferences: isolatedTestPreferences(), spacesEnabled: spacesEnabled)
         if running { state.activeTurnTaskIDs.insert(taskID) }
         state.connectionState = .connected(provider: runtime.providerName)
         return (state, runtime)

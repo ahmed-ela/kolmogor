@@ -5,11 +5,66 @@ import XCTest
 
 @MainActor
 final class WorkspaceWindowTests: XCTestCase {
+    func testShippingFlagUnifiesExistingSpacesWithoutLosingMembershipOrWideningAgentTools() async throws {
+        let prefs = isolatedTestPreferences(), profile = UUID()
+        let oldSession = EmbeddedBrowserSession(profileID: profile, defaults: prefs)
+        let old = AppState(tasks: [], preferences: prefs, browserSession: oldSession, spacesEnabled: true)
+        let a = try old.createAgent(name: "Writer", select: true)
+        let p = try XCTUnwrap(old.newWorkspaceBrowserTab())
+        let research = try XCTUnwrap(old.createSpace(named: "Research"))
+        let b = try old.createAgent(name: "Reader", select: true)
+        let q = try XCTUnwrap(old.newWorkspaceBrowserTab())
+        let empty = try XCTUnwrap(old.createSpace(named: "Empty"))
+        old.saveWorkspace()
+        oldSession.shutdown()
+
+        let session = EmbeddedBrowserSession(profileID: profile, defaults: prefs)
+        defer { session.shutdown() }
+        let state = AppState(tasks: [], preferences: prefs, browserSession: session)
+        let snapshot = WebUISnapshot(state: state)
+        XCTAssertTrue(snapshot.workspaceSpaces.isEmpty)
+        XCTAssertNil(snapshot.currentSpaceID)
+        XCTAssertEqual(Set(snapshot.tasks.map(\.id)), [a.id, b.id])
+        XCTAssertEqual(Set(state.openAgentTabs), [.agent(a.id), .agent(b.id)])
+        XCTAssertEqual(Set(state.windowBrowserTabs.map(\.workspaceID)), [p, q])
+        XCTAssertNotNil(state.selectedTaskID)
+        XCTAssertNotNil(state.displayedBrowserTab)
+        state.selectTask(a.id)
+        state.selectWorkspaceTab(.browser(q))
+        XCTAssertEqual(state.selectedTaskID, a.id)
+        XCTAssertEqual(state.displayedBrowserTab?.workspaceID, q)
+        XCTAssertTrue(state.workspaceTabs.moveAgentRow(a.id, relativeTo: b.id, after: true))
+        XCTAssertFalse(state.canChangeSpace)
+        XCTAssertNil(state.createSpace(named: "Blocked"))
+        state.renameSpace(research, to: "Blocked")
+        state.selectAdjacentSpace(-1)
+        state.moveTab(.agent(a.id), toSpace: research)
+        state.removeEmptySpace(empty)
+        XCTAssertEqual(state.workspaceTabs.activeSpace.id, empty)
+        let list = try await state.executeWorkspaceBrowserTool("browser_tab_list", argumentsData: Data("{}".utf8), callingTaskID: a.id)
+        let body = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(list.utf8)) as? [String: Any])
+        XCTAssertEqual(body["count"] as? Int, 1, "A unified human view must not expand a background agent's browser scope")
+        state.saveWorkspace()
+
+        let laterSession = EmbeddedBrowserSession(profileID: profile, defaults: prefs)
+        defer { laterSession.shutdown() }
+        let later = AppState(tasks: [], preferences: prefs, browserSession: laterSession, spacesEnabled: true)
+        XCTAssertEqual(later.workspaceTabs.spaces.map(\.name), ["Main", "Research", "Empty"])
+        XCTAssertTrue(later.openAgentTabs.isEmpty)
+        XCTAssertNil(later.displayedBrowserTab)
+        later.selectSpace(research)
+        XCTAssertEqual(later.openAgentTabs, [.agent(b.id)])
+        XCTAssertEqual(later.windowBrowserTabs.map(\.workspaceID), [q])
+        later.selectAdjacentSpace(-1)
+        XCTAssertEqual(later.openAgentTabs, [.agent(a.id)])
+        XCTAssertEqual(later.windowBrowserTabs.map(\.workspaceID), [p])
+    }
+
     func testBrowserTabBodyDropMovesOnlyThatPageIntoDestinationSpace() throws {
         let prefs = isolatedTestPreferences()
         let session = EmbeddedBrowserSession(persistent: false, defaults: prefs)
         defer { session.shutdown() }
-        let state = AppState(tasks: [], preferences: prefs, browserSession: session)
+        let state = AppState(tasks: [], preferences: prefs, browserSession: session, spacesEnabled: true)
         let source = state.workspaceWindows.primary, destination = state.workspaceWindows.createTemporary()
         let page = try XCTUnwrap(state.newWorkspaceBrowserTab())
         let peer = try XCTUnwrap(state.newWorkspaceBrowserTab())
@@ -84,7 +139,7 @@ final class WorkspaceWindowTests: XCTestCase {
         let prefs = isolatedTestPreferences()
         let profile = UUID() // Only identifier-backed stores opt in to page restoration.
         let session = EmbeddedBrowserSession(profileID: profile, defaults: prefs)
-        let state = AppState(tasks: [], preferences: prefs, browserSession: session)
+        let state = AppState(tasks: [], preferences: prefs, browserSession: session, spacesEnabled: true)
         defer { session.shutdown() }
         let home = state.workspaceTabs.activeSpace.id
         let a = try state.createAgent(name: "Writer", select: true)
@@ -124,7 +179,7 @@ final class WorkspaceWindowTests: XCTestCase {
         let empty = try XCTUnwrap(state.createSpace(named: "Later"))
         state.saveWorkspace()
         let fresh = EmbeddedBrowserSession(profileID: profile, defaults: prefs)
-        let restored = AppState(tasks: [], preferences: prefs, browserSession: fresh)
+        let restored = AppState(tasks: [], preferences: prefs, browserSession: fresh, spacesEnabled: true)
         defer { fresh.shutdown() }
         XCTAssertEqual(restored.workspaceTabs.activeSpace.id, empty)
         XCTAssertNil(restored.selectedTaskID)
@@ -146,7 +201,7 @@ final class WorkspaceWindowTests: XCTestCase {
 
     func testSpaceMembershipMigratesThroughThreadBindingsAndWindowTransfers() throws {
         let prefs = isolatedTestPreferences()
-        let tabs = WorkspaceTabs(defaults: prefs)
+        let tabs = WorkspaceTabs(defaults: prefs, spacesEnabled: true)
         tabs.open(.agent("existing"))
         tabs.spaces.append(.init(name: "Other"))
         tabs.activeIndex = 1
@@ -168,7 +223,7 @@ final class WorkspaceWindowTests: XCTestCase {
         let prefs = isolatedTestPreferences()
         let session = EmbeddedBrowserSession(persistent: false, defaults: prefs)
         defer { session.shutdown() }
-        let state = AppState(tasks: [], preferences: prefs, browserSession: session)
+        let state = AppState(tasks: [], preferences: prefs, browserSession: session, spacesEnabled: true)
         let first = try state.createAgent(name: "Writer", select: true)
         let home = state.workspaceTabs.activeSpace.id
         let research = try XCTUnwrap(state.createSpace(named: "Reading"))
@@ -196,7 +251,7 @@ final class WorkspaceWindowTests: XCTestCase {
         let prefs = isolatedTestPreferences()
         let session = EmbeddedBrowserSession(persistent: false, defaults: prefs)
         defer { session.shutdown() }
-        let state = AppState(tasks: [], preferences: prefs, browserSession: session, workspaceLayout: .mixedTabs)
+        let state = AppState(tasks: [], preferences: prefs, browserSession: session, workspaceLayout: .mixedTabs, spacesEnabled: true)
         let home = state.workspaceTabs.activeSpace.id
         _ = try state.createAgent(name: "Main agent", select: true)
         let page = try XCTUnwrap(session.humanTab(id: try session.createTab()))
@@ -881,7 +936,7 @@ final class WorkspaceWindowTests: XCTestCase {
             defer { session.shutdown() }
             let agents = (0..<3).map { AgentTask(title: "Fixture \($0)", summary: "", status: .completed,
                 updatedAt: Date(timeIntervalSince1970: Double(100 - $0)), workspace: "", model: "local") }
-            let state = AppState(tasks: agents, preferences: prefs, browserSession: session, workspaceLayout: layout)
+            let state = AppState(tasks: agents, preferences: prefs, browserSession: session, workspaceLayout: layout, spacesEnabled: true)
             let tabs = state.workspaceTabs
             let keys = agents.map { WorkspaceTabID.agent($0.id) }
             let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 320, height: 220),

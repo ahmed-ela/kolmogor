@@ -77,11 +77,46 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
     }
 
     @MainActor
-    func testSpacesSidebarOffscreenMenuArrowsSwipeAndIsolation() async throws {
+    func testShippingSidebarOmitsSpacesAndMoveMenuEvenWithSavedGroups() async throws {
         let prefs = isolatedTestPreferences()
         let session = EmbeddedBrowserSession(persistent: false, defaults: prefs)
         defer { session.shutdown() }
         let state = AppState(tasks: [], preferences: prefs, browserSession: session)
+        let a = try state.createAgent(name: "Planner", select: true)
+        state.workspaceTabs.spaces.append(.init(name: "Archived", members: [.agent(a.id)]))
+        let host = NSHostingView(rootView: WebWorkspaceView(state: state))
+        let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 1120, height: 700), styleMask: [.titled, .fullSizeContentView], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer { window.close() }
+        await settleLayout(host)
+        let ui = try XCTUnwrap(nativeViews(in: host).compactMap { $0 as? WKWebView }.first {
+            $0.configuration.urlSchemeHandler(forURLScheme: WebUIResourceLocator.scheme) != nil
+        })
+        let row = "document.querySelector('[data-drag-id=\"\(a.id)\"]')"
+        let absent = "!document.querySelector('.space-switcher,.space-welcome')"
+        let ready = await waitForScriptBool(on: ui, script: "!!\(row) && \(absent)")
+        XCTAssertTrue(ready)
+        let bridge = try XCTUnwrap(ui.navigationDelegate as? WebBridge)
+        var items: [String]?
+        bridge.presentTabMenu = { items = $0.items.map(\.title) }
+        _ = try await ui.evaluateJavaScript("\(row).dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,cancelable:true,button:2})); true")
+        await settleLayout(host)
+        XCTAssertFalse(try XCTUnwrap(items).contains("Move to Space"))
+        let notConsumed = try await ui.evaluateJavaScript("document.querySelector('.sidebar').dispatchEvent(new WheelEvent('wheel',{bubbles:true,cancelable:true,deltaX:90}))")
+        XCTAssertEqual(notConsumed as? Bool, true)
+        state.isTaskSidebarCollapsed = true
+        let collapsed = await waitForScriptBool(on: ui, script: "!!document.querySelector('.agent-rail') && \(absent)")
+        XCTAssertTrue(collapsed)
+        XCTAssertFalse(window.isVisible)
+    }
+
+    @MainActor
+    func testSpacesSidebarOffscreenMenuArrowsSwipeAndIsolation() async throws {
+        let prefs = isolatedTestPreferences()
+        let session = EmbeddedBrowserSession(persistent: false, defaults: prefs)
+        defer { session.shutdown() }
+        let state = AppState(tasks: [], preferences: prefs, browserSession: session, spacesEnabled: true)
         let initial = state.workspaceTabs.activeSpace.id
         let a = try state.createAgent(name: "Planner", select: true)
         let research = try XCTUnwrap(state.createSpace(named: "Research"))
