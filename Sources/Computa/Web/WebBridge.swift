@@ -29,6 +29,7 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKScriptMessageHandlerW
     private var latestSnapshot: WebUISnapshot?
     private var nextRevision: UInt64 = 0
     var onComposerReady: ((UUID) -> Void)?
+    var onThreadTitleBounds: ((String, CGRect?) -> Void)?
     private var pageIsReady = false
     private let consumeLauncherChat: (String, UUID) -> Bool
     private let showAccessModeSettings: () -> Void
@@ -416,6 +417,22 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKScriptMessageHandlerW
                   let rawScope = body["scope"] as? String, let scope = AgentMemoryStore.Scope(rawValue: rawScope),
                   let note = body["note"] as? String, let forget = body["forget"] as? Bool else { return }
             state.acceptMemoryChange(taskID: id, requestID: requestID, scope: scope, note: note, forget: forget, draft: body["draft"] as? String)
+
+        case "threadTitleBounds":
+            guard let id = body["taskID"] as? String else { return }
+            if let rect = body["rect"] as? [String: CGFloat],
+               let x = rect["x"], let y = rect["y"], let w = rect["width"], let h = rect["height"],
+               x.isFinite, y.isFinite, w.isFinite, h.isFinite, w > 0, h > 0, h <= 64 {
+                onThreadTitleBounds?(id, CGRect(x: x, y: y, width: w, height: h))
+            } else {
+                onThreadTitleBounds?(id, nil)
+            }
+
+        case "renameAgent":
+            guard !state.approvalGateBlocksInteraction, state.presentedSheet == nil, !state.isAPIProvidersPresented,
+                  let id = body["taskID"] as? String, let name = body["name"] as? String,
+                  windowTabs.presentedTaskID == id || state.savedChatSelection?.id == id else { return }
+            _ = try? state.renameAgent(id: id, name: name)
 
         case "saveAgentSettings":
             guard let id = body["taskID"] as? String, let name = body["name"] as? String,

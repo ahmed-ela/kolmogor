@@ -242,6 +242,11 @@ pre, code, .mono { font-family: ui-monospace, "SFMono-Regular", Menlo, monospace
 .app-shell[data-native-host][data-allows-side-pane]:not([data-browser-pane]) .task-toolbar { padding-right: 112px; }
 .app-shell[data-allows-side-pane][data-native-sidebar-controls]:not([data-browser-pane]) .task-toolbar { padding-right: 79px; }
 .toolbar-title-block { display: flex; min-width: 0; align-items: center; gap: 8px; }
+.thread-title-target { display: flex; min-width: 0; max-width: 100%; }
+.thread-title { min-width: 0; max-width: 100%; padding: 0; border: 0; background: none; color: inherit; text-align: start; font: inherit; }
+.inline-agent-name { min-width: 0; max-width: 100%; font: inherit; font-size: var(--ui-text-size); color: inherit; background: var(--surface); border: 1px solid var(--border-strong); border-radius: 4px; padding: 1px 4px; user-select: text; }
+.inline-agent-name::selection { background: Highlight; color: HighlightText; }
+.workspace-tab-row > .inline-agent-name { width: 100%; height: calc(100% - 2px); }
 .toolbar-title-block strong { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--ui-text-size); font-weight: 500; }
 .review-toolbar-button { gap: 6px; }
 .review-toolbar-button.active { background: var(--surface-selected); }

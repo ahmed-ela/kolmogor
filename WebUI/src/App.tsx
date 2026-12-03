@@ -13,6 +13,7 @@ import {
 import { Icon } from './Icon';
 import { agentAvatarURL } from './AgentAvatar';
 import { AgentMenu } from './AgentMenu';
+import { ThreadTitle } from './InlineAgentName';
 import { memoryCommand } from './agentMemory';
 import { type DraftImage, useConversationDrafts } from './conversationDrafts';
 import { WorkspaceSidebar, sidebarIsCompact } from './WorkspaceSidebar';
@@ -115,7 +116,7 @@ function TaskToolbar({ task, snapshot, allowFresh, rowHeight }: { snapshot: AppS
   return (
     <header className="task-toolbar" style={rowHeight ? { height: `${rowHeight}px` } : undefined}>
       <div className="toolbar-title-block">
-        {task ? <strong>{snapshot.agentNames?.[task.id] || (task.title === 'Untitled task' ? 'New agent' : task.title)}</strong>
+        {task ? <ThreadTitle key={task.id} id={task.id} name={snapshot.agentNames?.[task.id] || (task.title === 'Untitled task' ? 'New agent' : task.title)} post={post} />
           : snapshot.savedChatSelection?.restoringTitle && <strong>{snapshot.savedChatSelection.restoringTitle}</strong>}
       </div>
       <div className="toolbar-actions">

@@ -2690,8 +2690,10 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
                 """)
             XCTAssertTrue(titleAligned, "Match the browser tab row height and keep 14.5px workspace text")
 
-            let blankTitlebar = NSPoint(x: 300, y: trafficLight.midY)
-            let dragTarget = try XCTUnwrap(frameView.hitTest(frameView.convert(blankTitlebar, from: nil)))
+            let blankX = try await chat.evaluateJavaScript("document.querySelector('.thread-title').getBoundingClientRect().right + 12")
+            let blankTitlebar = chat.convert(NSPoint(x: try XCTUnwrap(blankX as? CGFloat), y: 0), to: nil)
+            let blankDragPoint = NSPoint(x: blankTitlebar.x, y: trafficLight.midY)
+            let dragTarget = try XCTUnwrap(frameView.hitTest(frameView.convert(blankDragPoint, from: nil)))
             XCTAssertTrue(dragTarget.mouseDownCanMoveWindow)
             XCTAssertFalse(dragTarget === chat || dragTarget.isDescendant(of: chat))
 
@@ -3185,6 +3187,85 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
                 XCTAssertTrue(replaced, "A revised answer must not select unrelated text")
             }
         }
+    }
+
+    @MainActor
+    func testDoubleClickAgentTitleAndTabSelectAllForInlineRename() async throws {
+        let task = AgentTask(title: "Rename fixture", summary: "", status: .completed, workspace: "/tmp", model: "local")
+        let other = AgentTask(title: "Second agent", summary: "", status: .completed, workspace: "/tmp", model: "local")
+        let state = AppState(tasks: [task, other], preferences: isolatedTestPreferences(), browserSession: EmbeddedBrowserSession(persistent: false))
+        state.selectTask(task.id)
+        state.isTaskSidebarCollapsed = false
+        let host = NSHostingView(rootView: WebWorkspaceView(state: state))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1100, height: 700),
+                              styleMask: [.titled, .closable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer { window.close(); state.browserSession.shutdown() }
+        _ = try state.renameAgent(id: task.id, name: "Original name", instructions: "Keep these instructions")
+        await settleLayout(host)
+        let web = try XCTUnwrap(nativeViews(in: host).compactMap { $0 as? WKWebView }.first {
+            $0.configuration.urlSchemeHandler(forURLScheme: WebUIResourceLocator.scheme) != nil
+        })
+        func require(_ condition: String, line: UInt = #line) async throws {
+            let ok = await waitForScriptBool(on: web, script: condition)
+            XCTAssertTrue(ok, condition, line: line)
+            if !ok { throw CocoaError(.coderInvalidValue) }
+        }
+        let title = "document.querySelector('.thread-title')"
+        let row = "document.querySelector('[data-drag-id=\"\(task.id)\"] .task-row')"
+        let rowName = "\(row)?.querySelector('.task-row-title')?.textContent"
+        try await require("\(title)?.textContent.trim() === 'Original name' && !!\(row)")
+        let center = try await web.evaluateJavaScript("(() => { const r = \(title).getBoundingClientRect(); return [r.x+r.width/2,r.y+r.height/2] })()")
+        let xy = try XCTUnwrap(center as? [CGFloat])
+        let local = NSPoint(x: xy[0], y: web.isFlipped ? xy[1] : web.bounds.maxY - xy[1])
+        let frame = try XCTUnwrap(host.superview)
+        // NSView.hitTest accepts a point in the receiver's superview coordinates.
+        let hit = try XCTUnwrap(frame.hitTest(frame.convert(local, from: web)))
+        XCTAssertTrue(hit === web || hit.isDescendant(of: web), "A physical title click must reach WebKit, not window dragging.")
+        let blank = try XCTUnwrap(frame.hitTest(frame.convert(NSPoint(x: local.x + 120, y: local.y), from: web)))
+        XCTAssertFalse(blank === web || blank.isDescendant(of: web))
+        XCTAssertTrue(blank.mouseDownCanMoveWindow)
+        func gesture(_ target: String, double: Bool) async throws {
+            _ = try await web.evaluateJavaScript("\(target).dispatchEvent(new MouseEvent('click',{bubbles:true,detail:1})); true")
+            if double {
+                _ = try await web.evaluateJavaScript("\(target).dispatchEvent(new MouseEvent('click',{bubbles:true,detail:2})); \(target).dispatchEvent(new MouseEvent('dblclick',{bubbles:true,detail:2})); true")
+            }
+        }
+        let field = "document.activeElement"
+        func replace(_ old: String, with new: String, key: String) async throws {
+            try await require("\(field).matches('.inline-agent-name') && \(field).value === '\(old)' && \(field).selectionStart === 0 && \(field).selectionEnd === \(field).value.length")
+            _ = try await web.evaluateJavaScript("\(field).setRangeText('\(new)', \(field).selectionStart, \(field).selectionEnd, 'end'); \(field).dispatchEvent(new Event('input',{bubbles:true})); \(field).dispatchEvent(new KeyboardEvent('keydown',{key:'\(key)',bubbles:true})); true")
+        }
+        try await gesture(title, double: false)
+        try await require("!document.querySelector('.inline-agent-name')")
+        try await gesture(title, double: true)
+        try await replace("Original name", with: "From header", key: "Enter")
+        try await require("\(title)?.textContent.trim() === 'From header' && \(rowName) === 'From header'")
+        try await gesture(row, double: true)
+        try await replace("From header", with: "Discard this", key: "Escape")
+        try await require("\(title)?.textContent.trim() === 'From header' && \(rowName) === 'From header'")
+        state.isTaskSidebarCollapsed = true
+        try await require("\(row)?.classList.contains('agent-rail-button')")
+        try await gesture(row, double: true)
+        try await replace("From header", with: "From tab", key: "Enter")
+        try await require("\(title)?.textContent.trim() === 'From tab' && \(rowName) === 'From tab'")
+        try await gesture(title, double: true)
+        try await require("\(field).matches('.inline-agent-name')")
+        _ = try await web.evaluateJavaScript("\(field).value = 'Save on blur'; true")
+        // Neither incoming snapshots nor edits made elsewhere may clobber an active name edit.
+        _ = try state.renameAgent(id: task.id, name: "From tab", instructions: "Updated instructions")
+        state.appearance = .dark
+        try await require("document.documentElement.dataset.appearance === 'dark' && \(field).value === 'Save on blur'")
+        _ = try await web.evaluateJavaScript("\(field).blur(); true")
+        try await require("\(title)?.textContent.trim() === 'Save on blur' && \(rowName) === 'Save on blur'")
+        XCTAssertEqual(state.workspaceTabs.agent(for: task)?.instructions, "Updated instructions")
+        let otherRow = "document.querySelector('[data-drag-id=\"\(other.id)\"] .task-row')"
+        try await require("!!\(otherRow) && \(otherRow).getAttribute('aria-current') !== 'page'")
+        try await gesture(otherRow, double: true)
+        try await replace("Second agent", with: "Renamed second agent", key: "Enter")
+        try await require("\(title)?.textContent.trim() === 'Renamed second agent' && \(rowName) === 'Save on blur'")
+        XCTAssertEqual(state.workspaceTabs.agent(for: other)?.name, "Renamed second agent")
     }
 
     @MainActor
