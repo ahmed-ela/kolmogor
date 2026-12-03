@@ -2106,6 +2106,12 @@ final class AppState {
             && resolvingApprovalIDs.isEmpty
     }
 
+    func supportsImageSteering(modelID: String) -> Bool {
+        guard !LocalModelCatalog.isWebBrowser(modelID), ProviderCLI(modelID: modelID) == nil else { return false }
+        guard let identity = APIProviderCatalog.identity(for: modelID) else { return true }
+        return apiProviders.first { $0.id == identity.providerID }?.models.first { $0.id == identity.modelID }?.supportsImages == true
+    }
+
     /// Stop is a human UI action for a running task. The App Server owns the
     /// resulting status; keep it running here until its turn event arrives.
     @discardableResult
@@ -3798,7 +3804,8 @@ final class AppState {
         let item = QueuedPrompt(text: text)
         let index = queuedPrompts[taskID]?.count ?? 0
         queuedPrompts[taskID, default: []].append(item)
-        scheduleSteer(reserveSteer(taskID: taskID, item: item, index: index))
+        guard let submission = reserveSteer(taskID: taskID, item: item, index: index) else { return false }
+        scheduleSteer(submission)
         return true
     }
 
@@ -3830,15 +3837,23 @@ final class AppState {
     private func claimSteer(taskID: String, id: String) -> SteerSubmission? {
         guard canSteer(taskID: taskID),
               let index = editableQueueIndex(taskID: taskID, id: id),
-              let item = queuedPrompts[taskID]?[index], item.status == .queued, item.imageAttachment == nil else { return nil }
+              let item = queuedPrompts[taskID]?[index], item.status == .queued else { return nil }
+        if let attachment = item.imageAttachment {
+            guard tasks.first(where: { $0.id == taskID })?.model == attachment.modelID,
+                  supportsImageSteering(modelID: attachment.modelID) else { return nil }
+        }
         return reserveSteer(taskID: taskID, item: item, index: index)
     }
 
-    private func reserveSteer(taskID: String, item: QueuedPrompt, index: Int) -> SteerSubmission {
+    private func reserveSteer(taskID: String, item: QueuedPrompt, index: Int) -> SteerSubmission? {
         queuedDispatchProfiles.removeValue(forKey: item.id)
         steeringTaskIDs.insert(taskID)
         queuedPrompts[taskID]?[index].status = .sending
-        persistQueuedPrompts(for: taskID)
+        if !persistQueuedPrompts(for: taskID), item.imageAttachment != nil {
+            steeringTaskIDs.remove(taskID)
+            failQueuedPrompt(taskID: taskID, id: item.id, message: "Could not save the queue. The image was not sent.", deliveryUncertain: false)
+            return nil
+        }
         return SteerSubmission(taskID: taskID, item: item,
             transcriptPosition: tasks.first(where: { $0.id == taskID })?.entries.count ?? 0,
             submittedAt: .now, activityGroupID: activeActivityGroupID(for: taskID))
@@ -3857,11 +3872,23 @@ final class AppState {
             return false
         }
         do {
-            try await runtime.steer(prompt: item.text, toTaskID: backendTaskID(for: taskID))
+            if let attachment = item.imageAttachment {
+                guard activeTurnTaskIDs.contains(taskID), activeActivityGroupID(for: taskID) == submission.activityGroupID,
+                      tasks.first(where: { $0.id == taskID })?.model == attachment.modelID else {
+                    throw AppServerSteerRequest.ValidationError.noActiveTurn
+                }
+                guard let image = queuedImage(attachment) else {
+                    failQueuedPrompt(taskID: taskID, id: id, message: "The queued image is missing or unreadable. Reattach it in a new message.", deliveryUncertain: false)
+                    return false
+                }
+                try await runtime.steer(prompt: item.text, image: image, toTaskID: backendTaskID(for: taskID), modelID: attachment.modelID)
+            } else {
+                try await runtime.steer(prompt: item.text, toTaskID: backendTaskID(for: taskID))
+            }
             queuedPrompts[taskID]?.removeAll { $0.id == id }
             persistQueuedPrompts(for: taskID)
             if let taskIndex = tasks.firstIndex(where: { $0.id == taskID }) {
-                let entry = TimelineEntry(kind: .user, title: "You", body: item.text,
+                let entry = TimelineEntry(kind: .user, title: "You", body: item.imageAttachment == nil ? item.text : item.text + "\n[Image]",
                     timestamp: submission.submittedAt, activityGroupID: submission.activityGroupID)
                 tasks[taskIndex].entries.insert(entry, at: min(submission.transcriptPosition, tasks[taskIndex].entries.count))
                 tasks[taskIndex].updatedAt = .now
@@ -3876,6 +3903,9 @@ final class AppState {
         } catch {
             if case AppServerSteerRequest.ValidationError.noActiveTurn = error {
                 failQueuedPrompt(taskID: taskID, id: id, message: error.localizedDescription, deliveryUncertain: false)
+            } else if let capability = error as? AgentRuntimeCapabilityError,
+                      capability == .imageUnsupported || capability == .steeringUnsupported {
+                failQueuedPrompt(taskID: taskID, id: id, message: capability.localizedDescription, deliveryUncertain: false)
             } else {
                 failQueuedPrompt(taskID: taskID, id: id, message: "Steering was not confirmed. Review the conversation before resending. \(error.localizedDescription)")
             }
@@ -3926,13 +3956,17 @@ final class AppState {
         return true
     }
 
+    private func queuedImage(_ attachment: QueuedPrompt.ImageAttachment) -> ChatInputImage? {
+        queuedPromptStore?.readImage(attachment) ?? transientQueueImages[attachment.id]
+    }
+
     private func deliverQueuedTurn(taskID: String, item: QueuedPrompt) async {
         let profile = queuedDispatchProfiles.removeValue(forKey: item.id)
         profile?.mark(.queueEntered)
         defer { profile?.mark(.queueExited) }
         let delivery: PromptDelivery = await WebsiteDispatchProfile.$current.withValue(profile) {
             if let attachment = item.imageAttachment {
-                guard let image = queuedPromptStore?.readImage(attachment) ?? transientQueueImages[attachment.id] else {
+                guard let image = queuedImage(attachment) else {
                     return .notDelivered("The queued image is missing or unreadable. Reattach it in a new message.")
                 }
                 return await submitDelivery(prompt: item.text, toTaskID: taskID, image: image, imageModel: attachment.modelID)

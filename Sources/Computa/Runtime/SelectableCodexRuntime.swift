@@ -196,6 +196,10 @@ actor SelectableCodexRuntime: AgentRuntimeClient {
         guard providerOwners[id] == nil else { throw AgentRuntimeCapabilityError.steeringUnsupported }
         try await runtime(for: id).steer(prompt: prompt, toTaskID: id)
     }
+    func steer(prompt: String, image: ChatInputImage, toTaskID id: String, modelID: String) async throws {
+        guard providerOwners[id] == nil else { throw AgentRuntimeCapabilityError.steeringUnsupported }
+        try await runtime(for: id).steer(prompt: prompt, image: image, toTaskID: id, modelID: modelID)
+    }
     func compact(taskID: String) async throws {
         guard providerOwners[taskID] == nil else { throw AgentRuntimeCapabilityError.compactionUnsupported }
         try await runtime(for: taskID).compact(taskID: taskID)

@@ -96,7 +96,7 @@ final class RuntimeAPISteerTests: XCTestCase {
                 capsules: try .init(key: Data(repeating: 3, count: 32)))
             let provider = APIProviderDefinition(id: "steer-fixture", name: "Steer fixture",
                 baseURL: URL(string: "https://" + host + "/v1")!, wireAPI: .chatCompletions,
-                models: [.init(id: "fixture-model", name: "Fixture")])
+                models: [.init(id: "fixture-model", name: "Fixture", supportsImages: mode == "image")])
             modelID = APIProviderCatalog.appModelID(providerID: provider.id, modelID: provider.models[0].id)
             var configuration = CodexAppServerRuntime.Configuration.localQwen
             configuration.executable = .fixture(path: fixture.path)
@@ -152,6 +152,27 @@ final class RuntimeAPISteerTests: XCTestCase {
             SteerProviderProtocol.remove(host)
             try? FileManager.default.removeItem(at: root)
         }
+    }
+
+    func testImageSteerCarriesOriginalPixelsThroughProviderEncodingWithoutInterrupt() async throws {
+        let url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jH1sAAAAASUVORK5CYII="
+        let image = try XCTUnwrap(ChatInputImage(dataURL: url))
+        let harness = try await Harness(mode: "image")
+        do {
+            let pending = Task { try await harness.runtime.steer(prompt: "Inspect this", image: image,
+                toTaskID: harness.taskID, modelID: harness.modelID) }
+            try await harness.waitForAdmission()
+            try harness.release(1)
+            try await pending.value
+            try await harness.waitForFile("steer-1-finished")
+            XCTAssertEqual(try harness.responseStatus("steer-1"), 200)
+            _ = try XCTUnwrap(harness.requests.dropFirst().first)
+            let parts = try harness.messages(1).filter { $0["role"] as? String == "user" }
+                .flatMap { $0["content"] as? [[String: Any]] ?? [] }
+            XCTAssertEqual(parts.compactMap { ($0["image_url"] as? [String: Any])?["url"] as? String }, [url])
+            XCTAssertFalse(FileManager.default.fileExists(atPath: harness.file("interrupts.json").path))
+            await harness.close()
+        } catch { await harness.close(); throw error }
     }
 
     func testSteerGatesNextInferenceBeforeAcknowledgmentAndPreservesOrderedUserInputs() async throws {

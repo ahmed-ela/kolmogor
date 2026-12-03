@@ -131,8 +131,9 @@ struct AppServerSteerRequest: Sendable {
     let threadID: String
     let expectedTurnID: String
     let prompt: String
+    let image: ChatInputImage?
 
-    init(prompt: String, threadID: String?, expectedTurnID: String?) throws {
+    init(prompt: String, image: ChatInputImage? = nil, threadID: String?, expectedTurnID: String?) throws {
         guard let threadID, !threadID.isEmpty,
               let expectedTurnID, !expectedTurnID.isEmpty else {
             throw ValidationError.noActiveTurn
@@ -143,13 +144,14 @@ struct AppServerSteerRequest: Sendable {
         self.threadID = threadID
         self.expectedTurnID = expectedTurnID
         self.prompt = prompt
+        self.image = image
     }
 
     var parameters: [String: Any] {
         [
             "threadId": threadID,
             "expectedTurnId": expectedTurnID,
-            "input": [["type": "text", "text": prompt]],
+            "input": [["type": "text", "text": prompt]] + (image.map { [$0.codexInput] } ?? []),
         ]
     }
 
@@ -1185,6 +1187,10 @@ final class CodexAppServerRuntime: AgentRuntimeClient, @unchecked Sendable {
 
     func steer(prompt: String, toTaskID taskID: AgentTask.ID) async throws {
         try await core.steer(prompt: prompt, taskID: taskID)
+    }
+
+    func steer(prompt: String, image: ChatInputImage, toTaskID taskID: AgentTask.ID, modelID: String) async throws {
+        try await core.steer(prompt: prompt, image: image, imageModel: modelID, taskID: taskID)
     }
 
     func compact(taskID: AgentTask.ID) async throws {
@@ -2651,8 +2657,12 @@ private extension CodexAppServerRuntime {
             // materialization and replace canonical metadata with defaults.
         }
 
-        func steer(prompt: String, taskID: AgentTask.ID) async throws {
-            try invalidateCrashRecovery(taskID)
+        func steer(prompt: String, image: ChatInputImage? = nil, imageModel: String? = nil, taskID: AgentTask.ID) async throws {
+            if image != nil {
+                guard let model = modelForTask[taskID], model == imageModel,
+                      !LocalModelCatalog.isWebBrowser(model), apiModel(for: model)?.supportsImages != false
+                else { throw AgentRuntimeCapabilityError.imageUnsupported }
+            }
             guard isReady, !isShuttingDown, !compactionReservations.contains(taskID),
                   turnSubmissionClaims[taskID] == nil,
                   contextStoppedTurns[taskID] == nil,
@@ -2660,10 +2670,11 @@ private extension CodexAppServerRuntime {
                 throw AppServerSteerRequest.ValidationError.noActiveTurn
             }
             let steer = try AppServerSteerRequest(
-                prompt: prompt,
+                prompt: prompt, image: image,
                 threadID: threadForTask[taskID],
                 expectedTurnID: turnIdentity.activeTurnID(for: taskID)
             )
+            try invalidateCrashRecovery(taskID)
             if APIProviderCatalog.identity(for: modelForTask[taskID] ?? "") != nil {
                 try await steerAPI(steer, taskID: taskID)
                 return

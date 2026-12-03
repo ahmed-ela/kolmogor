@@ -66,6 +66,7 @@ protocol AgentRuntimeClient: Sendable {
     func submit(prompt: String, image: ChatInputImage?, toTaskID taskID: AgentTask.ID, modelID: String, accessMode: AccessMode, thinkingEffort: String?) async throws
     func configureWorkspace(path: String, forTaskID taskID: AgentTask.ID) async throws
     func steer(prompt: String, toTaskID taskID: AgentTask.ID) async throws
+    func steer(prompt: String, image: ChatInputImage, toTaskID taskID: AgentTask.ID, modelID: String) async throws
     func compact(taskID: AgentTask.ID) async throws
     func interrupt(taskID: AgentTask.ID) async throws
     func deleteTask(id: AgentTask.ID, preserveInFlightTurn: Bool) async
@@ -125,6 +126,10 @@ extension AgentRuntimeClient {
     /// submit or interrupt would silently change the meaning of the user's input.
     func steer(prompt: String, toTaskID taskID: AgentTask.ID) async throws {
         throw AgentRuntimeCapabilityError.steeringUnsupported
+    }
+
+    func steer(prompt: String, image: ChatInputImage, toTaskID taskID: AgentTask.ID, modelID: String) async throws {
+        throw AgentRuntimeCapabilityError.imageUnsupported
     }
 
     func compact(taskID: AgentTask.ID) async throws {

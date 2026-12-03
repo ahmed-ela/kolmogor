@@ -1305,8 +1305,11 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
         XCTAssertEqual(images.map(\.data), [pixels.data])
         XCTAssertEqual(starts.map(\.taskID), [task.id])
         XCTAssertEqual(starts.map(\.prompt), ["Please inspect the attached image."])
-        // The first turn is still running. A second image-only paste must
-        // offer Queue (not Stop), accept Return, and wait for a new turn.
+        // This controlled runtime has no event stream. Deliver the same
+        // running-turn confirmation the app server sends after turn/start.
+        state.apply(.taskStatusChanged(taskID: task.id, status: .running))
+        XCTAssertTrue(state.canSteer(taskID: task.id), "A text steer would be eligible on this turn")
+        // Queue normally; only an explicit Send now should steer this image.
         XCTAssertTrue(web.performKeyEquivalent(with: key))
         let canQueue = await waitForScriptBool(on: web, script: """
             document.querySelector('.composer-image img')?.naturalWidth === 3 &&
@@ -1322,10 +1325,23 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
         XCTAssertEqual(state.queuedPrompts[task.id]?.count, 1)
         let whileBusy = await runtime.images
         XCTAssertEqual(whileBusy.count, 1)
+        _ = try await web.evaluateJavaScript("document.querySelector('.queue-disclosure').click(); true")
+        let send = "document.querySelector('[aria-label=\"Send queued message 1 now\"]')"
+        let visible = await waitForScriptBool(on: web, script: "!!" + send)
+        XCTAssertTrue(visible)
+        let enabled = try await web.evaluateJavaScript(send + "?.disabled === false") as? Bool
+        XCTAssertEqual(enabled, true, "Send now must accept a queued image during a steerable turn")
+        guard enabled == true else { return }
+        _ = try await web.evaluateJavaScript(send + ".click(); true")
+        let emptied = await waitForScriptBool(on: web, script: "!document.querySelector('.prompt-queue')")
+        XCTAssertTrue(emptied)
         state.apply(.taskStatusChanged(taskID: task.id, status: .completed))
-        for _ in 0..<100 where await runtime.images.count < 2 { try await Task.sleep(for: .milliseconds(10)) }
         let afterCompletion = await runtime.images
         XCTAssertEqual(afterCompletion.map(\.data), [pixels.data, pixels.data])
+        let steers = await runtime.steers
+        let submissions = await runtime.submissions
+        XCTAssertEqual(steers.map(\.prompt), ["Please inspect the attached image."])
+        XCTAssertEqual(submissions.count, 1, "Steering must not start a second turn")
         XCTAssertFalse(window.isVisible)
     }
 

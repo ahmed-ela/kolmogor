@@ -8,6 +8,30 @@ final class AppStateQueueTests: XCTestCase {
 
     private let pngURL = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jH1sAAAAASUVORK5CYII="
 
+    func testImageSteerReservesOnlySelectedRowAndRetainsItOnUncertainAck() async throws {
+        let (state, runtime) = fixture(running: true)
+        _ = await state.submitOrQueue(prompt: "later", toTaskID: taskID)
+        await state.acceptImagePrompt(prompt: "look", dataURL: pngURL, taskID: taskID,
+                                      modelID: state.tasks[0].model, requestID: UUID().uuidString)
+        let id = try XCTUnwrap(state.queuedPrompts[taskID]?.last?.id)
+        state.pauseQueue(taskID: taskID)
+        await runtime.holdNextSteer()
+        XCTAssertTrue(state.requestSendQueuedPrompt(taskID: taskID, id: id))
+        XCTAssertFalse(state.requestSendQueuedPrompt(taskID: taskID, id: id))
+        try await waitForSteerCount(1, runtime: runtime)
+        let images = await runtime.images
+        XCTAssertEqual(images.map(\.dataURL), [pngURL])
+        await runtime.finishSteer(failing: true)
+        try await waitUntil { state.queuedPrompts[self.taskID]?.last?.status == .failed }
+        XCTAssertTrue(state.pausedQueueTaskIDs.contains(taskID))
+        XCTAssertEqual(queueText(state), ["later", "look"])
+        XCTAssertNotNil(state.queuedPrompts[taskID]?.last?.imageAttachment)
+        XCTAssertEqual(state.queuedPrompts[taskID]?.last?.deliveryUncertain, true)
+        XCTAssertFalse(state.requestSendQueuedPrompt(taskID: taskID, id: id))
+        let starts = await runtime.submissions
+        XCTAssertTrue(starts.isEmpty)
+    }
+
     func testBusyChatQueuesImageThenDeliversOriginalOnce() async throws {
         let (state, runtime) = fixture(running: true)
         let request = UUID().uuidString
@@ -906,6 +930,10 @@ actor QueueControlledRuntime: AgentRuntimeClient {
         }
     }
 
+    func steer(prompt: String, image: ChatInputImage, toTaskID taskID: AgentTask.ID, modelID: String) async throws {
+        images.append(image)
+        try await steer(prompt: prompt, toTaskID: taskID)
+    }
     func steer(prompt: String, toTaskID taskID: AgentTask.ID) async throws {
         steers.append(Call(prompt: prompt, taskID: taskID))
         if let error = steerRejection {

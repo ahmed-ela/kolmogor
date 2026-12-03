@@ -413,8 +413,11 @@ function PromptQueue({ task }: { task: TaskSnapshot }) {
         {expanded && task.queuedPrompts.map((item, index) => {
           const locked = item.status === 'sending';
           const canRetry = item.status === 'failed' && item.deliveryUncertain === false;
+          const sameModel = !item.imageAttachment || item.imageAttachment.modelID === task.model;
+          const canSteerRow = item.status === 'queued' && task.canSteer && sameModel &&
+            (!item.imageAttachment || task.supportsImageSteering === true);
           const canSend = item.deliveryUncertain !== true &&
-            (task.canStartQueuedTurn || (!item.imageAttachment && item.status === 'queued' && task.canSteer));
+            ((sameModel && task.canStartQueuedTurn) || canSteerRow);
           const editing = !locked && editDraft?.id === item.id;
           const canMoveUp = !locked && !editing && index > 0 && task.queuedPrompts[index - 1]?.status !== 'sending';
           const canMoveDown = !locked && !editing && index < task.queuedPrompts.length - 1;
@@ -484,7 +487,7 @@ function PromptQueue({ task }: { task: TaskSnapshot }) {
                       size="xs"
                       disabled={!canSend}
                       aria-label={`Send queued message ${index + 1} now`}
-                      title={canSend ? (task.canSteer ? 'Send into the current turn' : 'Start a new turn with this message') : 'The agent cannot take a message right now'}
+                      title={canSend ? (canSteerRow ? 'Send into the current turn' : 'Start a new turn with this message') : !sameModel ? 'This attachment belongs to a different model' : item.imageAttachment && task.isBusy ? 'This turn cannot take an image right now' : 'The agent cannot take a message right now'}
                       onClick={() => post({ action: 'sendQueuedPrompt', taskID: task.id, id: item.id })}
                     >
                       <Icon name="send" size={14} /> Send
@@ -503,7 +506,7 @@ function PromptQueue({ task }: { task: TaskSnapshot }) {
                       </Button>
                     </DropdownMenuTrigger>
                     <DropdownMenuContent align="end" className="queue-menu-content">
-                      {task.canSteer && !item.imageAttachment && item.status === 'queued' ? (
+                      {canSteerRow ? (
                         <>
                           <DropdownMenuItem onSelect={() => post({ action: 'steerQueuedPrompt', taskID: task.id, id: item.id })}>
                             <Icon name="steer" size={14} /> Steer into current turn
@@ -856,7 +859,7 @@ function Conversation({ snapshot, task, draftState }: { snapshot: AppSnapshot; t
     } else if (imageDraft) {
       if (!imageDraft.url) return;
       if (mode === 'steer') {
-        setSubmissionErrors(current => ({ ...current, [task.id]: 'Images start a new turn. Press Enter to queue this image.' }));
+        setSubmissionErrors(current => ({ ...current, [task.id]: 'Press Enter to queue the image. If this turn supports it, choose Send from the queue to send it now.' }));
         return;
       }
       action = { action: 'submitImagePrompt', taskID: task.id, modelID: task.model, requestID, prompt, image: imageDraft.url };
