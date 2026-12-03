@@ -2684,6 +2684,57 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
     }
 
     @MainActor
+    func testBrowserTabRailPinInTitlebarOffscreen() async throws {
+        let prefs = isolatedTestPreferences()
+        let session = EmbeddedBrowserSession(persistent: false, defaults: prefs)
+        defer { session.shutdown() }
+        let state = AppState(tasks: [], preferences: prefs, browserSession: session)
+        let id = try session.createTab()
+        state.isBrowserPresented = true
+        state.usesVerticalBrowserTabs = false
+        let hosting = NSHostingView(rootView: WebWorkspaceView(state: state))
+        let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 1280, height: 720),
+                              styleMask: [.titled, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = hosting
+        defer { window.close() }
+        await settleLayout(hosting)
+        let accessory = try XCTUnwrap(window.titlebarAccessoryViewControllers.first { $0.layoutAttribute == .right }?.view)
+        func buttons() -> [NSButton] {
+            nativeViews(in: accessory).compactMap { $0 as? NSButton }.sorted {
+                $0.convert($0.bounds, to: accessory).midX < $1.convert($1.bounds, to: accessory).midX
+            }
+        }
+        XCTAssertEqual(buttons().count, 2)
+        let compactWidth = accessory.frame.width
+        state.usesVerticalBrowserTabs = true
+        await settleLayout(hosting)
+        XCTAssertGreaterThan(accessory.frame.width, compactWidth)
+        let controls = buttons()
+        guard controls.count == 3 else { return XCTFail("Expected expand, rail pin, and globe in the title bar") }
+        for pinned in [true, false] {
+            controls[1].performClick(nil)
+            await settleLayout(hosting)
+            try await Task.sleep(for: .milliseconds(220))
+            XCTAssertEqual(state.keepsVerticalBrowserTabsExpanded, pinned)
+            let row = try XCTUnwrap(nativeViews(in: hosting).compactMap { $0 as? BrowserTabAnchorView }.first { $0.vertical })
+            XCTAssertEqual(row.bounds.width, pinned ? BrowserChromeMetrics.tabWidth : BrowserChromeMetrics.verticalTabHeight, accuracy: 2)
+            XCTAssertTrue(state.isBrowserPresented)
+            XCTAssertFalse(state.workspaceTabs.isBrowserExpanded)
+            XCTAssertEqual(session.selectedTabID, id)
+        }
+        controls[0].performClick(nil)
+        await settleLayout(hosting)
+        XCTAssertTrue(state.workspaceTabs.isBrowserExpanded)
+        XCTAssertEqual(buttons().count, 3)
+        controls[2].performClick(nil)
+        await settleLayout(hosting)
+        XCTAssertFalse(state.isBrowserPresented)
+        XCTAssertEqual(buttons().count, 2)
+        XCTAssertEqual(accessory.frame.width, compactWidth)
+    }
+
+    @MainActor
     func testTitlebarSharesBrowserTabsAndSidebarAcrossPaneChanges() async throws {
         let session = EmbeddedBrowserSession(persistent: false)
         defer { session.shutdown() }
