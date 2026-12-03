@@ -188,6 +188,7 @@ final class WorkspaceTabs {
     var selectedPage: UUID?
     // Transient so a new tab can receive address focus after its window attaches.
     var requestedBrowserAddress: UUID?
+    var requestedBalancedSplit: UUID?
     var savedChatSelection: AppState.SavedChatSelection?
     var isSidebarCollapsed = false
     // nil outside browser expansion. Never store this window-local layout override in preferences.
@@ -811,16 +812,32 @@ extension AppState {
     }
 
     func addressableBrowserPage(in window: WorkspaceTabs) -> UUID? {
-        window.showsPrimaryBrowser || window.isBrowserExpanded || (!mixesBrowserTabsInSidebar && window.browserSidePaneOpen) ? window.selectedPage : nil
+        window.showsPrimaryBrowser || window.isBrowserExpanded || (workspaceLayout.allowsBrowserSidePane && window.browserSidePaneOpen) ? window.selectedPage : nil
     }
 
     @discardableResult
-    func newWorkspaceBrowserTab(url: URL = EmbeddedBrowserURLPolicy.newTabURL) -> UUID? {
+    func newWorkspaceBrowserTab(url: URL = EmbeddedBrowserURLPolicy.newTabURL, besideChat: Bool = false) -> UUID? {
         guard !workspaceTabs.isClosed, !approvalGateBlocksInteraction, presentedSheet == nil else { return nil }
+        let tabs = workspaceTabs
+        let alreadySplit = tabs.browserSidePaneOpen && !tabs.isBrowserExpanded && !tabs.showsPrimaryBrowser
         do {
             let id = try browserSession.createTab(url: url)
             guard let page = browserSession.humanTab(id: id) else { return nil }
-            selectWorkspaceTab(.browser(page.workspaceID))
+            if besideChat && workspaceLayout.allowsBrowserSidePane {
+                browserSession.selectTab(page.id)
+                tabs.expandedBrowserRailCollapsed = nil
+                tabs.browserIsPrimary = false
+                if tabs.presentedTaskID == nil && savedChatSelection == nil {
+                    if let agent = openWorkspaceTabs.first(where: { $0.kind == .agent }) { selectTask(agent.id) }
+                    else {
+                        presentNewAgent()
+                        tabs.launcherChat = nil // Focus the address, not the new composer.
+                    }
+                }
+                isBrowserPresented = true
+                if !alreadySplit { tabs.requestedBalancedSplit = page.workspaceID }
+                saveWorkspace()
+            } else { selectWorkspaceTab(.browser(page.workspaceID)) }
             return page.workspaceID
         } catch {
             presentBrowserTabOpenError(error)

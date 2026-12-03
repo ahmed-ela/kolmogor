@@ -3958,6 +3958,71 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
     }
 
     @MainActor
+    func testCommandTReopensBalancedChatSplitInOriginatingWindow() async throws {
+        let prefs = isolatedTestPreferences()
+        let session = EmbeddedBrowserSession(persistent: false, defaults: prefs)
+        defer { session.shutdown() }
+        let state = AppState(tasks: [], preferences: prefs, browserSession: session)
+        let primary = state.workspaceWindows.primary
+        let other = state.workspaceWindows.createTemporary()
+        let draft = state.workspaceWindows.withWindow(other) { state.presentNewAgent() }
+        let host = NSHostingView(rootView: WebWorkspaceView(state: state, window: other))
+        let w = NSWindow(contentRect: .init(x: 0, y: 0, width: 1100, height: 760),
+                         styleMask: [.titled, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
+        w.isReleasedWhenClosed = false
+        w.contentView = host
+        defer { w.close() }
+        await settleLayout(host)
+        state.focusWorkspace(other)
+        other.expandedBrowserRailCollapsed = true
+        state.windowHosting.open(.browser, from: nil) { _ in XCTFail("Do not open another scene") }
+        await settleLayout(host)
+        XCTAssertTrue(primary.order.isEmpty)
+        XCTAssertEqual(other.visibleOrder.count, 1)
+        XCTAssertEqual(other.presentedTaskID, draft.id)
+        XCTAssertFalse(other.isBrowserExpanded)
+        XCTAssertFalse(other.showsPrimaryBrowser)
+        XCTAssertTrue(other.browserSidePaneOpen)
+        let split = try XCTUnwrap(nativeViews(in: host).compactMap { $0 as? NSSplitView }.first)
+        XCTAssertEqual(split.arrangedSubviews.count, 2)
+        guard split.arrangedSubviews.count == 2 else { return }
+        XCTAssertEqual(split.arrangedSubviews[0].frame.width, split.arrangedSubviews[1].frame.width, accuracy: 2)
+        let oldPage = other.selectedPage
+        split.setPosition(630, ofDividerAt: 0)
+        await settleLayout(host)
+        let adjusted = split.arrangedSubviews[0].frame.width
+        let key = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.command],
+            timestamp: 0, windowNumber: w.windowNumber, context: nil,
+            characters: "t", charactersIgnoringModifiers: "t", isARepeat: false, keyCode: 17))
+        XCTAssertTrue(state.windowHosting.handleReservedBrowserShortcut(key))
+        await settleLayout(host)
+        XCTAssertEqual(other.visibleOrder.count, 2)
+        XCTAssertNotEqual(other.selectedPage, oldPage)
+        XCTAssertEqual(split.arrangedSubviews[0].frame.width, adjusted, accuracy: 2)
+        XCTAssertEqual(other.presentedTaskID, draft.id)
+
+        w.setContentSize(.init(width: 720, height: 760))
+        other.expandedBrowserRailCollapsed = true
+        state.windowHosting.open(.browser, from: w) { _ in XCTFail("Keep the narrow window") }
+        await settleLayout(host)
+        let selected = try XCTUnwrap(session.workspaceBrowserTabs.first { $0.workspaceID == other.selectedPage })
+        let page = try XCTUnwrap(session.webView(for: selected.id))
+        for _ in 0..<20 where page.window !== w { await settleLayout(host) }
+        let chat = try XCTUnwrap(nativeViews(in: host).compactMap { $0 as? WKWebView }.first {
+            $0.configuration.urlSchemeHandler(forURLScheme: WebUIResourceLocator.scheme) != nil
+        })
+        let a = chat.convert(chat.bounds, to: host), b = page.convert(page.bounds, to: host)
+        XCTAssertTrue(chat.window === w)
+        XCTAssertTrue(page.window === w, "The outgoing split item must not steal the newly selected page")
+        XCTAssertEqual(a.height, 380, accuracy: 30)
+        XCTAssertGreaterThan(b.height, 260)
+        XCTAssertLessThanOrEqual(a.intersection(b).height, 1)
+        XCTAssertEqual(other.presentedTaskID, draft.id)
+        XCTAssertEqual(other.visibleOrder.count, 3)
+        XCTAssertTrue(primary.order.isEmpty)
+    }
+
+    @MainActor
     func testSharedPanesReflowWithoutReplacingDraftOrBrowserOnResize() async throws {
         let prefs = isolatedTestPreferences()
         let session = EmbeddedBrowserSession(persistent: false, defaults: prefs)

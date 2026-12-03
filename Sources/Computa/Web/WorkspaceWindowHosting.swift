@@ -191,7 +191,13 @@ final class WorkspaceWindowHosting: NSObject {
     func open(_ item: NewItem, from origin: NSWindow?, showWindow: (WorkspaceTabs) -> Void) {
         guard let state, !state.isShuttingDown, !state.approvalGateBlocksInteraction,
               origin?.attachedSheet == nil, origin?.sheetParent == nil else { return }
-        let current = origin.flatMap(host(for:))?.tabs
+        // A transient panel or a responder handoff may leave no registered key
+        // window. Reuse the last attached workspace, not a new WindowGroup scene.
+        let focused = state.workspaceWindows.focused
+        let current = origin.flatMap(host(for:))?.tabs ?? (item == .browser
+            ? ([focused] + state.workspaceWindows.all).first { !$0.isClosed && hosts[$0.id]?.window != nil }
+            : nil)
+        if let current, hosts[current.id]?.window?.attachedSheet != nil { return }
         let source = current ?? state.workspaceWindows.focused
         guard source.presentedSheet == nil, !source.isAPIProvidersPresented else { return }
 
@@ -204,7 +210,7 @@ final class WorkspaceWindowHosting: NSObject {
         }
         state.workspaceWindows.withWindow(target) {
             switch item {
-            case .browser: target.requestedBrowserAddress = state.newWorkspaceBrowserTab()
+            case .browser: openBrowserBesideChat(in: state)
             case .agent, .window: state.presentNewAgent()
             }
         }
@@ -212,6 +218,10 @@ final class WorkspaceWindowHosting: NSObject {
     }
 
     func bringForward(_ tabs: WorkspaceTabs) { hosts[tabs.id]?.window?.makeKeyAndOrderFront(nil) }
+
+    private func openBrowserBesideChat(in state: AppState) {
+        state.workspaceTabs.requestedBrowserAddress = state.newWorkspaceBrowserTab(besideChat: true)
+    }
 
     static let browserTabSearchRequestNotification = Notification.Name("Computa.BrowserTabSearch.Request")
 
@@ -224,6 +234,7 @@ final class WorkspaceWindowHosting: NSObject {
         case navigateForward
         case selectTab(Int)
         case closeTab
+        case newBrowserTab
         case reopenClosedTab
         case reloadPage
         case zoom(BrowserPageZoomCommand)
@@ -275,6 +286,7 @@ final class WorkspaceWindowHosting: NSObject {
             case "[": return .navigateBack
             case "]": return .navigateForward
             case "w": return .closeTab
+            case "t": return .newBrowserTab
             case "f": return .find
             case "r": return .reloadPage
             case "+", "=": return .zoom(.zoomIn)
@@ -364,6 +376,9 @@ final class WorkspaceWindowHosting: NSObject {
 
         return state.workspaceWindows.withWindow(host.tabs) {
             switch shortcut {
+            case .newBrowserTab:
+                if !event.isARepeat { openBrowserBesideChat(in: state) }
+                return true
             case .agentTab(let direction, let moving):
                 state.performAgentTabShortcut(direction, moving: moving)
                 return true

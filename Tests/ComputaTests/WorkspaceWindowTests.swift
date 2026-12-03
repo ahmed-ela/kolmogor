@@ -5,6 +5,46 @@ import XCTest
 
 @MainActor
 final class WorkspaceWindowTests: XCTestCase {
+    func testCommandTWithNoWindowPreparesOneChatAndBrowserInPrimaryScene() throws {
+        let prefs = isolatedTestPreferences()
+        let session = EmbeddedBrowserSession(persistent: false, defaults: prefs)
+        defer { session.shutdown() }
+        let state = AppState(tasks: [], preferences: prefs, browserSession: session)
+        let primary = state.workspaceWindows.primary
+        var opened: [UUID] = []
+        state.windowHosting.open(.browser, from: nil) { opened.append($0.id) }
+        XCTAssertEqual(opened, [primary.id])
+        XCTAssertTrue(state.workspaceWindows.temporary.isEmpty)
+        XCTAssertEqual(primary.visibleOrder.count, 1)
+        XCTAssertNotNil(primary.newAgentDraft)
+        XCTAssertEqual(primary.presentedTaskID, primary.newAgentDraft?.task.id)
+        XCTAssertNil(primary.launcherChat)
+        XCTAssertTrue(primary.browserSidePaneOpen)
+        XCTAssertFalse(primary.isBrowserExpanded)
+        XCTAssertFalse(primary.showsPrimaryBrowser)
+        XCTAssertNotNil(primary.selectedPage)
+        XCTAssertEqual(primary.requestedBrowserAddress, primary.selectedPage)
+        XCTAssertTrue(state.tasks.isEmpty)
+    }
+
+    func testCommandTFromChatOnlyKeepsTheSelectedAgent() throws {
+        let prefs = isolatedTestPreferences()
+        let session = EmbeddedBrowserSession(persistent: false, defaults: prefs)
+        defer { session.shutdown() }
+        let agents = ["First", "Second"].map { AgentTask(title: $0, summary: "", status: .draft, workspace: "", model: "local") }
+        let state = AppState(tasks: agents, preferences: prefs, browserSession: session)
+        for agent in agents { state.workspaceTabs.open(.agent(agent.id)) }
+        state.selectTask(agents[1].id)
+        state.isBrowserPresented = false
+        let page = try XCTUnwrap(state.newWorkspaceBrowserTab(besideChat: true))
+        XCTAssertEqual(state.workspaceTabs.presentedTaskID, agents[1].id)
+        XCTAssertEqual(state.workspaceTabs.selectedPage, page)
+        XCTAssertEqual(state.workspaceTabs.requestedBalancedSplit, page)
+        XCTAssertTrue(state.shouldPresentBrowserPane)
+        XCTAssertFalse(state.workspaceTabs.showsPrimaryBrowser)
+        XCTAssertFalse(state.workspaceTabs.showsNewAgent)
+    }
+
     func testWholeSpacesRestoreSelectionsPagesMovesAndAnEmptySpaceAcrossLaunch() throws {
         let prefs = isolatedTestPreferences()
         let profile = UUID() // Only identifier-backed stores opt in to page restoration.
