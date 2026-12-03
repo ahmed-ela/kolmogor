@@ -114,9 +114,12 @@ final class CrashRegressionTests: XCTestCase {
         XCTAssertNil(weakUsedQueue, "RemoteWorkspaceQueueTransport leaked due to URLSession delegate cycle")
     }
 
+    func testMacOS27UsesMenuDriverForAllUpdateChecks() {
+        XCTAssertFalse(UpdatePresentationPolicy.usesMenuDriver(on: .init(majorVersion: 26, minorVersion: 5, patchVersion: 0)))
+        XCTAssertTrue(UpdatePresentationPolicy.usesMenuDriver(on: .init(majorVersion: 27, minorVersion: 0, patchVersion: 0)))
+    }
+
     func testPlatformWorkaroundsDisableWebAutomaticCorrectionOnMacOS27Only() {
-        XCTAssertTrue(ComputaLaunchMode.allowsScheduledSparkleWindow(on: .init(majorVersion: 26, minorVersion: 5, patchVersion: 0)))
-        XCTAssertFalse(ComputaLaunchMode.allowsScheduledSparkleWindow(on: .init(majorVersion: 27, minorVersion: 0, patchVersion: 0)))
         let suite27 = "Computa.CrashRegression.macOS27.\(UUID().uuidString)"
         let defaults27 = UserDefaults(suiteName: suite27)!
         defer { defaults27.removePersistentDomain(forName: suite27) }
