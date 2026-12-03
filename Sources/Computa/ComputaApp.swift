@@ -2,19 +2,12 @@ import AppKit
 import AutomationCore
 import SwiftUI
 import WebKit
-#if !SWIFT_PACKAGE
-import Sparkle
-#endif
 
 /// Hosted XCTest launches the application entry point before running fixtures.
 /// Its scene must never attach a second runtime to the user's production home.
 enum ComputaLaunchMode: Equatable {
     case application
     case testHost
-
-    nonisolated static func allowsScheduledSparkleWindow(on version: OperatingSystemVersion) -> Bool {
-        version.majorVersion < 27
-    }
 
     static var current: Self {
         detect(environment: ProcessInfo.processInfo.environment,
@@ -465,54 +458,3 @@ final class ComputaAppDelegate: NSObject, NSApplicationDelegate {
         application.reply(toApplicationShouldTerminate: true)
     }
 }
-
-#if !SWIFT_PACKAGE
-@MainActor
-private final class ComputaUpdates: ObservableObject {
-    private let reminders = ScheduledUpdateReminder()
-    let controller: SPUStandardUpdaterController
-    @Published private(set) var canCheck = false
-    @Published private(set) var pendingVersion: String?
-
-    init() {
-        controller = SPUStandardUpdaterController(startingUpdater: false, updaterDelegate: nil, userDriverDelegate: reminders)
-        controller.updater.publisher(for: \.canCheckForUpdates).assign(to: &$canCheck)
-        reminders.$pendingVersion.assign(to: &$pendingVersion)
-        controller.startUpdater()
-    }
-}
-
-/// On macOS 27 avoid ordering Sparkle's scheduled window over an active
-/// workspace (ViewBridge). User-initiated checks still use Sparkle's normal UI.
-@MainActor
-private final class ScheduledUpdateReminder: NSObject, SPUStandardUserDriverDelegate {
-    @Published private(set) var pendingVersion: String?
-    nonisolated var supportsGentleScheduledUpdateReminders: Bool { true }
-    nonisolated func standardUserDriverShouldHandleShowingScheduledUpdate(_ update: SUAppcastItem, andInImmediateFocus immediateFocus: Bool) -> Bool {
-        ComputaLaunchMode.allowsScheduledSparkleWindow(on: ProcessInfo.processInfo.operatingSystemVersion)
-    }
-    nonisolated func standardUserDriverWillHandleShowingUpdate(_ handleShowingUpdate: Bool, forUpdate update: SUAppcastItem, state: SPUUserUpdateState) {
-        guard !handleShowingUpdate else { return }
-        let version = update.displayVersionString
-        DispatchQueue.main.async { [weak self] in
-            self?.pendingVersion = version
-            NSApp.dockTile.badgeLabel = "↑"
-        }
-    }
-    nonisolated func standardUserDriverWillFinishUpdateSession() {
-        DispatchQueue.main.async { [weak self] in
-            if self?.pendingVersion != nil, NSApp.dockTile.badgeLabel == "↑" { NSApp.dockTile.badgeLabel = nil }
-            self?.pendingVersion = nil
-        }
-    }
-}
-
-private struct CheckForUpdatesButton: View {
-    @ObservedObject var updates: ComputaUpdates
-
-    var body: some View {
-        Button(updates.pendingVersion.map { "Update to " + $0 + "…" } ?? "Check for Updates…") { updates.controller.checkForUpdates(nil) }
-            .disabled(!updates.canCheck && updates.pendingVersion == nil)
-    }
-}
-#endif
