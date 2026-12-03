@@ -422,6 +422,107 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
     }
 
     @MainActor
+    func testCommandFFollowsPaneClicksWithoutResponderTransfer() async throws {
+        let prefs = isolatedTestPreferences()
+        let session = EmbeddedBrowserSession(persistent: false, defaults: prefs)
+        defer { session.shutdown() }
+        let task = AgentTask(title: "Find routing", summary: "", status: .completed, workspace: "/tmp", model: "local",
+                             entries: [.init(kind: .assistant, title: "Agent", body: "Conversation fixture")])
+        let nextTask = AgentTask(title: "Next agent", summary: "", status: .completed, workspace: "/tmp", model: "local",
+                                 entries: [.init(kind: .assistant, title: "Agent", body: "Next agent content")])
+        let state = AppState(tasks: [task, nextTask], preferences: prefs, browserSession: session)
+        let tab = try session.createTab()
+        state.selectTask(task.id)
+        state.isBrowserPresented = true
+        let host = NSHostingView(rootView: WebWorkspaceView(state: state))
+        let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 1200, height: 720),
+                              styleMask: [.titled, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer { window.close() }
+        await settleLayout(host)
+        let chat = try XCTUnwrap(nativeViews(in: host).compactMap { $0 as? WKWebView }.first {
+            $0.configuration.urlSchemeHandler(forURLScheme: WebUIResourceLocator.scheme) != nil
+        })
+        let page = try XCTUnwrap(session.webView(for: tab))
+        page.loadHTMLString("<p>Page fixture</p>", baseURL: nil)
+        let chatReady = await waitForScriptBool(on: chat, script: "!!document.querySelector('.assistant-copy')")
+        let pageReady = await waitForScriptBool(on: page, script: "document.body.textContent==='Page fixture'")
+        XCTAssertTrue(chatReady && pageReady)
+        let key = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0,
+            windowNumber: window.windowNumber, context: nil, characters: "f", charactersIgnoringModifiers: "f", isARepeat: false, keyCode: 3))
+        // Call the same observation and command handlers as the local event monitor.
+        // Nonediting clicks need not move AppKit's first responder. Don't post
+        // input, order a window on screen or use the system's key window here.
+        func click(_ view: NSView) {
+            state.windowHosting.recordPaneClick(in: window, at: view.convert(NSPoint(x: view.bounds.midX, y: view.bounds.midY), to: nil))
+        }
+        func pageField() -> NSTextField? {
+            nativeViews(in: host).first { $0.identifier?.rawValue == "browser-page-find" } as? NSTextField
+        }
+        XCTAssertTrue(window.makeFirstResponder(chat))
+        click(page)
+        XCTAssertTrue(state.windowHosting.handleReservedBrowserShortcut(key))
+        XCTAssertNotNil(pageField(), "Clicked webpage, stale chat responder: Find must open on the page")
+
+        XCTAssertTrue(window.makeFirstResponder(page))
+        click(chat)
+        XCTAssertTrue(state.windowHosting.handleReservedBrowserShortcut(key))
+        let chatFind = await waitForScriptBool(on: chat, script: "document.activeElement.matches('.chat-find input')")
+        XCTAssertTrue(chatFind, "Clicked transcript, stale page responder: Find must focus the conversation search")
+        XCTAssertNil(pageField())
+
+        click(chat)
+        XCTAssertTrue(window.makeFirstResponder(page)) // subsequent keyboard focus supersedes the click
+        XCTAssertTrue(state.windowHosting.handleReservedBrowserShortcut(key))
+        XCTAssertNotNil(pageField())
+        // Native selection is synchronous, but the trusted WKWebView may not
+        // have received the next conversation's snapshot or mounted its Find UI.
+        XCTAssertTrue(window.makeFirstResponder(chat))
+        state.selectTask(nextTask.id)
+        XCTAssertTrue(state.windowHosting.handleReservedBrowserShortcut(key))
+        let nextReady = await waitForScriptBool(on: chat, script: "document.querySelector('.assistant-copy')?.textContent.includes('Next agent content')")
+        XCTAssertTrue(nextReady)
+        let nextFind = await waitForScriptBool(on: chat, script: "document.activeElement.matches('.chat-find input')")
+        XCTAssertTrue(nextFind, "Find must survive the native-to-WebKit handoff for the newly selected agent")
+        _ = try await chat.evaluateJavaScript("""
+            const f=document.querySelector('.chat-find input'); f.value='Next agent'; f.dispatchEvent(new Event('input',{bubbles:true})); true
+            """)
+        let matched = await waitForScriptBool(on: chat, script: "document.querySelector('.chat-find [aria-live]')?.textContent==='1 of 1'")
+        XCTAssertTrue(matched)
+        let prior = try XCTUnwrap(state.workspaceTabs.conversationFind?.id)
+        XCTAssertTrue(state.windowHosting.handleReservedBrowserShortcut(key))
+        _ = try await chat.callAsyncJavaScript("""
+            window.webkit.messageHandlers.localCodex.postMessage({action:'closeConversationFind', taskID:task, requestID:prior}); return true
+            """, arguments: ["task": nextTask.id, "prior": prior.uuidString], in: nil, contentWorld: .page)
+        let selected = await waitForScriptBool(on: chat, script: """
+            (()=>{const f=document.querySelector('.chat-find input');return f===document.activeElement &&
+                f.value==='Next agent' && f.selectionStart===0 && f.selectionEnd===10})()
+            """)
+        XCTAssertTrue(selected, "Repeating Find must select the existing query; a stale close cannot dismiss it")
+        _ = try await chat.evaluateJavaScript("document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true})); true")
+        let closed = await waitForScriptBool(on: chat, script: "!document.querySelector('.chat-find')")
+        XCTAssertTrue(closed)
+        XCTAssertNil(state.workspaceTabs.conversationFind)
+        // If the user resumes typing in the still-focused chat, that keyboard
+        // interaction supersedes a pointer-only visit to the browser.
+        XCTAssertTrue(window.makeFirstResponder(chat))
+        click(page)
+        let letter = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+            windowNumber: window.windowNumber, context: nil, characters: "x", charactersIgnoringModifiers: "x", isARepeat: false, keyCode: 7))
+        XCTAssertFalse(state.windowHosting.handleReservedBrowserShortcut(letter))
+        XCTAssertTrue(state.windowHosting.handleReservedBrowserShortcut(key))
+        let keyboardOwned = await waitForScriptBool(on: chat, script: "document.activeElement.matches('.chat-find input')")
+        XCTAssertTrue(keyboardOwned)
+        XCTAssertNil(pageField())
+        state.selectTask(task.id)
+        let switched = await waitForScriptBool(on: chat, script: "document.querySelector('.assistant-copy')?.textContent.includes('Conversation fixture') && !document.querySelector('.chat-find')")
+        XCTAssertTrue(switched)
+        XCTAssertNil(state.workspaceTabs.conversationFind)
+        XCTAssertFalse(window.isVisible)
+    }
+
+    @MainActor
     func testCommandFFindsOnlyInFocusedConversationOrHumanPage() async throws {
         let prefs = isolatedTestPreferences()
         let session = EmbeddedBrowserSession(persistent: false, defaults: prefs)

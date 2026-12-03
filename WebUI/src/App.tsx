@@ -911,7 +911,9 @@ function Conversation({ snapshot, task, draftState }: { snapshot: AppSnapshot; t
         requestAnimationFrame(() => document.getElementById('task-prompt')?.focus());
       }} /></div>
       {!snapshot.isReviewPresented && !snapshot.isSettingsPresented && !snapshot.primaryBrowserID && !snapshot.isBrowserExpanded && !snapshot.pendingApprovalCount
-        && <ChatFind key={task.id} taskID={task.id} content={contentRef} />}
+        && snapshot.conversationFind?.taskID === task.id
+        && <ChatFind key={task.id} requestID={snapshot.conversationFind.id} content={contentRef}
+             onClose={requestID => post({ action: 'closeConversationFind', taskID: task.id, requestID })} />}
       <div className="conversation-scroll" id="conversation-scroll" ref={scrollRef}
         hidden={Boolean(snapshot.isReviewPresented)}
         onScroll={(event) => {

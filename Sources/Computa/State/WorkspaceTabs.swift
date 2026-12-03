@@ -197,6 +197,13 @@ final class WorkspaceTabs {
     }
     var newAgentDraft: NewAgentDraft?
     var launcherChat: LauncherChat?
+    // Transient intent travels with the window's revisioned snapshot. Never
+    // send a one-shot DOM event to whichever conversation happens to be mounted.
+    struct ConversationFind: Codable, Equatable, Sendable {
+        var id = UUID()
+        let taskID: String
+    }
+    var conversationFind: ConversationFind?
     var showsNewAgent = false
     var presentedTaskID: String? { showsNewAgent ? newAgentDraft?.task.id : selectedTaskID }
     var showsPrimaryBrowser: Bool { !showsNewAgent && browserIsPrimary }

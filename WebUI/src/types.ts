@@ -193,6 +193,7 @@ export interface AppSnapshot {
   priorAgentConversationIDs?: string[];
   canStartFresh?: boolean;
   launcherChat?: { id: string; taskID: string; unsentDraft?: string };
+  conversationFind?: { id: string; taskID: string };
   nativeSidebarControls?: boolean;
   revision: number;
   allowsBrowserSidePane?: boolean;
@@ -276,6 +277,7 @@ export type NativeAction =
   | { action: 'prepareWebsiteModel'; taskID: string }
   | { action: 'refreshCodexCLIUsage'; taskID: string }
   | { action: 'launcherChatReady'; taskID: string; requestID: string }
+  | { action: 'closeConversationFind'; taskID: string; requestID: string }
   | { action: 'submitPrompt'; requestID: string; taskID: string; prompt: string }
   | { action: 'submitImagePrompt'; requestID: string; taskID: string; modelID: string; prompt: string; image: string }
   | { action: 'steerPrompt'; requestID: string; taskID: string; prompt: string; activityGroupID: string }

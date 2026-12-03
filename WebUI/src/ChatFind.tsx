@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'octane';
+import { useLayoutEffect, useRef, useState } from 'octane';
 
 type Group = { nodes: Text[]; starts: number[]; hits: number[]; size: number };
 const activeKey = 'agent-find-active', allKey = 'agent-find-matches';
@@ -42,31 +42,20 @@ function rangeAt(group: Group, i: number): Range {
   return range;
 }
 
-export function ChatFind({ taskID, content }: { taskID: string; content: { current: HTMLDivElement | null } }) {
-  const [open, setOpen] = useState(false);
+export function ChatFind({ requestID, content, onClose }: { requestID: string; content: { current: HTMLDivElement | null }; onClose: (id: string) => void }) {
   const [label, setLabel] = useState('');
   const field = useRef<HTMLInputElement | null>(null);
   const previous = useRef<HTMLElement | null>(null);
   const step = useRef<(direction: number) => void>(() => {});
-  useEffect(() => {
-    const show = (event: Event) => {
-      if ((event as CustomEvent).detail !== taskID || document.querySelector('dialog[open]')) return;
-      if (field.current) { field.current.focus(); field.current.select(); return; }
-      previous.current = document.activeElement as HTMLElement | null;
-      setOpen(true);
-    };
-    document.addEventListener('kolmogor-find-in-chat', show);
-    const hide = () => setOpen(false);
-    document.addEventListener('kolmogor-end-chat-find', hide);
-    return () => {
-      document.removeEventListener('kolmogor-find-in-chat', show);
-      document.removeEventListener('kolmogor-end-chat-find', hide);
-    };
-  }, [taskID]);
+  useLayoutEffect(() => {
+    if (document.querySelector('dialog[open]')) { onClose(requestID); return; }
+    if (!previous.current) previous.current = document.activeElement as HTMLElement | null;
+    field.current?.focus({ preventScroll: true });
+    field.current?.select();
+  }, [requestID]);
   useLayoutEffect(() => {
     const input = field.current, root = content.current;
-    if (!open || !input || !root) return;
-    input.focus({ preventScroll: true });
+    if (!input || !root) return;
     let groups: Group[] = [], index = 0, count = 0, dirty = false;
     // A streaming reply invalidates its own row, not thousands of older messages.
     let cached = new WeakMap<Element, Group[]>();
@@ -129,12 +118,12 @@ export function ChatFind({ taskID, content }: { taskID: string; content: { curre
       step.current = () => {};
       CSS.highlights.delete(allKey); CSS.highlights.delete(activeKey);
     };
-  }, [open, taskID]);
+  }, [content]);
   const close = () => {
-    setOpen(false);
+    onClose(requestID);
     if (previous.current?.isConnected) previous.current.focus({ preventScroll: true });
   };
-  return open ? <div className="chat-find" role="search" aria-label="Find in conversation" onKeyDown={event => {
+  return <div className="chat-find" role="search" aria-label="Find in conversation" onKeyDown={event => {
     if (event.isComposing) return;
     if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); close(); }
     else if ((event.key === 'Enter' && event.target === field.current) || (event.metaKey && event.key.toLowerCase() === 'g')) {
@@ -146,5 +135,5 @@ export function ChatFind({ taskID, content }: { taskID: string; content: { curre
     <button aria-label="Previous match" onClick={() => step.current(-1)}>↑</button>
     <button aria-label="Next match" onClick={() => step.current(1)}>↓</button>
     <button aria-label="Close Find" onClick={close}>×</button>
-  </div> : null;
+  </div>;
 }
