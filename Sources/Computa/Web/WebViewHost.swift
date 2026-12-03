@@ -461,7 +461,16 @@ private struct CodexWebView: NSViewRepresentable {
         configuration.preferences.isElementFullscreenEnabled = false
         configuration.defaultWebpagePreferences.allowsContentJavaScript = true
         configuration.setURLSchemeHandler(
-            WebUIResourceSchemeHandler(avatarStore: state.agentAvatarStore),
+            WebUIResourceSchemeHandler(avatarStore: state.agentAvatarStore) { [weak state, weak windowTabs] taskID, entryID, path in
+                guard let state, let windowTabs, !windowTabs.isClosed else { return nil }
+                return state.workspaceWindows.withWindow(windowTabs) {
+                    guard let task = state.selectedTask, task.id == taskID,
+                          let reply = task.entries.first(where: { $0.id == entryID && $0.kind == .assistant }),
+                          reply.body.contains("](\(path))") || reply.body.contains("](<\(path)>)"),
+                          task.workspace.hasPrefix("/"), task.workspace != "/" else { return nil }
+                    return task.workspace
+                }
+            },
             forURLScheme: WebUIResourceLocator.scheme
         )
 
@@ -1013,18 +1022,117 @@ enum WebUIResourceLocator {
     }
 }
 
+// Relative PNG files only. Walk from the host-selected workspace with directory
+// descriptors: an untrusted reply cannot select a root or follow a symlink.
+actor WorkspacePNGReader {
+    static let shared = WorkspacePNGReader()
+    func read(directory: String, path: String) -> Data? {
+        let relative = path.hasPrefix("./") ? String(path.dropFirst(2)) : path
+        let parts = relative.split(separator: "/", omittingEmptySubsequences: false)
+        guard directory.hasPrefix("/"), directory != "/", parts.count <= 8,
+              relative.lowercased().hasSuffix(".png"),
+              parts.allSatisfy({ !$0.isEmpty && $0.utf8.count <= 128 && $0.first != "." &&
+                  $0.utf8.allSatisfy { (65...90).contains($0) || (97...122).contains($0) ||
+                      (48...57).contains($0) || [45, 46, 95].contains($0) } }),
+              let name = parts.last, !Task.isCancelled else { return nil }
+        let flags = O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC
+        var parent = open(directory, flags | O_DIRECTORY)
+        guard parent >= 0 else { return nil }
+        defer { close(parent) }
+        for part in parts.dropLast() {
+            let next = openat(parent, String(part), flags | O_DIRECTORY)
+            guard next >= 0 else { return nil }
+            close(parent)
+            parent = next
+        }
+        let fd = openat(parent, String(name), flags)
+        guard fd >= 0 else { return nil }
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        let limit = 8 * 1024 * 1024
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1,
+              info.st_size > 0, info.st_size <= limit,
+              let data = try? file.read(upToCount: limit + 1), data.count <= limit else { return nil }
+        return Self.stillPixels(data)
+    }
+
+    // Pass only the chunks necessary to decode bounded still pixels. In particular
+    // JPEG/HTML disguised as PNG, animations, EXIF, and compressed metadata do
+    // not reach the WebView. WebKit's PNG decoder validates the retained chunks.
+    private static func stillPixels(_ data: Data) -> Data? {
+        let signature = Data([137,80,78,71,13,10,26,10])
+        guard data.starts(with: signature) else { return nil }
+        func uint(_ i: Int) -> Int {
+            Int(data[i]) << 24 | Int(data[i+1]) << 16 | Int(data[i+2]) << 8 | Int(data[i+3])
+        }
+        var out = signature, i = 8, count = 0, pixels = false
+        while i + 12 <= data.count, count < 8192 {
+            let length = uint(i), end = i + 12 + length
+            guard end <= data.count else { return nil }
+            let kind = uint(i + 4)
+            if i == 8 {
+                guard kind == 0x49484452, length == 13 else { return nil } // IHDR
+                let w = uint(i + 8), h = uint(i + 12)
+                guard (1...8192).contains(w), (1...8192).contains(h), w * h <= 8 * 1024 * 1024 else { return nil }
+            } else {
+                switch kind {
+                case 0x49444154: pixels = pixels || length > 0 // IDAT
+                case 0x504c5445, 0x74524e53, 0x73524742: break // PLTE, tRNS, sRGB
+                case 0x49454e44: // IEND
+                    guard pixels, length == 0, end == data.count else { return nil }
+                    out.append(data[i..<end])
+                    return out
+                case 0x6163544c, 0x6663544c, 0x66644154: return nil // APNG
+                default:
+                    guard data[i+4] & 0x20 != 0 else { return nil }
+                    i = end; count += 1; continue
+                }
+            }
+            out.append(data[i..<end])
+            i = end; count += 1
+        }
+        return nil
+    }
+}
+
 @MainActor
 private final class WebUIResourceSchemeHandler: NSObject, WKURLSchemeHandler {
     private let avatarStore: AgentAvatarStore
 
-    init(avatarStore: AgentAvatarStore = .shared) {
+    private let previewDirectory: (String, String, String) -> String?
+    private var pending: [ObjectIdentifier: Task<Void, Never>] = [:]
+
+    init(avatarStore: AgentAvatarStore, previewDirectory: @escaping (String, String, String) -> String?) {
         self.avatarStore = avatarStore
+        self.previewDirectory = previewDirectory
     }
 
     func webView(_ webView: WKWebView, start urlSchemeTask: WKURLSchemeTask) {
         if let url = urlSchemeTask.request.url,
            url.scheme == WebUIResourceLocator.scheme,
            url.host == WebUIResourceLocator.host {
+            if url.path == "/chat-preview" {
+                let args = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+                func param(_ name: String) -> String? { args.first { $0.name == name }?.value }
+                guard urlSchemeTask.request.httpMethod == "GET", args.count == 3,
+                      let task = param("task"), let entry = param("entry"), let path = param("path"),
+                      let root = previewDirectory(task, entry, path) else {
+                    urlSchemeTask.didFailWithError(CocoaError(.fileReadNoPermission)); return
+                }
+                let id = ObjectIdentifier(urlSchemeTask)
+                pending[id] = Task {
+                    let data = await WorkspacePNGReader.shared.read(directory: root, path: path)
+                    guard !Task.isCancelled else { return }
+                    pending[id] = nil
+                    guard let data, previewDirectory(task, entry, path) == root else {
+                        urlSchemeTask.didFailWithError(CocoaError(.fileReadUnknown)); return
+                    }
+                    urlSchemeTask.didReceive(URLResponse(url: url, mimeType: "image/png", expectedContentLength: data.count, textEncodingName: nil))
+                    urlSchemeTask.didReceive(data)
+                    urlSchemeTask.didFinish()
+                }
+                return
+            }
             let relativePath = String(url.path.drop(while: { $0 == "/" }))
             if relativePath.hasPrefix(AgentAvatarStore.webPathPrefix) {
                 let filename = String(relativePath.dropFirst(AgentAvatarStore.webPathPrefix.count))
@@ -1067,7 +1175,9 @@ private final class WebUIResourceSchemeHandler: NSObject, WKURLSchemeHandler {
         urlSchemeTask.didFinish()
     }
 
-    func webView(_ webView: WKWebView, stop urlSchemeTask: WKURLSchemeTask) {}
+    func webView(_ webView: WKWebView, stop urlSchemeTask: WKURLSchemeTask) {
+        pending.removeValue(forKey: ObjectIdentifier(urlSchemeTask))?.cancel()
+    }
 
     private static func mimeType(for pathExtension: String) -> String {
         switch pathExtension.lowercased() {

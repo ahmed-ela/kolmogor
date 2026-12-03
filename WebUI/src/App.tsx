@@ -227,6 +227,7 @@ function UserMessage({ entry, selected }: { entry: EntrySnapshot; selected: bool
 }
 
 type MessageRowProps = Pick<ConversationEntry, 'id' | 'kind' | 'body' | 'title' | 'timestamp' | 'workedForSeconds'> & {
+  taskID: string;
   selected: boolean;
   hideAnswerDuration?: boolean;
 };
@@ -236,7 +237,7 @@ type MessageRowProps = Pick<ConversationEntry, 'id' | 'kind' | 'body' | 'title' 
 const TimelineEntry = memo(MessageRow);
 const ActivityMarkdown = memo(ResponseMarkdown);
 
-function MessageRow({ selected, hideAnswerDuration = false, ...entry }: MessageRowProps) {
+function MessageRow({ selected, taskID, hideAnswerDuration = false, ...entry }: MessageRowProps) {
   const response = useRef<HTMLDivElement | null>(null);
   if (entry.kind === 'assistant' && !entry.body.trim()) return null;
   if (entry.kind === 'user') return <UserMessage entry={entry} selected={selected} />;
@@ -264,7 +265,8 @@ function MessageRow({ selected, hideAnswerDuration = false, ...entry }: MessageR
     >
       {!hideAnswerDuration && entry.workedForSeconds != null && Number.isFinite(entry.workedForSeconds) && entry.workedForSeconds >= 0
         ? <div className="assistant-metadata">Worked for {formatWorkedFor(entry.workedForSeconds)}</div> : null}
-      <ResponseMarkdown text={entry.body} contentRef={response} />
+      <ResponseMarkdown text={entry.body} contentRef={response}
+        imageContext={typeof location !== 'undefined' && location.protocol === 'localcodex-app:' ? { task: taskID, entry: entry.id } : undefined} />
       <MessageActions timestamp={entry.timestamp} label="Copy response" copy={async () => {
         if (!response.current) throw new Error('Response is unavailable');
         await copyText(entry.body, response.current.innerHTML);
@@ -869,7 +871,7 @@ function Conversation({ snapshot, task, draftState }: { snapshot: AppSnapshot; t
             </div>
           ) : (
             rows.map((row) => {
-              if (row.kind === 'entry') return <TimelineEntry key={row.entry.id} id={row.entry.id} kind={row.entry.kind}
+              if (row.kind === 'entry') return <TimelineEntry key={row.entry.id} taskID={task.id} id={row.entry.id} kind={row.entry.kind}
                 title={row.entry.title} body={row.entry.body} timestamp={row.entry.timestamp} workedForSeconds={row.entry.workedForSeconds}
                 selected={snapshot.selectedEntryID === row.entry.id}
                 hideAnswerDuration={row.hideAnswerMetadata} />;

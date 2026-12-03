@@ -3311,6 +3311,63 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
     }
 
     @MainActor
+    func testWorkspacePNGReaderRejectsLinksAndNonPNGContent() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        let sub = root.appendingPathComponent("art")
+        try fm.createDirectory(at: sub, withIntermediateDirectories: true)
+        let png = sub.appendingPathComponent("fixture.png")
+        try XCTUnwrap(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYPj/HwADAgH/5ncLrgAAAABJRU5ErkJggg==")).write(to: png)
+        try fm.createSymbolicLink(at: root.appendingPathComponent("link.png"), withDestinationURL: png)
+        try fm.createSymbolicLink(at: root.appendingPathComponent("alias"), withDestinationURL: sub)
+        try Data("<svg/>".utf8).write(to: root.appendingPathComponent("fake.png"))
+        let valid = await WorkspacePNGReader.shared.read(directory: root.path, path: "./art/fixture.png")
+        XCTAssertNotNil(valid)
+        for path in ["link.png", "alias/fixture.png", "art/../art/fixture.png", png.path, "fake.png", ".hidden.png", "missing.png"] {
+            let result = await WorkspacePNGReader.shared.read(directory: root.path, path: path)
+            XCTAssertNil(result, path)
+        }
+    }
+
+    @MainActor
+    func testWorkspacePNGReplyDecodesInChat() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("daywake-sleep-concept.png")
+        let expected: Int
+        if let fixture = ProcessInfo.processInfo.environment["KOLMOGOR_TEST_CHAT_PNG"] {
+            try FileManager.default.copyItem(atPath: fixture, toPath: file.path)
+            expected = 800
+        } else {
+            try XCTUnwrap(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYPj/HwADAgH/5ncLrgAAAABJRU5ErkJggg==")).write(to: file)
+            expected = 1
+        }
+        let reply = "![Daywake Sleep redesign](daywake-sleep-concept.png)"
+        let task = AgentTask(title: "Daywake", summary: "", status: .completed, workspace: dir.path, model: "fixture",
+                             entries: [.init(kind: .assistant, title: "Assistant", body: reply)])
+        let prefs = isolatedTestPreferences()
+        let session = EmbeddedBrowserSession(persistent: false, defaults: prefs)
+        defer { session.shutdown() }
+        let state = AppState(tasks: [task], preferences: prefs, browserSession: session)
+        state.selectTask(task.id)
+        let host = NSHostingView(rootView: WebWorkspaceView(state: state))
+        let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 960, height: 700), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer { window.close() }
+        await settleLayout(host)
+        let web = try XCTUnwrap(nativeViews(in: host).compactMap { $0 as? WKWebView }.first {
+            $0.configuration.urlSchemeHandler(forURLScheme: WebUIResourceLocator.scheme) != nil
+        })
+        let shown = await waitForScriptBool(on: web, script: "document.querySelector('.assistant-copy img[alt=\"Daywake Sleep redesign\"]')?.naturalWidth === \(expected)")
+        let actual = try await web.evaluateJavaScript("document.querySelector('.assistant-copy')?.textContent || ''")
+        XCTAssertTrue(shown, "Expected decoded PNG; transcript text: \(actual)")
+        XCTAssertFalse(window.isVisible)
+    }
+
+    @MainActor
     func testChatTranscriptSupportsNativeTextSelection() async throws {
         let prefs = isolatedTestPreferences()
         let session = EmbeddedBrowserSession(persistent: false, defaults: prefs)

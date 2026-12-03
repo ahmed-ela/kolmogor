@@ -22,4 +22,4 @@ You can keep an agent tab for each project. Use **+** below the chats in the lef
 
 To ask an image-capable model about a picture, press **⌘V** in chat or drop a PNG or JPEG anywhere in the conversation. Check the preview, optionally add a question, then press **Send**. Pasting or dropping never sends by itself. Attach one image at a time (up to 8 MiB and 32 megapixels). Website chat connections currently accept text only.
 
-Chat replies can show small, self-contained PNG previews using Markdown image syntax with a base64 PNG data URL. Up to four still previews per reply can display (256 KiB and 2 megapixels each). Links to remote images and local files show their descriptions instead; reading a reply never fetches those images.
+Chat replies can show up to four still PNG previews. An assistant can save a PNG in the chat's workspace and reply with Markdown such as `![Sleep redesign](daywake-sleep-concept.png)` (up to 8 MiB and 8 megapixels). Embedded PNG data URLs still work up to 256 KiB and 2 megapixels. Remote URLs, absolute paths, and paths outside the workspace are not loaded.
