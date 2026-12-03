@@ -4,6 +4,32 @@ import XCTest
 
 @MainActor
 final class AgentRestartTests: XCTestCase {
+    func testStitchedSwitchedAgentContinuesOnlyActiveBackendOnce() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let receipts = AgentRestartStore(directory: root.appendingPathComponent("receipts"))
+        let switches = ModelSwitchTranscriptStore(directory: root.appendingPathComponent("switches"))
+        let source = UUID().uuidString, target = UUID().uuidString, wire = "synthetic handoff wire", request = "finish the new request"
+        try switches.save(.init(activeThreadID: target, localID: source, supersededThreadIDs: [source],
+            priorEntries: [.init(kind: .user, title: "You", body: "original model request")],
+            firstUserDisplayBody: request, firstUserWireDigest: ModelSwitchHandoff.digest(wire),
+            pendingSourceThreadID: nil, previousRecordID: nil, workspace: "/synthetic", title: "Switched agent"))
+        var row = AgentTask(id: target, runtimeThreadID: target, title: "Switched agent", summary: "", status: .waiting,
+            workspace: "/synthetic", model: "model", entries: [.init(kind: .user, title: "You", body: wire, turnID: "turn")])
+        row.restartInterruptedTurnID = "turn"
+        for id in [source, target] {
+            try receipts.save(.init(threadID: id, turnID: "turn", model: "model", accessMode: .fullAccess, requestDigest: AgentRestartStore.digest(request)))
+        }
+        let runtime = RestartTestRuntime(store: receipts, rows: [row])
+        let state = AppState(tasks: [], runtime: runtime, preferences: isolatedTestPreferences(), modelSwitchTranscriptStore: switches)
+        await state.startRuntime()
+        let submissions = await runtime.submissions
+        XCTAssertEqual(submissions.map(\.id), [target])
+        XCTAssertEqual(submissions.first?.authority, request)
+        XCTAssertTrue(try receipts.pending().isEmpty)
+        _ = await state.shutdownRuntime()
+    }
+
     func testSavingTwiceAndRacingTwoReadersDispatchesOnce() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -39,6 +65,12 @@ final class AgentRestartTests: XCTestCase {
         XCTAssertNil(try eligible([settled], rejected: ["one"]))
         XCTAssertNil(try eligible([settled, turn("two", "completed")]))
         for status in ["completed", "failed", "inProgress"] { XCTAssertNil(try eligible([turn("one", status)])) }
+        for (status, result) in [("inProgress", "one"), ("completed", nil), ("failed", nil)] {
+            XCTAssertEqual(AppServerThreadHistoryContract.restartInterruptedTurnID(in: [turn("one", status)],
+                rejectedTurns: [], allowOrphanedInProgress: true), result)
+        }
+        XCTAssertNil(AppServerThreadHistoryContract.restartInterruptedTurnID(in: [turn("one", "inProgress",
+            [["type": "commandExecution", "status": "inProgress"]])], rejectedTurns: [], allowOrphanedInProgress: true))
         for item in [["type": "commandExecution", "status": "inProgress"], ["type": "dynamicToolCall", "status": "failed"],
                      ["type": "agentMessage", "phase": "final_answer"], ["type": "unknownAction"]] {
             XCTAssertNil(try eligible([turn("one", "interrupted", [item])]))

@@ -433,6 +433,8 @@ protocol BrowserTabTransport: Sendable {
         target: BrowserTarget, backendNodeID: Int64, document: BrowserDocumentObservation,
         permit: BrowserMutationPermit
     ) async throws -> BrowserInputFeedback?
+    func pressForUpload(target: BrowserTarget, backendNodeID: Int64, document: BrowserDocumentObservation,
+                        permit: BrowserMutationPermit, upload: BrowserWorkspaceDocument) async throws
     func setText(
         target: BrowserTarget,
         backendNodeID: Int64,
@@ -443,6 +445,10 @@ protocol BrowserTabTransport: Sendable {
 }
 
 extension BrowserTabTransport {
+    func pressForUpload(target: BrowserTarget, backendNodeID: Int64, document: BrowserDocumentObservation,
+                        permit: BrowserMutationPermit, upload: BrowserWorkspaceDocument) async throws {
+        throw BrowserTabBrokerError.unsupportedAction("This browser transport does not support document handoff.")
+    }
     func pressWithFeedback(
         target: BrowserTarget, backendNodeID: Int64, document: BrowserDocumentObservation,
         permit: BrowserMutationPermit
@@ -1385,13 +1391,13 @@ actor BrowserTabSessionBroker {
     }
 
     @discardableResult func perform(taskKey: String, binding: BrowserTabBinding, witness: BrowserPublishedActionWitness,
-                 action: String, verificationPlan: BrowserActionVerification.Plan? = nil) async throws -> BrowserInputFeedback? {
+                 action: String, verificationPlan: BrowserActionVerification.Plan? = nil, upload: BrowserWorkspaceDocument? = nil) async throws -> BrowserInputFeedback? {
         try await perform(taskKey: taskKey, binding: binding, captured: .published(witness),
-                          action: action, verificationPlan: verificationPlan)
+                          action: action, verificationPlan: verificationPlan, upload: upload)
     }
 
     private func perform(taskKey: String, binding suppliedBinding: BrowserTabBinding, captured: CapturedTarget,
-                         action: String, verificationPlan: BrowserActionVerification.Plan?) async throws -> BrowserInputFeedback? {
+                         action: String, verificationPlan: BrowserActionVerification.Plan?, upload: BrowserWorkspaceDocument? = nil) async throws -> BrowserInputFeedback? {
         try beginOperation(taskKey: taskKey)
         defer { tasksInFlight.remove(taskKey) }
         guard action == "AXPress" else {
@@ -1451,6 +1457,11 @@ actor BrowserTabSessionBroker {
         var dispatchedDocument = currentDocument
         dispatchedDocument.verificationPlan = verificationPlan
 
+        if let upload {
+            try await transport.pressForUpload(target: target, backendNodeID: approvedElement.backendNodeID,
+                document: dispatchedDocument, permit: permit, upload: upload)
+            return nil
+        }
         return try await transport.pressWithFeedback(
             target: target,
             backendNodeID: approvedElement.backendNodeID,

@@ -52,8 +52,10 @@ at the top of the sidebar. Click **Unpin tab** to return it to the regular list.
 Pins follow a tab between windows. The main window restores its pins on relaunch.
 
 Drag a browser or agent tab out of the sidebar to open it in a temporary window.
-You can open more tabs there. Drag a tab onto another window’s sidebar to place it
-between its tabs, or drag the window by its title bar onto that sidebar to move
+You can open more tabs there. Drop an individual browser tab anywhere in another
+Kolmogor workspace window (including over chat or a webpage) to add it to that
+window’s current Space. Drop on a tab row to choose its position. Drag an agent
+tab onto the destination sidebar, or drag the window by its title bar onto that sidebar to move
 all its tabs in order. The source window closes after a merge. Closing a temporary
 window discards its open-tab layout. Tabs moved back to the main window reopen on
 the next launch. Sent conversations stay in agent history.
@@ -179,8 +181,10 @@ Inference-owned pages cannot create or close browser tabs this way.
 
 Browser tools also reject popups from a human document after attempting input on it, including delayed callbacks after task cleanup. Human popup use on that document requires a reload or fresh document navigation that commits; a SPA route change is insufficient. Untouched documents and declined tool actions retain normal human popup behavior. This is a conservative ownership boundary, not precise attribution of concurrent human and agent input.
 
-Downloads, file selection, camera/microphone requests, external-app schemes and
-JavaScript modal dialogs are declined. Google can independently reject embedded
+Downloads, native file-picker dialogs, camera/microphone requests, external-app schemes and
+JavaScript modal dialogs are declined. An agent can hand one approved workspace document
+to a supported upload control without opening a native picker; see [built-in browser tools](BUILT-IN-BROWSER-TOOLS.md).
+Google can independently reject embedded
 browser OAuth; pop-up support alone does not establish sign-in compatibility.
 Website models accept text/Accessibility observations;
 image, screenshot and audio inputs are unsupported. Unsaved website edits are

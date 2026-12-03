@@ -1796,6 +1796,139 @@ final class EmbeddedBrowserTabTransportTests: XCTestCase {
         }
     }
 
+    func testDocumentUploadThroughObservedControlPinsBytesAndNeverClaimsServerReceipt() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appendingPathComponent("summaries.docx")
+        let content = NSAttributedString(string: "Disposable Word document for the browser handoff test.")
+        let original = try content.data(from: NSRange(location: 0, length: content.length),
+            documentAttributes: [.documentType: NSAttributedString.DocumentType.officeOpenXML])
+        XCTAssertTrue(original.starts(with: [0x50, 0x4b]))
+        let server = Process()
+        server.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        server.currentDirectoryURL = root
+        server.arguments = ["-c", #"""
+        import http.server, ssl, pathlib, subprocess
+        from pathlib import Path
+        Path('cert.ini').write_text('[req]\ndistinguished_name=dn\nx509_extensions=ext\nprompt=no\n[dn]\nCN=127.0.0.1\n[ext]\nsubjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth\nkeyUsage=critical,digitalSignature,keyEncipherment,keyCertSign\nbasicConstraints=critical,CA:TRUE\n')
+        subprocess.run(['/usr/bin/openssl','req','-new','-x509','-newkey','rsa:2048','-nodes','-days','1','-keyout','key.pem','-out','cert.pem','-config','cert.ini'],check=True,stderr=subprocess.DEVNULL)
+        Path('cert.der').write_bytes(ssl.PEM_cert_to_DER_cert(Path('cert.pem').read_text()))
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path!='/upload': return self.send_error(404)
+                self.send_response(200); self.send_header('Content-Type','text/html'); self.end_headers()
+                self.wfile.write(Path('page.html').read_bytes())
+            def do_POST(self):
+                n=int(self.headers.get('Content-Length',-1))
+                if self.path!='/fixture-upload' or not 0<n<=65536: return self.send_error(400)
+                data=self.rfile.read(n)
+                Path('received-'+str(len(list(Path('.').glob('received-*'))))).write_bytes(data)
+                self.send_response(200); self.end_headers(); self.wfile.write(b'received')
+        httpd=http.server.HTTPServer(('127.0.0.1',0),Handler)
+        tls=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); tls.load_cert_chain('cert.pem','key.pem')
+        httpd.socket=tls.wrap_socket(httpd.socket,server_side=True)
+        Path('port.tmp').write_text(str(httpd.server_port)); Path('port.tmp').rename('port')
+        httpd.serve_forever()
+        """#]
+        try server.run()
+        defer { if server.isRunning { server.terminate(); server.waitUntilExit() } }
+        let portFile = root.appendingPathComponent("port")
+        for _ in 0..<200 where !FileManager.default.fileExists(atPath: portFile.path) && server.isRunning { try await Task.sleep(for: .milliseconds(25)) }
+        let port = try XCTUnwrap(Int(String(contentsOf: portFile, encoding: .utf8)))
+        let origin = "https://127.0.0.1:\(port)"
+        let session = EmbeddedBrowserSession(persistent: false), window = attachRenderHost(to: session)
+        defer { session.shutdown(); window.close() }
+        let controller = EmbeddedBrowserToolController(transport: EmbeddedBrowserTabTransport(session: session))
+        let id = try session.createTab(), view = try XCTUnwrap(session.webView(for: id))
+        view.frame = NSRect(x: 0, y: 0, width: 1024, height: 768)
+        let html = """
+        <main><button id="choose" role="menuitem" onclick="picker.click()">File upload</button>
+        <button id="noop" onclick="window.noops++">No picker</button>
+        <input aria-label="Wrong file type" type="file" accept=".csv">
+        <input id="picker" type="file" hidden accept=".docx">
+        <input aria-label="Attach document" type="file" accept=".docx"></main>
+        <script>window.noops=0; window.handoffs=[];
+        document.addEventListener('change', async e => {const f=e.target.files[0]; if(!f) return;
+          const bytes=await f.arrayBuffer();
+          window.handoffs.push([f.name, btoa(Array.from(new Uint8Array(bytes), b=>String.fromCharCode(b)).join(''))]);
+          await fetch('/fixture-upload', {method:'POST',body:bytes});});</script>
+        """
+        try html.write(to: root.appendingPathComponent("page.html"), atomically: true, encoding: .utf8)
+        let pin = try XCTUnwrap(SecCertificateCreateWithData(nil, Data(contentsOf: root.appendingPathComponent("cert.der")) as CFData))
+        let delegate = UploadFixtureDelegate(original: try XCTUnwrap(view.navigationDelegate), pin: pin, port: port)
+        view.navigationDelegate = delegate
+        defer { view.navigationDelegate = delegate.original }
+        view.load(URLRequest(url: try XCTUnwrap(URL(string: origin + "/upload"))))
+        try await session.waitForHumanTabReady(id: id, until: .now + .seconds(10))
+        func call(_ tool: String, _ args: [String: Any] = [:]) async throws -> String {
+            try await controller.execute(taskKey: "upload", tool: tool, arguments: JSONSerialization.data(withJSONObject: args))
+        }
+        _ = try await call("browser_tabs"); _ = try await call("browser_bind", ["tab_id": id.uuidString])
+        for label in ["File upload", "Attach document", "Wrong file type", "No picker"] {
+            try original.write(to: file)
+            let read = try await call("browser_read", ["view": "all"])
+            var args = try inputReference(read, label: label); args["upload_file"] = file.lastPathComponent
+            let data = try JSONSerialization.data(withJSONObject: args)
+            let prepared = try await controller.prepareMutation(taskKey: "upload", tool: "browser_click", arguments: data, workspace: root)
+            XCTAssertEqual(prepared.canonicalArguments?["destination_origin"] as? String, origin)
+            XCTAssertEqual(prepared.canonicalArguments?["upload_file"] as? String, "summaries.docx")
+            try await controller.preflightMutation(taskKey: "upload", tool: "browser_click", arguments: data, prepared: prepared)
+            var substituted = args; substituted["upload_file"] = "different.docx"
+            do {
+                _ = try await controller.executeResult(taskKey: "upload", tool: "browser_click",
+                    arguments: JSONSerialization.data(withJSONObject: substituted), prepared: prepared)
+                XCTFail("Approval cannot be reused for another file.")
+            } catch { XCTAssertEqual(error as? EmbeddedBrowserActionReferences.Failure, .invalidReference) }
+            try Data("different file after review".utf8).write(to: file)
+            do {
+                let result = try await controller.executeResult(taskKey: "upload", tool: "browser_click", arguments: data, prepared: prepared)
+                XCTAssertTrue(["File upload", "Attach document"].contains(label))
+                let json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(result.response.utf8)) as? [String: Any])
+                XCTAssertEqual(json["upload_verified"] as? Bool, false)
+                XCTAssertEqual(json["selected_file"] as? String, file.lastPathComponent)
+            } catch {
+                guard ["Wrong file type", "No picker"].contains(label) else { throw error }
+                XCTAssertTrue(error.localizedDescription.contains("Do not repeat"))
+            }
+        }
+        let readback = try await script(view, "return {handoffs:window.handoffs,noops:window.noops};")
+        let result = try XCTUnwrap(JSONSerialization.jsonObject(with: readback) as? [String: Any])
+        XCTAssertEqual(result["noops"] as? Int, 1)
+        XCTAssertEqual(result["handoffs"] as? [[String]], Array(repeating: ["summaries.docx", original.base64EncodedString()], count: 2))
+        for _ in 0..<100 where !FileManager.default.fileExists(atPath: root.appendingPathComponent("received-1").path) { try await Task.sleep(for: .milliseconds(50)) }
+        let received = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil).filter { $0.lastPathComponent.hasPrefix("received-") }
+        XCTAssertEqual(try received.map { try Data(contentsOf: $0) }, [original, original])
+    }
+
+    func testDocumentUploadRejectsEscapesLinksSpecialFilesAndOversize() throws {
+        let fm = FileManager.default, root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: root) }
+        let dir = root.appendingPathComponent("reports")
+        try fm.createDirectory(at: dir, withIntermediateDirectories: false)
+        let file = dir.appendingPathComponent("report.pdf"); try Data("example".utf8).write(to: file)
+        let good = try XCTUnwrap(URL(string: "https://fixture.invalid"))
+        func get(_ path: String) throws -> Data {
+            try BrowserWorkspaceDocument.capture(path: path, workspace: root, destination: good).bytes
+        }
+        XCTAssertEqual(try get("reports/report.pdf"), Data("example".utf8))
+        XCTAssertThrowsError(try BrowserWorkspaceDocument.capture(path: "reports/report.pdf", workspace: root,
+            destination: XCTUnwrap(URL(string: "http://fixture.invalid"))))
+        XCTAssertThrowsError(try BrowserWorkspaceDocument.capture(path: "reports/report.pdf", workspace: nil, destination: good))
+        try fm.createSymbolicLink(at: root.appendingPathComponent("link.pdf"), withDestinationURL: file)
+        try fm.createSymbolicLink(at: root.appendingPathComponent("link"), withDestinationURL: dir)
+        try fm.createDirectory(at: root.appendingPathComponent("dir.pdf"), withIntermediateDirectories: false)
+        XCTAssertEqual(mkfifo(root.appendingPathComponent("pipe.txt").path, 0o600), 0)
+        try Data(repeating: 1, count: BrowserWorkspaceDocument.limit + 1).write(to: root.appendingPathComponent("large.csv"))
+        for path in ["/etc/passwd", "../report.pdf", "reports/../reports/report.pdf", ".secret.txt",
+                     "link/report.pdf", "link.pdf", "large.csv", "dir.pdf", "pipe.txt", "secret.key"] {
+            XCTAssertThrowsError(try get(path), path)
+        }
+        try fm.linkItem(at: file, to: root.appendingPathComponent("hard.pdf"))
+        XCTAssertThrowsError(try get("hard.pdf"))
+    }
+
     private func nativeValueFixture(_ kind: String) async throws
         -> (EmbeddedBrowserSession, EmbeddedBrowserTabTransport, WKWebView, BrowserTarget, NSWindow) {
         let markup: String
@@ -2913,6 +3046,32 @@ private final class BrowserReadAuthorizationAudit: @unchecked Sendable {
 
 /// Holds an actual loopback HTTP navigation until the test explicitly releases
 /// it. No timer controls ordering between readiness, authorization and capture.
+@MainActor private final class UploadFixtureDelegate: NSObject, WKNavigationDelegate {
+    let original: any WKNavigationDelegate
+    let pin: SecCertificate
+    let port: Int
+    init(original: any WKNavigationDelegate, pin: SecCertificate, port: Int) { self.original = original; self.pin = pin; self.port = port }
+    func webView(_ view: WKWebView, didCommit navigation: WKNavigation!) { original.webView?(view, didCommit: navigation) }
+    func webView(_ view: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) { original.webView?(view, didStartProvisionalNavigation: navigation) }
+    func webView(_ view: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        XCTFail("Fixture HTTPS navigation failed: " + error.localizedDescription)
+        original.webView?(view, didFailProvisionalNavigation: navigation, withError: error)
+    }
+    func webView(_ view: WKWebView, didFinish navigation: WKNavigation!) { original.webView?(view, didFinish: navigation) }
+    func webView(_ view: WKWebView, didReceive challenge: URLAuthenticationChallenge,
+                 completionHandler: @escaping @MainActor @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        let site = challenge.protectionSpace
+        var trustError: CFError?
+        guard site.host == "127.0.0.1", site.port == port, let trust = site.serverTrust,
+              let leaf = (SecTrustCopyCertificateChain(trust) as? [SecCertificate])?.first,
+              SecCertificateCopyData(leaf) as Data == SecCertificateCopyData(pin) as Data,
+              SecTrustSetAnchorCertificates(trust, [pin] as CFArray) == errSecSuccess,
+              SecTrustSetAnchorCertificatesOnly(trust, true) == errSecSuccess, SecTrustEvaluateWithError(trust, &trustError)
+        else { XCTFail("Fixture TLS pin did not validate: \(String(describing: trustError))"); completionHandler(.cancelAuthenticationChallenge, nil); return }
+        completionHandler(.useCredential, URLCredential(trust: trust))
+    }
+}
+
 private final class HeldBrowserNavigationFixture: @unchecked Sendable {
     let received = XCTestExpectation(description: "WebKit requested the held navigation")
     private let listener: NWListener

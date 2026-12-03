@@ -55,6 +55,7 @@ const semanticRoleFor = element => {
   // Page-provided ARIA cannot turn a native secure field into a control whose
   // accessible-name fallback would reveal its value attribute.
   if (element.tagName === 'INPUT' && element.type === 'password') return 'textbox';
+  if (element.tagName === 'INPUT' && element.type === 'file') return 'button';
   const rawRole = element.getAttribute('role') || '';
   if (oversizedRole(rawRole)) return 'generic';
   const explicit = trim(rawRole).split(' ')[0];
@@ -109,6 +110,8 @@ const nameFor = (element, role, boxlessContents = false) => {
   }
   const aria = trim(element.getAttribute('aria-label'));
   if (aria) return aria;
+  if (element.tagName === 'INPUT' && element.type === 'file')
+    return trim(Array.from(element.labels || []).map(label => label.innerText).join(' ')) || 'Choose file';
   if (['textbox','searchbox','combobox'].includes(role)) {
     const label = trim(Array.from(element.labels || []).map(node => node.innerText || node.textContent || '').join(' '));
     return label || trim(element.getAttribute('placeholder')) || trim(element.getAttribute('title'));
@@ -168,7 +171,8 @@ const metaFor = (element, role, boxlessContents = false) => {
     && trim(element.getAttribute('role')).toLowerCase() === role;
   const tooLarge = name.length > 4096 || (value?.length || 0) > 4096 || (link?.length || 0) > 2048;
   const disabled = !!element.disabled || !!element.closest('[disabled], [aria-disabled="true"]') || password || tooLarge || passiveContainer;
-  const readOnly = !!element.readOnly || element.getAttribute('aria-readonly') === 'true' || password || tooLarge || passiveContainer || (editableRole && !editable);
+  const fileInput = element.tagName === 'INPUT' && element.type === 'file';
+  const readOnly = !!element.readOnly || element.getAttribute('aria-readonly') === 'true' || password || fileInput || tooLarge || passiveContainer || (editableRole && !editable);
   return {role, name:name.slice(0,4096), value:password ? null : value?.slice(0,4096) ?? null,
     linkURL:link?.slice(0,2048) ?? null, isDisabled:disabled, isReadOnly:readOnly, isEditable:editable && !readOnly,
     isIgnored:false, isDOMClickable:!popupOnlyLink && (interactiveItem || ['button','link','checkbox','radio','switch','tab','menuitem'].includes(role)),
@@ -600,6 +604,7 @@ element.scrollIntoView({block:'center',inline:'center'});
 actionStage = 'initial_hit_test';
 requireUnobstructed();
 let constraintFeedback = null;
+let fileHandedOff = false;
 if (input.operation === 'press') {
   actionStage = 'press_precheck';
   if (!current.isDOMClickable || typeof element.click !== 'function') rejectAction('unsupported_action');
@@ -624,7 +629,46 @@ if (input.operation === 'press') {
   };
   if (form) window.addEventListener('invalid', invalid, true);
   actionStage = 'press_dispatch';
-  try { element.click(); }
+  try {
+    if (!input.upload) element.click();
+    else {
+      // Observe only a file input activated synchronously by this one approved
+      // press. Never search the page for a hidden field or leave a grant armed.
+      const upload = input.upload;
+      const samePage = () => self === top && self.origin === upload.origin &&
+        location.origin === upload.origin && location.href === input.expectedURL;
+      if (!samePage() || form || !['button','menuitem'].includes(current.role)) rejectAction('unsupported_action');
+      let picker = null, ambiguous = false;
+      const intercept = event => {
+        const field = event.target;
+        if (!(field instanceof HTMLInputElement) || field.type !== 'file' || field.ownerDocument !== document) return;
+        event.preventDefault();
+        if (picker) ambiguous = true;
+        picker = field;
+      };
+      window.addEventListener('click', intercept, true);
+      try { element.click(); } finally { window.removeEventListener('click', intercept, true); }
+      if (picker && !ambiguous && samePage() && picker.isConnected && picker.type === 'file' &&
+          !picker.matches(':disabled,[aria-disabled="true"],[webkitdirectory]') && !picker.files.length) {
+        const accept = picker.accept.toLowerCase().split(',').map(s => s.trim()).filter(Boolean);
+        if (!accept.length || accept.some(type => type === upload.mime ||
+            (type.startsWith('.') && upload.name.toLowerCase().endsWith(type)) ||
+            (type.endsWith('/*') && upload.mime.startsWith(type.slice(0,-1))))) {
+          const raw = atob(upload.base64), bytes = new Uint8Array(raw.length);
+          for (let i=0; i<raw.length; i++) bytes[i] = raw.charCodeAt(i);
+          const transfer = new DataTransfer();
+          transfer.items.add(new File([bytes], upload.name, {type: upload.mime}));
+          picker.files = transfer.files;
+          fileHandedOff = picker.files.length === 1 && picker.files[0].name === upload.name &&
+            picker.files[0].size === bytes.length;
+          if (fileHandedOff) {
+            picker.dispatchEvent(new Event('input', {bubbles:true}));
+            picker.dispatchEvent(new Event('change', {bubbles:true}));
+          }
+        }
+      }
+    }
+  }
   finally { if (form) window.removeEventListener('invalid', invalid, true); }
   actionStage = 'constraint_feedback';
   if (fields.length) constraintFeedback = {fields, truncated};
@@ -653,7 +697,7 @@ if (input.operation === 'press') {
   actionStage = 'change_event';
   element.dispatchEvent(new Event('change',{bubbles:true}));
 }
-return {dispatched:true, noReplay:true, constraintFeedback};
+return {dispatched:true, noReplay:true, constraintFeedback, ...(input.upload ? {fileHandedOff} : {})};
 
 } catch (error) {
   const code = actionRejections.get(error) || 'unexpected';

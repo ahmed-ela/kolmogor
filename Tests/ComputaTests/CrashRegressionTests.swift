@@ -115,6 +115,8 @@ final class CrashRegressionTests: XCTestCase {
     }
 
     func testPlatformWorkaroundsDisableWebAutomaticCorrectionOnMacOS27Only() {
+        XCTAssertTrue(ComputaLaunchMode.allowsScheduledSparkleWindow(on: .init(majorVersion: 26, minorVersion: 5, patchVersion: 0)))
+        XCTAssertFalse(ComputaLaunchMode.allowsScheduledSparkleWindow(on: .init(majorVersion: 27, minorVersion: 0, patchVersion: 0)))
         let suite27 = "Computa.CrashRegression.macOS27.\(UUID().uuidString)"
         let defaults27 = UserDefaults(suiteName: suite27)!
         defer { defaults27.removePersistentDomain(forName: suite27) }

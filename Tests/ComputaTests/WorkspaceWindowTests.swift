@@ -5,6 +5,41 @@ import XCTest
 
 @MainActor
 final class WorkspaceWindowTests: XCTestCase {
+    func testBrowserTabBodyDropMovesOnlyThatPageIntoDestinationSpace() throws {
+        let prefs = isolatedTestPreferences()
+        let session = EmbeddedBrowserSession(persistent: false, defaults: prefs)
+        defer { session.shutdown() }
+        let state = AppState(tasks: [], preferences: prefs, browserSession: session)
+        let source = state.workspaceWindows.primary, destination = state.workspaceWindows.createTemporary()
+        let page = try XCTUnwrap(state.newWorkspaceBrowserTab())
+        let peer = try XCTUnwrap(state.newWorkspaceBrowserTab())
+        let id = try XCTUnwrap(session.workspaceBrowserTabs.first { $0.workspaceID == page }?.id)
+        let original = try XCTUnwrap(session.webView(for: id))
+        let space = try XCTUnwrap(state.workspaceWindows.withWindow(destination) { state.createSpace(named: "Research") })
+        let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 900, height: 600), styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let sidebar = WKWebView()
+        window.contentView = sidebar
+        state.windowHosting.attach(window, tabs: destination, sidebar: sidebar, width: { 42 })
+        let point = CGPoint(x: window.frame.midX, y: window.frame.midY)
+        func hit(_ item: WorkspaceTabID?, from tabs: WorkspaceTabs) -> WorkspaceTabs? {
+            state.windowHosting.dropDestination(at: point, from: tabs, tab: item, orderedWindows: [window])
+        }
+        XCTAssertTrue(hit(.browser(page), from: source) === destination)
+        XCTAssertNil(hit(nil, from: source), "A normal titlebar drag must not merge entire windows over content")
+        XCTAssertNil(hit(.browser(page), from: destination))
+        XCTAssertNil(hit(.agent("agent"), from: source))
+        destination.presentedSheet = .settings
+        XCTAssertNil(hit(.browser(page), from: source))
+        destination.presentedSheet = nil
+        XCTAssertTrue(state.transferTabs([.browser(page)], from: source, to: try XCTUnwrap(hit(.browser(page), from: source))))
+        XCTAssertEqual(destination.activeSpace.id, space)
+        XCTAssertEqual(destination.visibleOrder, [.browser(page)])
+        XCTAssertEqual(source.visibleOrder, [.browser(peer)])
+        XCTAssertTrue(session.webView(for: id) === original)
+    }
+
     func testCommandTWithNoWindowPreparesOneChatAndBrowserInPrimaryScene() throws {
         let prefs = isolatedTestPreferences()
         let session = EmbeddedBrowserSession(persistent: false, defaults: prefs)

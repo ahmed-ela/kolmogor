@@ -1422,16 +1422,17 @@ final class AppState {
         return selectedTask?.entries.first { $0.id == selectedEntryID }
     }
 
-    /// Full access never presents or focuses the native approval card. A failed
-    /// automatic delivery stays pending until the user switches back to Ask.
+    /// Outbound document disclosure is always a human decision. Other Full
+    /// Access approvals retain their normal automatic-delivery behavior.
     var presentedApproval: ActionApprovalRequest? {
-        guard accessMode == .askEveryTime, resolvingApprovalIDs.isEmpty else { return nil }
-        return pendingApprovals.first
+        guard resolvingApprovalIDs.isEmpty else { return nil }
+        return pendingApprovals.first { accessMode == .askEveryTime || $0.requiresExplicitReview }
     }
 
     var approvalGateBlocksInteraction: Bool {
-        accessMode == .askEveryTime
-            && (!pendingApprovals.isEmpty || !resolvingApprovalIDs.isEmpty)
+        (accessMode == .askEveryTime && (!pendingApprovals.isEmpty || !resolvingApprovalIDs.isEmpty))
+            || pendingApprovals.contains(where: \.requiresExplicitReview)
+            || resolvingApprovalIDs.contains { approvalAttemptRequests[$0]?.requiresExplicitReview == true }
     }
 
     struct SavedChatSelection: Codable, Equatable {
@@ -2336,7 +2337,7 @@ final class AppState {
     private func claimPendingAutomaticApprovals(settlePresentedApproval: Bool = false) {
         guard accessMode == .fullAccess, !isShuttingDown else { return }
         let generation = accessModeGeneration
-        for request in pendingApprovals where !automaticApprovalAttemptedRequests.contains(request) {
+        for request in pendingApprovals where !request.requiresExplicitReview && !automaticApprovalAttemptedRequests.contains(request) {
             automaticApprovalAttemptedRequests.insert(request)
 
             if approvalIDsRequiringManualReview.contains(request.id) {
@@ -2513,7 +2514,12 @@ final class AppState {
                                         loaded: [AgentTask]) async {
         // Compare the cold history with the current UI snapshot. A newer send, a
         // model change, an uncertain tool, or a finished turn invalidates the handoff.
-        let restored = loaded.first { $0.runtimeThreadID == receipt.threadID }
+        let restored = loaded.first { $0.runtimeThreadID == receipt.threadID }.map { raw in
+            var restored = raw
+            stitchModelSwitchHistory(onto: &restored)
+            restoreThinkingSelection(&restored)
+            return restored
+        }
         do { guard try store.claim(receipt) else { return } }
         catch {
             Self.unreadLog.error("Agent restart receipt could not be claimed")
@@ -2530,7 +2536,9 @@ final class AppState {
         let request = restored.entries[original].body
         tasks[index].model = receipt.model
         let accepted = await AgentRestartStore.$originalRequest.withValue(request) {
-            await submit(prompt: continuation, toTaskID: restored.id)
+            await AgentRestartStore.$recoveringExternalTurn.withValue(receipt.cliProcessGroup == nil ? nil : receipt.turnID) {
+                await submit(prompt: continuation, toTaskID: restored.id)
+            }
         }
         // A busy status alone is not proof that this particular turn resumed.
         // Queue mutations while awaiting acceptance invalidate the startup key.
@@ -2560,7 +2568,7 @@ final class AppState {
                   !approvalAttemptTaskIDs.values.contains(task.id),
                   compactionStateByTask[task.id] != .running,
                   websiteSessionCleanupReceipts[task.id]?.outcome != .unconfirmed else { continue }
-            eligible[task.id] = (task.model, timing)
+            eligible[backendTaskID(for: task.id)] = (task.model, timing)
         }
         let eventConsumer = runtimeEventConsumer
         eventConsumer?.cancel()

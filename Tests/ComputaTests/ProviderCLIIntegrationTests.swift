@@ -3,6 +3,101 @@ import XCTest
 @testable import Computa
 
 final class ProviderCLIIntegrationTests: XCTestCase {
+    func testKilledACPHostResumesExactSessionWithoutRepeatingACompletedWrite() async throws {
+        let fm = FileManager.default, env = ProcessInfo.processInfo.environment
+        let root = env["KOLMOGOR_ACP_CRASH_FIXTURE"].map { URL(fileURLWithPath: $0) }
+            ?? fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let store = AgentRestartStore(directory: root.appendingPathComponent("receipts"))
+        let events = AsyncStream<AgentRuntimeEvent>.makeStream()
+        let chats = ProviderCLIChats(root: root.appendingPathComponent("rows"), searchDirectories: [root.path, "/usr/bin"],
+            restartStore: store) { events.continuation.yield($0) }
+        let model = ProviderCLI.antigravity.modelID
+        if env["KOLMOGOR_ACP_CRASH_FIXTURE"] != nil {
+            let id = UUID().uuidString
+            try await chats.submit("write once", id: id, provider: .antigravity, modelID: model)
+            for await event in events.stream {
+                if case .timelineEntryAppended(_, let entry) = event, entry.toolEvent?.status == .succeeded {
+                    XCTAssertTrue(try store.pending().isEmpty) // Live owner holds the exclusive lock.
+                    try Data(id.utf8).write(to: root.appendingPathComponent("ready"), options: .atomic)
+                    try await Task.sleep(for: .seconds(40))
+                    return XCTFail("Parent did not terminate the isolated fixture")
+                }
+            }
+            return XCTFail("Fixture never reached its checkpoint")
+        }
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        let helper = root.appendingPathComponent("agy")
+        let script = #"""
+        #!/usr/bin/python3
+        import json, sys
+        from pathlib import Path
+        root=Path(__file__).parent
+        def emit(v): print(json.dumps(dict(jsonrpc="2.0",**v)),flush=True)
+        def update(kind,**v): emit({"method":"session/update","params":{"sessionId":"exact-session","update":dict(sessionUpdate=kind,**v)}})
+        for line in sys.stdin:
+            m=json.loads(line); method=m["method"]; p=m["params"]
+            if method=="initialize": result={"protocolVersion":1,"agentCapabilities":{"loadSession":True}}
+            elif method=="session/new": result={"sessionId":"exact-session"}
+            elif method=="session/load":
+                assert p["sessionId"]=="exact-session"
+                update("user_message_chunk",content={"type":"text","text":"write once"})
+                update("tool_call",toolCallId="only-write",title="Fixture write",status="completed")
+                result={}
+            elif method=="session/prompt":
+                if p["prompt"][0]["text"]=="write once":
+                    with (root/"writes").open("a") as f: f.write("one\n")
+                    update("tool_call",toolCallId="only-write",title="Fixture write",status="completed")
+                    continue
+                assert "Continue the existing request" in p["prompt"][0]["text"]
+                update("agent_message_chunk",content={"type":"text","text":"continued"})
+                result={"stopReason":"end_turn"}
+            else: result={}
+            emit({"id":m["id"],"result":result})
+        """#
+        try script.write(to: helper, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: helper.path)
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
+        child.arguments = ["xctest", "-XCTest", "ComputaTests.ProviderCLIIntegrationTests/testKilledACPHostResumesExactSessionWithoutRepeatingACompletedWrite",
+                           Bundle(for: Self.self).bundleURL.path]
+        child.environment = env.merging(["KOLMOGOR_ACP_CRASH_FIXTURE": root.path]) { _, b in b }
+        try child.run()
+        defer { if child.isRunning { child.terminate() } }
+        let ready = root.appendingPathComponent("ready")
+        for _ in 0..<400 where !fm.fileExists(atPath: ready.path) && child.isRunning { try await Task.sleep(for: .milliseconds(50)) }
+        let id = try String(contentsOf: ready, encoding: .utf8)
+        XCTAssertEqual(kill(child.processIdentifier, SIGKILL), 0)
+        child.waitUntilExit()
+        XCTAssertEqual(child.terminationReason, .uncaughtSignal)
+        XCTAssertEqual(child.terminationStatus, SIGKILL)
+        for _ in 0..<100 where try store.pending().isEmpty { try await Task.sleep(for: .milliseconds(50)) }
+        let receipt = try XCTUnwrap(store.pending().first)
+        let rows = try await chats.load()
+        XCTAssertEqual(rows.first?.restartInterruptedTurnID, receipt.turnID)
+        XCTAssertTrue(try store.claim(receipt))
+        try await AgentRestartStore.$recoveringExternalTurn.withValue(receipt.turnID) {
+            try await chats.submit(AgentRestartStore.continuation, id: id, provider: .antigravity, modelID: model)
+        }
+        let answer = try await Self.answer(events.stream, id: id) { _ in XCTFail("Unexpected approval") }
+        XCTAssertEqual(answer, "continued")
+        XCTAssertEqual(try String(contentsOf: root.appendingPathComponent("writes"), encoding: .utf8), "one\n")
+        XCTAssertTrue(try store.pending().isEmpty)
+        _ = await chats.shutdown()
+    }
+
+    func testACPReplayRefusesUncertainOrDifferentTurn() {
+        var replay = ProviderCLIChats.RecoveryReplay()
+        replay.observe(["sessionUpdate": "user_message_chunk", "content": ["type": "text", "text": "test"]])
+        XCTAssertTrue(replay.confirms(prompt: "test", tools: [:]))
+        XCTAssertFalse(replay.confirms(prompt: "other", tools: [:]))
+        var tool = replay
+        tool.observe(["sessionUpdate": "tool_call", "toolCallId": "unknown", "status": "in_progress"])
+        XCTAssertFalse(tool.confirms(prompt: "test", tools: [:]))
+        replay.observe(["sessionUpdate": "agent_message_chunk", "content": ["type": "text", "text": "maybe finished"]])
+        XCTAssertFalse(replay.confirms(prompt: "test", tools: [:]))
+    }
+
     func testQuietTurnCanCompleteWhileControlRequestsStillTimeOut() async throws {
         let fixture = #"""
         import json, sys, time

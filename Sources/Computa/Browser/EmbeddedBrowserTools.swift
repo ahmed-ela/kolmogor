@@ -100,7 +100,7 @@ enum EmbeddedBrowserTools {
             allowed = required
         case "browser_click":
             required = ["click_ref"]
-            allowed = required
+            allowed = ["click_ref", "upload_file"]
         case "browser_fill":
             required = ["fill_ref", "text"]
             allowed = required
@@ -121,7 +121,7 @@ enum EmbeddedBrowserTools {
                 throw EmbeddedBrowserActionReferences.Failure.invalidReference
             }
         }
-        for key in ["url", "tab_id", "snapshot_id", "view", "query", "cursor", "text", "after_snapshot"]
+        for key in ["url", "tab_id", "snapshot_id", "view", "query", "cursor", "text", "after_snapshot", "upload_file"]
         where arguments[key] != nil {
             // Only these explicitly nullable optional cursors mean omission.
             // All other fields keep their strict contracts.
@@ -456,7 +456,7 @@ actor EmbeddedBrowserToolController {
 
     /// Freeze this native-only invocation before retry accounting and approval.
     /// Resolution never captures, searches, follows a URL, or dispatches input.
-    func prepareMutation(taskKey: String, tool: String, arguments: Data) throws -> EmbeddedBrowserActionReferences.Prepared {
+    func prepareMutation(taskKey: String, tool: String, arguments: Data, workspace: URL? = nil) throws -> EmbeddedBrowserActionReferences.Prepared {
         guard !closed, !retiredKeys.contains(taskKey) else { throw BrowserTabBrokerError.handleMissing }
         guard let object = try JSONSerialization.jsonObject(with: arguments) as? [String: Any] else {
             throw EmbeddedBrowserActionReferences.Failure.invalidReference
@@ -465,8 +465,17 @@ actor EmbeddedBrowserToolController {
         guard let context = contexts[taskKey] else { throw EmbeddedBrowserBindingRequiredFailure() }
         _ = try bound(taskKey, context.id)
         try context.bindingLifetime?.check()
-        return try context.actionReferences.prepare(taskKey: taskKey, contextID: context.id,
+        var invocation = try context.actionReferences.prepare(taskKey: taskKey, contextID: context.id,
             tool: tool, arguments: object, snapshot: context.snapshot)
+        if let path = object["upload_file"] as? String {
+            guard let witness = invocation.witness, witness.element.isEnabled, witness.element.supportsPress,
+                  ["AXButton", "AXMenuItem"].contains(witness.element.role) else {
+                throw BrowserTabBrokerError.invalidRead("Choose the current upload button or file menu item; no file was shared.")
+            }
+            try requireScope(context.scope, url: witness.documentURL)
+            invocation.upload = try BrowserWorkspaceDocument.capture(path: path, workspace: workspace, destination: witness.documentURL)
+        }
+        return invocation
     }
 
     #if DEBUG
@@ -796,7 +805,13 @@ actor EmbeddedBrowserToolController {
             if tool == "browser_click" {
                 feedback = try await broker.perform(
                     taskKey: taskKey, binding: binding, witness: witness,
-                    action: "AXPress")
+                    action: "AXPress", upload: invocation.upload)
+                if let upload = invocation.upload {
+                    return .init(response: try json(["dispatched": true, "no_replay": true,
+                        "selected_file": upload.name, "destination_origin": upload.origin, "upload_verified": false,
+                        "next": "File delivered to this page. Read the site's upload receipt before claiming success. Open the uploaded document and verify its URL before sharing a Docs link. Do not repeat the input."]),
+                        actionReceipt: receipt)
+                }
             } else {
                 try await broker.setText(
                     taskKey: taskKey, binding: binding, witness: witness,

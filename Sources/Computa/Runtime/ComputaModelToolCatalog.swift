@@ -210,7 +210,7 @@ enum ComputaModelToolCatalog {
         return variants
     }
 
-    /// Only the three app-owned argument shapes are eligible for evolution. A
+    /// Only the known app-owned argument shapes are eligible for evolution. A
     /// similarly named MCP/custom tool or a modified schema keeps its contract.
     /// The pinned engine can omit constraints when projecting dynamic schemas.
     static func browserMutationSchemaVariants(name: String, namespace: String?, schema: [String: Any])
@@ -227,7 +227,6 @@ enum ComputaModelToolCatalog {
               let properties = schema["properties"] as? [String: [String: Any]],
               let required = schema["required"] as? [String], Set(required).count == required.count
         else { return nil }
-        guard Set(required) == Set(properties.keys) else { return nil }
         // Freeze prior contracts independently of the currently callable refs.
         // Never infer a legacy shape by subtracting fields from a newer version.
         var indexed: [String: Any] = [
@@ -243,9 +242,14 @@ enum ComputaModelToolCatalog {
         func object(_ fields: [String: Any]) -> [String: Any] {
             ["type": "object", "properties": fields, "required": fields.keys.sorted(), "additionalProperties": false]
         }
-        var historical = [object(indexed), object(asserted), current]
+        var historical = [object(indexed), object(asserted)]
+        if name == "browser_click" {
+            historical.append(object(["click_ref": ["type": "string", "minLength": 1, "maxLength": 128]]))
+        }
+        historical.append(current)
         let matched = historical.firstIndex { candidate in
-            guard let canonical = candidate["properties"] as? [String: [String: Any]],
+            guard let expectedRequired = candidate["required"] as? [String], Set(required) == Set(expectedRequired),
+                  let canonical = candidate["properties"] as? [String: [String: Any]],
                   Set(properties.keys) == Set(canonical.keys) else { return false }
             for (field, property) in properties {
                 guard let expected = canonical[field], property["type"] as? String == expected["type"] as? String,
@@ -268,6 +272,12 @@ enum ComputaModelToolCatalog {
             legacy["properties"] = properties.filter { !assertions.contains($0.key) }
             legacy["required"] = required.filter { !assertions.contains($0) }
             historical[0] = legacy
+        }
+        if name == "browser_click" {
+            // History uses oneOf. Ref-only calls match the frozen v3 branch;
+            // keep the new history branch disjoint without making upload_file
+            // required for live calls.
+            historical[historical.count - 1]["required"] = ["click_ref", "upload_file"]
         }
         return (historical, current)
     }

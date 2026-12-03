@@ -197,6 +197,21 @@ final class AppStateAccessModeTests: XCTestCase {
         XCTAssertTrue(calls.allSatisfy { $0.approved })
     }
 
+    func testDocumentUploadAlwaysRequiresExplicitReview() async throws {
+        let runtime = AccessModeRuntime(), state = makeState(runtime: runtime)
+        var request = makeRequest(id: "document-upload", kind: .computerUse)
+        request.requiresExplicitReview = true
+        state.apply(.approvalRequested(request))
+        XCTAssertTrue(state.setAccessMode(.fullAccess))
+        XCTAssertEqual(state.presentedApproval, request)
+        XCTAssertTrue(state.approvalGateBlocksInteraction)
+        let before = await runtime.recordedCalls()
+        XCTAssertTrue(before.isEmpty)
+        _ = await state.resolveApproval(request, approved: false)
+        let after = await runtime.recordedCalls()
+        XCTAssertEqual(after.count, 1); XCTAssertEqual(after.first?.approved, false)
+    }
+
     func testSwitchingAskToFullClaimsAnExistingRequestWithoutPresentingIt() async throws {
         let runtime = AccessModeRuntime()
         let state = makeState(runtime: runtime)

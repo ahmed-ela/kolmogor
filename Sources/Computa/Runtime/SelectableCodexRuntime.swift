@@ -24,12 +24,14 @@ actor SelectableCodexRuntime: AgentRuntimeClient {
             .appendingPathComponent("InterruptedAgents-v1", isDirectory: true))
         let events = channel.continuation
         providerChats = ProviderCLIChats(root: URL(fileURLWithPath: configuration.codexHomePath)
-            .appendingPathComponent("ProviderCLIChats", isDirectory: true), searchDirectories: providerCLISearchDirectories) { events.yield($0) }
+            .appendingPathComponent("ProviderCLIChats", isDirectory: true), searchDirectories: providerCLISearchDirectories,
+            restartStore: restartStore) { events.yield($0) }
         var hosted = configuration
         hosted.crashRestartStore = restartStore
         bundled = CodexAppServerRuntime(configuration: hosted)
         providerName = bundled.providerName
         var native = configuration
+        native.crashRestartStore = restartStore
         #if DEBUG
         // As in production, installed CLI and bundled engine must own distinct
         // inference servers and their respective tool-ownership callbacks.
@@ -161,7 +163,7 @@ actor SelectableCodexRuntime: AgentRuntimeClient {
             defer { submitting.remove(taskID) }
             let previous = providerOwners[taskID]
             providerOwners[taskID] = provider
-            do { try await providerChats.submit(prompt, image: image, id: taskID, provider: provider, modelID: modelID, thinkingEffort: thinkingEffort) }
+            do { try await providerChats.submit(prompt, image: image, id: taskID, provider: provider, modelID: modelID, thinkingEffort: thinkingEffort, accessMode: accessMode) }
             catch { providerOwners[taskID] = previous; throw error }
             return
         }

@@ -547,9 +547,15 @@ final class EmbeddedBrowserTabTransport: EmbeddedBrowserControlBackend {
             permit: permit)
     }
 
+    func pressForUpload(target: BrowserTarget, backendNodeID: Int64, document: BrowserDocumentObservation,
+                        permit: BrowserMutationPermit, upload: BrowserWorkspaceDocument) async throws {
+        _ = try await mutate(target: target, nodeID: backendNodeID, document: document, operation: "press",
+            text: nil, permit: permit, upload: upload)
+    }
+
     private func mutate(
         target: BrowserTarget, nodeID: Int64, document: BrowserDocumentObservation,
-        operation: String, text: String?, permit: BrowserMutationPermit
+        operation: String, text: String?, permit: BrowserMutationPermit, upload: BrowserWorkspaceDocument? = nil
     ) async throws -> BrowserInputFeedback? {
         let id = try exactID(target)
         let generation = try generation(for: id)
@@ -572,6 +578,10 @@ final class EmbeddedBrowserTabTransport: EmbeddedBrowserControlBackend {
             "expectedURL": document.url.absoluteString,
         ]
         if let text { input["text"] = text }
+        if let upload {
+            input["upload"] = ["name": upload.name, "mime": upload.mime, "origin": upload.origin,
+                               "base64": upload.bytes.base64EncodedString()]
+        }
         let result = try await run(
             id: id, generation: generation, input: input, timeoutMS: 5_000, permit: permit, mutation: true
         )
@@ -580,6 +590,9 @@ final class EmbeddedBrowserTabTransport: EmbeddedBrowserControlBackend {
         else {
             throw BrowserTabBrokerError.mutationRejected(
                 "The built-in action was not dispatched; no replay is allowed.")
+        }
+        if upload != nil, object["fileHandedOff"] as? Bool != true {
+            throw BrowserTabBrokerError.mutationRejected("The upload control was pressed, but no compatible same-page file input received the document. Do not repeat the click. Read the page for the current state.")
         }
         return operation == "press" ? BrowserInputFeedback.decode(object["constraintFeedback"], document: document) : nil
     }
