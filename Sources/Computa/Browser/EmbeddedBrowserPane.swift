@@ -2049,13 +2049,22 @@ final class EmbeddedBrowserPageContainer: NSView {
             detach()
             self.session = session
             mountedTabID = tabID
-            try? session.presentTab(tabID, in: self)
             mountedWebView = webView
+            if window != nil { try? session.presentTab(tabID, in: self) }
         }
         self.interactionBlocked = interactionBlocked
         if interactionBlocked || pageURL != webView.url || webView.superview !== self { closePageFind() }
         pageURL = webView.url
         if interactionBlocked { relinquishPageFocus() }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        guard let session, let mountedTabID else { return }
+        // SwiftUI can update the outgoing split item after its replacement has
+        // mounted the same tab. A detached item must never take that page back.
+        if window == nil { session.detachPresentedTab(mountedTabID, from: self) }
+        else { try? session.presentTab(mountedTabID, in: self) }
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? {

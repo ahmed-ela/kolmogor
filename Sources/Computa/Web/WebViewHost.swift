@@ -231,7 +231,7 @@ struct WebWorkspaceView: View {
                         showAccessModeSettings: { showsAccessModeSettings = true }
                     )
                     .modifier(WorkspaceShellWidth(browserPrimary: sidebarOnly, sidebarWidth: sidebarWidth,
-                                                  chatMinimum: narrow ? 0 : Self.wideChatWidth))
+                                                  chatMinimum: narrow ? 0 : min(Self.wideChatWidth, floor((size.width - 1) / 2))))
                     .animation(
                         sidebarOnly && !reduceMotion ? .timingCurve(SidebarRail.transitionCurve, duration: SidebarRail.transitionDuration) : nil,
                         value: compact
@@ -246,6 +246,15 @@ struct WebWorkspaceView: View {
                     if state.shouldPresentBrowserPane && !stacked {
                         browserPane(rowHeight: rowHeight, topInset: topInset, browserPrimary: browserPrimary, titlebarAddress: titlebarAddress, windowAddress: windowAddress, sidebarWidth: sidebarWidth)
                         .frame(minWidth: narrow ? 0 : Self.wideBrowserWidth, idealWidth: 640, maxWidth: .infinity, maxHeight: .infinity)
+                        .background {
+                            if !sidebarOnly, let request = windowTabs.requestedBalancedSplit {
+                                InitialBrowserSplit {
+                                    guard windowTabs.requestedBalancedSplit == request else { return false }
+                                    windowTabs.requestedBalancedSplit = nil
+                                    return true
+                                }
+                            }
+                        }
                         .ignoresSafeArea(.container, edges: .top)
                         // When this pane opens, the chat already occupies the whole split.
                         // Give the new pane room above its minimum before growing the chat.
@@ -256,6 +265,7 @@ struct WebWorkspaceView: View {
                     Divider()
                     browserPane(rowHeight: rowHeight, topInset: 0, browserPrimary: false, titlebarAddress: false, windowAddress: false, sidebarWidth: sidebarWidth)
                         .frame(height: lowerHeight)
+                        .task(id: windowTabs.requestedBalancedSplit) { windowTabs.requestedBalancedSplit = nil }
                 }
             }
             .overlay(alignment: .top) {
@@ -358,6 +368,38 @@ struct WebWorkspaceView: View {
             APIProviderSettingsView(settings: state.apiProviderSettings, alibabaSetupID: state.alibabaSetupID)
         }
     }
+}
+
+/// Apply the initial divider once, after the new pane has joined its real
+/// split view. Afterwards AppKit owns the divider, including user drags.
+private struct InitialBrowserSplit: NSViewRepresentable {
+    let consume: @MainActor () -> Bool
+    final class Probe: NSView {
+        var consume: (@MainActor () -> Bool)?
+        private var scheduled = false
+        override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); schedule() }
+        override func layout() { super.layout(); schedule() }
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+        func schedule() {
+            guard !scheduled, window != nil, consume != nil else { return }
+            scheduled = true
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                defer { scheduled = false }
+                var ancestor = superview
+                while let v = ancestor {
+                    if let split = v as? NSSplitView, split.isVertical, split.arrangedSubviews.count == 2,
+                       split.bounds.width > 1, consume?() == true {
+                        split.setPosition(floor((split.bounds.width - split.dividerThickness) / 2), ofDividerAt: 0)
+                        return
+                    }
+                    ancestor = v.superview
+                }
+            }
+        }
+    }
+    func makeNSView(context: Context) -> Probe { Probe() }
+    func updateNSView(_ view: Probe, context: Context) { view.consume = consume; view.schedule() }
 }
 
 // Lay out each intermediate split width. An implicit animation on the WebKit
