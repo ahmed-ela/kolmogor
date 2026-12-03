@@ -4768,6 +4768,156 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
         _ = await state.shutdownRuntime()
     }
 
+    @MainActor
+    func testColdCLIPickerForBoundCodexChatWhenAnotherAgentRuns() async throws {
+        for provider in [ProviderCLI.claude, .antigravity] {
+            try await exerciseCLISwitch(provider, otherRunning: true, installed: false)
+        }
+    }
+
+    @MainActor
+    func testColdCLIPickerForBoundCodexChatWhenIdle() async throws {
+        for provider in [ProviderCLI.claude, .antigravity] {
+            try await exerciseCLISwitch(provider, otherRunning: false, installed: false)
+        }
+    }
+
+    @MainActor
+    func testInstalledCLIPickerSwitchFromBoundCodexChat() async throws {
+        let provider = ProcessInfo.processInfo.environment["KOLMOGOR_TEST_CLI_SWITCH"].flatMap(ProviderCLI.init(rawValue:))
+        guard let target = provider else { throw XCTSkip("Opt-in: requires a local CLI account.") }
+        try await exerciseCLISwitch(target, otherRunning: true, installed: true)
+    }
+
+    @MainActor
+    func testInstalledSignedOutCLIPickerPreservesCurrentCodexChat() async throws {
+        let provider = ProcessInfo.processInfo.environment["KOLMOGOR_TEST_SIGNED_OUT_CLI"].flatMap(ProviderCLI.init(rawValue:))
+        guard let target = provider else { throw XCTSkip("Opt-in: requires a signed-out local CLI.") }
+        try await exerciseCLISwitch(target, otherRunning: false, installed: true, expectSignedOut: true)
+    }
+
+    @MainActor
+    private func exerciseCLISwitch(_ provider: ProviderCLI, otherRunning: Bool, installed: Bool, expectSignedOut: Bool = false) async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let codex = "cli/codex/model/fixture"
+        let model = provider.route + "/model/fixture"
+        var config = CodexAppServerRuntime.Configuration.localQwen
+        config.codexHomePath = directory.path
+        let recorder = SwitchRecordingRuntime(providerModels: [provider: [
+            LocalModelOption(id: model, label: provider.name + " / Fixture", detail: "", highMemory: false,
+                             thinkingEfforts: ["low","high"], defaultThinkingEffort: "low")
+        ]])
+        let runtime: any AgentRuntimeClient = installed ? SelectableCodexRuntime(configuration: config) : recorder
+        let workspace = directory.appendingPathComponent("workspace", isDirectory: true)
+        try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
+        let marker = "SWITCH-" + UUID().uuidString.prefix(8)
+        let chat = AgentTask(runtimeThreadID: UUID().uuidString.lowercased(), title: "Disposable Codex chat",
+                             summary: "", status: .completed, workspace: workspace.path, model: codex,
+                             entries: [.init(kind: .user, title: "You", body: "Previous fixture turn: " + marker)])
+        let other = AgentTask(title: "Other agent", summary: "", status: .running, workspace: directory.path, model: codex)
+        let prefs = isolatedTestPreferences()
+        let session = EmbeddedBrowserSession(persistent: false, defaults: prefs)
+        defer { session.shutdown() }
+        let state = AppState(tasks: otherRunning ? [chat, other] : [chat], runtime: runtime, preferences: prefs,
+                             browserSession: session, modelSwitchTranscriptStore: .init(directory: directory.appendingPathComponent("switch")))
+        state.selectTask(chat.id)
+        let hosting = NSHostingView(rootView: WebWorkspaceView(state: state))
+        let window = NSWindow(contentRect: .init(x: 0,y: 0,width: 1200,height: 800),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = hosting
+        defer { window.close() }
+        await settleLayout(hosting)
+        let web = try XCTUnwrap(nativeViews(in: hosting).compactMap { $0 as? WKWebView }.first {
+            $0.configuration.urlSchemeHandler(forURLScheme: WebUIResourceLocator.scheme) != nil
+        })
+        func require(_ expression: String) async throws {
+            let found = await waitForScriptBool(on: web, script: "Boolean(" + expression + ")")
+            _ = try XCTUnwrap(found ? true : nil, "\(provider.name): \(expression)")
+        }
+        do {
+            let trigger = "document.querySelector('.model-picker:not([disabled])')"
+            try await require(trigger)
+            _ = try await web.evaluateJavaScript(trigger + ".dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}))")
+            let group = "Array.from(document.querySelectorAll('.model-provider-option')).find(el=>el.textContent.trim()==='\(provider.name)')"
+            try await require(group)
+            _ = try await web.evaluateJavaScript(group + ".click()")
+            let deadline = ContinuousClock.now + .seconds(installed ? 65 : 3)
+            while ContinuousClock.now < deadline,
+                  let status = state.providerCLISetups.first(where: { $0.route == provider.route }),
+                  !status.connected, status.detail == nil {
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            let status = try XCTUnwrap(state.providerCLISetups.first(where: { $0.route == provider.route }))
+            if expectSignedOut {
+                XCTAssertFalse(status.connected)
+                XCTAssertEqual(status.checkStatus, .signInRequired)
+                try await require("Array.from(document.querySelectorAll('.model-selector-submenu [role=menuitem]:not([aria-disabled=true])')).some(el=>el.textContent.trim()==='Sign in with \(provider.name)…')")
+                XCTAssertFalse(state.modelOptions.contains { $0.id.hasPrefix(provider.route + "/model/") && $0.available != false })
+                XCTAssertEqual(state.selectedTask?.model, codex)
+                XCTAssertEqual(state.selectedTask?.entries, chat.entries)
+                _ = await runtime.shutdown()
+                return
+            }
+            _ = try XCTUnwrap(status.connected ? true : nil, "\(provider.name) catalog not loaded: \(status.detail ?? "check did not complete")")
+            let choices = state.modelOptions.filter { $0.id.hasPrefix(provider.route + "/model/") }
+            let choice = try XCTUnwrap(choices.first)
+            let label = String(choice.label.split(separator: " / ").last ?? "")
+            let labelJSON = String(decoding: try JSONEncoder().encode(label), as: UTF8.self)
+            let row = "Array.from(document.querySelectorAll('.model-selector-submenu [role^=menuitem]')).find(el=>el.textContent.trim()===\(labelJSON))"
+            try await require(row)
+            _ = try await web.evaluateJavaScript(row + ".click()")
+            if let effort = choice.thinkingEfforts?.last {
+                let literal = String(decoding: try JSONEncoder().encode(effort), as: UTF8.self)
+                let item = "Array.from(document.querySelectorAll('.model-selector-submenu [role=menuitemradio]')).find(el=>el.textContent.trim().toLowerCase()===\(literal).replace('xhigh','extra high').replaceAll('_',' '))"
+                try await require(item)
+                _ = try await web.evaluateJavaScript(item + ".click()")
+            }
+            try await require("!document.querySelector('.model-selector-content')")
+            XCTAssertEqual(state.selectedTask?.model, choice.id)
+            XCTAssertEqual(state.selectedTask?.thinkingEffort, choice.thinkingEfforts?.last)
+            XCTAssertEqual(state.selectedTask?.runtimeThreadID, chat.runtimeThreadID, "A picker change alone must not start another session")
+            XCTAssertEqual(state.selectedTask?.entries, chat.entries)
+            XCTAssertTrue(state.needsCrossProviderHandoff(for: try XCTUnwrap(state.selectedTask)))
+            if otherRunning {
+                XCTAssertFalse(state.canRefreshWebsiteModels)
+                XCTAssertFalse(state.setTaskModel(choice.id, taskID: other.id))
+            }
+            if !installed {
+                let accepted = await state.submit(prompt: "Continue fixture", toTaskID: chat.id)
+                XCTAssertTrue(accepted)
+                let submission = await recorder.lastSubmission()
+                XCTAssertEqual(submission?.modelID, choice.id)
+                XCTAssertTrue(submission?.prompt.contains(marker) == true)
+            } else if ProcessInfo.processInfo.environment["KOLMOGOR_TEST_CLI_SWITCH_REPLY"] == "1" {
+                // Opt in separately to spending a live provider turn. Only a generated
+                // marker and a disposable transcript/workspace are sent.
+                let events = runtime.events()
+                let listener = Task { @MainActor in
+                    for await event in events { state.apply(event) }
+                }
+                defer { listener.cancel() }
+                let accepted = await state.submit(prompt: "Reply with exactly the SWITCH- marker from my previous message. Do not use tools.",
+                                                  toTaskID: chat.id)
+                _ = try XCTUnwrap(accepted ? true : nil, state.selectedTask?.entries.last?.body ?? "Not accepted")
+                let deadline = ContinuousClock.now + .seconds(90)
+                while [.running, .waiting].contains(state.selectedTask?.status), ContinuousClock.now < deadline {
+                    guard state.pendingApprovals.isEmpty else { throw AgentCLIError.protocolError("Unexpected approval in no-tool test") }
+                    try await Task.sleep(for: .milliseconds(50))
+                }
+                let finished = try XCTUnwrap(state.selectedTask)
+                XCTAssertEqual(finished.id, chat.id)
+                XCTAssertEqual(finished.model, choice.id)
+                XCTAssertEqual(finished.status, .completed, finished.entries.last?.body ?? "No reply")
+                XCTAssertEqual(finished.entries.last(where: { $0.kind == .assistant })?.body.trimmingCharacters(in: .whitespacesAndNewlines), marker)
+            }
+            XCTAssertFalse(window.isVisible)
+        } catch { _ = await runtime.shutdown(); throw error }
+        _ = await runtime.shutdown()
+    }
+
     /// Use the shipping WebKit UI and native bridge with empty preferences and
     /// an ephemeral browser. Only provider authentication/discovery is simulated.
     @MainActor

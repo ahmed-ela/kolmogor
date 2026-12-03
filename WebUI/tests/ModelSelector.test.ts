@@ -118,6 +118,19 @@ describe('website model selectors', () => {
     expect(html).toContain('Task model: Codex CLI / one');
   });
 
+  test('background work permits CLI model checks without enabling interactive setup', async () => {
+    const render = (canDiscoverCLI: boolean, disabled = false) => renderToStaticMarkup(h(ModelSelector, {
+      options: [], model: '', label: 'Task model', canConnect: false, canDiscoverCLI, disabled, onSelect: () => {},
+      setups: [{route: 'cli/claude', name: 'Claude Code', connected: false, checkStatus: 'signInRequired'}],
+    })).html;
+    const blocked = (html: string) => textBySelector(html, '[data-submenu-content] [aria-disabled="true"]');
+    expect(await blocked(render(true))).toEqual(['Sign in with Claude Code…']);
+    expect(render(true)).toContain('CLI setup is available when other agent work finishes.');
+    expect(render(false)).not.toContain('when other agent work finishes');
+    expect(await blocked(render(false))).toEqual(['Sign in with Claude Code…', 'Check available models']);
+    expect(await blocked(render(true, true))).toEqual(['Sign in with Claude Code…', 'Check available models']);
+  });
+
   test('first launch presents the specific action for a missing, signed-out or in-progress CLI', async () => {
     for (const [checkStatus, action] of [
       ['installRequired', 'Install Codex CLI…'], ['signInRequired', 'Sign in with Codex CLI…'], ['settingUp', 'Stop waiting'],

@@ -90,6 +90,7 @@ struct WebUISnapshot: Codable, Equatable, Sendable {
     let providerSetups: [ModelProviderSetup]
     let websiteModelsRefreshing: Bool
     let canRefreshWebsiteModels: Bool
+    let canDiscoverCLIModels: Bool
     let websiteModelsError: String?
     let codexCLIUsage: [CodexCLIUsage.Bucket]?
     let codexCLIUsageRefreshing: Bool?
@@ -245,6 +246,7 @@ struct WebUISnapshot: Codable, Equatable, Sendable {
         providerSetups = setups
         websiteModelsRefreshing = state.websiteModelsRefreshing
         canRefreshWebsiteModels = state.canRefreshWebsiteModels
+        canDiscoverCLIModels = state.canDiscoverCLIModels
         websiteModelsError = state.websiteModelsError
         let showsCodexCLIUsage = state.selectedTask.flatMap { InstalledCodexCLI.slug($0.model) } != nil
         codexCLIUsage = showsCodexCLIUsage ? state.codexCLIUsage : nil

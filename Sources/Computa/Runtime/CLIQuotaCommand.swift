@@ -8,16 +8,17 @@ enum CLIQuotaCommand {
 
     static func withOutput<T: Sendable>(
         _ name: String, _ arguments: [String], input: Data? = nil, firstLine: Bool = false, accountDirectory: URL? = nil,
+        searchDirectories: [String] = ProviderCLI.directories(),
         consume: @Sendable (Data) async throws -> T
     ) async throws -> T {
-        guard let executable = ProviderCLI.locate(name) else { throw Failure.unavailable }
+        guard let executable = ProviderCLI.locate(name, directories: searchDirectories) else { throw Failure.unavailable }
         let work = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: work, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { try? FileManager.default.removeItem(at: work) }
         var env = AgentRuntimeIsolation.environment(inheriting: ProcessInfo.processInfo.environment,
             userHomePath: FileManager.default.homeDirectoryForCurrentUser.path, codexHomePath: work.path)
         env.removeValue(forKey: "CODEX_HOME")
-        env["PATH"] = ProviderCLI.directories().joined(separator: ":")
+        env["PATH"] = searchDirectories.joined(separator: ":")
         env["USER"] = NSUserName()
         let stdin = Pipe(), stdout = Pipe()
         let writer = stdin.fileHandleForWriting

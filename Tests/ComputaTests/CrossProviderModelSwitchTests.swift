@@ -391,7 +391,7 @@ final class CrossProviderModelSwitchTests: XCTestCase {
     }
 }
 
-private actor SwitchRecordingRuntime: AgentRuntimeClient {
+actor SwitchRecordingRuntime: AgentRuntimeClient {
     struct Submission: Sendable {
         let taskID: String
         let modelID: String

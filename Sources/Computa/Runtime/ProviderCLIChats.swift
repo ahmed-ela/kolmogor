@@ -204,6 +204,21 @@ actor ProviderCLIChats {
         defer { discoveries.removeValue(forKey: discovery) }
         do {
             _ = try await initialize(conn)
+            if provider == .claude {
+                // The ACP adapter can advertise models even when Claude Code
+                // refuses every prompt. Trust only an explicit signed-out status;
+                // older publisher CLIs without this command retain the ACP path.
+                struct Status: Decodable { let loggedIn: Bool; let authMethod: String? }
+                let signedOut = try? await CLIQuotaCommand.withOutput("claude", ["auth", "status", "--json"],
+                    searchDirectories: searchDirectories) { bytes in
+                    let status = try JSONDecoder().decode(Status.self, from: bytes)
+                    return !status.loggedIn && status.authMethod == "none"
+                }
+                if signedOut == true {
+                    throw AgentCLIError.signInRequired("Sign in to Claude Code, then check available models again.")
+                }
+                guard !shuttingDown, !Task.isCancelled else { throw AgentCLIError.cancelled }
+            }
             let config = try await rpc(conn, "session/new", ["cwd": directory.path, "mcpServers": [Any]()])
             guard let session = config["sessionId"] as? String, !session.isEmpty else {
                 throw AgentCLIError.protocolError("The provider did not confirm a CLI session.")

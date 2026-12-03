@@ -235,6 +235,7 @@ export interface AppSnapshot {
   websiteModelsRefreshing?: boolean;
   selectedModelAvailableForNewPrompt?: boolean;
   canRefreshWebsiteModels?: boolean;
+  canDiscoverCLIModels?: boolean;
   websiteModelsError?: string;
   codexCLIUsage?: CodexCLIUsageBucket[];
   codexCLIUsageRefreshing?: boolean;
