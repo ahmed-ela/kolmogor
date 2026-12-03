@@ -1234,6 +1234,83 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
     }
 
     @MainActor
+    func testTypingDuringStreamingDoesNotRebuildUnchangedHistory() async throws {
+        let prefs = isolatedTestPreferences()
+        let session = EmbeddedBrowserSession(persistent: false, defaults: prefs)
+        let task = AgentTask(title: "Typing fixture", summary: "", status: .running, workspace: "", model: "local")
+        let state = AppState(tasks: [task], preferences: prefs, browserSession: session)
+        let host = NSHostingView(rootView: WebWorkspaceView(state: state))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1000, height: 680),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host // Offscreen fixture: no focus, global input, or provider request.
+        defer { window.close(); session.shutdown() }
+        await settleLayout(host)
+        let web = try XCTUnwrap(nativeViews(in: host).compactMap { $0 as? WKWebView }.first {
+            $0.configuration.urlSchemeHandler(forURLScheme: WebUIResourceLocator.scheme) != nil
+        })
+        let ready = await waitForScriptBool(on: web, script: "!!document.querySelector('#task-prompt')")
+        XCTAssertTrue(ready)
+        let json = try JSONEncoder().encode(WebUISnapshot(state: state))
+        let result = try await web.callAsyncJavaScript(#"""
+            const snapshot = JSON.parse(json), task = snapshot.tasks.find(t => t.id === snapshot.selectedTaskID);
+            const history = 96, samples = 20, stamp = 1700000000;
+            const line = 'A paragraph with **emphasis**, a [link](https://example.com), and `inline code`.';
+            task.entries = Array.from({length: history}, (_, i) => ({
+              id: 'old-' + i, kind: 'assistant', title: 'Assistant', timestamp: stamp + i,
+              body: 'Answer ' + i + '\n\n' + Array(6).fill(line).join('\n\n')
+            }));
+            task.entries.push({id:'live', kind:'assistant', title:'Assistant', body:'Streaming', isStreaming:true, timestamp:stamp+history});
+            snapshot.revision = 100000;
+            const send = () => { snapshot.revision++; window.__localCodexReceiveState(structuredClone(snapshot)); };
+            const pause = ms => new Promise(r => setTimeout(r, ms));
+            // Hidden WebKit windows clamp timers to ~1s. A posted task measures
+            // how long the event loop is unavailable, not the background timer policy.
+            const channel = new MessageChannel();
+            const turn = () => new Promise(resolve => {
+              channel.port1.onmessage = resolve;
+              channel.port2.postMessage(0);
+            });
+            send();
+            for (let i=0; i<100 && !document.querySelector('[data-entry-id="live"]'); i++) await pause(10);
+            if (!document.querySelector('[data-entry-id="old-95"]')) throw Error('Fixture history did not mount');
+            const fmt = Date.prototype.toLocaleTimeString;
+            let oldFormats = 0;
+            Date.prototype.toLocaleTimeString = function(...args) {
+              if (+this >= stamp*1000 && +this < (stamp+history)*1000) oldFormats++;
+              return fmt.apply(this,args);
+            };
+            try {
+              const measure = async streaming => {
+                const delays = [];
+                for (let n=0; n<samples; n++) {
+                  const due = performance.now();
+                  const input = turn();
+                  if (streaming) { task.entries.at(-1).body += ' chunk'; send(); }
+                  await input;
+                  delays.push(performance.now()-due);
+                  const field = document.querySelector('#task-prompt');
+                  field.value += 'x';
+                  field.dispatchEvent(new Event('input',{bubbles:true}));
+                  await turn();
+                }
+                return delays.sort((a,b)=>a-b)[Math.ceil(samples*0.95)-1];
+              };
+              const idle = await measure(false);
+              oldFormats = 0;
+              const stream = await measure(true);
+              return {idle,stream,oldFormats, draft:document.querySelector('#task-prompt').value,
+                live:document.querySelector('[data-entry-id="live"] .assistant-copy').textContent};
+            } finally { Date.prototype.toLocaleTimeString = fmt; channel.port1.close(); channel.port2.close(); }
+            """#, arguments: ["json": String(decoding: json, as: UTF8.self)], in: nil, contentWorld: .page)
+        let metrics = try XCTUnwrap(result as? [String: Any])
+        print("Typing fixture (ms late, p95): idle=\(metrics["idle"] ?? "?") streaming=\(metrics["stream"] ?? "?") historical time formats=\(metrics["oldFormats"] ?? "?")")
+        XCTAssertEqual(metrics["draft"] as? String, String(repeating: "x", count: 40))
+        XCTAssertEqual(metrics["live"] as? String, "Streaming" + String(repeating: " chunk", count: 20))
+        XCTAssertEqual(metrics["oldFormats"] as? Int, 0, "Updating one answer must not render settled messages again")
+    }
+
+    @MainActor
     func testColdStartRendersLastAgentWithoutShowingChooserInWebKit() async throws {
         let prefs = isolatedTestPreferences()
         let order: [WorkspaceTabID] = [.agent("first"), .agent("last")]
