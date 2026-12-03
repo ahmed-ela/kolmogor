@@ -751,15 +751,17 @@ final class AppState {
     }
 
     func connectModelProvider(route: String) {
-        guard canRefreshWebsiteModels else { return }
         if let provider = ProviderCLI.allCases.first(where: { $0.route == route }) {
+            guard canDiscoverCLIModels else { return }
             Task { await refreshProviderCLI(provider) }
             return
         }
         if route == InstalledCodexCLI.route {
+            guard canDiscoverCLIModels else { return }
             Task { await refreshInstalledCLIModels() }
             return
         }
+        guard canRefreshWebsiteModels else { return }
         if let id = alibabaPickerID, route == "api/" + id {
             presentAPIProviders(alibabaID: id)
             return
@@ -1099,6 +1101,12 @@ final class AppState {
     /// Manual discovery shares recovery's idle boundary. A blocked request is
     /// dropped, not queued for automatic retry after the native turn ends.
     var canRefreshWebsiteModels: Bool { !cookieMaintenanceOnlyLaunch && humanWebsiteRecoveryIsIdle }
+
+    /// CLI catalog reads use a separate session; they do not navigate a browser
+    /// tab, open Terminal, change a chat's model, or interrupt an active turn.
+    var canDiscoverCLIModels: Bool {
+        runtime != nil && !cookieMaintenanceOnlyLaunch && !isShuttingDown && !approvalGateBlocksInteraction
+    }
 
     var canConfigureKimiProfile: Bool { canRefreshWebsiteModels && !websiteModelsRefreshing }
 

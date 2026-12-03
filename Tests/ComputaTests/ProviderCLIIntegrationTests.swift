@@ -444,6 +444,28 @@ final class ProviderCLIIntegrationTests: XCTestCase {
         let claudeSecond = try await sendAndWait(taskID: claudeTaskID, prompt: "claude default")
         XCTAssertEqual(claudeSecond, "opus:default")
 
+        // Some ACP adapters list the same models even after the publisher signs
+        // out. The picker should retire the stale catalog, not discard the chat.
+        func setClaudeLogin(_ json: String, exit: Int) throws {
+            let script = "#!/bin/sh\n[ \"$*\" = 'auth status --json' ] || exit 2\nprintf '%s\\n' "
+                + ProviderCLISetup.shellWord(json) + "\nexit \(exit)\n"
+            try Data(script.utf8).write(to: claudeBin)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: claudeBin.path)
+        }
+        try setClaudeLogin(#"{"loggedIn":false,"authMethod":"none"}"#, exit: 1)
+        state.connectModelProvider(route: ProviderCLI.claude.route)
+        let limit = ContinuousClock.now + .seconds(10)
+        while state.providerCLISetups.first(where: { $0.route == ProviderCLI.claude.route })?.checkStatus != .signInRequired,
+              ContinuousClock.now < limit { try await Task.sleep(for: .milliseconds(20)) }
+        let signedOut = try XCTUnwrap(state.providerCLISetups.first { $0.route == ProviderCLI.claude.route })
+        XCTAssertEqual(signedOut.checkStatus, .signInRequired)
+        XCTAssertFalse(signedOut.connected)
+        XCTAssertFalse(state.setDefaultModel("cli/claude/model/haiku"))
+        XCTAssertEqual(state.selectedTask?.model, "cli/claude/model/opus")
+        try setClaudeLogin(#"{"loggedIn":true,"authMethod":"claude.ai"}"#, exit: 0)
+        try await connect(.claude)
+        XCTAssertTrue(state.setDefaultModel("cli/claude/model/haiku"))
+
         let stopped = await runtime.shutdown()
         XCTAssertTrue(stopped.succeeded, stopped.issues.joined(separator: ", "))
 
@@ -864,6 +886,12 @@ final class ProviderCLIIntegrationTests: XCTestCase {
             launches += 1
             try await Task.sleep(for: .seconds(60))
         }
+        state.activeTurnTaskIDs.insert("other-agent")
+        XCTAssertTrue(state.canDiscoverCLIModels)
+        XCTAssertFalse(state.canRefreshWebsiteModels)
+        state.manageCLISetup(route: route, operation: "install")
+        XCTAssertFalse(state.cliSetupInProgress(route))
+        state.activeTurnTaskIDs.remove("other-agent")
         state.manageCLISetup(route: "cli/unknown", operation: "install")
         state.manageCLISetup(route: route, operation: "signIn")
         XCTAssertEqual(launches, 0)

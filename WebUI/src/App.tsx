@@ -648,6 +648,7 @@ function Composer({
               options={snapshot.modelOptions}
               setups={snapshot.providerSetups}
               canConnect={snapshot.canRefreshWebsiteModels === true}
+              canDiscoverCLI={snapshot.canDiscoverCLIModels === true}
               onConnect={(route) => post({ action: 'connectModelProvider', route })}
               onCLISetup={(route, operation) => post({ action: 'manageCLISetup', route, operation })}
               onRefresh={post}
@@ -995,6 +996,7 @@ function Inspector({ snapshot, task }: { snapshot: AppSnapshot; task: TaskSnapsh
 function DefaultModelSelector({ snapshot }: { snapshot: AppSnapshot }) {
   return <div className="composer-left"><ModelSelector label="Default model for new tasks" model={snapshot.defaultModel} thinkingEffort={snapshot.defaultThinkingEffort}
     options={snapshot.modelOptions} setups={snapshot.providerSetups} canConnect={snapshot.canRefreshWebsiteModels === true}
+    canDiscoverCLI={snapshot.canDiscoverCLIModels === true}
     onConnect={(route) => post({ action: 'connectModelProvider', route })}
     onCLISetup={(route, operation) => post({ action: 'manageCLISetup', route, operation })}
     onRefresh={post}

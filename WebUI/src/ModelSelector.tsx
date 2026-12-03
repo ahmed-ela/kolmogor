@@ -116,7 +116,7 @@ function ThinkingEffortSubmenu({ option, selected, effort, disabled, onSelect }:
 
 type CLISetupOperation = Extract<NativeAction, { action: 'manageCLISetup' }>['operation'];
 export function ModelSelector({ options, model, thinkingEffort, label, disabled = false, className, boundToRuntime = false,
-  setups = [], canConnect = false, onConnect, onCLISetup, onRefresh, onSelect }: { boundToRuntime?: boolean; options: ModelOption[]; setups?: ModelProviderSetup[];
+  setups = [], canConnect = false, canDiscoverCLI = false, onConnect, onCLISetup, onRefresh, onSelect }: { boundToRuntime?: boolean; options: ModelOption[]; setups?: ModelProviderSetup[]; canDiscoverCLI?: boolean;
   onRefresh?: (action: WebsiteModelsRefreshAction) => void; canConnect?: boolean; onConnect?: (route: string) => void; onCLISetup?: (route: string, operation: CLISetupOperation) => void; model: string; label: string; disabled?: boolean;
   thinkingEffort?: string; className?: string; onSelect: (model: string, effort?: string) => void }) {
   const selected = options.find((option) => option.id === model);
@@ -152,7 +152,7 @@ export function ModelSelector({ options, model, thinkingEffort, label, disabled 
       <DropdownMenuContent className="model-selector-content" align="start" collisionPadding={12} aria-label="Model providers">
         {groups.map((group) => <DropdownMenuSub key={group.route} onOpenChange={(opened: boolean) => {
           if (opened && group.route.startsWith('cli/') && group.setup && !group.setup.connected
-              && group.setup.checkStatus !== 'checking' && canConnect) onConnect?.(group.route);
+              && group.setup.checkStatus !== 'checking' && group.setup.checkStatus !== 'settingUp' && canDiscoverCLI) onConnect?.(group.route);
         }}>
           <DropdownMenuSubTrigger disabled={disabled} textValue={group.name} className="model-provider-option"
             data-provider={group.id}>
@@ -173,6 +173,7 @@ export function ModelSelector({ options, model, thinkingEffort, label, disabled 
                 </DropdownMenuRadioItem>)}
               </DropdownMenuRadioGroup>
               {group.setup && <ProviderSetupActions setup={group.setup}
+                cliDiscoveryDisabled={disabled || !canDiscoverCLI}
                 hasModels={group.options.some((option) => option.available !== false)} disabled={disabled || !canConnect}
                 onCLISetup={(operation) => onCLISetup?.(group.route, operation)} onConnect={() => { if (!group.route.startsWith('cli/')) setOpen(false); onConnect?.(group.route); }} onRefresh={onRefresh} />}
             </DropdownMenuSubContent>
@@ -184,7 +185,8 @@ export function ModelSelector({ options, model, thinkingEffort, label, disabled 
   );
 }
 
-function ProviderSetupActions({ setup, hasModels, disabled, onConnect, onCLISetup, onRefresh }: {
+function ProviderSetupActions({ setup, hasModels, disabled, cliDiscoveryDisabled, onConnect, onCLISetup, onRefresh }: {
+  cliDiscoveryDisabled: boolean;
   setup: ModelProviderSetup; hasModels: boolean; disabled: boolean; onConnect: () => void; onCLISetup: (operation: CLISetupOperation) => void; onRefresh?: (action: WebsiteModelsRefreshAction) => void;
 }) {
   if (setup.route.startsWith('cli/')) {
@@ -194,12 +196,14 @@ function ProviderSetupActions({ setup, hasModels, disabled, onConnect, onCLISetu
     </>;
     return <>
     {setup.detail && <div role="status" className="model-setup-detail">{setup.detail}</div>}
+    {disabled && !cliDiscoveryDisabled && ['installRequired', 'signInRequired', 'unavailable'].includes(setup.checkStatus ?? '') &&
+      <div className="model-setup-detail">You can check models now. CLI setup is available when other agent work finishes.</div>}
     {setup.checkStatus === 'installRequired' && <DropdownMenuItem disabled={disabled} onSelect={() => onCLISetup('install')}>
       Install {setup.name}…
     </DropdownMenuItem>}
     {(setup.checkStatus === 'signInRequired' || setup.checkStatus === 'unavailable') && <DropdownMenuItem disabled={disabled}
       onSelect={() => onCLISetup('signIn')}>Sign in with {setup.name}…</DropdownMenuItem>}
-    <DropdownMenuItem disabled={disabled || setup.checkStatus === 'checking'} onSelect={(event: Event) => {
+    <DropdownMenuItem disabled={cliDiscoveryDisabled || setup.checkStatus === 'checking'} onSelect={(event: Event) => {
       event.preventDefault();
       onConnect();
     }}>{setup.checkStatus === 'checking' ? 'Checking available models…' : hasModels ? 'Refresh models' : 'Check available models'}</DropdownMenuItem>
