@@ -69,6 +69,12 @@ struct WebWorkspaceView: View {
             && !state.approvalGateBlocksInteraction
     }
 
+    private var findableTaskID: String? {
+        guard launcherAllowed, !commandPanelPresented, !windowTabs.isBrowserExpanded, !windowTabs.showsPrimaryBrowser,
+              !windowTabs.isReviewPresented else { return nil }
+        return windowTabs.presentedTaskID
+    }
+
     private func openLauncher() {
         guard launcherAllowed else { return }
         editingBrowserID = nil
@@ -107,6 +113,9 @@ struct WebWorkspaceView: View {
         .focusedSceneValue(\.browserPageCommandsAllowed, launcherAllowed && !commandPanelPresented)
         .onChange(of: windowTabs.effectiveSidebarCollapsed) { _, _ in sidebarPeeked = false }
         .onChange(of: windowTabs.isBrowserExpanded) { _, _ in sidebarPeeked = false }
+        .onChange(of: findableTaskID) { _, id in
+            if let request = windowTabs.conversationFind, request.taskID != id { windowTabs.conversationFind = nil }
+        }
         .onChange(of: windowTabs.requestedBrowserAddress, initial: true) { _, requested in
             guard let requested else { return }
             windowTabs.requestedBrowserAddress = nil

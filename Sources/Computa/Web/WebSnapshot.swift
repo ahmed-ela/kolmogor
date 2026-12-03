@@ -47,6 +47,7 @@ struct WebUISnapshot: Codable, Equatable, Sendable {
     var nativeSidebarControls = false
     var canViewConversation: Bool?
     var launcherChat: LauncherChat?
+    var conversationFind: WorkspaceTabs.ConversationFind?
     let titlebarHeight: CGFloat?
     let allowsBrowserSidePane: Bool
     let mixesBrowserTabsInSidebar: Bool
@@ -113,6 +114,7 @@ struct WebUISnapshot: Codable, Equatable, Sendable {
         sidebarRail = mixesBrowserTabsInSidebar ? .compact : .agents
         sidebarRailPaint = mixesBrowserTabsInSidebar ? nil : .system
         launcherChat = state.workspaceTabs.launcherChat
+        conversationFind = state.workspaceTabs.conversationFind
         draftHandoff = state.workspaceTabs.draftHandoff
         sidebarDropTarget = state.workspaceTabs.isDropTarget ? true : nil
         workspaceOrder = state.openWorkspaceTabs

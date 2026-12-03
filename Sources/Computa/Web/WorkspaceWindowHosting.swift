@@ -13,6 +13,9 @@ final class WorkspaceWindowHosting: NSObject {
         let width: () -> CGFloat
         let browserCommandsAllowed: () -> Bool
         var lastClickInBrowser = false
+        // A click on noneditable content need not change first responder.
+        // Compare the editing control, not AppKit's shared field-editor object.
+        weak var focusAtClick: NSView?
         init(_ window: NSWindow, _ sidebar: WKWebView, _ tabs: WorkspaceTabs,
              width: @escaping () -> CGFloat, browserCommandsAllowed: @escaping () -> Bool) {
             self.window = window
@@ -303,13 +306,22 @@ final class WorkspaceWindowHosting: NSObject {
             guard let self else { return event }
             if event.type == .leftMouseDown {
                 // Toolbar buttons and noneditable page text don't always become first responder.
-                if let window = event.window, let host = self.host(for: window), let chat = host.sidebar {
-                    host.lastClickInBrowser = !chat.bounds.contains(chat.convert(event.locationInWindow, from: nil))
-                }
+                if let window = event.window { self.recordPaneClick(in: window, at: event.locationInWindow) }
                 return event
             }
             return self.handleReservedBrowserShortcut(event) ? nil : event
         }
+    }
+
+    func recordPaneClick(in window: NSWindow, at location: NSPoint) {
+        guard window.contentLayoutRect.contains(location), let host = host(for: window), let chat = host.sidebar else { return }
+        host.lastClickInBrowser = !chat.visibleRect.contains(chat.convert(location, from: nil))
+        host.focusAtClick = findFocusOwner(in: window)
+    }
+
+    private func findFocusOwner(in window: NSWindow) -> NSView? {
+        let responder = window.firstResponder as? NSView
+        return (responder as? NSTextView).flatMap { $0.isFieldEditor ? $0.delegate as? NSView : nil } ?? responder
     }
 
     private func removeShortcutMonitorIfUnused() {
@@ -338,28 +350,28 @@ final class WorkspaceWindowHosting: NSObject {
         return state.workspaceWindows.withWindow(host.tabs) {
             let page = state.shouldPresentBrowserPane ? state.displayedBrowserTab.flatMap { state.browserSession.webView(for: $0.id) } : nil
             // A leased or hidden page is not a user-visible browser target.
-            let container = page?.superview as? EmbeddedBrowserPageContainer
-            let responder = window.firstResponder as? NSView
-            let owner = (responder as? NSTextView).flatMap { $0.isFieldEditor ? $0.delegate as? NSView : nil } ?? responder
+            let container = (page?.superview as? EmbeddedBrowserPageContainer).flatMap {
+                $0.window === window && !$0.isHiddenOrHasHiddenAncestor ? $0 : nil
+            }
+            let owner = findFocusOwner(in: window)
             let browserOnly = host.tabs.isBrowserExpanded || host.tabs.showsPrimaryBrowser
             let wantsPage: Bool
             if browserOnly { wantsPage = true }
+            else if let owner, owner === host.focusAtClick { wantsPage = host.lastClickInBrowser && state.shouldPresentBrowserPane }
             else if let owner, let container, owner === container || owner.isDescendant(of: container) { wantsPage = true }
             else if let owner, ["browser-address", "browser-tab-search"].contains(owner.identifier?.rawValue ?? "") { wantsPage = true }
             else if let owner, owner === chat || owner.isDescendant(of: chat) { wantsPage = false }
             else { wantsPage = host.lastClickInBrowser && state.shouldPresentBrowserPane }
+            host.focusAtClick = nil
             if wantsPage {
-                guard let container, container.window === window, !container.isHiddenOrHasHiddenAncestor, container.showPageFind() else { return false }
-                if WebUIResourceLocator.contains(chat.url) {
-                    chat.evaluateJavaScript("document.dispatchEvent(new Event('kolmogor-end-chat-find'))", completionHandler: nil)
-                }
+                guard let container, container.showPageFind() else { return false }
+                host.tabs.conversationFind = nil
                 return true
             }
-            guard let id = host.tabs.presentedTaskID, chat.window === window, WebUIResourceLocator.contains(chat.url) else { return false }
+            guard let id = host.tabs.presentedTaskID, !host.tabs.isReviewPresented, chat.window === window, WebUIResourceLocator.contains(chat.url),
+                  window.makeFirstResponder(chat) else { return false }
             container?.closePageFind()
-            window.makeFirstResponder(chat)
-            chat.callAsyncJavaScript("document.dispatchEvent(new CustomEvent('kolmogor-find-in-chat', {detail: id}))",
-                                     arguments: ["id": id], in: nil, in: .page, completionHandler: nil)
+            host.tabs.conversationFind = .init(taskID: id)
             return true
         }
     }
@@ -368,7 +380,11 @@ final class WorkspaceWindowHosting: NSObject {
     /// agent commands are layout-independent.
     @discardableResult
     func handleReservedBrowserShortcut(_ event: NSEvent) -> Bool {
-        guard let state, let shortcut = ReservedBrowserShortcut.match(event),
+        // A new keyboard interaction supersedes a click that didn't transfer
+        // focus (including a Tab traversal through the shared field editor).
+        let matched = ReservedBrowserShortcut.match(event)
+        if event.type == .keyDown, matched != .find, let window = event.window { host(for: window)?.focusAtClick = nil }
+        guard let state, let shortcut = matched,
               let window = event.window ?? NSApp.keyWindow,
               let host = shortcutHost(in: window)
         else { return false }

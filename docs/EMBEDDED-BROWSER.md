@@ -71,6 +71,10 @@ the next launch. Sent conversations stay in agent history.
 Press **⌘F** to find text in the focused pane: the active conversation or the
 current browser page. **Return** and **Shift-Return** step forward and backward;
 **Escape** closes Find. Chat search excludes the sidebar and unsent drafts.
+Clicking non-editable content chooses that pane for Find even if macOS leaves
+keyboard focus in the previous pane. Moving keyboard focus or resuming typing
+takes precedence. You can press **⌘F** immediately after selecting an agent:
+the request belongs to that window and conversation, not the previous transcript.
 
 Click the address bar once to select the entire URL. Type a web address or search term to replace it,
 then press **Return**. Click again within the selected URL to place the cursor and edit it.

@@ -356,6 +356,11 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKScriptMessageHandlerW
                   let request = UUID(uuidString: raw), consumeLauncherChat(id, request), let webView else { return }
             if webView.window?.makeFirstResponder(webView) == true { onComposerReady?(request) }
 
+        case "closeConversationFind":
+            guard let request = windowTabs.conversationFind, request.taskID == body["taskID"] as? String,
+                  let raw = body["requestID"] as? String, UUID(uuidString: raw) == request.id else { return }
+            windowTabs.conversationFind = nil
+
         case "newWorkspaceBrowserTab":
             state.newWorkspaceBrowserTab()
 
