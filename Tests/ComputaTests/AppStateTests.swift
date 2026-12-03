@@ -306,6 +306,44 @@ final class AppStateTests: XCTestCase {
     }
 
     @MainActor
+    func testRelaunchRestoresExactSelectedModelIndependentOfEffortAndThreadOwner() async throws {
+        let choice = LocalModelOption(id: "cli/codex/model/fixture-exact", label: "Exact", detail: "", highMemory: false,
+                                      thinkingEfforts: ["high"], defaultThinkingEffort: nil)
+        let alternate = LocalModelOption(id: "cli/codex/model/other-exact", label: "Other", detail: "", highMemory: false,
+                                         thinkingEfforts: ["high"], defaultThinkingEffort: nil)
+        let recorder = ModelSubmissionRecorder()
+        let prefs = isolatedTestPreferences()
+        let cli = AgentTask(id: "cli", runtimeThreadID: UUID().uuidString, title: "CLI", summary: "", status: .completed,
+                            workspace: "/tmp", model: "cli/codex/model/old")
+        let local = AgentTask(id: "local", runtimeThreadID: UUID().uuidString, title: "Local", summary: "", status: .completed,
+                              workspace: "/tmp", model: LocalModelCatalog.defaultModelID)
+        let runtime = ModelRecordingRuntime(recorder: recorder, catalog: [choice, alternate], history: [cli, local])
+        do {
+            let state = AppState(tasks: [cli, local], runtime: runtime, preferences: prefs)
+            await state.refreshInstalledCLIModels()
+            XCTAssertTrue(state.setTaskModel(choice.id, taskID: cli.id, thinkingEffort: "high"))
+            XCTAssertTrue(state.setTaskModel(choice.id, taskID: cli.id)) // clearing effort must not erase the model
+            XCTAssertTrue(state.setTaskModel(alternate.id, taskID: local.id, thinkingEffort: "high"))
+            _ = await state.shutdownRuntime() // quit before sending either change
+        }
+        let reopened = AppState(tasks: [], runtime: runtime, preferences: prefs)
+        await reopened.startRuntime()
+        XCTAssertEqual(reopened.tasks.map(\.model), [choice.id, alternate.id])
+        XCTAssertEqual(reopened.tasks.map(\.thinkingEffort), [nil, "high"])
+        XCTAssertFalse(reopened.needsCrossProviderHandoff(for: reopened.tasks[0]))
+        XCTAssertTrue(reopened.needsCrossProviderHandoff(for: reopened.tasks[1]))
+        reopened.apply(.taskUpserted(local))
+        XCTAssertEqual(reopened.tasks.last?.model, alternate.id)
+        XCTAssertEqual(reopened.boundModelByTask[local.id], local.model)
+        let accepted = await reopened.submit(prompt: "Verify the saved selection", toTaskID: cli.id)
+        XCTAssertTrue(accepted)
+        let submitted = await recorder.lastSubmission()
+        XCTAssertEqual(submitted?.modelID, choice.id)
+        XCTAssertEqual(submitted?.taskID, cli.id)
+        _ = await reopened.shutdownRuntime()
+    }
+
+    @MainActor
     func testThinkingEffortIsScopedToItsChatAndNewAgentsInheritTheLastChoice() async throws {
         let option = LocalModelOption(id: "cli/codex/model/fixture", label: "Fixture", detail: "", highMemory: false,
                                       thinkingEfforts: ["low", "high"], defaultThinkingEffort: "low")
@@ -1543,9 +1581,10 @@ private struct ModelRecordingRuntime: AgentRuntimeClient {
     let recorder: ModelSubmissionRecorder
     let providerName = "Model recording runtime"
     var catalog: [LocalModelOption] = []
+    var history: [AgentTask] = []
     func installedCLIModels() async throws -> [LocalModelOption] { catalog }
 
-    func loadTasks() async throws -> [AgentTask] { [] }
+    func loadTasks() async throws -> [AgentTask] { history }
 
     func events() -> AsyncStream<AgentRuntimeEvent> {
         AsyncStream { continuation in continuation.finish() }

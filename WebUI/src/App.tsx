@@ -634,6 +634,7 @@ function Composer({
               key={task.id}
               className="model-picker"
               label="Task model"
+              boundToRuntime={task.hasBoundThread}
               model={task.model} thinkingEffort={task.thinkingEffort}
               options={snapshot.modelOptions}
               setups={snapshot.providerSetups}

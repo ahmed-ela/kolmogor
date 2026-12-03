@@ -61,6 +61,13 @@ struct SavedWorkspace: Codable, Equatable {
         let effort: String
     }
     var thinkingSelections: [String: ThinkingSelection]? = nil
+    // Additive key: an older build can still decode the workspace and the
+    // legacy (explicit effort only) selections, even after a downgrade.
+    struct ModelSelection: Codable, Equatable {
+        let model: String
+        let threadModel: String
+    }
+    var modelSelections: [String: ModelSelection]? = nil
 
     struct ProviderSignIn: Codable, Equatable {
         let provider: String
@@ -163,6 +170,7 @@ struct SavedWorkspace: Codable, Equatable {
         drafts = drafts.filter { !deleted.contains($0.key.lowercased()) }
         agents = agents?.filter { !deleted.contains($0.key.lowercased()) }
         thinkingSelections = thinkingSelections?.filter { !deleted.contains($0.key.lowercased()) }
+        modelSelections = modelSelections?.filter { !deleted.contains($0.key.lowercased()) }
     }
 }
 
