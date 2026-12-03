@@ -213,6 +213,26 @@ Kolmogor -destination 'platform=macOS,arch=arm64' -only-testing:ComputaTests/Emb
 and in-memory documents; no fixture server is needed. No production model or
 signed-in-account qualification is implied by these checks.
 
+### Webpage rendering regression suite
+
+Run `swift test --filter 'BrowserRenderingAuditTests|BrowserScrollFitTests'` on
+macOS. These fixtures exercise Kolmogor's WebKit configuration and real pane
+in windows that are never ordered on screen. They separate page painting from
+problems in the native host:
+
+- **Horizontal fit:** in a 500-point pane, build 780 measured a clipped
+  decoration as a 1,400-pixel document and applied 45% zoom. Check both root
+  and body overflow propagation, a vertically scrollable article, real
+  horizontal overflow, and an intentionally wide body with outer gutters.
+- **Presentation:** presenting the same view twice used to detach it and cover
+  native controls. Verify attachment count, z-order and hit testing before and
+  after an agent render lease. While the live page is elsewhere, show a status
+  only in that tab; restore the same document after the last lease.
+- **Engine controls:** compare sampled grid, SVG and canvas pixels with an
+  unmodified WebKit view on the same machine at two widths. Also exercise a
+  nested scrolling frame with a sticky toolbar and reachable end of document.
+  These are not compatibility claims about a signed-in site or other OS builds.
+
 ### Earlier ChatGPT and sign-in qualification
 
 On October 6, 2026, the Developer ID signed Swift app installed at

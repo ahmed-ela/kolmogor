@@ -31,12 +31,16 @@ enum EmbeddedBrowserPageFit: Equatable {
     if (document.contentType !== 'text/html' || !root || !body) return null;
     const html = getComputedStyle(root);
     if (parseFloat(html.zoom) !== 1) return null;
-    const viewport = html.overflowX === 'visible' && html.overflowY === 'visible' ? getComputedStyle(body) : html;
+    const style = getComputedStyle(body);
+    const viewport = html.overflowX === 'visible' && html.overflowY === 'visible' ? style : html;
     const clipped = v => v === 'hidden' || v === 'clip';
-    // Editors and maps own scrollable/virtual surfaces. Offscreen annotations
-    // aren't a document width. Only a wide outer box is relevant in that case.
-    const extent = clipped(viewport.overflowX) && clipped(viewport.overflowY)
-        ? Math.max(root.clientWidth, body.offsetWidth)
+    // Clipping is axis-specific. A vertically scrolling article can have the
+    // same intentionally off-canvas content as a fully clipped editor. Count
+    // the outer layout (including its gutters), not the unreachable overflow.
+    const px = value => parseFloat(value) || 0;
+    const marginX = px(style.marginLeft) + px(style.marginRight);
+    const extent = clipped(viewport.overflowX)
+        ? Math.max(root.clientWidth, root.offsetWidth, body.offsetWidth + marginX)
         : Math.max(root.clientWidth, root.scrollWidth, body.scrollWidth);
     // A responsive layout that already fits isn't a fixed-width document.
     // Never turn the present viewport itself into a minimum for future resizes.
