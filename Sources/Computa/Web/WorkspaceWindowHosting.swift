@@ -596,12 +596,22 @@ final class WorkspaceWindowHosting: NSObject {
     }
 
     private func destination(at point: CGPoint) -> Host? {
-        for window in NSApp.orderedWindows where window.isVisible && !window.isMiniaturized && !window.ignoresMouseEvents && window.frame.contains(point) {
-            if case .window = drag, window === source?.window { continue }
-            guard window.attachedSheet == nil, let host = host(for: window),
-                  (host.sidebarFrame?.contains(point) == true || browserAnchor(in: host, at: point) != nil), let source, let state,
-                  state.canTransferTabs(from: source.tabs, to: host.tabs) else { return nil }
-            return host
+        guard let source, let drag else { return nil }
+        let tab: WorkspaceTabID? = if case .tab(let item) = drag { item } else { nil }
+        let windows = NSApp.orderedWindows.filter { $0.isVisible && !$0.isMiniaturized && !$0.ignoresMouseEvents }
+        return dropDestination(at: point, from: source.tabs, tab: tab, orderedWindows: windows).flatMap { hosts[$0.id] }
+    }
+
+    /// Hit-test app-owned window geometry, never the external webpage DOM. Only an
+    /// individual browser tab gets the enlarged cross-window drop area.
+    func dropDestination(at point: CGPoint, from source: WorkspaceTabs, tab: WorkspaceTabID?,
+                         orderedWindows: [NSWindow]) -> WorkspaceTabs? {
+        for window in orderedWindows where window.frame.contains(point) {
+            if tab == nil, window === hosts[source.id]?.window { continue }
+            guard window.attachedSheet == nil, let host = host(for: window), let state,
+                  state.canTransferTabs(from: source, to: host.tabs) else { return nil }
+            if tab?.kind == .browser && source !== host.tabs { return host.tabs }
+            return host.sidebarFrame?.contains(point) == true || browserAnchor(in: host, at: point) != nil ? host.tabs : nil
         }
         return nil
     }
@@ -624,6 +634,7 @@ final class WorkspaceWindowHosting: NSObject {
             guard let target, target !== source, let window = source.window, window.frame.origin != origin else { return }
         }
         if let target {
+            let sourceSpace = source.tabs.activeSpace.id, targetSpace = target.tabs.activeSpace.id
             Task { @MainActor in
                 let before: WorkspaceTabID?
                 if let anchor = browserAnchor(in: target, at: point), let tab = anchor.tab, let window = anchor.window {
@@ -631,8 +642,10 @@ final class WorkspaceWindowHosting: NSObject {
                     if anchor.isAfterMidpoint(local), let index = target.tabs.order.firstIndex(of: tab) {
                         before = target.tabs.order.dropFirst(index + 1).first
                     } else { before = tab }
-                } else { before = await target.row(at: point) }
-                guard self.hosts[source.tabs.id] === source, self.hosts[target.tabs.id] === target else { return }
+                } else if target.sidebarFrame?.contains(point) == true { before = await target.row(at: point) }
+                else { before = nil }
+                guard self.hosts[source.tabs.id] === source, self.hosts[target.tabs.id] === target,
+                      source.tabs.activeSpace.id == sourceSpace, target.tabs.activeSpace.id == targetSpace else { return }
                 let tabs: [WorkspaceTabID]
                 switch drag {
                 case .tab(let tab): tabs = [tab]

@@ -4,6 +4,17 @@ Kolmogor's `browser_*` tools operate its own WebKit human tabs without a Chrome 
 
 ## Boundaries and composition
 
+For an authorized document transfer, pass an exact workspace-relative file name in
+`browser_click`’s optional `upload_file` argument alongside the current
+reference for the site's upload button. Kolmogor asks the user to approve the named
+document and receiving HTTPS origin, even in Full Access. It shares only the bytes
+approved, not a local path. DOCX, PDF, TXT, MD and CSV files up to 8 MiB are supported.
+Native file inputs and main-frame controls that synchronously activate one attached
+file input are supported; arbitrary drop targets, directories, subframe pickers,
+asynchronous dialogs and native file panels are not. Sites can upload immediately on
+selection. Read the site's receipt; for Google Docs, also open the resulting document
+and verify its URL. An unconfirmed click is not permission to upload a second copy.
+
 `EmbeddedBrowserTools` owns the strict public schemas. `EmbeddedBrowserToolController` owns turn contexts, explicit tab leases, bounded inventory continuations, published snapshots and cleanup. `EmbeddedBrowserActionReferences` maps published typed references to exact captured targets; the existing `BrowserTabSessionBroker` retains observation and one-use action authority. `EmbeddedBrowserControlBackend` is the narrow backend interface; `EmbeddedBrowserTabTransport` implements it for `EmbeddedBrowserSession`. A fixed script in a named isolated JavaScript world supplies main-frame DOM semantics and guarded semantic activation. Model callers cannot submit arbitrary JavaScript.
 
 `CodexAppServerRuntime` advertises these schemas only after the app configures the controller. The runtime requires the exact active thread/turn, uses a unique runtime-generation/task/turn key, obtains existing native computer-use approval for mutations, and checks authority again after approval. The browser response does not pass through native-app action-reference rewriting. `AppState` configures the same browser session before loading the runtime.

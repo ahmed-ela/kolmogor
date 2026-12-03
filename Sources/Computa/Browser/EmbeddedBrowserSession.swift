@@ -5444,7 +5444,7 @@ private final class EmbeddedBrowserDelegate: NSObject, WKNavigationDelegate, WKU
 
     func webView(_ webView: WKWebView, runOpenPanelWith parameters: WKOpenPanelParameters,
                  initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping @MainActor @Sendable ([URL]?) -> Void) {
-        deny("File selection is not enabled. No files were shared with this page.", view: webView)
+        deny("This browser does not open native file pickers. No file was shared through this dialog.", view: webView)
         completionHandler(nil)
     }
 

@@ -7,6 +7,8 @@ actor ProviderCLIChats {
         var session: String
         var defaultThinkingEffort: String? = nil
         var appliedThinkingEffort: String? = nil
+        var crashTools: [String: TimelineEntry]? = nil
+        var replayPromptDigest: String? = nil
     }
     struct Turn {
         var id = UUID().uuidString
@@ -22,6 +24,43 @@ actor ProviderCLIChats {
         var ending = false
         var browser: OpenCodeBrowserBridge?
         var browserController: EmbeddedBrowserToolController?
+        var crashReceipt: AgentRestartStore.Receipt?
+        var checkpoint: AgentRestartStore.Inference?
+        var replay: RecoveryReplay?
+    }
+
+    /// A successful loadSession must replay the same pending request and tool
+    /// results before a crash continuation can be sent to this ACP session.
+    struct RecoveryReplay {
+        var user = "", collecting = false, uncertain = true, possibleAnswer = false
+        var statuses: [String: String] = [:]
+        mutating func observe(_ update: [String: Any]) {
+            let kind = update["sessionUpdate"] as? String
+            if kind == "user_message_chunk" {
+                if !collecting { user = ""; statuses = [:]; uncertain = false; possibleAnswer = false }
+                collecting = true
+                guard let c = update["content"] as? [String: Any], c["type"] as? String == "text",
+                      let text = c["text"] as? String, text.utf8.count <= 262144 - user.utf8.count else { uncertain = true; return }
+                user += text; return
+            }
+            collecting = false
+            switch kind {
+            case "agent_thought_chunk", "plan", "current_mode_update", "available_commands_update", "config_option_update", "session_info_update": break
+            case "agent_message_chunk": possibleAnswer = true
+            case "tool_call", "tool_call_update":
+                guard let id = update["toolCallId"] as? String, !id.isEmpty, id.utf8.count <= 512,
+                      statuses[id] != nil || statuses.count < 64 else { uncertain = true; return }
+                if kind == "tool_call", statuses[id] == nil { possibleAnswer = false }
+                if let status = update["status"] as? String { statuses[id] = status }
+                else if statuses[id] == nil { statuses[id] = "unknown" }
+            default: uncertain = true
+            }
+        }
+        func confirms(prompt: String, tools: [String: TimelineEntry], combinedDigest: String? = nil) -> Bool {
+            !uncertain && !possibleAnswer && !user.isEmpty && (user == prompt || AgentRestartStore.digest(user) == combinedDigest)
+                && Set(statuses.keys) == Set(tools.keys)
+                && statuses.values.allSatisfy { $0 == "completed" } && tools.values.allSatisfy { $0.toolEvent?.status == .succeeded }
+        }
     }
     struct Permission {
         let taskID: String
@@ -32,6 +71,7 @@ actor ProviderCLIChats {
     }
 
     let root: URL
+    private let restartStore: AgentRestartStore?
     private let searchDirectories: [String]
     private let publish: @Sendable (AgentRuntimeEvent) -> Void
     private var records: [String: Record] = [:]
@@ -63,8 +103,10 @@ actor ProviderCLIChats {
         agentManagementController = controller
     }
 
-    init(root: URL, searchDirectories: [String] = ProviderCLI.directories(), publish: @escaping @Sendable (AgentRuntimeEvent) -> Void) {
+    init(root: URL, searchDirectories: [String] = ProviderCLI.directories(), restartStore: AgentRestartStore? = nil,
+         publish: @escaping @Sendable (AgentRuntimeEvent) -> Void) {
         self.root = root
+        self.restartStore = restartStore
         self.searchDirectories = searchDirectories
         self.publish = publish
     }
@@ -79,16 +121,26 @@ actor ProviderCLIChats {
 
     func load() throws -> [AgentTask] {
         if !FileManager.default.fileExists(atPath: root.path) { return [] }
+        let orphaned = try restartStore?.pending() ?? []
         let files = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
         for file in files where file.pathExtension == "json" && UUID(uuidString: file.deletingPathExtension().lastPathComponent) != nil {
             var row = try JSONDecoder().decode(Record.self, from: Data(contentsOf: file))
             guard row.task.id == file.deletingPathExtension().lastPathComponent, ProviderCLI(modelID: row.task.model) != nil,
                   active[row.task.id] == nil else { continue }
             if row.task.status == .running || (row.task.status == .waiting && row.task.restartInterruptedTurnID == nil) {
-                row.task.status = .failed
-                row.task.entries.append(.init(kind: .system, title: "CLI session interrupted",
-                    body: "Kolmogor closed before the CLI confirmed this turn."))
-                try save(row)
+                if row.task.status == .running, let turn = row.task.entries.last(where: { $0.kind == .user })?.turnID,
+                   orphaned.contains(where: { $0.cliProcessGroup != nil && $0.threadID == row.task.runtimeThreadID
+                       && $0.turnID == turn && $0.model == row.task.model }) {
+                    row.task.status = .waiting
+                    row.task.restartInterruptedTurnID = turn
+                    row.task.entries += (row.crashTools ?? [:]).values.sorted { $0.timestamp < $1.timestamp }
+                } else {
+                    row.task.status = .failed
+                    row.task.entries.append(.init(kind: .system, title: "CLI session interrupted",
+                        body: "Kolmogor closed before the CLI confirmed this turn."))
+                }
+                // Never overwrite a record another process might still own.
+                records[row.task.id] = row
             } else { records[row.task.id] = row }
         }
         return records.values.map(\.task)
@@ -269,7 +321,8 @@ actor ProviderCLIChats {
 
     /// A fresh ACP session gets only the messages from the selected thread.
     /// Client capabilities and approval scope belong to this connection.
-    func submit(_ prompt: String, image: ChatInputImage? = nil, id: String, provider: ProviderCLI, modelID: String, thinkingEffort: String? = nil) async throws {
+    func submit(_ prompt: String, image: ChatInputImage? = nil, id: String, provider: ProviderCLI, modelID: String, thinkingEffort: String? = nil,
+                accessMode: AccessMode = .askEveryTime) async throws {
         guard UUID(uuidString: id) != nil, !shuttingDown else { throw AgentCLIError.cancelled }
         guard active[id] == nil else { throw InstalledCodexCLI.Failure.busy }
         deletedTaskIDs.remove(id)
@@ -312,6 +365,7 @@ actor ProviderCLIChats {
                     includeAgentManagementTools: agentTools != nil
                 ) { [weak self] tool, input in
                     guard let self else { throw AgentCLIError.cancelled }
+                    try await self.admitBridge(id, turn: turnID)
                     if AgentManagementTools.names.contains(tool), let agentTools {
                         try await self.checkActiveUpdates(id, turnID)
                         let response = try await agentTools.execute(tool: tool, argumentsData: input, callingTaskID: id)
@@ -322,7 +376,7 @@ actor ProviderCLIChats {
                         return try await self.workspaceBrowserCall(tool, input: input, task: id, turn: turnID, controller: workspaceBrowser, scope: scope)
                     }
                     guard let controller else { throw AgentCLIError.unavailable("Browser tools are unavailable.") }
-                    return try await self.browserCall(tool, input: input, task: id, turn: turnID, controller: controller, scope: scope)
+                    return try await self.browserCall(tool, input: input, task: id, turn: turnID, controller: controller, scope: scope, workspace: directory)
                 }
                 active[id]?.browser = bridge
                 active[id]?.browserController = controller
@@ -337,7 +391,19 @@ actor ProviderCLIChats {
                     throw AgentCLIError.unavailable(provider.name + " cannot resume this session. Start a new chat.")
                 }
                 params["sessionId"] = saved.session
+                if let recovering = AgentRestartStore.recoveringExternalTurn {
+                    guard saved.task.restartInterruptedTurnID == recovering else { throw AgentCLIError.cancelled }
+                    active[id]?.session = saved.session
+                    active[id]?.replay = RecoveryReplay()
+                }
                 config = try await rpc(conn, "session/load", params)
+                if AgentRestartStore.recoveringExternalTurn != nil {
+                    guard let wire = saved.task.entries.last(where: { $0.kind == .user })?.body,
+                          active[id]?.replay?.confirms(prompt: wire, tools: saved.crashTools ?? [:], combinedDigest: saved.replayPromptDigest) == true else {
+                        throw AgentCLIError.unavailable("The CLI did not confirm the interrupted request and its tool history. Nothing was resent; review the chat before continuing.")
+                    }
+                    active[id]?.replay = nil
+                }
                 session = saved.session
             } else {
                 config = try await rpc(conn, "session/new", params)
@@ -360,9 +426,15 @@ actor ProviderCLIChats {
             task.status = .running
             task.updatedAt = .now
             task.entries.append(.init(kind: .user, title: "You", body: image == nil ? prompt : prompt + "\n[Image]", turnID: turnID))
-            try save(Record(task: task, session: session, defaultThinkingEffort: observedDefault, appliedThinkingEffort: thinkingEffort))
+            try save(Record(task: task, session: session, defaultThinkingEffort: observedDefault, appliedThinkingEffort: thinkingEffort,
+                replayPromptDigest: AgentMemorySnapshot.turnContext.map { AgentRestartStore.digest(prompt + $0) }))
             active[id]?.session = session
             active[id]?.acceptingUpdates = true
+            if image == nil, active[id]?.canLoadSession == true, restartStore != nil {
+                active[id]?.crashReceipt = .init(threadID: id, turnID: turnID, model: modelID, accessMode: accessMode,
+                    requestDigest: AgentRestartStore.digest(AgentRestartStore.originalRequest ?? prompt), cliProcessGroup: conn.processIdentifier)
+                checkpointIfSettled(id)
+            }
             publish(.taskThreadBound(taskID: id, threadID: id))
             publish(.taskStatusChanged(taskID: id, status: .running))
             Task { await self.run(prompt, image: image, id: id, turn: turnID, session: session, conn: conn) }
@@ -409,6 +481,7 @@ actor ProviderCLIChats {
         guard let current = active[id], current.id == turn, !current.ending else { return }
         defer { current.restartCancellation?.finish() }
         active[id]?.ending = true
+        try? stopCheckpoint(id)
         active[id]?.acceptingUpdates = false
         clearPermissions(id)
         let issues = await retireBrowser(current, task: id)
@@ -425,6 +498,7 @@ actor ProviderCLIChats {
         let status = issues.isEmpty ? status : .failed
         row.task.updatedAt = .now
         row.task.status = status
+        row.crashTools = nil
         row.task.restartInterruptedTurnID = restarting && issues.isEmpty ? turn : nil
         row.task.entries += current.tools.values.sorted { $0.timestamp < $1.timestamp }
         row.task.entries.append(entry)
@@ -451,7 +525,7 @@ actor ProviderCLIChats {
     }
 
     private func browserCall(_ tool: String, input: Data, task: String, turn: String,
-                             controller: EmbeddedBrowserToolController, scope: ComputerTaskScope) async throws -> [String] {
+                             controller: EmbeddedBrowserToolController, scope: ComputerTaskScope, workspace: URL) async throws -> [String] {
         func checkTurn() throws {
             try Task.checkCancellation()
             try check(task, turn)
@@ -470,7 +544,7 @@ actor ProviderCLIChats {
         }
         var prepared: EmbeddedBrowserActionReferences.Prepared?
         if tool == "browser_click" || tool == "browser_fill" {
-            prepared = try await controller.prepareMutation(taskKey: turn, tool: tool, arguments: input)
+            prepared = try await controller.prepareMutation(taskKey: turn, tool: tool, arguments: input, workspace: workspace)
             try await controller.preflightMutation(taskKey: turn, tool: tool, arguments: input, scope: scope, prepared: prepared)
         }
         try checkTurn()
@@ -480,8 +554,11 @@ actor ProviderCLIChats {
             let allowed = await withTaskCancellationHandler {
                 await withCheckedContinuation { decision in
                     browserPermissions[key] = BrowserPermission(task: task, turn: turn, decision: decision)
-                    publish(.approvalRequested(.init(id: key, taskID: task, kind: .computerUse, title: "Allow built-in browser action?",
-                        summary: tool, details: String(decoding: details, as: UTF8.self))))
+                    let upload = prepared?.upload
+                    publish(.approvalRequested(.init(id: key, taskID: task, kind: .computerUse,
+                        title: upload == nil ? "Allow built-in browser action?" : "Share this document?",
+                        summary: upload.map { "\($0.path) → \($0.origin)" } ?? tool,
+                        details: String(decoding: details, as: UTF8.self), requiresExplicitReview: upload != nil)))
                 }
             } onCancel: {
                 Task { await self.resolveBrowserPermission(key, allowed: false) }
@@ -554,6 +631,11 @@ actor ProviderCLIChats {
               let method = msg["method"] as? String else { return }
         let params = msg["params"] as? [String: Any] ?? [:]
         let owned = current.acceptingUpdates && current.session != nil && params["sessionId"] as? String == current.session
+        if current.replay != nil, msg["id"] == nil, method == "session/update", params["sessionId"] as? String == current.session,
+           let update = params["update"] as? [String: Any] {
+            active[id]?.replay?.observe(update)
+            return
+        }
         if let rpcID = msg["id"] {
             guard method == "session/request_permission", owned, let choices = params["options"] as? [[String: Any]],
                   let rawID = try? JSONSerialization.data(withJSONObject: rpcID, options: .fragmentsAllowed) else {
@@ -561,6 +643,8 @@ actor ProviderCLIChats {
                 return
             }
             let key = "provider-cli/" + UUID().uuidString
+            do { try stopCheckpoint(id) }
+            catch { await conn.close(); return }
             permissions[key] = Permission(taskID: id, turnID: turn, rpcID: rawID,
                 allow: choices.first { $0["kind"] as? String == "allow_once" }?["optionId"] as? String,
                 deny: choices.first { $0["kind"] as? String == "reject_once" }?["optionId"] as? String)
@@ -586,6 +670,17 @@ actor ProviderCLIChats {
                 toolEvent: .init(name: "providerTool", summary: title, status: status, input: "", output: nil, duration: nil),
                 turnID: turn)
             active[id]?.tools[toolID] = entry
+            if active[id]?.crashReceipt != nil {
+                do {
+                    try active[id]?.checkpoint?.retire()
+                    active[id]?.checkpoint = nil
+                    if var row = records[id], let tools = active[id]?.tools, tools.count <= 64 {
+                        row.crashTools = tools
+                        try save(row)
+                        checkpointIfSettled(id)
+                    } else { try stopCheckpoint(id) }
+                } catch { try? stopCheckpoint(id) }
+            }
             publish(.timelineEntryAppended(taskID: id, entry: entry))
             return
         }
@@ -633,6 +728,23 @@ actor ProviderCLIChats {
     }
 
     func shutdown() async -> [String] { await shutdownReport().issues }
+
+    private func checkpointIfSettled(_ id: String) {
+        guard let store = restartStore, let turn = active[id], turn.checkpoint == nil,
+              let receipt = turn.crashReceipt, canResume(turn, task: id) else { return }
+        active[id]?.checkpoint = try? AgentRestartStore.Inference(store: store, receipt: receipt)
+    }
+
+    private func stopCheckpoint(_ id: String) throws {
+        active[id]?.crashReceipt = nil
+        try active[id]?.checkpoint?.retire()
+        active[id]?.checkpoint = nil
+    }
+
+    private func admitBridge(_ id: String, turn: String) throws {
+        try checkActiveUpdates(id, turn)
+        try stopCheckpoint(id)
+    }
 
     private func canResume(_ turn: Turn, task: String) -> Bool {
         turn.canLoadSession && turn.acceptingUpdates && !turn.ending && turn.session != nil && turn.browserCalls == 0

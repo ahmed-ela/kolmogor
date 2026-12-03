@@ -863,7 +863,13 @@ final class APIModelResponseCodecTests: XCTestCase {
         for p in providers {
             for name in ["browser_click", "browser_fill"] {
                 let canonical = try XCTUnwrap(EmbeddedBrowserTools.definitions().first { $0["name"] as? String == name }?["inputSchema"] as? [String: Any])
-                for savedSchema in [legacyBrowserMutationSchema(name), assertedBrowserMutationSchema(name), canonical] {
+                var originals = [legacyBrowserMutationSchema(name), assertedBrowserMutationSchema(name), canonical]
+                if name == "browser_click" {
+                    var old = canonical
+                    old["properties"] = (canonical["properties"] as? [String: Any])?.filter { $0.key == "click_ref" }
+                    originals.append(old)
+                }
+                for savedSchema in originals {
                     let saved: [String: Any] = ["type": "function", "name": name, "parameters": savedSchema]
                     let catalog: [[String: Any]] = [["type": "namespace", "name": "functions", "tools": [saved]]]
                     var legacy: [String: Any] = ["snapshot_id": "11111111-1111-4111-8111-111111111111", "element_index": 0]
@@ -902,6 +908,13 @@ final class APIModelResponseCodecTests: XCTestCase {
                     }
                     let prepared = try request(["tools": catalog, "input": history], provider: p, toolNaming: .semantic)
                     try verifyWire(prepared, expectedArguments: texts)
+                    if name == "browser_click" {
+                        let upload = try encoded(current.merging(["upload_file": "reports/summaries.docx"]) { _, new in new })
+                        _ = try browserMutationReply(upload, request: prepared)
+                        let afterUpload = try request(["tools": catalog, "input": history + pair("selected-doc", upload)],
+                            provider: p, toolNaming: .semantic)
+                        try verifyWire(afterUpload, expectedArguments: texts + [upload])
+                    }
                     let reply = try browserMutationReply(texts[2], request: prepared)
                     let newCall = try XCTUnwrap((reply.response["output"] as? [[String: Any]])?.first { $0["type"] as? String == "function_call" })
                     XCTAssertEqual((newCall["arguments"] as? String).map { Data($0.utf8) }, Data(texts[2].utf8))

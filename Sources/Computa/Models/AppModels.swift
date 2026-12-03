@@ -92,6 +92,7 @@ struct ActionApprovalRequest: Identifiable, Hashable, Sendable {
     let title: String
     let summary: String
     let details: String
+    var requiresExplicitReview = false
 }
 
 struct TimelineEntry: Identifiable, Hashable, Codable, Sendable {

@@ -1,5 +1,52 @@
 import AutomationCore
+import CryptoKit
+import Darwin
 import Foundation
+
+/// Pin the exact outgoing bytes before approval. Never pass a filesystem path
+/// or a file URL to web content, and never reopen the file after approval.
+struct BrowserWorkspaceDocument: Sendable {
+    let path: String, name: String, mime: String, origin: String, digest: String
+    let bytes: Data
+    static let limit = 8 * 1024 * 1024
+    private static let types = ["docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "pdf": "application/pdf", "txt": "text/plain", "md": "text/markdown", "csv": "text/csv"]
+
+    static func capture(path: String, workspace: URL?, destination: URL) throws -> Self {
+        let invalid = BrowserTabBrokerError.invalidRead("Choose one named DOCX, PDF, TXT, MD or CSV file (up to 8 MiB) inside this task’s workspace. Hidden paths and links are not accepted.")
+        guard let workspace, workspace.isFileURL, path.utf8.count <= 1024,
+              path.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.union(.illegalCharacters).contains($0) &&
+                  $0.properties.generalCategory != .format }), !path.contains("\\") else { throw invalid }
+        let parts = path.components(separatedBy: "/")
+        guard parts.count <= 16, parts.allSatisfy({ !$0.isEmpty && !$0.hasPrefix(".") && $0.utf8.count <= 255 }),
+              let name = parts.last, let mime = types[(name as NSString).pathExtension.lowercased()] else { throw invalid }
+        guard destination.scheme == "https", let host = destination.host(percentEncoded: true), !host.isEmpty,
+              destination.user == nil, destination.password == nil else {
+            throw BrowserTabBrokerError.scopeDenied("Document handoff requires a bound HTTPS page.")
+        }
+        let origin = "https://" + host.lowercased() + (destination.port.flatMap { $0 == 443 ? nil : ":\($0)" } ?? "")
+        let directoryFlags = O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC | O_RDONLY
+        var directory = open(workspace.path, directoryFlags)
+        guard directory >= 0 else { throw invalid }
+        defer { close(directory) }
+        for component in parts.dropLast() {
+            let child = openat(directory, component, directoryFlags)
+            guard child >= 0 else { throw invalid }
+            close(directory); directory = child
+        }
+        let fd = openat(directory, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { throw invalid }
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? file.close() }
+        var info = stat()
+        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, info.st_nlink == 1,
+              info.st_size >= 0, info.st_size <= limit else { throw invalid }
+        let bytes = try file.read(upToCount: limit + 1) ?? Data()
+        guard bytes.count == info.st_size else { throw invalid }
+        return .init(path: path, name: name, mime: mime, origin: origin,
+            digest: SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined(), bytes: bytes)
+    }
+}
 
 /// A browser-only adapter over the existing captured mutation path. Tokens
 /// carry no target data and are never accepted as native computer references.
@@ -28,6 +75,7 @@ struct EmbeddedBrowserActionReferences: Sendable {
         let snapshotID: UUID
         let intentIdentity: String
         fileprivate let target: Target?
+        var upload: BrowserWorkspaceDocument?
 
         var canonicalArguments: [String: Any]? {
             guard let target else { return nil }
@@ -35,6 +83,12 @@ struct EmbeddedBrowserActionReferences: Sendable {
                 "element_index": target.element.index, "expected_role": target.element.role,
                 "expected_label": target.label]
             if let text { result["text"] = text }
+            if let upload {
+                result["upload_file"] = upload.path
+                result["destination_origin"] = upload.origin
+                result["byte_count"] = upload.bytes.count
+                result["sha256"] = upload.digest
+            }
             return result
         }
 
@@ -43,6 +97,7 @@ struct EmbeddedBrowserActionReferences: Sendable {
         func matches(taskKey: String, contextID: UUID, tool: String, arguments: [String: Any]) -> Bool {
             self.taskKey == taskKey && self.contextID == contextID && kind.tool == tool
                 && arguments[kind.argument] as? String == reference
+                && (arguments["upload_file"] as? String).map { Data($0.utf8) } == upload.map { Data($0.path.utf8) }
                 && (arguments["text"] as? String).map { Data($0.utf8) } == text.map { Data($0.utf8) }
         }
     }

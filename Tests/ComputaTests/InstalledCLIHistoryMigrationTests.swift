@@ -34,6 +34,46 @@ final class InstalledCLIHistoryMigrationTests: XCTestCase {
         return file
     }
 
+    func testInstalledCLIReadsOrphanedUnfinishedTurnFromDisposablePrivateRollout() async throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["KOLMOGOR_PRIVATE_CLI_TEST"] == "1")
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let profile = root.appendingPathComponent("private"), sandbox = root.appendingPathComponent("workspace")
+        try FileManager.default.createDirectory(at: sandbox, withIntermediateDirectories: true)
+        let file = try seedRollout(in: profile)
+        let interrupted = try Data(contentsOf: file).split(separator: 10).prefix(3)
+        let start = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(interrupted[1])) as? [String: Any])
+        let turn = try XCTUnwrap((start["payload"] as? [String: Any])?["turn_id"] as? String)
+        try (Data(interrupted.joined(separator: [10])) + Data([10])).write(to: file)
+        let store = AgentRestartStore(directory: root.appendingPathComponent("receipts"))
+        try store.save(.init(threadID: id, turnID: turn, model: model, accessMode: .askEveryTime,
+            requestDigest: AgentRestartStore.digest("original-marker"), inferenceID: UUID(), cliProcessGroup: Int32.max))
+        let client = PrivateCodexCLIClient(candidates: InstalledCodexCLI.candidateURLs, home: sandbox, codexHome: profile)
+        do { try await client.indexPrivateRollout(file, id: id) }
+        catch { await client.close(); throw error }
+        await client.close()
+        var config = CodexAppServerRuntime.Configuration.localQwen
+        config.executable = .installedCLI()
+        config.installedCLIProfile = profile
+        config.legacyCLIProfile = root.appendingPathComponent("empty")
+        config.backend = .external
+        config.modelProvider = "openai"
+        config.crashRestartStore = store
+        config.codexHomePath = root.appendingPathComponent("InstalledCLI").path
+        config.workspacePath = sandbox.path
+        try InstalledCodexCLI.Threads(home: config.codexHomePath).save(threadID: id, modelID: model)
+        let runtime = CodexAppServerRuntime(configuration: config)
+        do {
+            let history = try await runtime.loadWorkspaceHistory(including: [id], excluding: [])
+            let task = try XCTUnwrap(history.tasks.first)
+            XCTAssertNil(task.historyLoadError)
+            XCTAssertEqual(task.entries.last(where: { $0.kind == .user })?.body, "original-marker")
+            XCTAssertEqual(task.restartInterruptedTurnID, turn, "Restored status: \(task.status)")
+            XCTAssertEqual(task.status, .waiting)
+        } catch { _ = await runtime.shutdown(); throw error }
+        _ = await runtime.shutdown()
+    }
+
     func testBusySourceDefersAndRetryNeverOverwritesThePrivateHistory() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

@@ -195,7 +195,8 @@ pub fn catalog() -> Value {
                 following observation failed. Never retry a timed-out mutation.",
             json!({"click_ref": {"description": "Copy the exact click_ref on the intended current published row. Never \
                 construct it or use a fill_ref/native reference. The host resolves and \
-                validates the same observed target; the token never searches for a target.", "maxLength": 128, "minLength": 1, "type": "string"}}),
+                validates the same observed target; the token never searches for a target.", "maxLength": 128, "minLength": 1, "type": "string"},
+                "upload_file": {"description": "Only for a user-requested document transfer: on a bound HTTPS page, use the observed File upload button/menu item with the exact workspace-relative DOCX, PDF, TXT, MD or CSV path (up to 8 MiB). The user confirms the file and destination in Kolmogor. Selection may start an upload; read the site's receipt and open the document to verify any requested link. Never retry an uncertain upload.", "minLength": 1, "maxLength": 1024, "type": "string"}}),
             &["click_ref"],
         ),
         tool(

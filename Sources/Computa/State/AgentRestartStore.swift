@@ -21,6 +21,10 @@ struct AgentRestartStore: Sendable {
 
         /// Set only for a specific host-owned inference blocked on the provider.
         var inferenceID: UUID? = nil
+        // External engines own a private process group. Never continue a turn
+        // while the old engine (or a command still in that group) could execute.
+        var cliProcessGroup: Int32? = nil
+        var cliCompletedItems: [String]? = nil
 
         var filename: String {
             if let inferenceID { return inferenceID.uuidString + ".inference" }
@@ -32,6 +36,7 @@ struct AgentRestartStore: Sendable {
     static let continuation = "Kolmogor reopened while this task was running. Continue the existing request from the last confirmed step in this chat. Check the current state before taking action. Do not repeat a completed action. If a previous action's outcome cannot be verified, pause and ask."
     // Native tool scope and completion checks still belong to the original request.
     @TaskLocal static var originalRequest: String?
+    @TaskLocal static var recoveringExternalTurn: String?
 
     /// Native compaction may summarize an interrupted turn before the new turn
     /// starts. Carry the saved tool receipts across that boundary explicitly.
@@ -115,6 +120,9 @@ struct AgentRestartStore: Sendable {
               let data = try file.read(upToCount: 8192),
               let receipt = try? JSONDecoder().decode(Receipt.self, from: data),
               receipt.inferenceID != nil, receipt.filename == url.lastPathComponent else { return nil }
+        if let group = receipt.cliProcessGroup {
+            guard group > 1, kill(-group, 0) == -1, errno == ESRCH else { return nil }
+        }
         return receipt
     }
 

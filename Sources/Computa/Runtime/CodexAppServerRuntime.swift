@@ -463,9 +463,10 @@ enum AppServerThreadHistoryContract {
         restartInterruptedTurnID(in: try savedTurns(data), rejectedTurns: rejectedTurns)
     }
 
-    static func restartInterruptedTurnID(in turns: [[String: Any]], rejectedTurns: Set<String>) -> String? {
+    static func restartInterruptedTurnID(in turns: [[String: Any]], rejectedTurns: Set<String>, allowOrphanedInProgress: Bool = false) -> String? {
         guard let turn = turns.last, let id = turn["id"] as? String,
-              turn["status"] as? String == "interrupted", !hasSavedError(turn), !rejectedTurns.contains(id),
+              (turn["status"] as? String == "interrupted" || (allowOrphanedInProgress && turn["status"] as? String == "inProgress")),
+              !hasSavedError(turn), !rejectedTurns.contains(id),
               let items = turn["items"] as? [[String: Any]],
               items.contains(where: { $0["type"] as? String == "userMessage" }) else { return nil }
         for item in items {
@@ -1504,6 +1505,8 @@ private extension CodexAppServerRuntime {
         private var tasksWithCommands: Set<AgentTask.ID> = []
         private var crashRequests: [String: (digest: String, mode: AccessMode)] = [:]
         private var crashInferences: [String: AgentRestartStore.Inference] = [:]
+        private var cliOpenItems: [String: Set<String>] = [:]
+        private var cliCompletedItems: [String: Set<String>] = [:]
         private var ownedCommandItems: [AgentTask.ID: Set<String>] = [:]
         private var commandItemTurns: [AgentTask.ID: [String: String]] = [:]
         private var ownedCommandProcesses: [AgentTask.ID: [String: String]] = [:]
@@ -2021,6 +2024,8 @@ private extension CodexAppServerRuntime {
 
         private func invalidateCrashRecovery(_ taskID: String) throws {
             crashRequests.removeValue(forKey: taskID)
+            cliOpenItems.removeValue(forKey: taskID)
+            cliCompletedItems.removeValue(forKey: taskID)
             try crashInferences[taskID]?.retire()
             crashInferences.removeValue(forKey: taskID)
         }
@@ -2527,9 +2532,9 @@ private extension CodexAppServerRuntime {
             computerV2Sessions[taskID] = ComputerV2Session(epoch: UUID())
 
             let authorizedRequest = AgentRestartStore.originalRequest ?? prompt
-            if configuration.crashRestartStore != nil, isRemoteInference(modelID) {
+            if configuration.crashRestartStore != nil, isRemoteInference(modelID) || configuration.usesInstalledCLI {
                 try invalidateCrashRecovery(taskID)
-                crashRequests[taskID] = (AgentRestartStore.digest(authorizedRequest), accessMode)
+                if image == nil { crashRequests[taskID] = (AgentRestartStore.digest(authorizedRequest), accessMode) }
             }
             computerTaskScopes[taskID] = ComputerTaskScope(userPrompt: authorizedRequest)
             computerAttempts[taskID] = ComputerUnchangedAttemptGuard()
@@ -2610,6 +2615,7 @@ private extension CodexAppServerRuntime {
                let turnID = turn["id"] as? String {
                 let accepted = turnIdentity.acknowledgeStart(taskID: taskID, turnID: turnID, token: startToken)
                 if accepted { dispatchProfile?.mark(.turnAcknowledged, turnID: turnID) }
+                if accepted { checkpointInstalledCLI(taskID, turn: turnID) }
                 if accepted, let inferencePreparation {
                     try await registerInferenceTurn(taskID: taskID, threadID: threadID,
                         turnID: turnID, preparationID: inferencePreparation, generation: generation)
@@ -3757,6 +3763,8 @@ private extension CodexAppServerRuntime {
             let latestUserTurnID: String?
             let restoredStatus: TaskStatus?
             let restartInterruptedTurnID: String?
+            let orphanCandidate: String?
+            let completedItems: Set<String>
             let rejectedTurns: Set<String>
             let websiteFailures: [WebsiteTurnFailureStore.Record]
             let turnDiffs: [AgentTurnDiff]?
@@ -3824,6 +3832,11 @@ private extension CodexAppServerRuntime {
                 latestUserTurnID: latestTurnID,
                 restoredStatus: restoredStatus,
                 restartInterruptedTurnID: interrupted,
+                orphanCandidate: AppServerThreadHistoryContract.restartInterruptedTurnID(in: turns, rejectedTurns: rejectedTurns,
+                    allowOrphanedInProgress: true),
+                completedItems: Set(((turns.last?["items"] as? [[String: Any]]) ?? []).compactMap {
+                    $0["status"] as? String == "completed" ? $0["id"] as? String : nil
+                }),
                 rejectedTurns: rejectedTurns,
                 websiteFailures: websiteFailures,
                 turnDiffs: turnDiffs,
@@ -4025,6 +4038,7 @@ private extension CodexAppServerRuntime {
                                   preparsedHistories: [String: ParsedRestoredHistory] = [:],
                                   requireHistory: Bool = false) async throws -> [AgentTask] {
             var cachedHistories = histories
+            let orphaned = configuration.usesInstalledCLI ? ((try? configuration.crashRestartStore?.pending()) ?? []) : []
             var cachedParsed = preparsedHistories
             var explicitlyNamedTaskIDs = Set<AgentTask.ID>()
             var tasks = records.compactMap { record -> AgentTask? in
@@ -4148,7 +4162,14 @@ private extension CodexAppServerRuntime {
                        let restoredStatus = parsed.restoredStatus {
                         tasks[index].status = restoredStatus
                     }
-                    if tasks[index].status == .waiting, let interrupted = parsed.restartInterruptedTurnID {
+                    if let receipt = orphaned.first(where: { $0.cliProcessGroup != nil && $0.threadID == tasks[index].runtimeThreadID }) {
+                        if let candidate = parsed.orphanCandidate, receipt.turnID == candidate,
+                           Set(receipt.cliCompletedItems ?? []).isSubset(of: parsed.completedItems), turnIdentity.activeTurnID(for: taskID) == nil {
+                            tasks[index].status = .waiting
+                            tasks[index].restartInterruptedTurnID = candidate
+                            tasks[index].restartModelFromReceipt = tasksWithUnknownPersistedModel.contains(taskID)
+                        }
+                    } else if tasks[index].status == .waiting, let interrupted = parsed.restartInterruptedTurnID {
                         tasks[index].restartInterruptedTurnID = interrupted
                         tasks[index].restartModelFromReceipt = tasksWithUnknownPersistedModel.contains(taskID)
                     }
@@ -4357,6 +4378,16 @@ private extension CodexAppServerRuntime {
             }
         }
 
+        private func checkpointInstalledCLI(_ taskID: String, turn: String) {
+            guard configuration.usesInstalledCLI, let store = configuration.crashRestartStore, let request = crashRequests[taskID],
+                  crashInferences[taskID] == nil, let thread = threadForTask[taskID], let model = modelForTask[taskID],
+                  let pid = process?.processIdentifier, pid > 1, turnIdentity.activeTurnID(for: taskID) == turn,
+                  cliOpenItems[taskID, default: []].isEmpty, settledForRestart(taskID: taskID, turn: turn) else { return }
+            crashInferences[taskID] = try? AgentRestartStore.Inference(store: store,
+                receipt: .init(threadID: thread, turnID: turn, model: model, accessMode: request.mode, requestDigest: request.digest,
+                    cliProcessGroup: pid, cliCompletedItems: cliCompletedItems[taskID]?.sorted()))
+        }
+
         private func handleNotification(method: String, params: [String: Any]) {
             guard !isShuttingDown else { return }
             // Account notifications have no threadId.
@@ -4377,6 +4408,27 @@ private extension CodexAppServerRuntime {
                   let taskID = taskForThread[threadID]
             else { return }
 
+            if configuration.usesInstalledCLI, crashRequests[taskID] != nil, method == "item/started" || method == "item/completed",
+               let turn = params["turnId"] as? String, turnIdentity.activeTurnID(for: taskID) == turn,
+               let item = params["item"] as? [String: Any], let kind = item["type"] as? String,
+               !["userMessage","reasoning","plan"].contains(kind), !(kind == "agentMessage" && item["phase"] as? String == "commentary") {
+                do {
+                    try crashInferences[taskID]?.retire()
+                    crashInferences.removeValue(forKey: taskID)
+                    if ["commandExecution","fileChange","mcpToolCall","dynamicToolCall"].contains(kind),
+                       let id = item["id"] as? String, !id.isEmpty, id.utf8.count <= 96,
+                       cliCompletedItems[taskID, default: []].count < 48 {
+                        if method == "item/started" { cliOpenItems[taskID, default: []].insert(id) }
+                        else if item["status"] as? String == "completed" {
+                            cliOpenItems[taskID]?.remove(id)
+                            cliCompletedItems[taskID, default: []].insert(id)
+                        } else { try invalidateCrashRecovery(taskID) }
+                    } else { try invalidateCrashRecovery(taskID) }
+                } catch { crashRequests.removeValue(forKey: taskID) }
+            }
+            defer {
+                if method == "item/completed", let turn = params["turnId"] as? String { checkpointInstalledCLI(taskID, turn: turn) }
+            }
             switch method {
             case "turn/started":
                 guard let turn = params["turn"] as? [String: Any],
@@ -5074,6 +5126,12 @@ private extension CodexAppServerRuntime {
         ) {
             let threadID = params["threadId"] as? String
             let taskID = threadID.flatMap { taskForThread[$0] }
+            if configuration.usesInstalledCLI, let taskID {
+                // A host tool or approval may have effects outside the native
+                // rollout. Never use that turn's crash checkpoint across it.
+                do { try invalidateCrashRecovery(taskID) }
+                catch { try? sendError(id: id, message: "Could not retire the restart checkpoint."); return }
+            }
             if isPreparingCommandShutdown {
                 if method == "item/commandExecution/requestApproval" || method == "item/fileChange/requestApproval" {
                     try? sendResponse(id: id, result: ["decision": "decline"])
@@ -5680,7 +5738,8 @@ private extension CodexAppServerRuntime {
                lease.turnID == turnIdentity.activeTurnID(for: taskID) {
                 do {
                     browserMutation = try await controller.prepareMutation(taskKey: lease.key, tool: tool,
-                        arguments: JSONSerialization.data(withJSONObject: arguments, options: [.sortedKeys]))
+                        arguments: JSONSerialization.data(withJSONObject: arguments, options: [.sortedKeys]),
+                        workspace: URL(fileURLWithPath: workspacePath(taskID: taskID)))
                 } catch { browserRoutingError = error }
             }
             let callID = params["callId"] as? String ?? UUID().uuidString
@@ -6344,7 +6403,8 @@ private extension CodexAppServerRuntime {
             let invocation: EmbeddedBrowserActionReferences.Prepared?
             if ["browser_click", "browser_fill"].contains(tool) {
                 if let prepared { invocation = prepared }
-                else { invocation = try await controller.prepareMutation(taskKey: key, tool: tool, arguments: input) }
+                else { invocation = try await controller.prepareMutation(taskKey: key, tool: tool, arguments: input,
+                    workspace: URL(fileURLWithPath: workspacePath(taskID: taskID))) }
             } else { invocation = nil }
             if ["browser_click", "browser_fill"].contains(tool) {
                 // Validate the currently published target's eligibility before
@@ -6362,8 +6422,9 @@ private extension CodexAppServerRuntime {
                   embeddedBrowserTurnKeys[taskID]?.key == key else { throw CancellationError() }
             if EmbeddedBrowserTools.requiresApproval(tool: tool) {
                 guard await requestComputerUseApproval(taskID: taskID,
-                    title: "Allow built-in browser action?", summary: tool,
-                    details: prettyJSON(invocation?.canonicalArguments ?? arguments)) else {
+                    title: invocation?.upload == nil ? "Allow built-in browser action?" : "Share this document?",
+                    summary: invocation?.upload.map { "\($0.path) → \($0.origin)" } ?? tool,
+                    details: prettyJSON(invocation?.canonicalArguments ?? arguments), requiresExplicitReview: invocation?.upload != nil) else {
                     throw RuntimeError.serverError("The user declined the built-in browser action. No input was dispatched.")
                 }
             }
@@ -8743,7 +8804,8 @@ private extension CodexAppServerRuntime {
             taskID: AgentTask.ID?,
             title: String,
             summary: String,
-            details: String
+            details: String,
+            requiresExplicitReview: Bool = false
         ) async -> Bool {
             let request = ActionApprovalRequest(
                 id: UUID().uuidString,
@@ -8751,7 +8813,8 @@ private extension CodexAppServerRuntime {
                 kind: .computerUse,
                 title: title,
                 summary: summary,
-                details: details
+                details: details,
+                requiresExplicitReview: requiresExplicitReview
             )
             return await withCheckedContinuation { continuation in
                 pendingComputerUseApprovals[request.id] = continuation
