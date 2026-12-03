@@ -28,8 +28,8 @@ The chat is hidden and the agent list shrinks to its icon rail. Hover over the r
 the chat names; move away to collapse it again, or choose a chat to return to it. Click
 **Restore previous layout** to leave this mode without changing tabs or entering macOS full screen.
 
-Press **⌘T** to open a browser tab beside the chat in the current window, with its address selected.
-Even from an expanded browser, the chat returns alongside the new tab. The panes start evenly split;
+Press **⌘T** to open a browser tab in the current window, with its address selected.
+An expanded browser stays expanded. From chat, the browser opens alongside it. The panes start evenly split;
 opening further tabs keeps your divider position. Narrow windows stack the chat above the page. Type a URL or a
 Google search and press **Return**. **⇧⌘N** opens an agent composer in the current
 window. **⌘N** opens a new window with the cursor in its agent composer. An agent

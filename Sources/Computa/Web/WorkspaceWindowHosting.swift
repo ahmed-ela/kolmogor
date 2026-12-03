@@ -212,7 +212,7 @@ final class WorkspaceWindowHosting: NSObject {
         }
         state.workspaceWindows.withWindow(target) {
             switch item {
-            case .browser: openBrowserBesideChat(in: state)
+            case .browser: openNewBrowserTab(in: state)
             case .agent, .window: state.presentNewAgent()
             }
         }
@@ -221,8 +221,9 @@ final class WorkspaceWindowHosting: NSObject {
 
     func bringForward(_ tabs: WorkspaceTabs) { hosts[tabs.id]?.window?.makeKeyAndOrderFront(nil) }
 
-    private func openBrowserBesideChat(in state: AppState) {
-        state.workspaceTabs.requestedBrowserAddress = state.newWorkspaceBrowserTab(besideChat: true)
+    private func openNewBrowserTab(in state: AppState) {
+        let tabs = state.workspaceTabs
+        tabs.requestedBrowserAddress = state.newWorkspaceBrowserTab(besideChat: !tabs.isBrowserExpanded)
     }
 
     static let browserTabSearchRequestNotification = Notification.Name("Computa.BrowserTabSearch.Request")
@@ -392,7 +393,7 @@ final class WorkspaceWindowHosting: NSObject {
         return state.workspaceWindows.withWindow(host.tabs) {
             switch shortcut {
             case .newBrowserTab:
-                if !event.isARepeat { openBrowserBesideChat(in: state) }
+                if !event.isARepeat { openNewBrowserTab(in: state) }
                 return true
             case .agentTab(let direction, let moving):
                 state.performAgentTabShortcut(direction, moving: moving)
