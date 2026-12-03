@@ -4394,7 +4394,7 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
     }
 
     @MainActor
-    func testCommandTReopensBalancedChatSplitInOriginatingWindow() async throws {
+    func testCommandTPreservesExpandedAndSplitLayoutsInOriginatingWindow() async throws {
         let prefs = isolatedTestPreferences()
         let session = EmbeddedBrowserSession(persistent: false, defaults: prefs)
         defer { session.shutdown() }
@@ -4410,7 +4410,6 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
         defer { w.close() }
         await settleLayout(host)
         state.focusWorkspace(other)
-        other.expandedBrowserRailCollapsed = true
         state.windowHosting.open(.browser, from: nil) { _ in XCTFail("Do not open another scene") }
         await settleLayout(host)
         XCTAssertTrue(primary.order.isEmpty)
@@ -4438,7 +4437,6 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
         XCTAssertEqual(other.presentedTaskID, draft.id)
 
         w.setContentSize(.init(width: 720, height: 760))
-        other.expandedBrowserRailCollapsed = true
         state.windowHosting.open(.browser, from: w) { _ in XCTFail("Keep the narrow window") }
         await settleLayout(host)
         let selected = try XCTUnwrap(session.workspaceBrowserTabs.first { $0.workspaceID == other.selectedPage })
@@ -4455,6 +4453,28 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
         XCTAssertLessThanOrEqual(a.intersection(b).height, 1)
         XCTAssertEqual(other.presentedTaskID, draft.id)
         XCTAssertEqual(other.visibleOrder.count, 3)
+        state.workspaceWindows.withWindow(other) { state.toggleBrowserExpansion() }
+        await settleLayout(host)
+        for width in [720, 1100] {
+            w.setContentSize(.init(width: width, height: 760))
+            await settleLayout(host)
+            let previous = other.selectedPage, count = other.visibleOrder.count
+            let rail = other.expandedBrowserRailCollapsed
+            XCTAssertNotNil(rail)
+            if width == 720 { XCTAssertTrue(state.windowHosting.handleReservedBrowserShortcut(key)) }
+            else { state.windowHosting.open(.browser, from: w) { _ in XCTFail("Keep the expanded window") } }
+            await settleLayout(host)
+            XCTAssertEqual(other.expandedBrowserRailCollapsed, rail)
+            XCTAssertNil(other.requestedBalancedSplit)
+            XCTAssertEqual(other.visibleOrder.count, count + 1)
+            XCTAssertNotEqual(other.selectedPage, previous)
+            XCTAssertEqual(other.presentedTaskID, draft.id)
+            let selected = try XCTUnwrap(session.workspaceBrowserTabs.first { $0.workspaceID == other.selectedPage })
+            let web = try XCTUnwrap(session.webView(for: selected.id))
+            XCTAssertIdentical(web.window, w)
+            XCTAssertGreaterThan(web.bounds.width, CGFloat(width) * 0.65)
+            XCTAssertGreaterThan(web.bounds.height, 500)
+        }
         XCTAssertTrue(primary.order.isEmpty)
     }
 
