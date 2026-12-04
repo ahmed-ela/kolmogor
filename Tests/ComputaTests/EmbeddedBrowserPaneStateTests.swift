@@ -1155,6 +1155,72 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
     }
 
     @MainActor
+    func testComposerHeightTracksRewrapAndClearedDraftWithoutAnotherKeystroke() async throws {
+        let task = AgentTask(title: "Composer sizing", summary: "", status: .draft, workspace: "/tmp", model: "local")
+        let session = EmbeddedBrowserSession(persistent: false, defaults: isolatedTestPreferences())
+        defer { session.shutdown() }
+        let state = AppState(tasks: [task], preferences: isolatedTestPreferences(), browserSession: session)
+        let host = NSHostingView(rootView: WebWorkspaceView(state: state))
+        let w = NSWindow(contentRect: .init(x: 0, y: 0, width: 1200, height: 760),
+                         styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+        w.isReleasedWhenClosed = false
+        w.contentView = host
+        defer { w.close() }
+        await settleLayout(host)
+        let chat = try XCTUnwrap(nativeViews(in: host).compactMap { $0 as? WKWebView }.first {
+            $0.configuration.urlSchemeHandler(forURLScheme: WebUIResourceLocator.scheme) != nil
+        })
+        let ready = await waitForScriptBool(on: chat, script: "!!document.querySelector('#task-prompt')")
+        XCTAssertTrue(ready)
+        guard ready else { return }
+        let measure = """
+            const field = document.querySelector('#task-prompt'), shell = field.closest('.composer-shell');
+            const layout = () => new Promise(resolve => setTimeout(resolve, 100));
+            const height = () => Math.round(field.getBoundingClientRect().height);
+            const type = async text => { field.value = text; field.dispatchEvent(new Event('input',{bubbles:true})); await layout(); };
+            shell.style.width = '240px';
+            await type('word '.repeat(40));
+            field.setSelectionRange(4, 9);
+            const narrow = height();
+            shell.style.width = '660px'; await layout();
+            const wide = height();
+            shell.style.width = '240px'; await layout();
+            const narrowAgain = height(), selectionKept = Number(field.selectionStart === 4 && field.selectionEnd === 9);
+            await type('line\\n'.repeat(80));
+            const capped = height(), overflow = field.scrollHeight - field.clientHeight;
+            await type('');
+            shell.style.width = '116px'; await layout();
+            const empty = height(), minimum = parseFloat(getComputedStyle(field).minHeight);
+            shell.parentElement.classList.add('is-reviewing'); await layout();
+            return [narrow, wide, narrowAgain, capped, overflow, empty, minimum, height(), selectionKept];
+            """
+        for legacy in [false, true] {
+            if legacy {
+                // Exercise the real fallback component on a modern WKWebView.
+                chat.configuration.userContentController.addUserScript(WKUserScript(source: """
+                    const originalSupports = CSS.supports.bind(CSS);
+                    CSS.supports = (...args) => args[0] === 'field-sizing' ? false : originalSupports(...args);
+                    """, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+                chat.reload()
+                let loaded = await waitForScriptBool(on: chat, script: "!!document.querySelector('.composer-input-mirrored textarea')")
+                XCTAssertTrue(loaded)
+                guard loaded else { return }
+            }
+            let dimensions = try await chat.callAsyncJavaScript(measure, arguments: [:], in: nil, contentWorld: .page) as? [Int]
+            let h = try XCTUnwrap(dimensions)
+            XCTAssertEqual(h.count, 9)
+            guard h.count == 9 else { return }
+            XCTAssertGreaterThan(h[0], h[1] + 25, "Widening the pane must release unused input space: \(h), legacy=\(legacy)")
+            XCTAssertEqual(h[0], h[2], accuracy: 1)
+            XCTAssertEqual(h[3], 200)
+            XCTAssertGreaterThan(h[4], 0, "Long drafts must scroll rather than displace the conversation")
+            XCTAssertEqual(h[5], h[6], "An empty draft must return to its normal minimum")
+            XCTAssertEqual(h[7], 48, "A long placeholder must not enlarge the compact review field")
+            XCTAssertEqual(h[8], 1, "Resizing must not replace the draft or change the selection")
+        }
+    }
+
+    @MainActor
     func testComposerCommandEnterSteersDraftWhileEnterQueues() async throws {
         let runtime = QueueControlledRuntime()
         let task = AgentTask(title: "Shortcut fixture", summary: "", status: .draft, workspace: "/tmp", model: "local")
