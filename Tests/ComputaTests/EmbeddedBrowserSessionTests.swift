@@ -5,6 +5,101 @@ import XCTest
 
 @MainActor
 final class EmbeddedBrowserSessionTests: XCTestCase {
+    func testCommandClickOpensBackgroundTab() async throws {
+        try await checkWebLinkClick(modifiers: [.command], target: "_self", opensTab: true)
+    }
+
+    func testCommandShiftClickSelectsNewTab() async throws {
+        try await checkWebLinkClick(modifiers: [.command, .shift], target: "_self", opensTab: true)
+    }
+
+    func testModifiedBlankLinksOpenOneOrdinaryTabNotAPopup() async throws {
+        try await checkWebLinkClick(modifiers: [.command], target: "_blank", opensTab: true)
+        try await checkWebLinkClick(modifiers: [.command, .shift], target: "_blank", opensTab: true)
+    }
+
+    func testUnmodifiedAndScriptedLinkClicksKeepNormalNavigation() async throws {
+        try await checkWebLinkClick(modifiers: [], target: "_self", opensTab: false)
+        try await checkWebLinkClick(modifiers: [], target: "_self", opensTab: false, scripted: true)
+    }
+
+    // Exercise the real WKNavigationAction, not a mock or posted system event.
+    // The source is in a detached workspace while another workspace is current.
+    private func checkWebLinkClick(modifiers: NSEvent.ModifierFlags, target: String, opensTab: Bool,
+                                   scripted: Bool = false) async throws {
+        let server = try InitialRequestHTTPFixture(finalStatus: 200, finalHTML: "<p id='arrived'>Destination</p>")
+        let base = try await server.start()
+        defer { server.stop() }
+        let prefs = isolatedTestPreferences()
+        let session = EmbeddedBrowserSession(persistent: false, defaults: prefs)
+        let state = AppState(tasks: [], preferences: prefs, browserSession: session)
+        defer { session.shutdown() }
+        let main = state.workspaceWindows.primary
+        _ = try session.createTab()
+        let originalMainSelection = try XCTUnwrap(main.selectedPage)
+        let detached = state.workspaceWindows.createTemporary()
+        state.workspaceWindows.focus(detached)
+        let sourceID = try session.createTab(requestsMobileSite: true)
+        let source = try XCTUnwrap(session.tabs.first { $0.id == sourceID })
+        let view = try XCTUnwrap(session.webView(for: sourceID))
+        state.workspaceWindows.focus(main)
+        let initial = Set(session.tabs.map(\.id))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 500, height: 500),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = view
+        defer { window.close() }
+        view.loadHTMLString("<a id='link' style='position:fixed;inset:0;display:block' target='\(target)' href='/human/final'>Link</a>",
+                            baseURL: base)
+        func waitForDocument(_ view: WKWebView, _ element: String) async throws {
+            let deadline = ContinuousClock.now + .seconds(6)
+            repeat {
+                if (try? await view.evaluateJavaScript("!!document.getElementById('\(element)')")) as? Bool == true { return }
+                try await Task.sleep(for: .milliseconds(20))
+            } while ContinuousClock.now < deadline
+            XCTFail("WebKit did not load the \(element) fixture")
+            throw URLError(.timedOut)
+        }
+        try await waitForDocument(view, "link")
+        if scripted {
+            _ = try await view.evaluateJavaScript("link.dispatchEvent(new MouseEvent('click',{bubbles:true,metaKey:true,button:0}))")
+        } else {
+            for type: NSEvent.EventType in [.leftMouseDown, .leftMouseUp] {
+                let event = try XCTUnwrap(NSEvent.mouseEvent(with: type, location: NSPoint(x: 50, y: 250),
+                    modifierFlags: modifiers, timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                    context: nil, eventNumber: 0, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0))
+                if type == .leftMouseDown { view.mouseDown(with: event) } else { view.mouseUp(with: event) }
+            }
+        }
+        if opensTab {
+            let deadline = ContinuousClock.now + .seconds(5)
+            while session.tabs.count == initial.count && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            let child = try XCTUnwrap(session.tabs.first { !initial.contains($0.id) })
+            let childView = try XCTUnwrap(session.webView(for: child.id))
+            try await waitForDocument(childView, "arrived")
+            XCTAssertEqual(session.tabs.count, initial.count + 1)
+            XCTAssertFalse(child.isPopup)
+            try assertHumanBrowserScripts(childView)
+            XCTAssertTrue(child.requestsMobileSite)
+            XCTAssertTrue(view.configuration.websiteDataStore === childView.configuration.websiteDataStore)
+            let noOpener = try await childView.evaluateJavaScript("window.opener === null") as? Bool
+            XCTAssertEqual(noOpener, true)
+            try await waitForDocument(view, "link")
+            XCTAssertTrue(state.workspaceWindows.owner(of: .browser(child.workspaceID)) === detached)
+            let foreground = modifiers.contains(.shift)
+            XCTAssertEqual(detached.selectedPage, foreground ? child.workspaceID : source.workspaceID)
+            XCTAssertEqual(session.selectedTabID, foreground ? child.id : sourceID)
+        } else {
+            try await waitForDocument(view, "arrived")
+            XCTAssertEqual(Set(session.tabs.map(\.id)), initial)
+        }
+        XCTAssertEqual(main.selectedPage, originalMainSelection)
+        XCTAssertTrue(state.workspaceWindows.focused === main)
+        XCTAssertEqual(server.requests.filter { $0.path == "/human/final" }.count, 1)
+    }
+
     func testBrowserPlainPasteShortcutMatchesOnlyCommandShiftV() throws {
         func matches(_ flags: NSEvent.ModifierFlags, _ chars: String = "V", _ type: NSEvent.EventType = .keyDown) throws -> Bool {
             let event = try XCTUnwrap(NSEvent.keyEvent(with: type, location: .zero, modifierFlags: flags, timestamp: 0,
@@ -1059,7 +1154,7 @@ final class EmbeddedBrowserSessionTests: XCTestCase {
         XCTAssertEqual(session.selectedTabID, childTab.id)
         XCTAssertTrue(child.configuration.websiteDataStore === opener.configuration.websiteDataStore)
         XCTAssertTrue(child.configuration.preferences.javaScriptCanOpenWindowsAutomatically)
-        XCTAssertTrue(child.configuration.userContentController.userScripts.isEmpty)
+        try assertHumanBrowserScripts(child, opener: opener)
         XCTAssertNil(child.configuration.urlSchemeHandler(forURLScheme: "localcodex-app"))
         let childReady = try await script(child, "return !!document.getElementById('popup-ready') && !!window.opener;")
         XCTAssertEqual(childReady, Data("true".utf8))

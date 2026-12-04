@@ -4,6 +4,25 @@ import XCTest
 import Network
 @testable import Computa
 
+/// Human web views install a find signal and, for a normal tab, a login
+/// monitor. A WebKit popup can inherit the opener's content controller.
+/// Reject any extra scripts; model observers must never leak into these views.
+@MainActor
+func assertHumanBrowserScripts(_ view: WKWebView, opener: WKWebView? = nil,
+                               file: StaticString = #filePath, line: UInt = #line) throws {
+    let controller = view.configuration.userContentController
+    let reference = WKUserContentController()
+    EmbeddedBrowserFindHighlight.prepare(reference)
+    let find = try XCTUnwrap(reference.userScripts.first, file: file, line: line)
+    let loginExpected = opener.map { controller === $0.configuration.userContentController } ?? true
+    let scripts = controller.userScripts
+    XCTAssertEqual(scripts.count, loginExpected ? 2 : 1, file: file, line: line)
+    XCTAssertEqual(scripts.filter { $0.source == find.source && !$0.isForMainFrameOnly &&
+        $0.injectionTime == .atDocumentStart }.count, 1, file: file, line: line)
+    XCTAssertEqual(scripts.filter { $0.source == BrowserLoginControls.loginMonitorScript && $0.isForMainFrameOnly &&
+        $0.injectionTime == .atDocumentEnd }.count, loginExpected ? 1 : 0, file: file, line: line)
+}
+
 final class EmbeddedBrowserIdentityTests: XCTestCase {
     private let safari = EmbeddedBrowserIdentity.Product(identifier: "com.apple.Safari", version: "26.5", build: "21624.2.5.11.4")
     private let webKit = EmbeddedBrowserIdentity.Product(identifier: "com.apple.WebKit", version: "21624", build: "21624.2.5.11.4")
@@ -72,7 +91,7 @@ final class EmbeddedBrowserIdentityTests: XCTestCase {
             XCTAssertFalse(view.isInspectable)
         }
         XCTAssertTrue(human.configuration.websiteDataStore === tool.configuration.websiteDataStore)
-        XCTAssertTrue(human.configuration.userContentController.userScripts.isEmpty)
+        try assertHumanBrowserScripts(human)
         XCTAssertTrue(tool.configuration.userContentController.userScripts.isEmpty)
         XCTAssertFalse(tool.configuration.preferences.javaScriptCanOpenWindowsAutomatically)
         XCTAssertFalse(model.configuration.preferences.javaScriptCanOpenWindowsAutomatically)
@@ -118,7 +137,7 @@ final class EmbeddedBrowserIdentityTests: XCTestCase {
         let openerUserAgent = try await userAgent(opener)
         XCTAssertEqual(popupUserAgent, openerUserAgent)
         XCTAssertTrue(popup.configuration.websiteDataStore === opener.configuration.websiteDataStore)
-        XCTAssertTrue(popup.configuration.userContentController.userScripts.isEmpty)
+        try assertHumanBrowserScripts(popup, opener: opener)
         XCTAssertFalse(popup.isInspectable)
     }
 
