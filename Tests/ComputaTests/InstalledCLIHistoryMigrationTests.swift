@@ -193,6 +193,62 @@ final class InstalledCLIHistoryMigrationTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: copied), try Data(contentsOf: source))
     }
 
+    func testDetachUserAuthAndSignOutPreserveStandaloneAuthAndPreventRelink() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let desktop = root.appendingPathComponent("desktop")
+        let profile = InstalledCodexCLI.privateProfile(appHome: root.path)
+        try FileManager.default.createDirectory(at: desktop, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: profile, withIntermediateDirectories: true)
+
+        let desktopAuth = desktop.appendingPathComponent("auth.json")
+        let desktopPayload = Data(#"{"auth_mode":"chatgpt","tokens":{"access_token":"desktop-a","refresh_token":"desktop-r"}}"#.utf8)
+        try desktopPayload.write(to: desktopAuth)
+        InstalledCodexCLI.linkUserAuthIfNeeded(from: desktop, to: profile)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: profile.appendingPathComponent("auth.json").path))
+
+        let logFile = root.appendingPathComponent("logout.log")
+        let fakeCodex = root.appendingPathComponent("fake-codex")
+        let script = """
+        #!/bin/sh
+        printf '%s|%s\\n' "$CODEX_HOME" "$*" >> \(ProviderCLISetup.shellWord(logFile.path))
+        rm -f "$CODEX_HOME/auth.json"
+        exit "${FAKE_LOGOUT_EXIT:-0}"
+        """
+        try Data(script.utf8).write(to: fakeCodex)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: fakeCodex.path)
+
+        // Signing out a symlinked profile removes only the symlink, leaves ~/.codex/auth.json intact,
+        // and prevents linkUserAuthIfNeeded from silently re-linking the old account.
+        try await InstalledCodexCLI.signOut(profile: profile, executable: fakeCodex, home: root)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: profile.appendingPathComponent("auth.json").path))
+        XCTAssertEqual(try Data(contentsOf: desktopAuth), desktopPayload)
+        var lockStat = stat()
+        XCTAssertNotEqual(lstat(profile.appendingPathComponent("auth.lock").path, &lockStat), 0)
+        XCTAssertNotEqual(lstat(profile.appendingPathComponent("auth.json.lock").path, &lockStat), 0)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: profile.appendingPathComponent(InstalledCodexCLI.detachedAuthMarkerName).path))
+
+        InstalledCodexCLI.linkUserAuthIfNeeded(from: desktop, to: profile)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: profile.appendingPathComponent("auth.json").path))
+
+        // Signing out a private regular auth.json lets `codex logout` clear it cleanly.
+        let privateAuth = profile.appendingPathComponent("auth.json")
+        try Data(#"{"auth_mode":"chatgpt","tokens":{"access_token":"private-b","refresh_token":"private-r"}}"#.utf8).write(to: privateAuth)
+        try await InstalledCodexCLI.signOut(profile: profile, executable: fakeCodex, home: root)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: privateAuth.path))
+        let logged = try String(contentsOf: logFile, encoding: .utf8)
+        XCTAssertTrue(logged.contains("\(profile.path)|logout"))
+
+        // Non-zero exit from `codex logout` fails closed.
+        let failingCodex = root.appendingPathComponent("failing-codex")
+        try Data("#!/bin/sh\nexit 2\n".utf8).write(to: failingCodex)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: failingCodex.path)
+        do {
+            try await InstalledCodexCLI.signOut(profile: profile, executable: failingCodex, home: root)
+            XCTFail("Expected non-zero codex logout exit to fail")
+        } catch ProviderCLISetup.Failure.command { }
+    }
+
     func testLazyLoadingClosedPrivateCLIThreadsAndSharedAuth() async throws {
         try XCTSkipUnless(ProcessInfo.processInfo.environment["KOLMOGOR_PRIVATE_CLI_TEST"] == "1", "Opt in to the installed Codex app-server with disposable profiles.")
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

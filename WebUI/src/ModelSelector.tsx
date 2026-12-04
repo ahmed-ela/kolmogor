@@ -194,15 +194,25 @@ function ProviderSetupActions({ setup, hasModels, disabled, cliDiscoveryDisabled
       <div role="status" className="model-setup-detail">Continue setup in Terminal. Kolmogor will check the connection when it finishes.</div>
       <DropdownMenuItem onSelect={() => onCLISetup('stopWaiting')}>Stop waiting</DropdownMenuItem>
     </>;
+    const isCodex = setup.route === 'cli/codex';
+    const showCodexAccountActions = isCodex && (hasModels || setup.connected);
+    const showCodexSignOutWhenUnavailable = isCodex && !showCodexAccountActions && setup.checkStatus === 'unavailable';
+    const setupActionsBlocked = disabled && !cliDiscoveryDisabled && (
+      ['installRequired', 'signInRequired', 'unavailable'].includes(setup.checkStatus ?? '') || showCodexAccountActions
+    );
     return <>
     {setup.detail && <div role="status" className="model-setup-detail">{setup.detail}</div>}
-    {disabled && !cliDiscoveryDisabled && ['installRequired', 'signInRequired', 'unavailable'].includes(setup.checkStatus ?? '') &&
+    {setupActionsBlocked &&
       <div className="model-setup-detail">You can check models now. CLI setup is available when other agent work finishes.</div>}
     {setup.checkStatus === 'installRequired' && <DropdownMenuItem disabled={disabled} onSelect={() => onCLISetup('install')}>
       Install {setup.name}…
     </DropdownMenuItem>}
     {(setup.checkStatus === 'signInRequired' || setup.checkStatus === 'unavailable') && <DropdownMenuItem disabled={disabled}
       onSelect={() => onCLISetup('signIn')}>Sign in with {setup.name}…</DropdownMenuItem>}
+    {showCodexAccountActions && <DropdownMenuItem disabled={disabled || setup.checkStatus === 'checking'}
+      onSelect={() => onCLISetup('switchAccount')}>Switch account…</DropdownMenuItem>}
+    {(showCodexAccountActions || showCodexSignOutWhenUnavailable) && <DropdownMenuItem disabled={disabled || setup.checkStatus === 'checking'}
+      onSelect={() => onCLISetup('signOut')}>Sign out</DropdownMenuItem>}
     <DropdownMenuItem disabled={cliDiscoveryDisabled || setup.checkStatus === 'checking'} onSelect={(event: Event) => {
       event.preventDefault();
       onConnect();

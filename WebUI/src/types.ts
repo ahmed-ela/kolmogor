@@ -318,7 +318,7 @@ export type NativeAction =
   | { action: 'setDefaultModel'; modelID: string; thinkingEffort?: string }
   | { action: 'setTaskModel'; taskID: string; modelID: string; thinkingEffort?: string }
   | { action: 'refreshWebsiteModels'; provider?: WebsiteModelProvider }
-  | { action: 'manageCLISetup'; route: string; operation: 'install' | 'signIn' | 'stopWaiting' }
+  | { action: 'manageCLISetup'; route: string; operation: 'install' | 'signIn' | 'signOut' | 'switchAccount' | 'stopWaiting' }
   | { action: 'connectModelProvider'; route: string }
   | { action: 'showAccessModeSettings' }
   | { action: 'showAPIProviders' }

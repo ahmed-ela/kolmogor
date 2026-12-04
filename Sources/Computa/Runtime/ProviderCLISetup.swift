@@ -3,7 +3,7 @@ import Foundation
 
 /// The picker supplies a provider ID and an intent. Only native code chooses the executable and arguments.
 enum ProviderCLISetup {
-    enum Intent: String { case install, signIn }
+    enum Intent: String { case install, signIn, signOut, switchAccount }
     enum Failure: LocalizedError {
         case terminal, installer, cancelled, timedOut, command
         var errorDescription: String? {
@@ -20,6 +20,11 @@ enum ProviderCLISetup {
     static func command(route: String, intent: Intent) async throws -> [String] {
         let provider = ProviderCLI.allCases.first { $0.route == route }
         guard provider != nil || route == InstalledCodexCLI.route else { throw Failure.installer }
+        if intent == .signOut || intent == .switchAccount {
+            guard provider == nil else { throw Failure.installer }
+            let executable = try await InstalledCodexCLI.executable().path
+            return [executable, intent == .signOut ? "logout" : "login"]
+        }
         if intent == .install {
             #if SWIFT_PACKAGE
             let bundle = Bundle.module
@@ -43,10 +48,17 @@ enum ProviderCLISetup {
     static func shellWord(_ word: String) -> String { "'" + word.replacingOccurrences(of: "'", with: "'\\''") + "'" }
 
     @MainActor static func run(route: String, intent: Intent) async throws {
-        let arguments = try await command(route: route, intent: intent)
         let profile = route == InstalledCodexCLI.route
             ? InstalledCodexCLI.privateProfile(appHome: CodexAppServerRuntime.Configuration.localQwen.codexHomePath)
             : InstalledCodexCLI.userProfile
+        if route == InstalledCodexCLI.route, intent == .signOut || intent == .switchAccount {
+            let executable = try await InstalledCodexCLI.executable()
+            try await InstalledCodexCLI.signOut(profile: profile, executable: executable)
+            if intent == .signOut { return }
+            try await runInTerminal(arguments: [executable.path, "login"], profile: profile)
+            return
+        }
+        let arguments = try await command(route: route, intent: intent)
         if route == InstalledCodexCLI.route {
             try FileManager.default.createDirectory(at: profile, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             InstalledCodexCLI.linkUserAuthIfNeeded(from: InstalledCodexCLI.userProfile, to: profile)

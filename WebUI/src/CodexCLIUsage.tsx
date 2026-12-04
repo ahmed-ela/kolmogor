@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from 'octane';
 import { Popover, PopoverContent, PopoverTrigger } from '@octanejs/shadcn/Popover';
 import { Button } from '@octanejs/shadcn/Button';
-import type { CodexCLIUsageBucket, CodexCLIUsageWindow } from './types';
+import type { CodexCLIUsageBucket, CodexCLIUsageWindow, ModelProviderSetup } from './types';
+
+export type CodexAccountAction = 'signIn' | 'signOut' | 'switchAccount' | 'stopWaiting';
 
 export function isCodexCLIModel(model: string): boolean {
   const prefix = 'cli/codex/model/';
@@ -66,7 +68,11 @@ function QuotaWindow({ window, slot, now }: {
   );
 }
 
-export function CodexCLIUsage({ buckets, refreshing, blocked, onRefresh, onManualRefresh = onRefresh, onInspect, name = 'Codex', unavailable, supported = true }: {
+export function CodexCLIUsage({
+  buckets, refreshing, blocked, onRefresh, onManualRefresh = onRefresh, onInspect,
+  name = 'Codex', unavailable, supported = true,
+  setup, canManageAccount = false, onAccountAction,
+}: {
   onManualRefresh?: () => void;
   onInspect?: () => void;
   name?: string;
@@ -76,12 +82,21 @@ export function CodexCLIUsage({ buckets, refreshing, blocked, onRefresh, onManua
   refreshing: boolean;
   blocked: boolean;
   onRefresh: () => void;
+  setup?: ModelProviderSetup;
+  canManageAccount?: boolean;
+  onAccountAction?: (operation: CodexAccountAction) => void;
 }) {
   const [, setClock] = useState(0);
   const now = Date.now();
   const { remaining, nextReset } = quotaSummary(buckets, now);
-  const hint = remaining !== undefined ? `${remaining}% left` : refreshing ? 'Checking usage…' : 'Usage unavailable';
-  const needsQuota = remaining === undefined && !blocked && supported;
+  const accountStatus = setup?.checkStatus;
+  const quotaPaused = accountStatus === 'signInRequired' || accountStatus === 'installRequired' || accountStatus === 'settingUp';
+  const hint = accountStatus === 'signInRequired' ? 'Signed out'
+    : accountStatus === 'settingUp' ? 'Signing in…'
+    : remaining !== undefined ? `${remaining}% left`
+    : refreshing ? 'Checking usage…'
+    : 'Usage unavailable';
+  const needsQuota = remaining === undefined && !blocked && supported && !quotaPaused;
   function refreshMissing() {
     if (needsQuota && !refreshing) onRefresh();
   }
@@ -94,8 +109,11 @@ export function CodexCLIUsage({ buckets, refreshing, blocked, onRefresh, onManua
     return () => clearTimeout(timeout);
   }, [nextReset, now]);
 
+  const showAccountControls = Boolean(onAccountAction) && accountStatus !== 'installRequired';
+  const accountDisabled = blocked || !canManageAccount || accountStatus === 'checking';
+
   return (
-    <Popover onOpenChange={(open: boolean) => { if (open && supported && !blocked && !refreshing) onRefresh(); }}>
+    <Popover onOpenChange={(open: boolean) => { if (open && supported && !blocked && !refreshing && !quotaPaused) onRefresh(); }}>
       <PopoverTrigger className="codex-usage-trigger" disabled={blocked} data-hint={hint}
         data-warning={remaining !== undefined && remaining <= 10 ? 'true' : undefined}
         aria-label={`${name} usage, ${hint}`} onPointerEnter={onInspect ?? refreshMissing} onFocus={onInspect ?? refreshMissing}>
@@ -110,10 +128,12 @@ export function CodexCLIUsage({ buckets, refreshing, blocked, onRefresh, onManua
       <PopoverContent className="codex-usage-popover" side="top" align="start" sideOffset={8} aria-label={`${name} usage`}>
         <header className="codex-quota-row">
           <h2>{name} usage</h2>
-          {supported && <Button variant="ghost" size="sm" disabled={blocked || refreshing} onClick={onManualRefresh}>Refresh</Button>}
+          {supported && !quotaPaused && <Button variant="ghost" size="sm" disabled={blocked || refreshing} onClick={onManualRefresh}>Refresh</Button>}
         </header>
         <div aria-live="polite" aria-busy={refreshing}>
-          {refreshing ? <p className="codex-quota-detail">Checking {name} quota…</p>
+          {accountStatus === 'settingUp' ? <p className="codex-quota-detail">Continue sign-in in Terminal. Kolmogor will check the connection when it finishes.</p>
+            : accountStatus === 'signInRequired' ? <p className="codex-quota-detail">Signed out of {name}.</p>
+            : refreshing ? <p className="codex-quota-detail">Checking {name} quota…</p>
             : !buckets ? <p className="codex-quota-detail">Quota is unavailable. Check your {name} account in the model picker and try again.</p>
             : buckets.length === 0 ? <p className="codex-quota-detail">{unavailable ?? 'Codex CLI did not report any quota windows.'}</p>
             : buckets.map(bucket => (
@@ -126,6 +146,31 @@ export function CodexCLIUsage({ buckets, refreshing, blocked, onRefresh, onManua
               </section>
             ))}
         </div>
+        {showAccountControls && onAccountAction ? (
+          <footer className="codex-quota-account">
+            {accountStatus === 'settingUp' ? (
+              <div className="codex-quota-actions">
+                <Button variant="outline" size="sm" onClick={() => onAccountAction('stopWaiting')}>Stop waiting</Button>
+              </div>
+            ) : accountStatus === 'signInRequired' ? (
+              <>
+                <div className="codex-quota-actions">
+                  <Button variant="outline" size="sm" disabled={accountDisabled} onClick={() => onAccountAction('signIn')}>Sign in…</Button>
+                </div>
+                {!canManageAccount && !blocked ? <p className="codex-quota-detail">Account changes are available when agent work finishes.</p> : null}
+              </>
+            ) : (
+              <>
+                {remaining === 0 ? <p className="codex-quota-detail tone-orange">Out of {name} usage for this window. Switch accounts or wait for the reset.</p> : null}
+                <div className="codex-quota-actions">
+                  <Button variant="outline" size="sm" disabled={accountDisabled} onClick={() => onAccountAction('switchAccount')}>Switch account…</Button>
+                  <Button variant="ghost" size="sm" disabled={accountDisabled} onClick={() => onAccountAction('signOut')}>Sign out</Button>
+                </div>
+                {!canManageAccount && !blocked ? <p className="codex-quota-detail">Account changes are available when agent work finishes.</p> : null}
+              </>
+            )}
+          </footer>
+        ) : null}
       </PopoverContent>
     </Popover>
   );
@@ -152,20 +197,26 @@ export function codexModelBuckets(model: string, buckets?: CodexCLIUsageBucket[]
 
 type Selection = {taskID?: string};
 
-export function SelectedCLIUsage({model, selection, blocked, busy = false}: {
+export function SelectedCLIUsage({
+  model, selection, blocked, busy = false, setup, canManageAccount = false, onAccountAction,
+}: {
   model: string; selection: Selection; blocked: boolean; busy?: boolean;
+  setup?: ModelProviderSetup; canManageAccount?: boolean; onAccountAction?: (operation: CodexAccountAction) => void;
 }) {
   const provider = quotaProvider(model);
   if (!provider) return null;
   const name = providerNames[provider];
   if (provider === 'qwen') return <CodexCLIUsage name={name} buckets={[]} supported={false} refreshing={false}
     blocked={blocked} onRefresh={() => {}} unavailable="Qwen Code reports token usage without a remaining plan percentage." />;
-  return <LiveUsage key={JSON.stringify([model, selection.taskID])}
-    model={model} selection={selection} name={name} blocked={blocked} busy={busy} />;
+  const codexSetup = provider === 'codex' ? setup : undefined;
+  return <LiveUsage key={JSON.stringify([model, selection.taskID, codexSetup?.connected ?? null, codexSetup?.checkStatus ?? null])}
+    model={model} selection={selection} name={name} blocked={blocked} busy={busy}
+    setup={codexSetup} canManageAccount={canManageAccount} onAccountAction={provider === 'codex' ? onAccountAction : undefined} />;
 }
 
-function LiveUsage({model, selection, name, blocked, busy}: {
+function LiveUsage({model, selection, name, blocked, busy, setup, canManageAccount, onAccountAction}: {
   model: string; selection: Selection; name: string; blocked: boolean; busy: boolean;
+  setup?: ModelProviderSetup; canManageAccount?: boolean; onAccountAction?: (operation: CodexAccountAction) => void;
 }) {
   const [buckets, setBuckets] = useState<CodexCLIUsageBucket[] | undefined>(undefined);
   const [reading, setReading] = useState(false);
@@ -173,8 +224,9 @@ function LiveUsage({model, selection, name, blocked, busy}: {
   const pending = useRef(false);
   const lastRead = useRef(0);
   const wasBusy = useRef(busy);
+  const quotaPaused = setup?.checkStatus === 'signInRequired' || setup?.checkStatus === 'installRequired' || setup?.checkStatus === 'settingUp';
   async function refresh(force = false) {
-    if (blocked || pending.current || (!force && Date.now() - lastRead.current < 15000)) return;
+    if (blocked || quotaPaused || pending.current || (!force && Date.now() - lastRead.current < 15000)) return;
     const bridge = window.webkit?.messageHandlers?.agentCLIUsage;
     if (!bridge) return;
     pending.current = true;
@@ -209,6 +261,7 @@ function LiveUsage({model, selection, name, blocked, busy}: {
     wasBusy.current = busy;
   }, [busy, blocked]);
   return <CodexCLIUsage name={name} buckets={buckets} refreshing={reading} blocked={blocked}
+    setup={setup} canManageAccount={canManageAccount} onAccountAction={onAccountAction}
     onInspect={() => { void refresh(); }} onManualRefresh={() => { void refresh(true); }}
     unavailable={`${name} did not report a quota window for this model and account.`} onRefresh={() => { void refresh(); }} />;
 }
