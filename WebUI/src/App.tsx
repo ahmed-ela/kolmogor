@@ -54,6 +54,10 @@ import type {
 // Keep both project-folder entry points available for a future UI revision.
 const showProjectFolderPicker = false;
 
+// Modern WebKit lays out the field from its live value at its *current*
+// width. Older WebKit uses an inert text mirror in the same layout instead.
+const intrinsicComposer = typeof CSS !== 'undefined' && CSS.supports('field-sizing', 'content');
+
 function post(action: NativeAction) {
   const bridge = window.webkit?.messageHandlers?.localCodex;
   if (bridge) bridge.postMessage(action);
@@ -570,7 +574,6 @@ function Composer({
   submissionError?: string;
   onSubmit: (mode: 'submit' | 'steer') => void;
 }) {
-  const textarea = useRef<HTMLTextAreaElement | null>(null);
   const websitePrepareDemand = useRef<{ taskID: string; model: string; at: number | null }>({ taskID: task.id, model: task.model, at: null });
   if (websitePrepareDemand.current.taskID !== task.id || websitePrepareDemand.current.model !== task.model) {
     websitePrepareDemand.current = { taskID: task.id, model: task.model, at: null };
@@ -592,11 +595,6 @@ function Composer({
   const primaryAction = savingMemory ? 'send'
     : composerPrimaryAction(task.status === 'Running', imageDraft ? 'Image' : value, willQueue);
   const stopsTask = primaryAction === 'stop';
-  useEffect(() => {
-    if (!textarea.current) return;
-    textarea.current.style.height = 'auto';
-    textarea.current.style.height = `${Math.min(200, textarea.current.scrollHeight)}px`;
-  }, [value, task.id]);
 
   const submit = () => {
     if (!canSubmit) return;
@@ -616,27 +614,29 @@ function Composer({
           <span>{imageDraft.error ?? (!imageDraft.url ? 'Reading image…' : willQueue ? 'Image attached · Enter to queue on this Mac' : 'Image attached')}</span>
           <button type="button" aria-label="Remove image" disabled={pending} onClick={removeImage}>×</button>
         </div>}
-        <Textarea
-          ref={textarea}
-          id="task-prompt"
-          value={value}
-          rows={2}
-          placeholder={imageDraft && willQueue ? 'Add an optional caption · Enter to queue' : task.canSteer && task.activeActivityGroupID ? 'Enter to queue · ⌘Enter to steer this turn' : task.isBusy ? 'Type your next message to queue it…' : 'Ask a question, paste an image, or drop it in chat…'}
-          aria-label="Task prompt"
-          maxLength={200000}
-          onFocus={prepareWebsiteModel}
-          onInput={(event) => {
-            setValue((event.currentTarget as HTMLTextAreaElement).value);
-            prepareWebsiteModel();
-          }}
-          onKeyDown={(event) => {
-            const action = composerKeyAction(event, willQueue);
-            if (action) {
-              event.preventDefault();
-              if (canSubmit) onSubmit(action);
-            }
-          }}
-        />
+        <div className={intrinsicComposer ? 'composer-input' : 'composer-input composer-input-mirrored'}>
+          {!intrinsicComposer && <span aria-hidden="true" className="composer-sizer">{value}{'\u200b'}</span>}
+          <Textarea
+            id="task-prompt"
+            value={value}
+            rows={1}
+            placeholder={imageDraft && willQueue ? 'Add an optional caption · Enter to queue' : task.canSteer && task.activeActivityGroupID ? 'Enter to queue · ⌘Enter to steer this turn' : task.isBusy ? 'Type your next message to queue it…' : 'Ask a question, paste an image, or drop it in chat…'}
+            aria-label="Task prompt"
+            maxLength={200000}
+            onFocus={prepareWebsiteModel}
+            onInput={(event) => {
+              setValue((event.currentTarget as HTMLTextAreaElement).value);
+              prepareWebsiteModel();
+            }}
+            onKeyDown={(event) => {
+              const action = composerKeyAction(event, willQueue);
+              if (action) {
+                event.preventDefault();
+                if (canSubmit) onSubmit(action);
+              }
+            }}
+          />
+        </div>
         <div className="composer-controls">
           <div className="composer-left">
             <ModelSelector
