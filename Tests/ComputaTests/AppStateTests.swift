@@ -472,6 +472,62 @@ final class AppStateTests: XCTestCase {
     }
 
     @MainActor
+    func testCLISignInTabIsolatesBrowserToolsAutoClosesOnSuccessAndCancelsOnUserClose() async throws {
+        let modelA = LocalModelOption(id: "cli/codex/model/account-a", label: "Codex CLI / Account A", detail: "", highMemory: false)
+        let modelB = LocalModelOption(id: "cli/codex/model/account-b", label: "Codex CLI / Account B", detail: "", highMemory: false)
+        let runtime = SwitchableCodexRuntime(models: .success([modelA]), usage: .init())
+        let state = AppState(tasks: [], runtime: runtime, preferences: isolatedTestPreferences())
+        await state.refreshInstalledCLIModels()
+
+        // 1. Account switch opens an ephemeral, tool-hidden, non-restorable tab and auto-closes it when login completes.
+        var finishSwitch: CheckedContinuation<Void, Never>?
+        let authURL = try XCTUnwrap(URL(string: "https://auth.openai.com/oauth/authorize?state=switch"))
+        state.performCLISetup = { route, _ in
+            try state.openCLISignInTab(route: route, url: authURL, ephemeral: true)
+            await withCheckedContinuation { finishSwitch = $0 }
+            await runtime.setState(models: .success([modelB]), usage: .init())
+        }
+        state.manageCLISetup(route: InstalledCodexCLI.route, operation: "switchAccount")
+        let openedSwitch = await eventLifetimeEventually { finishSwitch != nil }
+        XCTAssertTrue(openedSwitch)
+        let switchTab = try XCTUnwrap(state.browserSession.cliSignInTab(for: InstalledCodexCLI.route))
+        XCTAssertNil(state.browserSession.browserToolTab(id: switchTab.id))
+        XCTAssertNil(state.browserSession.restorablePage(for: switchTab))
+        let webView = try XCTUnwrap(state.browserSession.webView(for: switchTab.id))
+        XCTAssertFalse(webView.configuration.websiteDataStore.isPersistent)
+
+        finishSwitch?.resume()
+        let completed = await eventLifetimeEventually {
+            !state.cliSetupInProgress(InstalledCodexCLI.route)
+                && state.installedCLIOptions == [modelB]
+                && state.browserSession.cliSignInTab(for: InstalledCodexCLI.route) == nil
+        }
+        XCTAssertTrue(completed)
+
+        // 2. Closing the sign-in tab manually cancels the in-flight CLI login cleanly.
+        var sawCancellation = false
+        state.performCLISetup = { route, _ in
+            try state.openCLISignInTab(route: route, url: authURL, ephemeral: true)
+            await runtime.setState(models: .failure(InstalledCodexCLI.Failure.signedOut), usage: .init())
+            do {
+                try await Task.sleep(for: .seconds(30))
+            } catch is CancellationError {
+                sawCancellation = true
+                throw CancellationError()
+            }
+        }
+        state.manageCLISetup(route: InstalledCodexCLI.route, operation: "switchAccount")
+        let openedCancel = await eventLifetimeEventually { state.browserSession.cliSignInTab(for: InstalledCodexCLI.route) != nil }
+        XCTAssertTrue(openedCancel)
+        let tabToClose = try XCTUnwrap(state.browserSession.cliSignInTab(for: InstalledCodexCLI.route))
+        state.browserSession.closeTab(tabToClose.id)
+        let cancelled = await eventLifetimeEventually {
+            sawCancellation && !state.cliSetupInProgress(InstalledCodexCLI.route) && state.installedCLICheckStatus == .signInRequired
+        }
+        XCTAssertTrue(cancelled)
+    }
+
+    @MainActor
     func testTurnDurationBelongsOnlyToFinalReplyAndStopsAtCompletion() async throws {
         let runtime = ModelRecordingRuntime(recorder: ModelSubmissionRecorder())
         let task = AgentTask(

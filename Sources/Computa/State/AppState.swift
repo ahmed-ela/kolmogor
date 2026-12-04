@@ -578,6 +578,17 @@ final class AppState {
         self.browserSession.onProviderSignInRecoveryCandidate = { [weak self] candidate in
             self?.requestProviderSignInRecovery(candidate)
         }
+        self.browserSession.onCLISignInTabClosed = { [weak self] route, tabID in
+            guard let self, self.cliSignInTabs[route] == tabID else { return }
+            self.cliSignInTabs.removeValue(forKey: route)
+            self.setupOperations[route]?.task.cancel()
+        }
+        self.performCLISetup = { [weak self] route, intent in
+            try await ProviderCLISetup.run(route: route, intent: intent) { url, ephemeral in
+                guard let self else { throw EmbeddedBrowserSession.Failure.sessionClosed }
+                try self.openCLISignInTab(route: route, url: url, ephemeral: ephemeral)
+            }
+        }
         loadModelSwitchRecords()
         if !tasks.isEmpty { saveWorkspace() }
     }
@@ -682,6 +693,7 @@ final class AppState {
         try await ProviderCLISetup.run(route: route, intent: intent)
     }
     @ObservationIgnored private var websiteSetupTabs: [EmbeddedWebModelTransport.Provider: UUID] = [:]
+    @ObservationIgnored private var cliSignInTabs: [String: UUID] = [:]
 
     func cliSetupInProgress(_ route: String) -> Bool { setupOperations[route] != nil }
 
@@ -822,9 +834,28 @@ final class AppState {
         }
     }
 
+    func openCLISignInTab(route: String, url: URL, ephemeral: Bool) throws {
+        presentedSheet = nil
+        let name = ProviderCLI.allCases.first { $0.route == route }?.name
+            ?? (route == InstalledCodexCLI.route ? "Codex CLI" : "provider")
+        let tabID = try browserSession.openCLISignIn(route: route, name: name, url: url, ephemeral: ephemeral)
+        cliSignInTabs[route] = tabID
+        if workspaceLayout.allowsBrowserSidePane {
+            isBrowserPresented = true
+        } else if let tab = browserSession.humanTab(id: tabID) {
+            selectWorkspaceTab(.browser(tab.workspaceID))
+        }
+    }
+
+    private func closeCLISignInTab(route: String) {
+        guard let tabID = cliSignInTabs.removeValue(forKey: route) else { return }
+        browserSession.closeTab(tabID)
+    }
+
     func manageCLISetup(route: String, operation: String) {
         guard !isShuttingDown else { return }
         if operation == "stopWaiting" {
+            closeCLISignInTab(route: route)
             setupOperations[route]?.task.cancel()
             return
         }
@@ -858,6 +889,7 @@ final class AppState {
             var failure: String?
             do { try await performCLISetup(route, intent) }
             catch { failure = error is CancellationError ? ProviderCLISetup.Failure.cancelled.localizedDescription : error.localizedDescription }
+            if intent != .install { closeCLISignInTab(route: route) }
             guard !isShuttingDown, setupOperations[route]?.id == id else { return }
             setupOperations[route] = nil
             let cancelled = Task.isCancelled
@@ -905,6 +937,7 @@ final class AppState {
         do {
             let options = try await runtime.providerCLIModels(provider)
             guard !isShuttingDown else { return }
+            closeCLISignInTab(route: provider.route)
             setupOperations.removeValue(forKey: provider.route)?.task.cancel()
             providerCLIStatus[provider] = nil
             providerCLIOptions[provider] = options
@@ -934,6 +967,7 @@ final class AppState {
             let options = try await runtime.installedCLIModels()
             guard !isShuttingDown else { return }
             if !options.isEmpty, setupOperations[InstalledCodexCLI.route]?.intent != .signOut {
+                closeCLISignInTab(route: InstalledCodexCLI.route)
                 setupOperations.removeValue(forKey: InstalledCodexCLI.route)?.task.cancel()
             }
             installedCLIOptions = options

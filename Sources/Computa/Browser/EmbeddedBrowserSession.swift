@@ -14,10 +14,13 @@ final class EmbeddedBrowserTab: Identifiable {
     fileprivate var userPageZoom: CGFloat = 1
     let isPopup: Bool
     fileprivate var popupDocumentURL: URL?
-    var pinIsTemporary: Bool { isPopup && (setupProvider != nil || popupDocumentURL == nil) }
+    var pinIsTemporary: Bool { isPopup && (setupProvider != nil || cliSignInRoute != nil || popupDocumentURL == nil) }
     let requestsMobileSite: Bool
     fileprivate let kimiProfileID: UUID?
     fileprivate(set) var setupProvider: EmbeddedWebModelTransport.Provider?
+    fileprivate(set) var cliSignInRoute: String?
+    fileprivate(set) var cliSignInName: String?
+    fileprivate(set) var cliSignInLaunchURL: URL?
     fileprivate(set) var favicon: Data?
     fileprivate var pendingFaviconGeneration: UUID?
     var isFaviconLoading: Bool { isLoading || pendingFaviconGeneration == documentGeneration }
@@ -333,6 +336,7 @@ final class EmbeddedBrowserSession {
     }
 
     func restorablePage(for tab: EmbeddedBrowserTab, pinned: Bool = false) -> SavedWorkspace.Page? {
+        if tab.cliSignInRoute != nil { return nil }
         if let provider = tab.setupProvider {
             guard pinned, !tab.isPopup else { return nil }
             // OAuth redirects can contain credentials. Reconstruct a fresh provider homepage from its identity.
@@ -371,7 +375,7 @@ final class EmbeddedBrowserSession {
     }
 
     private func capturePopupPinIfReady(_ entry: Entry) {
-        guard entry.awaitingPopupPinAddress, entry.tab.setupProvider == nil,
+        guard entry.awaitingPopupPinAddress, entry.tab.setupProvider == nil, entry.tab.cliSignInRoute == nil,
               let address = entry.tab.popupDocumentURL, address == entry.view.url,
               entry.popupPinNavigation.address(address) == address else { return }
         // Freeze the first eligible address. Subsequent navigations cannot replace the pin.
@@ -536,6 +540,7 @@ final class EmbeddedBrowserSession {
     @ObservationIgnored private var transientRecoveryReports: [String: EmbeddedHumanVerificationStore.RecoveryReport] = [:]
     @ObservationIgnored var onHumanVerificationRecoveryCandidate: (@MainActor (HumanVerificationRecoveryCandidate) -> Void)?
     @ObservationIgnored var onSetupPageReady: ((UUID, UUID) -> Void)?
+    @ObservationIgnored var onCLISignInTabClosed: ((String, UUID) -> Void)?
     @ObservationIgnored var onProviderSignInRecoveryCandidate: (@MainActor (ProviderSignInRecoveryCandidate) -> Void)?
     @ObservationIgnored private var entries: [UUID: Entry] = [:]
     @ObservationIgnored private weak var modelRenderHost: NSView?
@@ -614,7 +619,7 @@ final class EmbeddedBrowserSession {
         var isRestorable: Bool { isAvailableToBrowserTools && !isToolOwned && !tab.isPopup }
         var isRegularBrowserTab: Bool { !isModelOwned && tab.kimiProfileID == nil }
         var isDesktopHumanRecoverySource: Bool { isRegularBrowserTab && !isToolOwned && !tab.requestsMobileSite }
-        var isAvailableToBrowserTools: Bool { isRegularBrowserTab && tab.setupProvider == nil }
+        var isAvailableToBrowserTools: Bool { isRegularBrowserTab && tab.setupProvider == nil && tab.cliSignInRoute == nil }
         var pageFit: EmbeddedBrowserPageFit = .manual
         var isHumanPresented: Bool {
             !isModelOwned && !isToolOwned && toolRenderLeases.isEmpty &&
@@ -886,6 +891,31 @@ final class EmbeddedBrowserSession {
         tab.isWebInspectorAvailable = false
         do { try navigate(tabID: id, to: provider.startURL) }
         catch { closeTab(id); throw error }
+    }
+
+    func cliSignInTab(for route: String) -> EmbeddedBrowserTab? {
+        humanTabs.first { !$0.isPopup && $0.cliSignInRoute == route }
+    }
+
+    /// Open a provider CLI's OAuth flow inside Kolmogor's built-in browser.
+    /// Account switches use an ephemeral data store so a fresh sign-in screen
+    /// appears without logging out existing human tabs in the shared profile.
+    @discardableResult
+    func openCLISignIn(route: String, name: String, url: URL, ephemeral: Bool) throws -> UUID {
+        try EmbeddedBrowserURLPolicy.validate(url)
+        guard url.scheme?.lowercased() == "https" else { throw EmbeddedBrowserURLPolicy.Rejection.unsupportedScheme }
+        if let existing = cliSignInTab(for: route) { closeTab(existing.id) }
+        let store = ephemeral ? WKWebsiteDataStore.nonPersistent() : nil
+        let id = try createTab(url: nil, select: true, modelOwned: false, ephemeralSignInStore: store)
+        guard let tab = humanTab(id: id) else { throw Failure.tabClosed }
+        tab.cliSignInRoute = route
+        tab.cliSignInName = name
+        tab.cliSignInLaunchURL = url
+        tab.isWebInspectorAvailable = false
+        onWorkspacePageChanged?()
+        do { try navigate(tabID: id, to: url) }
+        catch { closeTab(id); throw error }
+        return id
     }
 
     func useSharedKimiModelProfile() {
@@ -1249,13 +1279,13 @@ final class EmbeddedBrowserSession {
     }
 
     private func createTab(url: URL? = nil, select: Bool, modelOwned: Bool, toolOwned: Bool = false,
-                           requestsMobileSite: Bool = false, workspaceID: UUID = UUID(), isolatedChatGPTStore: WKWebsiteDataStore? = nil, kimiProfile: KimiProfile? = nil, waking: EmbeddedBrowserTab? = nil, linkSourcePage: UUID? = nil) throws -> UUID {
+                           requestsMobileSite: Bool = false, workspaceID: UUID = UUID(), isolatedChatGPTStore: WKWebsiteDataStore? = nil, ephemeralSignInStore: WKWebsiteDataStore? = nil, kimiProfile: KimiProfile? = nil, waking: EmbeddedBrowserTab? = nil, linkSourcePage: UUID? = nil) throws -> UUID {
         do {
             guard !isShutdown else { throw Failure.sessionClosed }
             guard !(modelOwned || toolOwned) || occupiedAgentSlots < maximumAgentTabs else { throw Failure.tabLimit(maximumAgentTabs) }
             if let url { try EmbeddedBrowserURLPolicy.validate(url) }
             let configuration = WKWebViewConfiguration()
-            configuration.websiteDataStore = kimiProfile?.store ?? isolatedChatGPTStore ?? dataStore()
+            configuration.websiteDataStore = kimiProfile?.store ?? ephemeralSignInStore ?? isolatedChatGPTStore ?? dataStore()
             // This fresh controller has no native script handlers, scripts, or UI resource scheme.
             configuration.userContentController = WKUserContentController()
             // OAuth can open a window after an asynchronous response, beyond
@@ -1340,7 +1370,7 @@ final class EmbeddedBrowserSession {
         // Inspection is an explicit, ephemeral choice for each human tab.
         // An inspectable opener must not grant it to a new popup.
         view.isInspectable = false
-        tab.isWebInspectorAvailable = !modelOwned && !toolOwned && kimiProfileID == nil && tab.setupProvider == nil
+        tab.isWebInspectorAvailable = !modelOwned && !toolOwned && kimiProfileID == nil && tab.setupProvider == nil && tab.cliSignInRoute == nil
         let delegate = EmbeddedBrowserDelegate(session: self, tabID: tab.id)
         view.navigationDelegate = delegate
         view.uiDelegate = delegate
@@ -1416,8 +1446,11 @@ final class EmbeddedBrowserSession {
             if case .signIn = opener.popupPinNavigation { popup.popupPinNavigation = .signIn }
             popup.popupPinNavigation.request(request)
             popup.tab.setupProvider = opener.tab.setupProvider
+            popup.tab.cliSignInRoute = opener.tab.cliSignInRoute
+            popup.tab.cliSignInName = opener.tab.cliSignInName
+            popup.tab.cliSignInLaunchURL = opener.tab.cliSignInLaunchURL
             opener.openedPopup = true
-            if popup.tab.setupProvider != nil { popup.tab.isWebInspectorAvailable = false }
+            if popup.tab.setupProvider != nil || popup.tab.cliSignInRoute != nil { popup.tab.isWebInspectorAvailable = false }
             return popup.view
         } catch {
             report(error.localizedDescription, tabID: tabID)
@@ -1522,6 +1555,11 @@ final class EmbeddedBrowserSession {
             }
         }
         if !entry.isModelOwned && !entry.isToolOwned && !isShutdown { onWorkspaceTabClosed?(entry.tab.workspaceID, opener?.tab.workspaceID) }
+        if !isShutdown, !entry.tab.isPopup, let route = entry.tab.cliSignInRoute {
+            let childPopups = entries.values.filter { $0.popupOpenerTabID == id }.map(\.tab.id)
+            for childID in childPopups { closeTab(childID) }
+            onCLISignInTabClosed?(route, id)
+        }
         if wasSelected, entry.tab.isPopup, let opener, entry.tab.setupProvider != nil {
             checkSetupLanding(tabID: opener.tab.id)
         }
@@ -3565,7 +3603,7 @@ final class EmbeddedBrowserSession {
 
     /// Dedicated sign-in and OAuth pages remain visible to the person only.
     func browserToolTab(id: UUID) -> EmbeddedBrowserTab? {
-        if entries[id] == nil { return tabs.first { $0.id == id && $0.isDormant && $0.setupProvider == nil && $0.kimiProfileID == nil } }
+        if entries[id] == nil { return tabs.first { $0.id == id && $0.isDormant && $0.setupProvider == nil && $0.cliSignInRoute == nil && $0.kimiProfileID == nil } }
         guard let entry = entries[id], entry.isAvailableToBrowserTools else { return nil }
         return entry.tab
     }
@@ -4451,7 +4489,7 @@ final class EmbeddedBrowserSession {
                 if persistent { onWorkspacePageChanged?() }
             }
             if titleChanged, !view.isLoading, entry.lastRecordedHistoryURL == url,
-               entry.tab.kimiProfileID == nil, entry.tab.setupProvider == nil,
+               entry.tab.kimiProfileID == nil, entry.tab.setupProvider == nil, entry.tab.cliSignInRoute == nil,
                let library = persistentPlacesLibrary() {
                 let updatedTitle = entry.tab.title
                 Self.historyWriteQueue.async {
@@ -4814,7 +4852,7 @@ final class EmbeddedBrowserSession {
         let pendingTyped = entry.pendingTypedNavigationURL
         entry.pendingTypedNavigationURL = nil
         guard persistent, !entry.isModelOwned, !entry.isToolOwned,
-              entry.tab.kimiProfileID == nil, entry.tab.setupProvider == nil,
+              entry.tab.kimiProfileID == nil, entry.tab.setupProvider == nil, entry.tab.cliSignInRoute == nil,
               let url = view.url, EmbeddedBrowserURLPolicy.workspaceAddress(url) != nil,
               !EmbeddedBrowserURLPolicy.isSignInAddress(url),
               let library = persistentPlacesLibrary() else { return }

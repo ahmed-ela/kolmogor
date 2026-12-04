@@ -131,7 +131,7 @@ export function CodexCLIUsage({
           {supported && !quotaPaused && <Button variant="ghost" size="sm" disabled={blocked || refreshing} onClick={onManualRefresh}>Refresh</Button>}
         </header>
         <div aria-live="polite" aria-busy={refreshing}>
-          {accountStatus === 'settingUp' ? <p className="codex-quota-detail">Continue sign-in in Terminal. Kolmogor will check the connection when it finishes.</p>
+          {accountStatus === 'settingUp' ? <p className="codex-quota-detail">Finish signing in using Kolmogor’s browser. Your account will connect automatically.</p>
             : accountStatus === 'signInRequired' ? <p className="codex-quota-detail">Signed out of {name}.</p>
             : refreshing ? <p className="codex-quota-detail">Checking {name} quota…</p>
             : !buckets ? <p className="codex-quota-detail">Quota is unavailable. Check your {name} account in the model picker and try again.</p>

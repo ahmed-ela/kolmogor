@@ -249,6 +249,96 @@ final class InstalledCLIHistoryMigrationTests: XCTestCase {
         } catch ProviderCLISetup.Failure.command { }
     }
 
+    func testCodexAppServerOAuthOpensBuiltInBrowserCompletesAndCancelsCleanly() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let profile = InstalledCodexCLI.privateProfile(appHome: root.path)
+        try FileManager.default.createDirectory(at: profile, withIntermediateDirectories: true)
+
+        func makeFakeServer(mode: String, cancelLog: URL? = nil) throws -> URL {
+            let script = root.appendingPathComponent("fake-codex-\(mode).py")
+            let body = """
+            #!/usr/bin/env python3
+            import json, os, sys
+            mode = \(ProviderCLISetup.shellWord(mode))
+            cancel_log = \(ProviderCLISetup.shellWord(cancelLog?.path ?? ""))
+            for raw in sys.stdin:
+                line = raw.strip()
+                if not line:
+                    continue
+                msg = json.loads(line)
+                method = msg.get("method")
+                req_id = msg.get("id")
+                if method == "initialize":
+                    print(json.dumps({"id": req_id, "result": {"userAgent": "codex_cli_rs/0.172.0"}}), flush=True)
+                elif method == "account/login/start":
+                    if mode == "unsupported":
+                        print(json.dumps({"id": req_id, "error": {"code": -32601, "message": "Method not found"}}), flush=True)
+                        continue
+                    print(json.dumps({"id": req_id, "result": {
+                        "type": "chatgpt",
+                        "loginId": "login-123",
+                        "authUrl": "https://auth.openai.com/oauth/authorize?state=test"
+                    }}), flush=True)
+                    if mode == "success":
+                        print(json.dumps({"method": "account/login/completed", "params": {"loginId": "login-123", "success": True, "error": None}}), flush=True)
+                    elif mode == "failed":
+                        print(json.dumps({"method": "account/login/completed", "params": {"loginId": "login-123", "success": False, "error": "Access denied"}}), flush=True)
+                elif method == "account/login/cancel":
+                    if cancel_log:
+                        with open(cancel_log, "w") as f:
+                            f.write(msg.get("params", {}).get("loginId", ""))
+                    print(json.dumps({"id": req_id, "result": {"status": "canceled"}}), flush=True)
+            """
+            try Data(body.utf8).write(to: script)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
+            return script
+        }
+
+        // 1. Happy path opens authUrl in-app and finishes on account/login/completed.
+        var openedURL: URL?
+        let successServer = try makeFakeServer(mode: "success")
+        try await InstalledCodexCLI.signInWithAppServer(profile: profile, executable: successServer, home: root) { url in
+            openedURL = url
+        }
+        XCTAssertEqual(openedURL?.absoluteString, "https://auth.openai.com/oauth/authorize?state=test")
+
+        // 2. Failure notification surfaces provider message.
+        let failedServer = try makeFakeServer(mode: "failed")
+        do {
+            try await InstalledCodexCLI.signInWithAppServer(profile: profile, executable: failedServer, home: root) { _ in }
+            XCTFail("Expected failed login notification to throw")
+        } catch ProviderCLISetup.Failure.message(let message) {
+            XCTAssertEqual(message, "Access denied")
+        }
+
+        // 3. Cancellation sends account/login/cancel with the active loginId.
+        let cancelLog = root.appendingPathComponent("cancelled-login-id")
+        let waitServer = try makeFakeServer(mode: "wait", cancelLog: cancelLog)
+        var didOpen = false
+        let loginTask = Task {
+            try await InstalledCodexCLI.signInWithAppServer(profile: profile, executable: waitServer, home: root) { _ in
+                didOpen = true
+            }
+        }
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !didOpen, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertTrue(didOpen)
+        loginTask.cancel()
+        do {
+            try await loginTask.value
+            XCTFail("Expected cancelled login to throw")
+        } catch is CancellationError { }
+        XCTAssertEqual(try String(contentsOf: cancelLog, encoding: .utf8), "login-123")
+
+        // 4. Older CLIs returning -32601 trigger the clean fallback signal.
+        let legacyServer = try makeFakeServer(mode: "unsupported")
+        do {
+            try await InstalledCodexCLI.signInWithAppServer(profile: profile, executable: legacyServer, home: root) { _ in }
+            XCTFail("Expected unsupported RPC to request fallback")
+        } catch InstalledCodexCLI.LoginFallback.unsupportedRPC { }
+    }
+
     func testLazyLoadingClosedPrivateCLIThreadsAndSharedAuth() async throws {
         try XCTSkipUnless(ProcessInfo.processInfo.environment["KOLMOGOR_PRIVATE_CLI_TEST"] == "1", "Opt in to the installed Codex app-server with disposable profiles.")
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
