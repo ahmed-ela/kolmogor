@@ -3,6 +3,73 @@ import XCTest
 @testable import Computa
 
 final class ProviderCLIIntegrationTests: XCTestCase {
+    @MainActor
+    func testProviderSetupStartsDirectlyOnTTYWithoutReadingLoginStartup() async throws {
+        let fm = FileManager.default
+        let home = fm.temporaryDirectory.appendingPathComponent("setup fixture's \(UUID())")
+        try fm.createDirectory(at: home, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: home) }
+        let profile = home.appendingPathComponent("provider home")
+        // Model the actual failure: a shell plugin prompts before reading the
+        // command. A correctly launched install/sign-in never sources this.
+        try "echo invoked > \"$HOME/interactive-startup\"; read -k 1 reply\n".write(
+            to: home.appendingPathComponent(".zshrc"), atomically: true, encoding: .utf8)
+        let literal = "with spaces, 'quotes' and $(false)"
+        let check = #"""
+        [ -t 0 ] && [ -t 1 ] && [ "$PWD" = "$HOME" ] && [ "$CODEX_HOME" = "$HOME/provider home" ] || exit 2
+        printf 'fixture-ready\n'
+        IFS= read -r answer || exit 3
+        printf '%s:%s' "$1" "$answer" > "$HOME/received"
+        exit "$2"
+        """#
+        for code in [0, 7] {
+            var setupDirectory: URL?
+            do {
+                try await ProviderCLISetup.runInTerminal(arguments: ["/bin/sh", "-c", check, "fixture", literal, String(code)],
+                                                         profile: profile, home: home) { document in
+                    setupDirectory = document.deletingLastPathComponent()
+                    XCTAssertEqual(document.pathExtension, "terminal")
+                    let settings = try XCTUnwrap(PropertyListSerialization.propertyList(
+                        from: Data(contentsOf: document), format: nil) as? [String: Any])
+                    XCTAssertEqual(settings["type"] as? String, "Window Settings")
+                    XCTAssertEqual(settings["RunCommandAsShell"] as? Bool, true)
+                    let executable = try XCTUnwrap(settings["CommandString"] as? String)
+                    XCTAssertEqual(executable, document.deletingLastPathComponent().appendingPathComponent("setup").path)
+                    // Run the exact configured executable as a terminal's child
+                    // on a real PTY, without opening a user's Terminal window.
+                    func run() throws -> Int32 {
+                        let child = Process()
+                        child.executableURL = URL(fileURLWithPath: "/usr/bin/expect")
+                        child.arguments = ["-c", #"""
+                        set timeout 5
+                        spawn -noecho $env(SETUP_FIXTURE)
+                        expect {
+                            -exact "fixture-ready" { send -- "interactive answer\r"; exp_continue }
+                            timeout { close; exit 124 }
+                            eof {}
+                        }
+                        exit [lindex [wait] 3]
+                        """#]
+                        child.environment = ["HOME": home.path, "ZDOTDIR": home.path, "SHELL": "/bin/zsh",
+                                             "PATH": "/usr/bin:/bin", "TERM": "xterm-256color", "SETUP_FIXTURE": executable]
+                        child.standardInput = FileHandle.nullDevice
+                        child.standardOutput = FileHandle.nullDevice
+                        child.standardError = FileHandle.nullDevice
+                        try child.run()
+                        child.waitUntilExit()
+                        return child.terminationStatus
+                    }
+                    XCTAssertEqual(try run(), Int32(code))
+                    XCTAssertEqual(try run(), 1, "A reopened profile must not repeat the provider operation")
+                }
+                XCTAssertEqual(code, 0)
+            } catch ProviderCLISetup.Failure.command { XCTAssertEqual(code, 7) }
+            XCTAssertEqual(try String(contentsOf: home.appendingPathComponent("received"), encoding: .utf8), literal + ":interactive answer")
+            XCTAssertFalse(fm.fileExists(atPath: home.appendingPathComponent("interactive-startup").path))
+            XCTAssertFalse(fm.fileExists(atPath: try XCTUnwrap(setupDirectory).path))
+        }
+    }
+
     func testKilledACPHostResumesExactSessionWithoutRepeatingACompletedWrite() async throws {
         let fm = FileManager.default, env = ProcessInfo.processInfo.environment
         let root = env["KOLMOGOR_ACP_CRASH_FIXTURE"].map { URL(fileURLWithPath: $0) }
