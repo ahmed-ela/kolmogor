@@ -453,6 +453,10 @@ final class WorkspaceWindowHosting: NSObject {
                 return true
             case .agentTab(let direction, let moving):
                 state.performAgentTabShortcut(direction, moving: moving)
+                if !moving, let chat = host.sidebar, chat.window === window,
+                   !host.tabs.isBrowserExpanded, !host.tabs.showsPrimaryBrowser {
+                    _ = window.makeFirstResponder(chat)
+                }
                 return true
             case .find:
                 return handleFindShortcut(in: window, host: host, state: state)

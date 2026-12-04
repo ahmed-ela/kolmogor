@@ -900,7 +900,7 @@ extension AppState {
             target = last
         default: return
         }
-        if target != commandTab(inBrowserPane: inBrowserPane) || (inBrowserPane && !isBrowserPresented) {
+        if target != commandTab(inBrowserPane: inBrowserPane) || (inBrowserPane && !isBrowserPresented) || target.kind == .browser {
             selectWorkspaceTab(target)
         }
     }
@@ -915,12 +915,12 @@ extension AppState {
         } else {
             target = direction == .next ? first : last
         }
-        if target != current || (inBrowserPane && !isBrowserPresented) {
+        if target != current || (inBrowserPane && !isBrowserPresented) || target.kind == .browser {
             selectWorkspaceTab(target)
         }
     }
 
-    func selectWorkspaceTab(_ tab: WorkspaceTabID) {
+    func selectWorkspaceTab(_ tab: WorkspaceTabID, focusPage: Bool = true) {
         guard !approvalGateBlocksInteraction, presentedSheet == nil else { return }
         switch tab.kind {
         case .agent:
@@ -929,7 +929,7 @@ extension AppState {
         case .browser:
             guard workspaceTabs.visibleOrder.contains(tab), let id = UUID(uuidString: tab.id),
                   let page = browserSession.workspaceBrowserTabs.first(where: { $0.workspaceID == id }) else { return }
-            browserSession.selectTab(page.id)
+            browserSession.selectTab(page.id, focusPage: focusPage)
             if workspaceTabs.isBrowserExpanded { return } // Keep the chat selection to restore on exit.
             if mixesBrowserTabsInSidebar {
                 workspaceTabs.showsNewAgent = false
@@ -965,7 +965,7 @@ extension AppState {
                 isBrowserPresented = true
                 if !alreadySplit { tabs.requestedBalancedSplit = page.workspaceID }
                 saveWorkspace()
-            } else { selectWorkspaceTab(.browser(page.workspaceID)) }
+            } else { selectWorkspaceTab(.browser(page.workspaceID), focusPage: false) }
             return page.workspaceID
         } catch {
             presentBrowserTabOpenError(error)
@@ -1035,7 +1035,7 @@ extension AppState {
             // Closing a tab preserves the transcript and any running turn.
             updateSelectedConversation(remaining.first { $0.kind == .agent }?.id, acknowledging: false)
         }
-        if let next { selectWorkspaceTab(next) }
+        if let next { selectWorkspaceTab(next, focusPage: false) }
     }
 
     func presentBrowserTabOpenError(_ error: Error) {

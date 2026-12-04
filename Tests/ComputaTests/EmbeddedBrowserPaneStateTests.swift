@@ -6935,6 +6935,127 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
         horizontalEditor.doCommand(by: #selector(NSResponder.insertNewline(_:)))
         await settleLayout(host)
         XCTAssertEqual(session.selectedTabID, pythonTab)
+        let pythonWeb = try XCTUnwrap(session.webView(for: pythonTab))
+        XCTAssertTrue(window.firstResponder === pythonWeb || (window.firstResponder as? NSView)?.isDescendant(of: pythonWeb) == true,
+                      "Selecting a tab from Browser Tab Search must focus its mounted webpage")
+    }
+
+    @MainActor
+    func testSwitchingTabsFocusesSelectedPaneWithoutBreakingNewTabOrApprovalInvariants() async throws {
+        let prefs = isolatedTestPreferences()
+        let session = EmbeddedBrowserSession(persistent: false, defaults: prefs)
+        defer { session.shutdown() }
+        let agentA = AgentTask(title: "Agent A", summary: "", status: .completed, workspace: "/tmp", model: "local",
+                               entries: [.init(kind: .assistant, title: "Agent", body: "Alpha")])
+        let agentB = AgentTask(title: "Agent B", summary: "", status: .completed, workspace: "/tmp", model: "local",
+                               entries: [.init(kind: .assistant, title: "Agent", body: "Beta")])
+        let state = AppState(tasks: [agentA, agentB], preferences: prefs, browserSession: session)
+        state.usesVerticalBrowserTabs = true
+        let tab1 = try session.createTab(url: URL(string: "https://one.example/")!)
+        let tab2 = try session.createTab(url: URL(string: "https://two.example/")!)
+        session.selectTab(tab1)
+        state.selectTask(agentB.id)
+        state.selectTask(agentA.id)
+        state.isBrowserPresented = true
+
+        let host = NSHostingView(rootView: WebWorkspaceView(state: state))
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1_200, height: 740),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            backing: .buffered, defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+        await settleLayout(host)
+
+        let chat = try XCTUnwrap(nativeViews(in: host).compactMap { $0 as? WKWebView }.first {
+            $0.configuration.urlSchemeHandler(forURLScheme: WebUIResourceLocator.scheme) != nil
+        })
+        let web1 = try XCTUnwrap(session.webView(for: tab1))
+        let web2 = try XCTUnwrap(session.webView(for: tab2))
+
+        func ownsFocus(_ view: NSView) -> Bool {
+            guard let responder = window.firstResponder as? NSView else { return false }
+            return responder === view || responder.isDescendant(of: view)
+        }
+        func keyEvent(_ chars: String, mods: NSEvent.ModifierFlags, keyCode: UInt16 = 0) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: mods,
+                timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: window.windowNumber, context: nil,
+                characters: chars, charactersIgnoringModifiers: chars,
+                isARepeat: false, keyCode: keyCode
+            ))
+        }
+
+        // 1. Keyboard browser tab switching preserves/invokes webpage focus instead of dropping responder to window.
+        XCTAssertTrue(window.makeFirstResponder(web1))
+        XCTAssertTrue(state.windowHosting.handleReservedBrowserShortcut(try keyEvent("2", mods: .command, keyCode: 19)))
+        await settleLayout(host)
+        XCTAssertEqual(session.selectedTabID, tab2)
+        XCTAssertTrue(ownsFocus(web2), "Cmd+2 must focus the newly selected browser tab")
+
+        XCTAssertTrue(state.windowHosting.handleReservedBrowserShortcut(try keyEvent("[", mods: [.command, .shift], keyCode: 33)))
+        await settleLayout(host)
+        XCTAssertEqual(session.selectedTabID, tab1)
+        XCTAssertTrue(ownsFocus(web1), "Cmd+Shift+[ must focus the previous browser tab")
+
+        XCTAssertTrue(state.windowHosting.handleReservedBrowserShortcut(try keyEvent("]", mods: [.command, .shift], keyCode: 30)))
+        await settleLayout(host)
+        XCTAssertEqual(session.selectedTabID, tab2)
+        XCTAssertTrue(ownsFocus(web2), "Cmd+Shift+] must focus the next browser tab")
+
+        // 2. Switching from Chat to a browser tab (including already-selected tab or collapsed browser pane) focuses the page.
+        XCTAssertTrue(window.makeFirstResponder(chat))
+        XCTAssertTrue(state.windowHosting.handleReservedBrowserShortcut(try keyEvent("2", mods: .command, keyCode: 19)))
+        await settleLayout(host)
+        XCTAssertTrue(ownsFocus(web2), "Cmd+2 from Chat on already-selected tab 2 must focus tab 2")
+
+        XCTAssertTrue(window.makeFirstResponder(chat))
+        state.isBrowserPresented = false
+        await settleLayout(host)
+        XCTAssertTrue(state.windowHosting.handleReservedBrowserShortcut(try keyEvent("1", mods: .command, keyCode: 18)))
+        await settleLayout(host)
+        XCTAssertTrue(state.isBrowserPresented)
+        XCTAssertEqual(session.selectedTabID, tab1)
+        XCTAssertTrue(ownsFocus(web1), "Cmd+1 revealing a collapsed browser pane must focus tab 1 on mount")
+
+        // 3. Explicit click/select on a tab in the tab bar focuses that tab's webpage.
+        XCTAssertTrue(window.makeFirstResponder(chat))
+        session.selectTab(tab2, focusPage: true)
+        await settleLayout(host)
+        XCTAssertEqual(session.selectedTabID, tab2)
+        XCTAssertTrue(ownsFocus(web2), "Clicking a browser tab must focus its webpage")
+
+        // 4. Closing a focused browser tab with Cmd+W transfers focus to the adjacent tab, and Cmd+Shift+T focuses the reopened tab.
+        XCTAssertTrue(state.windowHosting.handleReservedBrowserShortcut(try keyEvent("w", mods: .command, keyCode: 13)))
+        await settleLayout(host)
+        XCTAssertEqual(session.selectedTabID, tab1)
+        XCTAssertTrue(ownsFocus(web1), "Closing a focused browser tab must focus the remaining adjacent tab")
+
+        XCTAssertTrue(state.windowHosting.handleReservedBrowserShortcut(try keyEvent("t", mods: [.command, .shift], keyCode: 17)))
+        await settleLayout(host)
+        let reopenedID = try XCTUnwrap(session.selectedTabID)
+        XCTAssertNotEqual(reopenedID, tab1)
+        let reopenedWeb = try XCTUnwrap(session.webView(for: reopenedID))
+        XCTAssertTrue(ownsFocus(reopenedWeb), "Reopening a closed browser tab must focus it")
+
+        // 5. Switching agent tabs via Control+Shift+] moves focus from the browser pane to the chat pane.
+        XCTAssertTrue(state.windowHosting.handleReservedBrowserShortcut(try keyEvent("]", mods: [.control, .shift], keyCode: 30)))
+        await settleLayout(host)
+        XCTAssertEqual(state.selectedTaskID, agentB.id)
+        XCTAssertTrue(ownsFocus(chat), "Control+Shift+] from the browser pane must focus the agent conversation pane")
+
+        // 6. Opening a new tab via Cmd+T while a webpage is focused must still focus the URL bar (never steal focus to the blank page).
+        XCTAssertTrue(window.makeFirstResponder(reopenedWeb))
+        state.windowHosting.open(.browser, from: window) { _ in XCTFail("Browser tab belongs in the current window") }
+        let addressEditor = try await commandEditor("browser-address", in: host, window: window)
+        XCTAssertTrue(window.firstResponder === addressEditor, "Cmd+T from a focused tab must keep focus in the URL bar")
+        let newTabID = try XCTUnwrap(session.selectedTabID)
+        let newWeb = try XCTUnwrap(session.webView(for: newTabID))
+        XCTAssertFalse(newWeb.acceptsFirstResponder)
     }
 
     @MainActor

@@ -44,7 +44,9 @@ on the Browser row searches Google. Text submitted on the Agent row becomes
 its first message using your selected model. Press **⌘⇧[** for the
 previous open tab and **⌘⇧]** for the next. In the default layout these cycle
 through browser tabs; in the mixed sidebar they follow its combined tab order.
-Selection wraps at either end. Add **Control** to move the selected tab one
+Selection wraps at either end, and switching to a browser tab focuses its page
+immediately so scrolling, typing, and page shortcuts work without an extra click.
+Add **Control** to move the selected tab one
 position instead. **⌘W** closes the selected tab.
 If it was the last tab, or the window was already empty, **⌘W** closes that window.
 

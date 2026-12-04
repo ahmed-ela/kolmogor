@@ -479,10 +479,16 @@ struct EmbeddedBrowserPane: View {
             }
 
             if let tab = selectedTab, let webView = session.webView(for: tab.id) {
+                let suppressesAutoFocus = addressFocused
+                    || addressFocusProtectsPage
+                    || tabSearchActive
+                    || externalAddressFocusRequest > lastExternalAddressFocusRequest
+                    || workspace?.tabs.requestedBrowserAddress == tab.workspaceID
                 ZStack {
                     EmbeddedBrowserPageHost(session: session, tabID: tab.id, webView: webView,
                                             isInteractionBlocked: isInteractionBlocked,
-                                            isBorrowed: tab.isBorrowedForRendering)
+                                            isBorrowed: tab.isBorrowedForRendering,
+                                            suppressesAutoFocus: suppressesAutoFocus)
                     if !tab.isBorrowedForRendering, tab.url == nil, !tab.isLoading, !tab.isPopup {
                         emptyPage(hasTab: true)
                     }
@@ -1017,7 +1023,7 @@ struct EmbeddedBrowserPane: View {
                             vertical: vertical,
                             pinned: pinned,
                             isKimiProfile: session.isKimiProfileTab(tab.id),
-                            onSelect: { session.selectTab(tab.id) },
+                            onSelect: { session.selectTab(tab.id, focusPage: true) },
                             onClose: { onCloseTab(.browser(tab.workspaceID)) }
                         )
                         .contextMenu {
@@ -1764,8 +1770,8 @@ struct EmbeddedBrowserPane: View {
             target = results.indices.contains(index) ? results[index] : nil
         }
         guard let target else { return }
-        session.selectTab(target.id)
-        closeTabSearch(focusPage: true)
+        closeTabSearch(focusPage: false)
+        session.selectTab(target.id, focusPage: true)
     }
 
     private func focusAddressFromCommand() {
@@ -2010,6 +2016,7 @@ private struct EmbeddedBrowserPageHost: NSViewRepresentable {
     let webView: WKWebView
     let isInteractionBlocked: Bool
     let isBorrowed: Bool
+    let suppressesAutoFocus: Bool
 
     func makeNSView(context: Context) -> EmbeddedBrowserPageContainer {
         let view = EmbeddedBrowserPageContainer()
@@ -2021,7 +2028,9 @@ private struct EmbeddedBrowserPageHost: NSViewRepresentable {
     }
 
     func updateNSView(_ view: EmbeddedBrowserPageContainer, context: Context) {
-        view.update(session: session, tabID: tabID, webView: webView, interactionBlocked: isInteractionBlocked)
+        view.update(session: session, tabID: tabID, webView: webView,
+                    interactionBlocked: isInteractionBlocked,
+                    suppressesAutoFocus: suppressesAutoFocus)
         view.showBorrowedStatus(isBorrowed)
     }
 
@@ -2036,6 +2045,7 @@ final class EmbeddedBrowserPageContainer: NSView {
     private var mountedTabID: UUID?
     private weak var mountedWebView: WKWebView?
     private var interactionBlocked = false
+    private var suppressesAutoFocus = false
     private var findBar: PageFindBar?
     private var pageURL: URL?
     private var borrowedStatus: NSTextField?
@@ -2095,15 +2105,52 @@ final class EmbeddedBrowserPageContainer: NSView {
         if restoreFocus, let web = mountedWebView, web.superview === self { window?.makeFirstResponder(web) }
     }
 
-    func update(session: EmbeddedBrowserSession, tabID: UUID, webView: WKWebView, interactionBlocked: Bool) {
+    private var isPageFocused: Bool {
+        guard let responder = window?.firstResponder as? NSView else { return false }
+        return responder === mountedWebView || responder.isDescendant(of: self)
+    }
+
+    @discardableResult
+    func focusPageIfAllowed(webView: WKWebView, session: EmbeddedBrowserSession, tabID: UUID, clearCommandFocus: Bool = false) -> Bool {
+        guard !interactionBlocked,
+              let window,
+              !isHiddenOrHasHiddenAncestor,
+              webView === mountedWebView,
+              webView.superview === self,
+              window.attachedSheet == nil,
+              window.sheetParent == nil else { return false }
+        if clearCommandFocus {
+            session.clearCommandFocusForTabSwitch(tabID)
+        }
+        guard webView.acceptsFirstResponder else { return false }
+        return window.makeFirstResponder(webView)
+    }
+
+    private func applyPendingOrPreservedFocus(for tabID: UUID, webView: WKWebView,
+                                              session: EmbeddedBrowserSession, hadPageFocus: Bool) {
+        guard !interactionBlocked, window != nil, webView.superview === self else { return }
+        let requestedFocus = session.consumePendingHumanFocus(for: tabID)
+        guard requestedFocus || (hadPageFocus && !suppressesAutoFocus) else { return }
+        _ = focusPageIfAllowed(webView: webView, session: session, tabID: tabID, clearCommandFocus: requestedFocus)
+    }
+
+    func update(session: EmbeddedBrowserSession, tabID: UUID, webView: WKWebView,
+                interactionBlocked: Bool, suppressesAutoFocus: Bool) {
+        self.interactionBlocked = interactionBlocked
+        self.suppressesAutoFocus = suppressesAutoFocus
         if mountedWebView !== webView {
+            let hadPageFocus = isPageFocused
             detach()
             self.session = session
             mountedTabID = tabID
             mountedWebView = webView
-            if window != nil { try? session.presentTab(tabID, in: self) }
+            if window != nil {
+                try? session.presentTab(tabID, in: self)
+                applyPendingOrPreservedFocus(for: tabID, webView: webView, session: session, hadPageFocus: hadPageFocus)
+            }
+        } else if window != nil {
+            applyPendingOrPreservedFocus(for: tabID, webView: webView, session: session, hadPageFocus: false)
         }
-        self.interactionBlocked = interactionBlocked
         if interactionBlocked || pageURL != webView.url || webView.superview !== self { closePageFind() }
         pageURL = webView.url
         if interactionBlocked { relinquishPageFocus() }
@@ -2114,8 +2161,14 @@ final class EmbeddedBrowserPageContainer: NSView {
         guard let session, let mountedTabID else { return }
         // SwiftUI can update the outgoing split item after its replacement has
         // mounted the same tab. A detached item must never take that page back.
-        if window == nil { session.detachPresentedTab(mountedTabID, from: self) }
-        else { try? session.presentTab(mountedTabID, in: self) }
+        if window == nil {
+            session.detachPresentedTab(mountedTabID, from: self)
+        } else {
+            try? session.presentTab(mountedTabID, in: self)
+            if let webView = mountedWebView {
+                applyPendingOrPreservedFocus(for: mountedTabID, webView: webView, session: session, hadPageFocus: false)
+            }
+        }
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
