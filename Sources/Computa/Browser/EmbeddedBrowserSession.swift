@@ -1249,7 +1249,7 @@ final class EmbeddedBrowserSession {
     }
 
     private func createTab(url: URL? = nil, select: Bool, modelOwned: Bool, toolOwned: Bool = false,
-                           requestsMobileSite: Bool = false, workspaceID: UUID = UUID(), isolatedChatGPTStore: WKWebsiteDataStore? = nil, kimiProfile: KimiProfile? = nil, waking: EmbeddedBrowserTab? = nil) throws -> UUID {
+                           requestsMobileSite: Bool = false, workspaceID: UUID = UUID(), isolatedChatGPTStore: WKWebsiteDataStore? = nil, kimiProfile: KimiProfile? = nil, waking: EmbeddedBrowserTab? = nil, linkSourcePage: UUID? = nil) throws -> UUID {
         do {
             guard !isShutdown else { throw Failure.sessionClosed }
             guard !(modelOwned || toolOwned) || occupiedAgentSlots < maximumAgentTabs else { throw Failure.tabLimit(maximumAgentTabs) }
@@ -1280,7 +1280,8 @@ final class EmbeddedBrowserSession {
             configuration.defaultWebpagePreferences.allowsContentJavaScript = true
             let entry = try registerTab(configuration: configuration, select: select, modelOwned: modelOwned, toolOwned: toolOwned,
                                         usesIsolatedChatGPTProfile: isolatedChatGPTStore != nil, kimiProfileID: kimiProfile?.id,
-                                        requestsMobileSite: requestsMobileSite, workspaceID: workspaceID, waking: waking)
+                                        requestsMobileSite: requestsMobileSite, workspaceID: workspaceID, waking: waking,
+                                        linkSourcePage: linkSourcePage)
             if toolOwned { mountModelView(entry) }
             // Empty tabs intentionally do not load a homepage or trigger any network request.
             if let url {
@@ -1295,7 +1296,7 @@ final class EmbeddedBrowserSession {
 
     private func registerTab(configuration: WKWebViewConfiguration, select: Bool, modelOwned: Bool, toolOwned: Bool = false,
                              popupOpenerTabID: UUID? = nil, usesIsolatedChatGPTProfile: Bool = false,
-                             kimiProfileID: UUID? = nil, requestsMobileSite: Bool = false, workspaceID: UUID = UUID(), waking: EmbeddedBrowserTab? = nil) throws -> Entry {
+                             kimiProfileID: UUID? = nil, requestsMobileSite: Bool = false, workspaceID: UUID = UUID(), waking: EmbeddedBrowserTab? = nil, linkSourcePage: UUID? = nil) throws -> Entry {
         guard !isShutdown else { throw Failure.sessionClosed }
         guard exclusiveCookieMaintenance == nil else { throw Failure.cookieMaintenancePending }
         if popupOpenerTabID != nil, entries.values.lazy.filter({ $0.tab.isPopup }).count >= maximumPopups {
@@ -1357,12 +1358,36 @@ final class EmbeddedBrowserSession {
         if waking == nil { tabs.append(tab) }
         // Inactive creation stays inactive, including the first inference tab.
         if waking == nil && !modelOwned && !toolOwned {
-            onWorkspaceTabOpened?(tab.workspaceID, popupOpenerTabID.flatMap { entries[$0]?.tab.workspaceID })
+            onWorkspaceTabOpened?(tab.workspaceID, linkSourcePage ?? popupOpenerTabID.flatMap { entries[$0]?.tab.workspaceID })
         }
         if select { updateSelection(to: tab.id) }
         observe(entry)
         if !modelOwned { errorMessage = nil }
         return entry
+    }
+
+    /// WebKit reports a primary mouse click as button 1 in a navigation action
+    /// (unlike NSEvent.buttonNumber). Scripted DOM activations are not gestures.
+    /// Cancel at the policy boundary for both in-frame and target=_blank links:
+    /// the original page must neither navigate nor open a second, OAuth-style popup.
+    fileprivate func openModifiedLink(_ action: WKNavigationAction, from view: WKWebView, tabID: UUID) -> Bool {
+        let keys = action.modifierFlags.intersection([.command, .shift, .control, .option])
+        guard action.navigationType == .linkActivated, action.buttonNumber == 1,
+              keys == [.command] || keys == [.command, .shift], !action.shouldPerformDownload,
+              action.request.httpMethod == "GET", let url = action.request.url,
+              let source = entries[tabID], source.view === view,
+              source.isAvailableToBrowserTools, !source.isToolOwned,
+              source.toolRenderLeases.isEmpty, source.toolPopupContext?.documentID != source.humanCommittedDocumentID
+        else { return false }
+        do {
+            // A fresh top-level GET in the regular human profile. No script
+            // opener, form body, popup lifecycle, or cross-window focus transfer.
+            _ = try createTab(url: url, select: keys.contains(.shift), modelOwned: false,
+                              requestsMobileSite: source.tab.requestsMobileSite, linkSourcePage: source.tab.workspaceID)
+        } catch {
+            report(error.localizedDescription, tabID: tabID)
+        }
+        return true
     }
 
     fileprivate func createPopup(from source: WKWebView, tabID: UUID,
@@ -5374,6 +5399,10 @@ private final class EmbeddedBrowserDelegate: NSObject, WKNavigationDelegate, WKU
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
                  decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void) {
         guard session?.owns(webView, tabID: tabID) == true else { decisionHandler(.cancel); return }
+        if session?.openModifiedLink(navigationAction, from: webView, tabID: tabID) == true {
+            decisionHandler(.cancel)
+            return
+        }
         session?.observeGeminiNavigationRequest(navigationAction.request,
             isMainFrame: navigationAction.targetFrame?.isMainFrame == true, view: webView, tabID: tabID)
         if navigationAction.targetFrame?.isMainFrame ?? true {

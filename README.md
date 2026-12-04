@@ -10,6 +10,8 @@ Drag **Kolmogor** from the disk image into **Applications**. Open the app and us
 
 When the browser fills the window, press **⇧⌘B** to bring back your agent conversation. Press it again to give the browser the space back, leaving just the agent icons. **⌘B** still changes only the sidebar width.
 
+In a webpage, **⌘-click** a link to open it in a background tab in the same window. **⌘⇧-click** opens the tab and switches to it.
+
 Under **Settings → Browser**, choose horizontal or vertical browser pane tabs. The address bar shortens HTTPS addresses at rest; select it to edit or copy the full URL. Hover over the address and choose the sliders button for connection details, the types of data WebKit stores for the site, and site-specific password prompt settings.
 
 Browser tabs start at 100%. Pages can reflow as the pane changes size, but cannot change Kolmogor’s zoom by changing their content. For a wide page, choose **View → Fit Page to Pane**: Kolmogor measures the page once and fits that width as you resize the pane. This fit ends when a new document loads or you use a zoom shortcut. **⌘0** returns to actual size.
