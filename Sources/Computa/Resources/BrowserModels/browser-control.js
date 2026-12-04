@@ -606,19 +606,72 @@ const hitTestFailureDiagnostic = (rect, hit) => {
     return {reason,centerX,centerY,hitTag,hitRole,relation};
   } catch { return null; } // Diagnostics cannot replace the original rejection.
 };
-const requireUnobstructed = () => {
+const coveringOverlayRoles = new Set(['dialog','alertdialog','listbox','option','menu','menuitem','tooltip']);
+const hitCoveredByOverlay = hit => {
+  for (let node = hit; node && node !== document.documentElement; node = node.parentElement) {
+    if (node === element || node.contains(element)) return false;
+    if (node.tagName === 'DIALOG') return true;
+    const raw = node.getAttribute?.('role');
+    if (typeof raw === 'string' && raw.length <= 100) {
+      const role = trim(raw).split(' ')[0].toLowerCase();
+      if (coveringOverlayRoles.has(role)) return true;
+    }
+  }
+  return false;
+};
+const probeHit = allowFallback => {
   const rect = element.getBoundingClientRect();
-  const hit = document.elementFromPoint(rect.left + rect.width/2, rect.top + rect.height/2);
-  if (rect.width <= 0 || rect.height <= 0 || !hit || (hit !== element && !element.contains(hit))) {
-    actionHitTest = hitTestFailureDiagnostic(rect, hit);
+  const cx = rect.left + rect.width/2, cy = rect.top + rect.height/2;
+  const centerHit = document.elementFromPoint(cx, cy);
+  if (rect.width > 0 && rect.height > 0 && centerHit && (centerHit === element || element.contains(centerHit))) {
+    return {ok:true, hit:centerHit, x:cx, y:cy};
+  }
+  const finite = [rect.left, rect.top, rect.width, rect.height, rect.right, rect.bottom, cx, cy].every(Number.isFinite);
+  if (!allowFallback || !finite || rect.width <= 0 || rect.height <= 0 || (centerHit && hitCoveredByOverlay(centerHit))) {
+    return {ok:false, rect, hit:centerHit};
+  }
+  // When a control is partially clipped by the viewport or edge-overlapped by a
+  // non-overlay layout element (never a covering dialog/listbox/option/menu/tooltip),
+  // probe a bounded grid inside its visible viewport intersection.
+  const left = Math.max(0, rect.left), top = Math.max(0, rect.top);
+  const right = Math.min(innerWidth, rect.right), bottom = Math.min(innerHeight, rect.bottom);
+  const w = right - left, h = bottom - top;
+  if (w > 0 && h > 0) {
+    for (const [fx, fy] of [[0.5,0.5],[0.2,0.5],[0.8,0.5],[0.1,0.5],[0.9,0.5],[0.5,0.25],[0.5,0.75]]) {
+      const px = left + w * fx, py = top + h * fy;
+      if (px === cx && py === cy) continue;
+      const hit = document.elementFromPoint(px, py);
+      if (hit && (hit === element || element.contains(hit))) return {ok:true, hit, x:px, y:py};
+    }
+  }
+  return {ok:false, rect, hit:centerHit};
+};
+const centerInsideViewport = rect => {
+  const cx = rect.left + rect.width/2, cy = rect.top + rect.height/2;
+  return [cx, cy].every(Number.isFinite) && cx >= 0 && cx < innerWidth && cy >= 0 && cy < innerHeight;
+};
+const requireUnobstructed = () => {
+  const probe = probeHit(true);
+  if (!probe.ok) {
+    actionHitTest = hitTestFailureDiagnostic(probe.rect, probe.hit);
     rejectAction('element_obstructed');
   }
+  return probe;
 };
 const current = revalidateElement();
-actionStage = 'scroll';
-element.scrollIntoView({block:'center',inline:'center'});
+// Avoid scrolling already-unobstructed controls, which can shift fixed/sticky
+// toolbars or overflow-clipped dropdown containers under neighboring layout.
 actionStage = 'initial_hit_test';
-requireUnobstructed();
+let hitResult = probeHit(false);
+if (!hitResult.ok && centerInsideViewport(hitResult.rect)) {
+  hitResult = probeHit(true);
+}
+if (!hitResult.ok) {
+  actionStage = 'scroll';
+  element.scrollIntoView({block:'center',inline:'center'});
+  actionStage = 'initial_hit_test';
+  hitResult = requireUnobstructed();
+}
 let constraintFeedback = null;
 let fileHandedOff = false;
 if (input.operation === 'press') {
@@ -643,10 +696,51 @@ if (input.operation === 'press') {
     seen.add(id);
     fields.push({backendNodeID:id, issues:constraints.issues});
   };
+  const resolveDispatchTarget = hit => {
+    if (!hit || hit === element || !element.contains(hit)) return element;
+    for (let node = hit; node && node !== element; node = node.parentElement) {
+      if (['BUTTON','INPUT','SELECT','TEXTAREA'].includes(node.tagName)
+          || (node.tagName === 'A' && node.hasAttribute('href'))) return element;
+    }
+    return hit;
+  };
+  const resolveClickTarget = target => {
+    for (let node = target; node && node !== element; node = node.parentElement) {
+      if (typeof node.click === 'function') return node;
+    }
+    return element;
+  };
+  // Emit the standard browser pointer/mouse press sequence at the verified hit
+  // point so pointerdown/mousedown/mouseup widgets (menubars, custom menus,
+  // combobox options, Radix/React-Aria/Closure controls) activate reliably,
+  // stopping early if an earlier phase removes or hides the control.
+  const dispatchPress = () => {
+    const target = resolveDispatchTarget(hitResult.hit);
+    const liveTarget = () => target.isConnected && element.contains(target) ? target : element;
+    const base = {bubbles:true, cancelable:true, composed:true, view:window,
+      clientX:hitResult.x, clientY:hitResult.y, button:0, detail:1};
+    const down = {...base, buttons:1};
+    const up = {...base, buttons:0};
+    if (typeof PointerEvent === 'function') {
+      liveTarget().dispatchEvent(new PointerEvent('pointerdown', {...down, pointerId:1, pointerType:'mouse', isPrimary:true}));
+    }
+    if (element.isConnected && visible(element)) {
+      liveTarget().dispatchEvent(new MouseEvent('mousedown', down));
+    }
+    if (element.isConnected && visible(element) && typeof PointerEvent === 'function') {
+      liveTarget().dispatchEvent(new PointerEvent('pointerup', {...up, pointerId:1, pointerType:'mouse', isPrimary:true}));
+    }
+    if (element.isConnected && visible(element)) {
+      liveTarget().dispatchEvent(new MouseEvent('mouseup', up));
+    }
+    if (element.isConnected && visible(element)) {
+      resolveClickTarget(liveTarget()).click();
+    }
+  };
   if (form) window.addEventListener('invalid', invalid, true);
   actionStage = 'press_dispatch';
   try {
-    if (!input.upload) element.click();
+    if (!input.upload) dispatchPress();
     else {
       // Observe only a file input activated synchronously by this one approved
       // press. Never search the page for a hidden field or leave a grant armed.
@@ -663,7 +757,7 @@ if (input.operation === 'press') {
         picker = field;
       };
       window.addEventListener('click', intercept, true);
-      try { element.click(); } finally { window.removeEventListener('click', intercept, true); }
+      try { dispatchPress(); } finally { window.removeEventListener('click', intercept, true); }
       if (picker && !ambiguous && samePage() && picker.isConnected && picker.type === 'file' &&
           !picker.matches(':disabled,[aria-disabled="true"],[webkitdirectory]') && !picker.files.length) {
         const accept = picker.accept.toLowerCase().split(',').map(s => s.trim()).filter(Boolean);
@@ -709,9 +803,11 @@ if (input.operation === 'press') {
     setter.call(element,input.text);
   } else element.textContent = input.text;
   actionStage = 'input_event';
-  element.dispatchEvent(new Event('input',{bubbles:true}));
+  element.dispatchEvent(typeof InputEvent === 'function'
+    ? new InputEvent('input', {bubbles:true, composed:true, inputType:input.text ? 'insertText' : 'deleteContentBackward', data:input.text || null})
+    : new Event('input', {bubbles:true, composed:true}));
   actionStage = 'change_event';
-  element.dispatchEvent(new Event('change',{bubbles:true}));
+  element.dispatchEvent(new Event('change', {bubbles:true, composed:true}));
 }
 return {dispatched:true, noReplay:true, constraintFeedback, ...(input.upload ? {fileHandedOff} : {})};
 
