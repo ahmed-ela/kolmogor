@@ -183,7 +183,7 @@ struct ComputerReadEvidence: Codable, Equatable, Sendable {
 
     private static func fingerprint<T: Encodable>(_ value: T) throws -> String {
         let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
-        return SHA256.hash(data: try encoder.encode(value)).map { String(format: "%02x", $0) }.joined()
+        return SHA256.hash(data: try encoder.encode(value)).toolResultHex
     }
 
     private static func validate(_ receipt: SemanticReadReceipt) throws {

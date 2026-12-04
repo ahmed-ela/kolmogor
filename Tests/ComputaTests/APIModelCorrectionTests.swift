@@ -17,6 +17,20 @@ final class APIModelCorrectionTests: XCTestCase {
         try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
             .filter { $0.pathExtension == "json" }.map { try JSONDecoder().decode(APIModelCorrectionAccounting.Record.self, from: Data(contentsOf: $0)) }
     }
+    func testOpaqueStringsCannotHideOrInventAKeyAtTheClosingQuote() throws {
+        for count in [0, 1, 2, 3, 64, 127, 128, 129, 1024] {
+            for n in 0..<8 {
+                let text = String(repeating: "x", count: count) + String(repeating: "\\", count: n)
+                    + "\",\"outer\":false,\"é🙂" + String(repeating: "\\", count: n)
+                let token = String(decoding: try JSONEncoder().encode(text), as: UTF8.self)
+                func data(_ tail: String) -> Data { Data(("{\"outer\":" + token + "," + tail + "}").utf8) }
+                XCTAssertTrue(APIModelCorrectionJSON.isUnambiguous(data("\"index\":2")))
+                XCTAssertEqual(APIModelCorrectionJSON.rejectionDiagnostic(data("\"\\u006futer\":2"))?.reason, .duplicateKey)
+                XCTAssertFalse(APIModelCorrectionJSON.isUnambiguous(data("\"index\":1.5")))
+            }
+        }
+    }
+
     func testJSONCorrectionEligibilityScopesCreatedLexemesToEnvelopeAndPreservesNestedDuplicateAndCounterGuards() throws {
         // Matches the documented response shape without requiring a provider ID.
         let documented = Data(#"{"created":1775679664,"time_info":{"queue_time":0.000630072,"prompt_time":0.006339716,"completion_time":0.01440533,"total_time":0.022999626968,"created":1775679664.285658}}"#.utf8)

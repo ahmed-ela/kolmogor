@@ -34,8 +34,9 @@ actor WorkflowBenchmarkTransport: WebModelTransport {
     private let fixture: WorkflowBenchmarkFixture
     private let scenario: Scenario
     private var token: String?
-    private var documentGeneration: String?
     private var submitted = false
+    private var completedPoll = false
+    private var leasePrompts = Set<Data>()
     private var reply = ""
     private var receiptValue = Receipt()
     private var pending: ExpectedCall?
@@ -66,20 +67,30 @@ actor WorkflowBenchmarkTransport: WebModelTransport {
                 try WorkflowBenchmarkFailure.require(token == nil, "A new website page started before the prior lease closed")
                 let created = UUID().uuidString.lowercased()
                 token = created
-                documentGeneration = UUID().uuidString.lowercased()
                 submitted = false
+                completedPoll = false
+                leasePrompts.removeAll()
                 receiptValue.createdTokens.append(created)
                 receiptValue.starts += 1
                 result = ["sessionToken": created, "state": "ready"]
             case "webProviderSend":
-                try WorkflowBenchmarkFailure.require(!submitted, "A website lease submitted more than once")
+                // Gemini keeps one lease for the whole turn. Only a distinct
+                // prompt after a completed poll can advance that lease.
+                let prompt = try XCTUnwrap(input["prompt"])
+                try WorkflowBenchmarkFailure.require(!submitted || (activeProvider == "gemini" && completedPoll),
+                    "A website lease submitted before its previous response completed")
+                try WorkflowBenchmarkFailure.require(leasePrompts.insert(Data(prompt.utf8)).inserted,
+                    "A website lease replayed a submitted prompt")
                 submitted = true
+                completedPoll = false
                 let request = try InferenceRequest(params: params)
                 receiptValue.requestModels.append(request.prepared.model)
                 reply = try nextReply(request)
                 receiptValue.sends += 1
                 result = ["state": "running"]
             case "webProviderPoll":
+                try WorkflowBenchmarkFailure.require(submitted, "A website lease polled before Send")
+                completedPoll = !receiptValue.readyToInterrupt
                 result = receiptValue.readyToInterrupt
                     ? ["state": "running"] : ["state": "complete", "text": reply]
             case "webProviderFinish":
@@ -90,17 +101,18 @@ actor WorkflowBenchmarkTransport: WebModelTransport {
                 result = ["cleanup": "not_created"]
             default: throw WorkflowBenchmarkFailure("Unexpected website operation: \(operation)")
             }
-            if let token, let documentGeneration {
+            if let token {
                 result["sessionToken"] = token
-                result["sequence"] = submitted ? 1 : 0
-                result["modelProofContext"] = ["documentGeneration": documentGeneration,
-                    "sequence": submitted ? 1 : 0, "baselineResponseCount": 0,
-                    "responseCount": result["state"] as? String == "complete" ? 1 : 0,
-                    "firstUserFingerprint": submitted ? String(repeating: "a", count: 64) : ""]
+                // Only this scripted transport knows how it produced its reply.
+                // The shared fixture binds the lease to the actual Send bytes.
+                if activeProvider == "chatgpt", operation == "webProviderPoll",
+                   result["state"] as? String == "complete" {
+                    result["completionEvidence"] = ["codeStructure": [
+                        "selectedExtraction": "raw_code", "extractionReason": "accepted_literal_code"]]
+                }
                 if ["webProviderFinish", "webProviderCancel"].contains(operation) {
                     receiptValue.closedTokens.append(token)
                     self.token = nil
-                    self.documentGeneration = nil
                 }
             }
         } catch {

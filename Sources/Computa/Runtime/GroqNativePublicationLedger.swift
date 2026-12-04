@@ -538,5 +538,5 @@ final class GroqNativePublicationLedger: @unchecked Sendable {
               range.count <= maximumLiteralBytes else { return nil }
         return data.subdata(in: range)
     }
-    private static func sha(_ data: Data) -> String { SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() }
+    private static func sha(_ data: Data) -> String { SHA256.hash(data: data).toolResultHex }
 }

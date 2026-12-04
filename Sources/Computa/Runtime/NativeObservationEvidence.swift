@@ -97,6 +97,6 @@ enum NativeObservationEvidence {
         // Hash delimiters via JSON framing; identifiers and document URLs may
         // contain arbitrary punctuation and must not collide by concatenation.
         let data = try JSONEncoder().encode([document, identifier])
-        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        return SHA256.hash(data: data).toolResultHex
     }
 }

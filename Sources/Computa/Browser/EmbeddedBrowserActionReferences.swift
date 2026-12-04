@@ -44,7 +44,7 @@ struct BrowserWorkspaceDocument: Sendable {
         let bytes = try file.read(upToCount: limit + 1) ?? Data()
         guard bytes.count == info.st_size else { throw invalid }
         return .init(path: path, name: name, mime: mime, origin: origin,
-            digest: SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined(), bytes: bytes)
+            digest: SHA256.hash(data: bytes).toolResultHex, bytes: bytes)
     }
 }
 

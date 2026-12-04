@@ -2215,21 +2215,7 @@ actor BrowserTabSessionBroker {
     /// Offsets refer to raw UTF-8, while the budget includes escaping. Splitting
     /// on scalar boundaries preserves valid Unicode without copying a tail.
     private func fieldPrefix(_ value: String, startUTF8: Int, escapedByteLimit: Int) -> (text: String, end: Int) {
-        let utf8 = value.utf8
-        guard let byteIndex = utf8.index(utf8.startIndex, offsetBy: startUTF8, limitedBy: utf8.endIndex),
-              let index = byteIndex.samePosition(in: value.unicodeScalars) else { return ("", startUTF8) }
-        var text = ""
-        var rawBytes = startUTF8
-        var escapedBytes = 0
-        for scalar in value.unicodeScalars[index...] {
-            let piece = String(scalar)
-            let cost = quote(piece).utf8.count - 2
-            guard escapedBytes + cost <= escapedByteLimit else { break }
-            text += piece
-            rawBytes += piece.utf8.count
-            escapedBytes += cost
-        }
-        return (text, rawBytes)
+        BrowserFieldEncoding.prefix(value, startUTF8: startUTF8, limit: escapedByteLimit)
     }
 
     // Tokens are native UUIDs: each suffix, including JSON escaping, is <64
@@ -2571,19 +2557,7 @@ actor BrowserTabSessionBroker {
     private static let incompleteCaptureRecovery = "CAPTURE_LIMIT source incomplete; cursors cover captured rows only. Use relevant shown controls. For missing controls, one fresh overview without query/cursor; avoid unchanged reads. Unresolved capture is not relay/access failure. Never replay input."
 
     private func quote(_ value: String) -> String {
-        var result = "\""
-        for scalar in value.unicodeScalars {
-            switch scalar.value {
-            case 34: result += "\\\""
-            case 92: result += "\\\\"
-            case 10: result += "\\n"
-            case 13: result += "\\r"
-            case 9: result += "\\t"
-            case 0..<32: result += String(format: "\\u%04x", scalar.value)
-            default: result.unicodeScalars.append(scalar)
-            }
-        }
-        return result + "\""
+        BrowserFieldEncoding.quote(value)
     }
 
 }

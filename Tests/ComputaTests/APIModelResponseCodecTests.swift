@@ -4236,6 +4236,27 @@ final class APIModelResponseCodecTests: XCTestCase {
         XCTAssertFalse(req.tools[0].requiresUnambiguousArguments)
     }
 
+    func testLargeLiteralEditDeliveryPreservesEscapedPatchBytes() throws {
+        let definition: [String: Any] = ["type": "namespace", "name": "functions", "tools": [nativePatch(environments: false)]]
+        let req = try request(["tools": [definition]], provider: literalPatchProvider(), toolNaming: .semantic)
+        let literal = "*** Begin Patch\n*** Add File: /tmp/fixture\n"
+            + String(repeating: "+let text = \"a long edit with UTF-8 é, escaped backslash \\\\ and quote \\\"\"\n", count: 512)
+            + "*** End Patch"
+        let arguments = String(decoding: try JSONSerialization.data(withJSONObject: ["input": literal]), as: UTF8.self)
+        let response = try correctionResult(req, arguments: arguments)
+        let benchmark = ProcessInfo.processInfo.environment["KOLMOGOR_TOOL_TIMINGS"] == "1"
+        var times = [Double]()
+        for _ in 0..<(benchmark ? 12 : 1) {
+            let start = DispatchTime.now().uptimeNanoseconds
+            let reply = try APIModelResponseCodec.decode(response, request: req)
+            times.append(Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6)
+            let item = try XCTUnwrap((reply.response["output"] as? [[String: Any]])?.first)
+            XCTAssertEqual(item["name"] as? String, "apply_patch")
+            XCTAssertEqual(Data(try XCTUnwrap(item["input"] as? String).utf8), Data(literal.utf8))
+        }
+        if benchmark { print("TOOL_TIMINGS edit_delivery_ms \(Array(times.dropFirst()))") }
+    }
+
     func testQwenAlibabaLiteralPatchForwardsEveryInputByteWithoutParsingOrRepair() throws {
         for naming: APIModelResponseCodec.ToolNaming in [.legacy, .semantic] {
             for environments in [false, true] {

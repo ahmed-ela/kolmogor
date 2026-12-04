@@ -168,7 +168,7 @@ enum BrowserActionVerification {
                       binding.documentEpoch.uuidString, snapshot.loaderID,
                       snapshot.documentURL.absoluteString]
         guard let data = try? JSONEncoder().encode(fields) else { return nil }
-        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        return SHA256.hash(data: data).toolResultHex
     }
 
     private static let maximumTextBytes = 8_192
@@ -543,7 +543,7 @@ enum BrowserActionVerification {
     }
 
     private static func fingerprint(_ value: String) -> String {
-        SHA256.hash(data: Data(value.utf8)).map { String(format: "%02x", $0) }.joined()
+        SHA256.hash(data: Data(value.utf8)).toolResultHex
     }
 
     private static func isFingerprint(_ value: String) -> Bool {

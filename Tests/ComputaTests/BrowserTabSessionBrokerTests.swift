@@ -1,4 +1,5 @@
 import AutomationCore
+import CryptoKit
 import Foundation
 import XCTest
 @testable import Computa
@@ -35,6 +36,42 @@ func compactMailboxFixtureNodes(message: String = "Please confirm Tuesday at 10:
 }
 
 final class BrowserTabSessionBrokerTests: XCTestCase {
+    func testToolEncodingsAgreeByteForByteWithWireFormatAtScalarBoundaries() {
+        let text = String((0..<128).map { Character(Unicode.Scalar($0)!) }) + "é漢🙂e\u{301}"
+        func reference(_ s: Unicode.Scalar) -> String {
+            switch s.value {
+            case 9: return "\\t"
+            case 10: return "\\n"
+            case 13: return "\\r"
+            case 34: return "\\\""
+            case 92: return "\\\\"
+            case 0..<32: return String(format: "\\u%04x", s.value)
+            default: return String(s)
+            }
+        }
+        let expected = "\"" + text.unicodeScalars.map(reference).joined() + "\""
+        XCTAssertEqual(Data(BrowserFieldEncoding.quote(text).utf8), Data(expected.utf8))
+        var offset = 0
+        for i in text.unicodeScalars.indices {
+            for limit in [0, 1, 2, 3, 4, 5, 6, 7, 31, 1000] {
+                var budget = limit, wanted = ""
+                for s in text.unicodeScalars[i...] {
+                    let cost = reference(s).utf8.count
+                    guard budget >= cost else { break }
+                    budget -= cost; wanted.unicodeScalars.append(s)
+                }
+                let got = BrowserFieldEncoding.prefix(text, startUTF8: offset, limit: limit)
+                XCTAssertEqual(Data(got.text.utf8), Data(wanted.utf8))
+                XCTAssertEqual(got.end, offset + wanted.utf8.count)
+            }
+            offset += text.unicodeScalars[i].utf8.count
+        }
+        for size in [0, 1, 16, 63, 64, 65, 4096] {
+            let digest = SHA256.hash(data: Data((0..<size).map { UInt8(truncatingIfNeeded: $0) }))
+            XCTAssertEqual(digest.toolResultHex, digest.map { String(format: "%02x", $0) }.joined())
+        }
+    }
+
     func testOverviewChoicesKeepFirstActionAndReadableSampleWithinCompactBudgetWithoutLosingPagination() async throws {
         for role in ["option", "menuitem", "menuitemcheckbox", "menuitemradio"] {
             let fixture=try await BrowserBrokerTestFixture.make()
@@ -2680,6 +2717,29 @@ final class BrowserTabSessionBrokerTests: XCTestCase {
             bundleIdentifier: "com.ahmedelamin.LocalCodex", read: .init(view: .content))
         XCTAssertEqual(fresh.snapshot.elements.map(\.label), ["New live passage"])
         await fixture.assertNoInput()
+    }
+
+    func testLongBrowserReadTimingsKeepExactReceiptAndField() async throws {
+        let fixture = try await BrowserBrokerTestFixture.make()
+        let field = String(repeating: "article text é 🐈 \\\t\" \u{0001}\n", count: 550)
+        try await fixture.transport.replaceNodes(targetID: fixture.observation.binding.targetID,
+            nodes: [semanticNode(0, role: "StaticText", name: field)])
+        let benchmark = ProcessInfo.processInfo.environment["KOLMOGOR_TOOL_TIMINGS"] == "1"
+        var times = [Double]()
+        for _ in 0..<(benchmark ? 12 : 1) {
+            let start = DispatchTime.now().uptimeNanoseconds
+            let read = try await fixture.broker.snapshot(taskKey: "task-a", binding: fixture.observation.binding,
+                bundleIdentifier: "com.ahmedelamin.LocalCodex", read: .init(view: .content))
+            times.append(Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6)
+            let exposure = try XCTUnwrap(read.snapshot.readReceipt?.exposures.first)
+            XCTAssertEqual(exposure.startUTF8, 0)
+            XCTAssertEqual(exposure.totalUTF8, field.utf8.count)
+            let row = try XCTUnwrap(read.snapshot.presentation?.rows.first)
+            let actual = try renderedJSONField("label", in: row.text)
+            XCTAssertEqual(Array(actual.utf8), Array(field.utf8.prefix(exposure.endUTF8)))
+            XCTAssertNotNil(read.snapshot.nextCursor)
+        }
+        if benchmark { print("TOOL_TIMINGS browser_read_ms \(Array(times.dropFirst()))") }
     }
 
     func testLongFieldContinuationReconstructsExactUnicodeAndEscapedBytesWithBoundedOutput() async throws {

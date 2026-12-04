@@ -86,7 +86,8 @@ final class RuntimeWorkflowBenchmarkTests: XCTestCase {
             // one payload even when this workflow only dispatches file/terminal tools.
             await runtime.configureEmbeddedBrowserTools(
                 EmbeddedBrowserToolController(transport: InertRuntimeBrowser()))
-            await runtime.configureEmbeddedWebModelTransport(transport)
+            await runtime.configureEmbeddedWebModelTransport(
+                WebsiteInferenceFixtureTransport(transport, defaultChatChoice: syntheticChatGPTChoice))
             try await runtime.configureWorkspace(path: fixture.project.path, forTaskID: taskID)
             try await runtime.submit(prompt: "Complete this disposable coding workflow and verify every result.",
                 toTaskID: taskID, modelID: model)
@@ -106,10 +107,11 @@ final class RuntimeWorkflowBenchmarkTests: XCTestCase {
             try WorkflowBenchmarkFailure.require(receipt.failure == nil,
                 "Scripted inference oracle rejected the real result: \(receipt.failure ?? "unknown")")
             try WorkflowBenchmarkFailure.require(audit.errors.isEmpty, "Native runtime errors: \(audit.errors.joined(separator: "; "))")
-            XCTAssertEqual(receipt.starts, receipt.sends)
+            let expectedLeases = model == LocalModelCatalog.geminiBrowserModelID ? 1 : receipt.sends
+            XCTAssertEqual(receipt.starts, expectedLeases)
             XCTAssertEqual(Set(receipt.createdTokens).count, receipt.starts)
             XCTAssertEqual(receipt.closedTokens, receipt.createdTokens,
-                "Every inference must close its exact website lease before the next tool continuation")
+                "Every created lease must close exactly once")
             if startupDelaySeconds > 0 {
                 XCTAssertGreaterThan(receipt.serverReadinessPolls, 0)
                 if scenario == .workflow { XCTAssertGreaterThan(receipt.interactiveReadinessPolls, 0) }
@@ -124,7 +126,7 @@ final class RuntimeWorkflowBenchmarkTests: XCTestCase {
                     "Each tool envelope's commentary must survive the real App Server without ending the turn")
                 XCTAssertEqual(receipt.sends, 13 + receipt.readinessPolls)
                 XCTAssertEqual(receipt.matchedOutputs, 12 + receipt.readinessPolls)
-                XCTAssertEqual(receipt.finishes, 13 + receipt.readinessPolls)
+                XCTAssertEqual(receipt.finishes, expectedLeases)
                 XCTAssertEqual(receipt.cancels, 0)
                 _ = try fixture.verifyCommittedOutcome()
                 try fixture.verifyServerClosed()
