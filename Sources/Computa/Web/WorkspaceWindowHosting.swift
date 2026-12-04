@@ -350,35 +350,86 @@ final class WorkspaceWindowHosting: NSObject {
         state.workspaceWindows.withWindow(host.tabs) { state.toggleAgentPane() }
     }
 
-    @discardableResult
-    func findInFocusedPane(in window: NSWindow?) -> Bool {
-        guard let window, let state, let host = shortcutHost(in: window), let chat = host.sidebar else { return false }
-        return state.workspaceWindows.withWindow(host.tabs) {
-            let page = state.shouldPresentBrowserPane ? state.displayedBrowserTab.flatMap { state.browserSession.webView(for: $0.id) } : nil
-            // A leased or hidden page is not a user-visible browser target.
-            let container = (page?.superview as? EmbeddedBrowserPageContainer).flatMap {
-                $0.window === window && !$0.isHiddenOrHasHiddenAncestor ? $0 : nil
+    private enum FindTarget {
+        case browserPage(container: EmbeddedBrowserPageContainer, page: WKWebView)
+        case browserChrome(container: EmbeddedBrowserPageContainer)
+        case chat(chat: WKWebView, taskID: String, container: EmbeddedBrowserPageContainer?)
+    }
+
+    private func resolveFindTarget(in window: NSWindow, host: Host, state: AppState) -> FindTarget? {
+        guard let chat = host.sidebar else { return nil }
+        let displayedTab = state.shouldPresentBrowserPane ? state.displayedBrowserTab : nil
+        let page = displayedTab.flatMap { state.browserSession.webView(for: $0.id) }
+        // A leased or hidden page is not a user-visible browser target.
+        let container = (page?.superview as? EmbeddedBrowserPageContainer).flatMap {
+            $0.window === window && !$0.isHiddenOrHasHiddenAncestor ? $0 : nil
+        }
+        let owner = findFocusOwner(in: window)
+        let browserOnly = host.tabs.isBrowserExpanded || host.tabs.showsPrimaryBrowser
+        let wantsPage: Bool
+        if browserOnly { wantsPage = true }
+        else if let owner, owner === host.focusAtClick { wantsPage = host.lastClickInBrowser && state.shouldPresentBrowserPane }
+        else if let owner, let container, owner === container || owner.isDescendant(of: container) { wantsPage = true }
+        else if let owner, ["browser-address", "browser-tab-search"].contains(owner.identifier?.rawValue ?? "") { wantsPage = true }
+        else if let owner, owner === chat || owner.isDescendant(of: chat) { wantsPage = false }
+        else { wantsPage = host.lastClickInBrowser && state.shouldPresentBrowserPane }
+        host.focusAtClick = nil
+        if wantsPage {
+            guard let container, let page else { return nil }
+            let inNativeBrowserChrome = owner.map {
+                ["browser-page-find", "browser-address", "browser-tab-search"].contains($0.identifier?.rawValue ?? "")
+                    || container.ownsFindChrome($0)
+            } ?? false
+            let hasLiveWebpage = page.url != nil || displayedTab?.isLoading == true
+            if inNativeBrowserChrome || !hasLiveWebpage {
+                return .browserChrome(container: container)
             }
-            let owner = findFocusOwner(in: window)
-            let browserOnly = host.tabs.isBrowserExpanded || host.tabs.showsPrimaryBrowser
-            let wantsPage: Bool
-            if browserOnly { wantsPage = true }
-            else if let owner, owner === host.focusAtClick { wantsPage = host.lastClickInBrowser && state.shouldPresentBrowserPane }
-            else if let owner, let container, owner === container || owner.isDescendant(of: container) { wantsPage = true }
-            else if let owner, ["browser-address", "browser-tab-search"].contains(owner.identifier?.rawValue ?? "") { wantsPage = true }
-            else if let owner, owner === chat || owner.isDescendant(of: chat) { wantsPage = false }
-            else { wantsPage = host.lastClickInBrowser && state.shouldPresentBrowserPane }
-            host.focusAtClick = nil
-            if wantsPage {
-                guard let container, container.showPageFind() else { return false }
-                host.tabs.conversationFind = nil
-                return true
-            }
-            guard let id = host.tabs.presentedTaskID, !host.tabs.isReviewPresented, chat.window === window, WebUIResourceLocator.contains(chat.url),
-                  window.makeFirstResponder(chat) else { return false }
+            return .browserPage(container: container, page: page)
+        }
+        guard let id = host.tabs.presentedTaskID, !host.tabs.isReviewPresented, chat.window === window,
+              WebUIResourceLocator.contains(chat.url) else { return nil }
+        return .chat(chat: chat, taskID: id, container: container)
+    }
+
+    private func presentNativeFind(for target: FindTarget, in window: NSWindow, host: Host) -> Bool {
+        switch target {
+        case .browserPage(let container, _), .browserChrome(let container):
+            guard container.showPageFind() else { return false }
+            host.tabs.conversationFind = nil
+            return true
+        case .chat(let chat, let id, let container):
+            guard window.makeFirstResponder(chat) else { return false }
             container?.closePageFind()
             host.tabs.conversationFind = .init(taskID: id)
             return true
+        }
+    }
+
+    @discardableResult
+    func findInFocusedPane(in window: NSWindow?) -> Bool {
+        guard let window, let state, let host = shortcutHost(in: window) else { return false }
+        return state.workspaceWindows.withWindow(host.tabs) {
+            guard let target = resolveFindTarget(in: window, host: host, state: state) else { return false }
+            return presentNativeFind(for: target, in: window, host: host)
+        }
+    }
+
+    /// Give the active webpage first refusal on Cmd+F via standard WebKit key
+    /// dispatch (keydown + event.preventDefault(), as used by Google Docs,
+    /// Sheets, Notion, and web editors). If the page leaves Cmd+F unhandled,
+    /// WebKit falls back to Edit -> Find in Focused Pane… in the main menu.
+    private func handleFindShortcut(in window: NSWindow, host: Host, state: AppState) -> Bool {
+        guard let target = resolveFindTarget(in: window, host: host, state: state) else { return false }
+        switch target {
+        case .browserPage(let container, let page):
+            host.tabs.conversationFind = nil
+            let pageOwnsFocus = (window.firstResponder as? NSView).map { $0 === page || $0.isDescendant(of: page) } ?? false
+            if !pageOwnsFocus, !window.makeFirstResponder(page) {
+                return container.showPageFind()
+            }
+            return false
+        case .browserChrome, .chat:
+            return presentNativeFind(for: target, in: window, host: host)
         }
     }
 
@@ -404,7 +455,7 @@ final class WorkspaceWindowHosting: NSObject {
                 state.performAgentTabShortcut(direction, moving: moving)
                 return true
             case .find:
-                return findInFocusedPane(in: window)
+                return handleFindShortcut(in: window, host: host, state: state)
             case .toggleAgentPane:
                 if !event.isARepeat { state.toggleAgentPane() }
                 return true

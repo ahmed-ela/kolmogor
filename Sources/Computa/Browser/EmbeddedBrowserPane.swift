@@ -2062,6 +2062,11 @@ final class EmbeddedBrowserPageContainer: NSView {
         borrowedStatus = label
     }
 
+    func ownsFindChrome(_ view: NSView) -> Bool {
+        guard let bar = findBar else { return false }
+        return view === bar || view.isDescendant(of: bar)
+    }
+
     @discardableResult
     func showPageFind() -> Bool {
         guard !interactionBlocked, let web = mountedWebView, web.superview === self, let window else { return false }

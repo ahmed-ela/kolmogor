@@ -490,6 +490,45 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
     }
 
     @MainActor
+    private final class FindMenuHarness: NSObject {
+        private let previousMenu: NSMenu?
+        private let action: () -> Void
+        private(set) var invocations = 0
+
+        init(action: @escaping () -> Void) {
+            self.previousMenu = NSApp.mainMenu
+            self.action = action
+            super.init()
+            let mainMenu = NSMenu()
+            let editItem = NSMenuItem()
+            let editMenu = NSMenu(title: "Edit")
+            let findItem = NSMenuItem(title: "Find in Focused Pane…", action: #selector(triggerFind(_:)), keyEquivalent: "f")
+            findItem.keyEquivalentModifierMask = .command
+            findItem.target = self
+            editMenu.addItem(findItem)
+            editItem.submenu = editMenu
+            mainMenu.addItem(editItem)
+            NSApp.mainMenu = mainMenu
+        }
+
+        @objc private func triggerFind(_ sender: Any?) {
+            invocations += 1
+            action()
+        }
+
+        @discardableResult
+        func dispatch(_ event: NSEvent, in window: NSWindow, hosting: WorkspaceWindowHosting) -> Bool {
+            if hosting.handleReservedBrowserShortcut(event) { return true }
+            if window.performKeyEquivalent(with: event) { return true }
+            return NSApp.mainMenu?.performKeyEquivalent(with: event) == true
+        }
+
+        func restore() {
+            NSApp.mainMenu = previousMenu
+        }
+    }
+
+    @MainActor
     func testCommandFFollowsPaneClicksWithoutResponderTransfer() async throws {
         let prefs = isolatedTestPreferences()
         let session = EmbeddedBrowserSession(persistent: false, defaults: prefs)
@@ -508,6 +547,8 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
         window.isReleasedWhenClosed = false
         window.contentView = host
         defer { window.close() }
+        let findMenu = FindMenuHarness { state.windowHosting.findInFocusedPane(in: window) }
+        defer { findMenu.restore() }
         await settleLayout(host)
         let chat = try XCTUnwrap(nativeViews(in: host).compactMap { $0 as? WKWebView }.first {
             $0.configuration.urlSchemeHandler(forURLScheme: WebUIResourceLocator.scheme) != nil
@@ -528,10 +569,18 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
         func pageField() -> NSTextField? {
             nativeViews(in: host).first { $0.identifier?.rawValue == "browser-page-find" } as? NSTextField
         }
+        func waitForPageField() async -> NSTextField? {
+            for _ in 0..<80 {
+                if let field = pageField() { return field }
+                try? await Task.sleep(for: .milliseconds(25))
+            }
+            return pageField()
+        }
         XCTAssertTrue(window.makeFirstResponder(chat))
         click(page)
-        XCTAssertTrue(state.windowHosting.handleReservedBrowserShortcut(key))
-        XCTAssertNotNil(pageField(), "Clicked webpage, stale chat responder: Find must open on the page")
+        XCTAssertTrue(findMenu.dispatch(key, in: window, hosting: state.windowHosting))
+        let clickedPageField = await waitForPageField()
+        XCTAssertNotNil(clickedPageField, "Clicked webpage, stale chat responder: Find must open on the page")
 
         XCTAssertTrue(window.makeFirstResponder(page))
         click(chat)
@@ -542,8 +591,9 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
 
         click(chat)
         XCTAssertTrue(window.makeFirstResponder(page)) // subsequent keyboard focus supersedes the click
-        XCTAssertTrue(state.windowHosting.handleReservedBrowserShortcut(key))
-        XCTAssertNotNil(pageField())
+        XCTAssertTrue(findMenu.dispatch(key, in: window, hosting: state.windowHosting))
+        let focusedPageField = await waitForPageField()
+        XCTAssertNotNil(focusedPageField)
         // Native selection is synchronous, but the trusted WKWebView may not
         // have received the next conversation's snapshot or mounted its Find UI.
         XCTAssertTrue(window.makeFirstResponder(chat))
@@ -591,6 +641,155 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
     }
 
     @MainActor
+    func testCommandFDefersToWebpagePreventDefaultBeforeNativeFind() async throws {
+        let prefs = isolatedTestPreferences()
+        let session = EmbeddedBrowserSession(persistent: false, defaults: prefs)
+        defer { session.shutdown() }
+        let task = AgentTask(title: "Docs find", summary: "", status: .completed, workspace: "/tmp", model: "local",
+                             entries: [.init(kind: .assistant, title: "Agent", body: "Conversation fixture")])
+        let state = AppState(tasks: [task], preferences: prefs, browserSession: session)
+        let tab = try session.createTab()
+        state.selectTask(task.id)
+        state.isBrowserPresented = true
+        let host = NSHostingView(rootView: WebWorkspaceView(state: state))
+        let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 1200, height: 720),
+                              styleMask: [.titled, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer { window.close() }
+        let findMenu = FindMenuHarness { state.windowHosting.findInFocusedPane(in: window) }
+        defer { findMenu.restore() }
+        await settleLayout(host)
+        let chat = try XCTUnwrap(nativeViews(in: host).compactMap { $0 as? WKWebView }.first {
+            $0.configuration.urlSchemeHandler(forURLScheme: WebUIResourceLocator.scheme) != nil
+        })
+        let page = try XCTUnwrap(session.webView(for: tab))
+        func require(_ web: WKWebView, _ script: String, line: UInt = #line) async throws {
+            let ok = await waitForScriptBool(on: web, script: script)
+            XCTAssertTrue(ok, script, line: line)
+            if !ok { throw CocoaError(.coderInvalidValue) }
+        }
+        func pageField() -> NSTextField? {
+            nativeViews(in: host).first { $0.identifier?.rawValue == "browser-page-find" } as? NSTextField
+        }
+        func waitForPageField() async -> NSTextField? {
+            for _ in 0..<80 {
+                if let field = pageField() { return field }
+                try? await Task.sleep(for: .milliseconds(25))
+            }
+            return pageField()
+        }
+        func click(_ view: NSView) {
+            state.windowHosting.recordPaneClick(in: window, at: view.convert(NSPoint(x: view.bounds.midX, y: view.bounds.midY), to: nil))
+        }
+        let key = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0,
+            windowNumber: window.windowNumber, context: nil, characters: "f", charactersIgnoringModifiers: "f", isARepeat: false, keyCode: 3))
+
+        // 1. Top-level webpage calling event.preventDefault() (e.g., Notion, editors, Google Docs toolbar/canvas).
+        page.loadHTMLString("""
+        <title>Docs Canvas</title>
+        <input id='docs-find' type='text'>
+        <script>
+        window.__docsFindCount = 0;
+        document.addEventListener('keydown', e => {
+            if (e.metaKey && !e.ctrlKey && !e.altKey && e.key.toLowerCase() === 'f') {
+                e.preventDefault();
+                window.__docsFindCount += 1;
+                document.getElementById('docs-find').focus();
+            }
+        });
+        </script>
+        """, baseURL: URL(string: "https://docs.example/document/1"))
+        try await require(chat, "!!document.querySelector('.assistant-copy')")
+        try await require(page, "document.title === 'Docs Canvas'")
+
+        // Open Chat Find first, then click the Google Docs page (even with stale chat responder) and press Cmd+F.
+        XCTAssertTrue(window.makeFirstResponder(chat))
+        XCTAssertTrue(state.windowHosting.handleReservedBrowserShortcut(key))
+        try await require(chat, "document.activeElement.matches('.chat-find input')")
+        click(page)
+        XCTAssertFalse(state.windowHosting.handleReservedBrowserShortcut(key),
+                       "Cmd+F targeting a live webpage must defer to WebKit instead of swallowing the event")
+        XCTAssertTrue(window.performKeyEquivalent(with: key))
+        try await require(page, "window.__docsFindCount === 1 && document.activeElement?.id === 'docs-find'")
+        try await require(chat, "!document.querySelector('.chat-find')")
+        try await Task.sleep(for: .milliseconds(250))
+        XCTAssertNil(pageField(), "Native Find bar must not open when the webpage prevented default on Cmd+F")
+        XCTAssertEqual(findMenu.invocations, 0)
+
+        // Expanded browser mode must also defer Cmd+F to the webpage first.
+        state.toggleBrowserExpansion()
+        await settleLayout(host)
+        XCTAssertTrue(findMenu.dispatch(key, in: window, hosting: state.windowHosting))
+        try await require(page, "window.__docsFindCount === 2")
+        try await Task.sleep(for: .milliseconds(250))
+        XCTAssertNil(pageField())
+        state.toggleBrowserExpansion()
+        await settleLayout(host)
+
+        // Explicit menu invocation (Edit -> Find in Focused Pane…) still opens Kolmogor's native Find bar,
+        // and pressing Cmd+F while focused inside that bar selects its text without re-sending Cmd+F to the page.
+        XCTAssertTrue(state.windowHosting.findInFocusedPane(in: window))
+        let nativeField = try XCTUnwrap(pageField())
+        nativeField.stringValue = "needle"
+        XCTAssertTrue(state.windowHosting.handleReservedBrowserShortcut(key))
+        let editor = try XCTUnwrap(nativeField.currentEditor() as? NSTextView)
+        XCTAssertEqual(editor.selectedRange(), NSRange(location: 0, length: "needle".utf16.count))
+        try await Task.sleep(for: .milliseconds(150))
+        try await require(page, "window.__docsFindCount === 2")
+        editor.doCommand(by: #selector(NSResponder.cancelOperation(_:)))
+        XCTAssertNil(pageField())
+
+        // 2. Hidden contenteditable iframe calling event.preventDefault() (Google Docs' docs-texteventtarget-iframe pattern).
+        page.loadHTMLString("""
+        <title>Docs Iframe</title>
+        <script>window.__iframeFindCount = 0;</script>
+        <iframe id='text-target' srcdoc="<div id='ed' contenteditable='true'>doc</div><script>
+            const ed = document.getElementById('ed');
+            ed.focus();
+            document.addEventListener('keydown', e => {
+                if (e.metaKey && e.key.toLowerCase() === 'f') {
+                    e.preventDefault();
+                    parent.__iframeFindCount += 1;
+                }
+            });
+            parent.__iframeReady = true;
+        </script>"></iframe>
+        """, baseURL: URL(string: "https://docs.example/document/2"))
+        try await require(page, "window.__iframeReady === true")
+        XCTAssertTrue(window.makeFirstResponder(page))
+        XCTAssertTrue(findMenu.dispatch(key, in: window, hosting: state.windowHosting))
+        try await require(page, "window.__iframeFindCount === 1")
+        try await Task.sleep(for: .milliseconds(250))
+        XCTAssertNil(pageField(), "Native Find bar must not open when a focused iframe prevented default on Cmd+F")
+
+        // Switching focus back to Chat handles Cmd+F synchronously without delivering it to the webpage.
+        XCTAssertTrue(window.makeFirstResponder(chat))
+        XCTAssertTrue(state.windowHosting.handleReservedBrowserShortcut(key))
+        try await require(chat, "document.activeElement.matches('.chat-find input')")
+        try await Task.sleep(for: .milliseconds(150))
+        try await require(page, "window.__iframeFindCount === 1")
+
+        // 3. Ordinary page (and focused iframe) that does NOT call preventDefault() falls back to Kolmogor's Find bar.
+        page.loadHTMLString("""
+        <title>Ordinary Page</title>
+        <script>
+        window.__ordinarySeen = 0;
+        document.addEventListener('keydown', e => { if (e.metaKey && e.key.toLowerCase() === 'f') window.__ordinarySeen += 1; });
+        </script>
+        <p>Regular article text</p>
+        """, baseURL: URL(string: "https://article.example/"))
+        try await require(page, "document.title === 'Ordinary Page'")
+        XCTAssertTrue(window.makeFirstResponder(page))
+        XCTAssertTrue(findMenu.dispatch(key, in: window, hosting: state.windowHosting))
+        try await require(page, "window.__ordinarySeen === 1")
+        let fallbackField = await waitForPageField()
+        XCTAssertNotNil(fallbackField, "Unhandled Cmd+F on an ordinary page must fall back to Kolmogor's native Find bar")
+        XCTAssertGreaterThanOrEqual(findMenu.invocations, 1)
+        XCTAssertFalse(window.isVisible)
+    }
+
+    @MainActor
     func testCommandFFindsOnlyInFocusedConversationOrHumanPage() async throws {
         let prefs = isolatedTestPreferences()
         let session = EmbeddedBrowserSession(persistent: false, defaults: prefs)
@@ -608,6 +807,8 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
         window.isReleasedWhenClosed = false
         window.contentView = host
         defer { window.close() }
+        let findMenu = FindMenuHarness { state.windowHosting.findInFocusedPane(in: window) }
+        defer { findMenu.restore() }
         await settleLayout(host)
         let chat = try XCTUnwrap(nativeViews(in: host).compactMap { $0 as? WKWebView }.first {
             $0.configuration.urlSchemeHandler(forURLScheme: WebUIResourceLocator.scheme) != nil
@@ -689,10 +890,15 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
         try await require(chat, "\(label) === '1 of 2'")
 
         XCTAssertTrue(window.makeFirstResponder(browser))
-        XCTAssertTrue(state.windowHosting.handleReservedBrowserShortcut(key))
+        XCTAssertTrue(findMenu.dispatch(key, in: window, hosting: state.windowHosting))
         try await require(chat, "!document.querySelector('.chat-find') && !CSS.highlights.has('agent-find-active')")
         func findField(_ id: String) -> NSTextField? { nativeViews(in: host).first { $0.identifier?.rawValue == id } as? NSTextField }
-        let field = try XCTUnwrap(findField("browser-page-find"))
+        var maybeField: NSTextField?
+        for _ in 0..<80 {
+            if let f = findField("browser-page-find") { maybeField = f; break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        let field = try XCTUnwrap(maybeField)
         _ = try await browser.evaluateJavaScript("CSS.highlights.set('site-owned', new Highlight()); true")
         let status = try XCTUnwrap(findField("browser-page-find-status"))
         XCTAssertIdentical(window.firstResponder, field.currentEditor())
