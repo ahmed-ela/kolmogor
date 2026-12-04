@@ -3045,6 +3045,230 @@ final class EmbeddedBrowserTabTransportTests: XCTestCase {
         XCTAssertTrue(matched)
     }
 
+    func testPointerMouseActivationOpensMenubarMenusAndNestedMenuOptionsWithoutSiteOverfit() async throws {
+        let session = EmbeddedBrowserSession(persistent: false), window = attachRenderHost(to: session)
+        defer { session.shutdown(); window.close() }
+        let transport = EmbeddedBrowserTabTransport(session: session)
+        let controller = EmbeddedBrowserToolController(transport: transport)
+        let id = try session.createTab(), view = try XCTUnwrap(session.webView(for: id))
+        view.loadHTMLString("""
+            <!doctype html><style>
+            #menubar{display:flex;gap:8px;padding:8px}
+            [role="menuitem"],[role="button"],[role="option"]{display:inline-flex;align-items:center;padding:6px 12px;min-height:28px;cursor:pointer}
+            #edit-menu{position:fixed;left:16px;top:48px;width:220px;background:white;border:1px solid #ccc;z-index:20}
+            #search-list{position:fixed;left:260px;top:48px;width:260px;background:white;border:1px solid #ccc;z-index:20}
+            #dialog{position:fixed;left:560px;top:48px;width:320px;background:white;border:1px solid #333;padding:12px;z-index:30}
+            #option-with-subbtn{display:flex;justify-content:space-between;width:240px}
+            </style>
+            <div id="menubar" role="menubar">
+              <div id="edit-trigger" role="menuitem" tabindex="0"><span>Edit</span></div>
+              <button id="radix-trigger" type="button" aria-expanded="false">More actions</button>
+              <div id="dismiss-opt" role="option" tabindex="0">Dismiss on down</div>
+            </div>
+            <div id="edit-menu" role="menu" hidden>
+              <div id="find-replace-item" role="menuitem" tabindex="-1"><div class="inner-content">Find and replace</div></div>
+            </div>
+            <div id="search-list" role="listbox">
+              <div id="nested-opt" role="option" tabindex="-1"><div id="nested-inner"><span id="nested-label">Find and replace shortcut</span></div></div>
+              <div id="option-with-subbtn" role="option" aria-label="Selectable row" tabindex="-1"><span>Selectable row</span><button id="nested-del" type="button" style="width:180px">Delete</button></div>
+            </div>
+            <div id="dialog" role="dialog" aria-label="Find and replace" hidden>
+              <input id="find-input" aria-label="Find">
+              <input id="replace-input" aria-label="Replace with">
+              <button id="replace-all" type="button"><span>Replace all</span></button>
+            </div>
+            <script>
+            window.log = [];
+            let openingCoords = null;
+            let menuItemArmed = false;
+            const editTrigger = document.getElementById('edit-trigger');
+            const editMenu = document.getElementById('edit-menu');
+            const findReplaceItem = document.getElementById('find-replace-item');
+            const dialog = document.getElementById('dialog');
+            // Menubar trigger opens on mousedown and preserves openingCoords against same-point mouseup.
+            editTrigger.addEventListener('mousedown', e => {
+              if (e.button !== 0) return;
+              openingCoords = [e.clientX, e.clientY];
+              editMenu.hidden = false;
+              window.log.push('edit:mousedown');
+            });
+            editTrigger.addEventListener('mouseup', e => {
+              if (openingCoords && e.clientX === openingCoords[0] && e.clientY === openingCoords[1]) {
+                window.log.push('edit:mouseup-kept-open');
+              } else {
+                editMenu.hidden = true;
+              }
+            });
+            // Menu item triggers on mousedown->mouseup and hides menu before trailing click.
+            findReplaceItem.addEventListener('mousedown', e => { if (e.button === 0) { menuItemArmed = true; window.log.push('item:mousedown'); } });
+            findReplaceItem.addEventListener('mouseup', () => {
+              if (!menuItemArmed) return;
+              menuItemArmed = false;
+              editMenu.hidden = true;
+              dialog.hidden = false;
+              window.log.push('item:mouseup-opened-dialog');
+            });
+            findReplaceItem.addEventListener('click', () => window.log.push('item:unexpected-click-after-hide'));
+            // Pointerdown-only trigger (Radix/React-Aria pattern).
+            document.getElementById('radix-trigger').addEventListener('pointerdown', e => {
+              if (e.button === 0 && e.pointerType === 'mouse' && e.isPrimary && !e.ctrlKey) {
+                e.currentTarget.setAttribute('aria-expanded', 'true');
+                window.log.push('radix:pointerdown');
+              }
+            });
+            // Option wrapping an inner widget that listens for mousedown->mouseup.
+            let nestedArmed = false;
+            document.getElementById('nested-inner').addEventListener('mousedown', e => {
+              if (e.button === 0) { nestedArmed = true; window.log.push('nested:mousedown'); }
+            });
+            document.getElementById('nested-inner').addEventListener('mouseup', () => {
+              if (!nestedArmed) return;
+              nestedArmed = false;
+              window.log.push('nested:mouseup');
+            });
+            // Option removing itself on mousedown must not receive trailing mouseup/click.
+            const dismissOpt = document.getElementById('dismiss-opt');
+            dismissOpt.addEventListener('mousedown', () => { window.log.push('dismiss:mousedown'); dismissOpt.remove(); });
+            dismissOpt.addEventListener('mouseup', () => window.log.push('dismiss:unexpected-mouseup'));
+            dismissOpt.addEventListener('click', () => window.log.push('dismiss:unexpected-click'));
+            // Nested button inside an option must not be clicked when targeting the outer option.
+            document.getElementById('nested-del').addEventListener('click', e => { e.stopPropagation(); window.log.push('nested-del:BAD'); });
+            document.getElementById('option-with-subbtn').addEventListener('click', () => window.log.push('option-with-subbtn:ok'));
+            // Dialog InputEvent verification and submit button.
+            window.inputMeta = [];
+            document.getElementById('find-input').addEventListener('input', e => {
+              window.inputMeta.push({isInputEvent: e instanceof InputEvent, inputType: e.inputType || null, data: e.data || null, value: e.target.value});
+            });
+            document.getElementById('replace-all').addEventListener('click', () => window.log.push('replace-all:' + document.getElementById('find-input').value + '->' + document.getElementById('replace-input').value));
+            </script>
+            """, baseURL: URL(string: "http://localhost:8123/pointer-activation"))
+        try await session.waitForHumanTabReady(id: id, until: .now + .seconds(10))
+        _ = try await controller.execute(taskKey: "menu", tool: "browser_tabs", arguments: Data("{}".utf8))
+        _ = try await controller.execute(taskKey: "menu", tool: "browser_bind", arguments: JSONSerialization.data(withJSONObject: ["tab_id": id.uuidString]))
+
+        func readTarget(_ label: String, fill: Bool = false) async throws -> [String: Any] {
+            let read = try await controller.execute(taskKey: "menu", tool: "browser_read", arguments: JSONSerialization.data(withJSONObject: ["view": "all", "query": label]))
+            return try inputReference(read, label: label, fill: fill)
+        }
+
+        // 1. Open menubar Edit menu -> click Find and replace -> fill dialog inputs -> Replace all.
+        _ = try await controller.execute(taskKey: "menu", tool: "browser_click", arguments: JSONSerialization.data(withJSONObject: try await readTarget("Edit")))
+        _ = try await controller.execute(taskKey: "menu", tool: "browser_click", arguments: JSONSerialization.data(withJSONObject: try await readTarget("Find and replace")))
+        var findFill = try await readTarget("Find", fill: true); findFill["text"] = "Nov 16"
+        _ = try await controller.execute(taskKey: "menu", tool: "browser_fill", arguments: JSONSerialization.data(withJSONObject: findFill))
+        var replaceFill = try await readTarget("Replace with", fill: true); replaceFill["text"] = "Nov 16 - Monday"
+        _ = try await controller.execute(taskKey: "menu", tool: "browser_fill", arguments: JSONSerialization.data(withJSONObject: replaceFill))
+        _ = try await controller.execute(taskKey: "menu", tool: "browser_click", arguments: JSONSerialization.data(withJSONObject: try await readTarget("Replace all")))
+
+        // 2. Pointerdown-only trigger, nested option wrapper, mousedown-dismiss option, and option containing sub-button.
+        _ = try await controller.execute(taskKey: "menu", tool: "browser_click", arguments: JSONSerialization.data(withJSONObject: try await readTarget("More actions")))
+        _ = try await controller.execute(taskKey: "menu", tool: "browser_click", arguments: JSONSerialization.data(withJSONObject: try await readTarget("Find and replace shortcut")))
+        _ = try await controller.execute(taskKey: "menu", tool: "browser_click", arguments: JSONSerialization.data(withJSONObject: try await readTarget("Dismiss on down")))
+        _ = try await controller.execute(taskKey: "menu", tool: "browser_click", arguments: JSONSerialization.data(withJSONObject: try await readTarget("Selectable row")))
+
+        let oracle = try await script(view, "return {log:window.log, inputMeta:window.inputMeta, expanded:document.getElementById('radix-trigger').getAttribute('aria-expanded')};")
+        let parsed = try XCTUnwrap(JSONSerialization.jsonObject(with: oracle) as? [String: Any])
+        let log = try XCTUnwrap(parsed["log"] as? [String])
+        XCTAssertEqual(log, [
+            "edit:mousedown", "edit:mouseup-kept-open",
+            "item:mousedown", "item:mouseup-opened-dialog",
+            "replace-all:Nov 16->Nov 16 - Monday",
+            "radix:pointerdown",
+            "nested:mousedown", "nested:mouseup",
+            "dismiss:mousedown",
+            "option-with-subbtn:ok"
+        ])
+        XCTAssertEqual(parsed["expanded"] as? String, "true")
+        let meta = try XCTUnwrap((parsed["inputMeta"] as? [[String: Any]])?.first)
+        XCTAssertEqual(meta["isInputEvent"] as? Bool, true)
+        XCTAssertEqual(meta["inputType"] as? String, "insertText")
+        XCTAssertEqual(meta["data"] as? String, "Nov 16")
+        XCTAssertEqual(meta["value"] as? String, "Nov 16")
+        _ = await controller.shutdown()
+    }
+
+    func testUnobstructedHitTestSkipsSpuriousScrollAndHandlesPartialNonOverlayOverlapWhileBlockingPopups() async throws {
+        let session = EmbeddedBrowserSession(persistent: false), window = attachRenderHost(to: session)
+        defer { session.shutdown(); window.close() }
+        let transport = EmbeddedBrowserTabTransport(session: session)
+        let controller = EmbeddedBrowserToolController(transport: transport)
+        let id = try session.createTab(), view = try XCTUnwrap(session.webView(for: id))
+        view.loadHTMLString("""
+            <!doctype html><style>
+            body{margin:0;height:2000px}
+            #scroller{position:fixed;left:20px;top:20px;width:400px;height:140px;overflow:auto;border:1px solid #ccc}
+            #scroller-inner{height:600px;padding:12px}
+            #no-scroll-btn{height:32px}
+            #wide-option{position:fixed;left:20px;top:200px;width:320px;height:36px;background:white;z-index:10;line-height:36px}
+            #sidebar-div{position:fixed;left:0;top:180px;width:210px;height:80px;background:#eee;z-index:50}
+            #popup-target{position:fixed;left:20px;top:300px;width:320px;height:36px;background:white;z-index:10;line-height:36px}
+            #covering-option{position:fixed;left:0;top:290px;width:210px;height:60px;background:white;z-index:50}
+            #full-target{position:fixed;left:20px;top:400px;width:200px;height:36px;background:white;z-index:10}
+            #full-cover{position:fixed;left:0;top:390px;width:260px;height:60px;background:white;z-index:50}
+            </style>
+            <div id="scroller"><div id="scroller-inner"><button id="no-scroll-btn" type="button">Visible top control</button></div></div>
+            <div role="listbox"><div id="wide-option" role="option" tabindex="0">Partially sidebar-overlapped option</div></div>
+            <div id="sidebar-div"></div>
+            <button id="popup-target" type="button">Popup-covered button</button>
+            <div role="listbox"><div id="covering-option" role="option" tabindex="0">Covering popup option</div></div>
+            <button id="full-target" type="button">Fully covered button</button>
+            <div id="full-cover"></div>
+            <script>
+            window.scrollEvents = 0; window.topClicks = 0; window.wideHitX = null; window.popupTargetClicks = 0; window.fullTargetClicks = 0;
+            document.getElementById('scroller').addEventListener('scroll', () => window.scrollEvents++);
+            window.addEventListener('scroll', () => window.scrollEvents++);
+            document.getElementById('no-scroll-btn').addEventListener('click', () => window.topClicks++);
+            document.getElementById('wide-option').addEventListener('mousedown', e => { window.wideHitX = e.clientX; });
+            document.getElementById('popup-target').addEventListener('click', () => window.popupTargetClicks++);
+            document.getElementById('full-target').addEventListener('click', () => window.fullTargetClicks++);
+            </script>
+            """, baseURL: URL(string: "http://localhost:8123/hit-test-generalized"))
+        try await session.waitForHumanTabReady(id: id, until: .now + .seconds(10))
+        _ = try await controller.execute(taskKey: "hit", tool: "browser_tabs", arguments: Data("{}".utf8))
+        _ = try await controller.execute(taskKey: "hit", tool: "browser_bind", arguments: JSONSerialization.data(withJSONObject: ["tab_id": id.uuidString]))
+
+        // 1. Already-unobstructed control must click without triggering scrollIntoView.
+        var read = try await controller.execute(taskKey: "hit", tool: "browser_read", arguments: JSONSerialization.data(withJSONObject: ["view": "all"]))
+        _ = try await controller.execute(taskKey: "hit", tool: "browser_click", arguments: JSONSerialization.data(withJSONObject: try inputReference(read, label: "Visible top control")))
+
+        // 2. Non-overlay layout div covering left half + center still permits clicking the uncovered right half.
+        read = try await controller.execute(taskKey: "hit", tool: "browser_read", arguments: JSONSerialization.data(withJSONObject: ["view": "all"]))
+        _ = try await controller.execute(taskKey: "hit", tool: "browser_click", arguments: JSONSerialization.data(withJSONObject: try inputReference(read, label: "Partially sidebar-overlapped option")))
+
+        // 3. Covering semantic popup option at center must STILL reject with covering-role guidance.
+        read = try await controller.execute(taskKey: "hit", tool: "browser_read", arguments: JSONSerialization.data(withJSONObject: ["view": "all"]))
+        do {
+            _ = try await controller.executeResult(taskKey: "hit", tool: "browser_click", arguments: JSONSerialization.data(withJSONObject: try inputReference(read, label: "Popup-covered button")))
+            XCTFail("A semantic option covering the center must remain blocked")
+        } catch {
+            let text = ComputerToolFailureEvidence.text(for: error, tool: "browser_click")
+            XCTAssertTrue(text.contains("An option covers the target at its hit-test point."))
+            XCTAssertEqual(transport.actionFailureDiagnosticForTesting?.stage, .initialHitTest)
+            XCTAssertEqual(transport.actionFailureDiagnosticForTesting?.hitTest?.hitRole, .option)
+        }
+
+        // 4. Full non-overlay cover must STILL reject with element_obstructed.
+        read = try await controller.execute(taskKey: "hit", tool: "browser_read", arguments: JSONSerialization.data(withJSONObject: ["view": "all"]))
+        do {
+            _ = try await controller.executeResult(taskKey: "hit", tool: "browser_click", arguments: JSONSerialization.data(withJSONObject: try inputReference(read, label: "Fully covered button")))
+            XCTFail("A fully covered button must remain blocked")
+        } catch {
+            XCTAssertEqual(transport.actionFailureDiagnosticForTesting?.code, .elementObstructed)
+            XCTAssertEqual(transport.actionFailureDiagnosticForTesting?.stage, .initialHitTest)
+        }
+
+        let oracle = try await script(view, "return {scrollEvents:window.scrollEvents, scrollY:window.scrollY, scrollerTop:document.getElementById('scroller').scrollTop, topClicks:window.topClicks, wideHitX:window.wideHitX, popupTargetClicks:window.popupTargetClicks, fullTargetClicks:window.fullTargetClicks};")
+        let parsed = try XCTUnwrap(JSONSerialization.jsonObject(with: oracle) as? [String: Any])
+        XCTAssertEqual(parsed["scrollEvents"] as? Int, 0)
+        XCTAssertEqual(parsed["scrollY"] as? Int, 0)
+        XCTAssertEqual(parsed["scrollerTop"] as? Int, 0)
+        XCTAssertEqual(parsed["topClicks"] as? Int, 1)
+        XCTAssertGreaterThan(try XCTUnwrap(parsed["wideHitX"] as? Double), 210)
+        XCTAssertEqual(parsed["popupTargetClicks"] as? Int, 0)
+        XCTAssertEqual(parsed["fullTargetClicks"] as? Int, 0)
+        _ = await controller.shutdown()
+    }
+
     private func script(_ view:WKWebView,_ source:String) async throws -> Data {
         // Fixture oracles and deliberate DOM changes are synchronous. Avoid an
         // unnecessary asynchronous-function lifetime for scalar return values;
