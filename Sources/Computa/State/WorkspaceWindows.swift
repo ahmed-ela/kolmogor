@@ -174,7 +174,7 @@ extension AppState {
                 window.browserIsPrimary = false
                 updateSelectedConversation(tab.id, acknowledging: false)
             case .browser:
-                selectWorkspaceTab(tab)
+                selectWorkspaceTab(tab, focusPage: false)
             }
         }
     }

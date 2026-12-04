@@ -95,6 +95,7 @@ final class EmbeddedBrowserSession {
     private(set) var autofillPromptTabID: UUID?
     private(set) var pendingLoginSave: PendingLoginSave?
     @ObservationIgnored var savedLoginsVaultOverrideForTesting: BrowserSavedLogins?
+    @ObservationIgnored private var pendingHumanFocusTabID: UUID?
     @ObservationIgnored private var dismissedAutofillDocuments: [UUID: UUID] = [:]
     @ObservationIgnored private var rememberedLoginUsernames: [UUID: (origin: String, username: String)] = [:]
     private var neverSaveOriginsInMemory: Set<String> = []
@@ -1390,7 +1391,10 @@ final class EmbeddedBrowserSession {
         if waking == nil && !modelOwned && !toolOwned {
             onWorkspaceTabOpened?(tab.workspaceID, linkSourcePage ?? popupOpenerTabID.flatMap { entries[$0]?.tab.workspaceID })
         }
-        if select { updateSelection(to: tab.id) }
+        if select {
+            pendingHumanFocusTabID = nil
+            updateSelection(to: tab.id)
+        }
         observe(entry)
         if !modelOwned { errorMessage = nil }
         return entry
@@ -1473,14 +1477,27 @@ final class EmbeddedBrowserSession {
         if let previous, previous != id, let old = entries[previous] { applyMemoryPolicy(to: old) }
     }
 
-    func selectTab(_ id: UUID, notifyWorkspace: Bool = true) {
+    func selectTab(_ id: UUID, notifyWorkspace: Bool = true, focusPage: Bool = false) {
         do { try wakeTabIfNeeded(id) } catch { errorMessage = error.localizedDescription; return }
         guard let entry = entries[id] else { errorMessage = Failure.tabClosed.localizedDescription; return }
         guard !entry.isModelOwned else { return }
+        if focusPage && !entry.isToolOwned {
+            pendingHumanFocusTabID = id
+        } else if !focusPage {
+            pendingHumanFocusTabID = nil
+        }
         updateSelection(to: id, notifyWorkspace: notifyWorkspace)
         applyMemoryPolicy(to: entry)
         onWorkspacePageChanged?()
         errorMessage = entry.tab.error
+        if focusPage, !entry.isToolOwned,
+           let container = entry.presentationHost as? EmbeddedBrowserPageContainer,
+           entry.view.superview === container,
+           container.window != nil,
+           container.focusPageIfAllowed(webView: entry.view, session: self, tabID: id, clearCommandFocus: true),
+           pendingHumanFocusTabID == id {
+            pendingHumanFocusTabID = nil
+        }
     }
 
     func closeTab(_ id: UUID) {
@@ -1526,6 +1543,7 @@ final class EmbeddedBrowserSession {
                 contentWorld: .defaultClient
             )
         }
+        if pendingHumanFocusTabID == id { pendingHumanFocusTabID = nil }
         dismissedAutofillDocuments.removeValue(forKey: id)
         rememberedLoginUsernames.removeValue(forKey: id)
         if autofillPromptTabID == id { autofillPromptTabID = nil }
@@ -1541,17 +1559,32 @@ final class EmbeddedBrowserSession {
         entry.navigation = nil
         entry.view.navigationDelegate = nil
         entry.view.uiDelegate = nil
+        let hadNativeFocus: Bool
+        if wasSelected,
+           let host = entry.presentationHost as? EmbeddedBrowserPageContainer,
+           entry.view.superview === host,
+           let window = host.window,
+           let responder = window.firstResponder as? NSView {
+            hadNativeFocus = responder === entry.view || responder.isDescendant(of: host)
+        } else {
+            hadNativeFocus = false
+        }
         entry.view.stopLoading()
         entry.view.removeFromSuperview()
         tabs.remove(at: index)
         let opener = entry.popupOpenerTabID.flatMap { entries[$0] }
         if wasSelected {
             if let opener, !opener.isModelOwned {
+                if hadNativeFocus && !opener.isToolOwned {
+                    pendingHumanFocusTabID = opener.tab.id
+                }
                 updateSelection(to: opener.tab.id, notifyWorkspace: false)
             } else {
                 let remaining = workspaceBrowserTabs
                 selectedTabID = nil
-                if !isShutdown, !remaining.isEmpty { selectTab(remaining[min(humanIndex, remaining.count - 1)].id, notifyWorkspace: false) }
+                if !isShutdown, !remaining.isEmpty {
+                    selectTab(remaining[min(humanIndex, remaining.count - 1)].id, notifyWorkspace: false, focusPage: hadNativeFocus)
+                }
             }
         }
         if !entry.isModelOwned && !entry.isToolOwned && !isShutdown { onWorkspaceTabClosed?(entry.tab.workspaceID, opener?.tab.workspaceID) }
@@ -3076,6 +3109,17 @@ final class EmbeddedBrowserSession {
         entry.view.window?.makeFirstResponder(entry.view)
     }
 
+    func consumePendingHumanFocus(for tabID: UUID) -> Bool {
+        guard pendingHumanFocusTabID == tabID else { return false }
+        pendingHumanFocusTabID = nil
+        return true
+    }
+
+    func clearCommandFocusForTabSwitch(_ tabID: UUID) {
+        guard let entry = entries[tabID], !entry.isModelOwned, !entry.isToolOwned else { return }
+        (entry.view as? EmbeddedModelWebView)?.endCommandFocus()
+    }
+
     func presentTab(_ id: UUID, in host: NSView) throws {
         try wakeTabIfNeeded(id)
         let entry = try entry(id)
@@ -4277,6 +4321,7 @@ final class EmbeddedBrowserSession {
         isShutdown = true
         autofillPromptTabID = nil
         pendingLoginSave = nil
+        pendingHumanFocusTabID = nil
         dismissedAutofillDocuments.removeAll()
         rememberedLoginUsernames.removeAll()
         pressureSource?.cancel()
