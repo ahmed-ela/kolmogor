@@ -674,6 +674,7 @@ final class AppState {
     private var providerCLIStatus: [ProviderCLI: ModelProviderSetup.CheckStatus] = [:]
     private struct CLISetupOperation {
         let id: UUID
+        let intent: ProviderCLISetup.Intent
         let task: Task<Void, Never>
     }
     private var setupOperations: [String: CLISetupOperation] = [:]
@@ -683,6 +684,11 @@ final class AppState {
     @ObservationIgnored private var websiteSetupTabs: [EmbeddedWebModelTransport.Provider: UUID] = [:]
 
     func cliSetupInProgress(_ route: String) -> Bool { setupOperations[route] != nil }
+
+    func cliSetupCheckStatus(_ route: String) -> ModelProviderSetup.CheckStatus? {
+        guard let operation = setupOperations[route] else { return nil }
+        return operation.intent == .signOut ? .checking : .settingUp
+    }
 
     var providerCLISetups: [ModelProviderSetup] {
         ProviderCLI.allCases.map { provider in
@@ -827,7 +833,25 @@ final class AppState {
         let provider = ProviderCLI.allCases.first { $0.route == route }
         guard provider != nil || route == InstalledCodexCLI.route else { return }
         let status = provider.flatMap { providerCLIStatus[$0] } ?? (provider == nil ? installedCLICheckStatus : nil)
-        guard intent == .install ? status == .installRequired : status == .signInRequired || status == .unavailable else { return }
+        let allowed: Bool
+        switch intent {
+        case .install:
+            allowed = status == .installRequired
+        case .signIn:
+            allowed = status == .signInRequired || status == .unavailable
+        case .signOut:
+            allowed = provider == nil && (!installedCLIOptions.isEmpty || status == .unavailable)
+        case .switchAccount:
+            allowed = provider == nil && status != .installRequired
+        }
+        guard allowed else { return }
+        if provider == nil && (intent == .signOut || intent == .switchAccount) {
+            clearCodexCLIQuotaState()
+            if intent == .switchAccount {
+                installedCLIOptions = []
+                installedCLIError = nil
+            }
+        }
         let id = UUID()
         let task = Task { [weak self] in
             guard let self else { return }
@@ -836,23 +860,42 @@ final class AppState {
             catch { failure = error is CancellationError ? ProviderCLISetup.Failure.cancelled.localizedDescription : error.localizedDescription }
             guard !isShuttingDown, setupOperations[route]?.id == id else { return }
             setupOperations[route] = nil
-            if Task.isCancelled {
+            let cancelled = Task.isCancelled
+            if cancelled && intent != .signOut && intent != .switchAccount {
                 if let provider { providerCLIErrors[provider] = ProviderCLISetup.Failure.cancelled.localizedDescription }
                 else { installedCLIError = ProviderCLISetup.Failure.cancelled.localizedDescription }
                 return
             }
             if let provider { await refreshProviderCLI(provider) }
             else { await refreshInstalledCLIModels() }
+            guard !isShuttingDown else { return }
+            if cancelled {
+                if provider == nil && installedCLIOptions.isEmpty {
+                    installedCLIError = ProviderCLISetup.Failure.cancelled.localizedDescription
+                }
+                return
+            }
             if let failure {
                 if let provider, providerCLIOptions[provider] == nil { providerCLIErrors[provider] = failure }
-                else if provider == nil && installedCLIOptions.isEmpty { installedCLIError = failure }
+                else if provider == nil && (installedCLIOptions.isEmpty || intent == .signOut) { installedCLIError = failure }
             }
         }
-        setupOperations[route] = CLISetupOperation(id: id, task: task)
+        setupOperations[route] = CLISetupOperation(id: id, intent: intent, task: task)
+    }
+
+    private func clearCodexCLIQuotaState() {
+        codexCLIUsageReport.buckets = nil
+        for (key, task) in quotaReads where key.first.flatMap(InstalledCodexCLI.slug) != nil {
+            task.cancel()
+            quotaReads.removeValue(forKey: key)
+        }
     }
 
     func recheckPendingCLIInstallations() {
-        for route in pendingCLIInstallations.union(setupOperations.keys) { connectModelProvider(route: route) }
+        let activeRoutes = setupOperations.compactMap { route, operation in
+            operation.intent == .signOut ? nil : route
+        }
+        for route in pendingCLIInstallations.union(activeRoutes) { connectModelProvider(route: route) }
     }
 
     private func refreshProviderCLI(_ provider: ProviderCLI) async {
@@ -890,12 +933,16 @@ final class AppState {
         do {
             let options = try await runtime.installedCLIModels()
             guard !isShuttingDown else { return }
-            if !options.isEmpty { setupOperations.removeValue(forKey: InstalledCodexCLI.route)?.task.cancel() }
+            if !options.isEmpty, setupOperations[InstalledCodexCLI.route]?.intent != .signOut {
+                setupOperations.removeValue(forKey: InstalledCodexCLI.route)?.task.cancel()
+            }
             installedCLIOptions = options
             installedCLICheckStatus = nil
             if options.isEmpty {
                 installedCLICheckStatus = .unavailable
                 installedCLIError = "The signed-in CLI returned no visible models."
+            } else if codexCLIUsage == nil, let task = selectedTask, InstalledCodexCLI.slug(task.model) != nil {
+                Task { [weak self] in await self?.refreshCodexCLIUsage(taskID: task.id) }
             }
         } catch {
             guard !isShuttingDown else { return }
@@ -905,6 +952,7 @@ final class AppState {
             default: installedCLICheckStatus = .unavailable
             }
             if installedCLICheckStatus != .unavailable { pendingCLIInstallations.insert(InstalledCodexCLI.route) }
+            clearCodexCLIQuotaState()
             installedCLIOptions = []
             installedCLIError = error.localizedDescription
         }

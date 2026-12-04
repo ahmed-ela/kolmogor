@@ -145,6 +145,44 @@ describe('website model selectors', () => {
     }
   });
 
+  test('connected Codex CLI always exposes Switch account and Sign out while non-Codex CLIs do not', async () => {
+    const codexModel: ModelOption = { id: 'cli/codex/model/gpt-6', label: 'Codex CLI / GPT-6', detail: '', highMemory: false };
+    const claudeModel: ModelOption = { id: 'cli/claude/model/sonnet', label: 'Claude Code / Sonnet', detail: '', highMemory: false };
+    const html = renderToStaticMarkup(h(ModelSelector, {
+      options: [codexModel, claudeModel],
+      setups: [
+        { route: 'cli/codex', name: 'Codex CLI', connected: true },
+        { route: 'cli/claude', name: 'Claude Code', connected: true },
+      ],
+      model: codexModel.id, label: 'Task model', canConnect: true, canDiscoverCLI: true, onSelect: () => {},
+    })).html;
+    expect(await textBySelector(html, '[aria-label="Codex CLI models"] [role="menuitem"]')).toEqual([
+      'Switch account…', 'Sign out', 'Refresh models',
+    ]);
+    expect(await textBySelector(html, '[aria-label="Claude Code models"] [role="menuitem"]')).toEqual([
+      'Refresh models',
+    ]);
+
+    const busy = renderToStaticMarkup(h(ModelSelector, {
+      options: [codexModel],
+      setups: [{ route: 'cli/codex', name: 'Codex CLI', connected: true }],
+      model: codexModel.id, label: 'Task model', canConnect: false, canDiscoverCLI: true, onSelect: () => {},
+    })).html;
+    expect(await textBySelector(busy, '[aria-label="Codex CLI models"] [aria-disabled="true"]')).toEqual([
+      'Switch account…', 'Sign out',
+    ]);
+    expect(busy).toContain('CLI setup is available when other agent work finishes.');
+
+    const unavailable = renderToStaticMarkup(h(ModelSelector, {
+      options: [],
+      setups: [{ route: 'cli/codex', name: 'Codex CLI', connected: false, checkStatus: 'unavailable' }],
+      model: '', label: 'Task model', canConnect: true, canDiscoverCLI: true, onSelect: () => {},
+    })).html;
+    expect(await textBySelector(unavailable, '[aria-label="Codex CLI models"] [role="menuitem"]')).toEqual([
+      'Sign in with Codex CLI…', 'Sign out', 'Check available models',
+    ]);
+  });
+
   test('a restored chat names its saved model while the provider catalog is unavailable', async () => {
     const model = 'cli/codex/model/fixture-exact';
     const html = renderToStaticMarkup(h(ModelSelector, {

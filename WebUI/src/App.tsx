@@ -667,6 +667,9 @@ function Composer({
               <CodexCLIUsage key={task.model} buckets={codexModelBuckets(task.model, snapshot.codexCLIUsage)}
                 refreshing={snapshot.codexCLIUsageRefreshing === true}
                 blocked={snapshot.pendingApprovalCount > 0}
+                setup={snapshot.providerSetups.find((setup) => setup.route === 'cli/codex')}
+                canManageAccount={snapshot.canRefreshWebsiteModels === true}
+                onAccountAction={(operation) => post({ action: 'manageCLISetup', route: 'cli/codex', operation })}
                 onRefresh={() => post({ action: 'refreshCodexCLIUsage', taskID: task.id })} />
             ) : <SelectedCLIUsage model={task.model} selection={{taskID: task.id}} busy={task.isBusy} blocked={snapshot.pendingApprovalCount > 0} />}
             {/* Model refresh controls are temporarily hidden; retain the component for later restoration.
@@ -1004,6 +1007,7 @@ function Inspector({ snapshot, task }: { snapshot: AppSnapshot; task: TaskSnapsh
 }
 
 function DefaultModelSelector({ snapshot }: { snapshot: AppSnapshot }) {
+  const codexSetup = snapshot.providerSetups.find((setup) => setup.route === 'cli/codex');
   return <div className="composer-left"><ModelSelector label="Default model for new tasks" model={snapshot.defaultModel} thinkingEffort={snapshot.defaultThinkingEffort}
     options={snapshot.modelOptions} setups={snapshot.providerSetups} canConnect={snapshot.canRefreshWebsiteModels === true}
     canDiscoverCLI={snapshot.canDiscoverCLIModels === true}
@@ -1011,7 +1015,9 @@ function DefaultModelSelector({ snapshot }: { snapshot: AppSnapshot }) {
     onCLISetup={(route, operation) => post({ action: 'manageCLISetup', route, operation })}
     onRefresh={post}
     onSelect={(modelID, thinkingEffort) => post({ action: 'setDefaultModel', modelID, ...(thinkingEffort ? { thinkingEffort } : {}) })} />
-    <SelectedCLIUsage model={snapshot.defaultModel} selection={{}} blocked={snapshot.pendingApprovalCount > 0} /></div>;
+    <SelectedCLIUsage model={snapshot.defaultModel} selection={{}} blocked={snapshot.pendingApprovalCount > 0}
+      setup={codexSetup} canManageAccount={snapshot.canRefreshWebsiteModels === true}
+      onAccountAction={(operation) => post({ action: 'manageCLISetup', route: 'cli/codex', operation })} /></div>;
 }
 
 function SettingsModal({ snapshot, nativeHost }: { snapshot: AppSnapshot; nativeHost: boolean }) {

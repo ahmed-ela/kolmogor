@@ -145,6 +145,8 @@ enum InstalledCodexCLI {
             .appendingPathComponent("InstalledCLI/Profile", isDirectory: true)
     }
 
+    static let detachedAuthMarkerName = ".kolmogor-detached-auth"
+
     /// Reuse the user's file-based Codex CLI credentials without sharing
     /// sessions, SQLite history, or thread writer locks. Symlinking both
     /// `auth.json` and its lock files keeps OAuth refresh-token rotation
@@ -155,6 +157,10 @@ enum InstalledCodexCLI {
         let sourceRoot = userProfile.resolvingSymlinksInPath()
         let destRoot = privateProfile.resolvingSymlinksInPath()
         guard sourceRoot != destRoot else { return }
+        var markerStat = stat()
+        if lstat(privateProfile.appendingPathComponent(detachedAuthMarkerName).path, &markerStat) == 0 {
+            return
+        }
         let sourceAuth = sourceRoot.appendingPathComponent("auth.json")
         guard isValidAuthFile(sourceAuth) else { return }
         do {
@@ -176,6 +182,97 @@ enum InstalledCodexCLI {
         guard errno == ENOENT else { return }
         linkAuthLocks(from: sourceRoot, to: privateProfile)
         _ = symlink(sourceAuth.path, destAuth.path)
+    }
+
+    /// Detach Kolmogor's private Codex profile from `~/.codex/auth.json` so signing
+    /// out or switching accounts never removes the user's standalone CLI credentials
+    /// and never silently re-links the previous account on the next launch.
+    static func detachUserAuth(in privateProfile: URL) throws {
+        let manager = FileManager.default
+        try manager.createDirectory(at: privateProfile, withIntermediateDirectories: true,
+                                    attributes: [.posixPermissions: 0o700])
+        let marker = privateProfile.appendingPathComponent(detachedAuthMarkerName)
+        var markerStat = stat()
+        if lstat(marker.path, &markerStat) == 0 {
+            if (markerStat.st_mode & S_IFMT) != S_IFREG {
+                guard unlink(marker.path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+                try Data("detached-v1\n".utf8).write(to: marker, options: .atomic)
+                try manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: marker.path)
+            }
+        } else {
+            try Data("detached-v1\n".utf8).write(to: marker, options: .atomic)
+            try manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: marker.path)
+        }
+        for name in ["auth.json", "auth.lock", "auth.json.lock"] {
+            let file = privateProfile.appendingPathComponent(name)
+            var fileStat = stat()
+            if lstat(file.path, &fileStat) == 0, (fileStat.st_mode & S_IFMT) == S_IFLNK {
+                guard unlink(file.path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            }
+        }
+    }
+
+    /// Sign out Kolmogor's private Codex CLI profile non-interactively without
+    /// disturbing standalone `~/.codex` credentials.
+    static func signOut(
+        profile: URL,
+        executable: URL,
+        home: URL = FileManager.default.homeDirectoryForCurrentUser,
+        timeout: Duration = .seconds(15)
+    ) async throws {
+        try detachUserAuth(in: profile)
+        var environment = AgentRuntimeIsolation.environment(
+            inheriting: ProcessInfo.processInfo.environment,
+            userHomePath: home.path,
+            codexHomePath: profile.path
+        )
+        environment["HOME"] = home.path
+        environment["CODEX_HOME"] = profile.path
+        environment["PATH"] = ProviderCLI.directories(home: home).joined(separator: ":")
+        let pid = try OwnedChildProcess.spawn(
+            executableURL: executable,
+            arguments: ["logout"],
+            environment: environment
+        )
+        let deadline = ContinuousClock.now.advanced(by: timeout)
+        var status: Int32 = 0
+        var reaped = false
+        func reapAndTerminate() {
+            guard !reaped else { return }
+            _ = kill(-pid, SIGTERM)
+            let stopDeadline = ContinuousClock.now.advanced(by: .milliseconds(500))
+            while ContinuousClock.now < stopDeadline {
+                let waited = waitpid(pid, &status, WNOHANG)
+                if waited == pid || (waited == -1 && errno == ECHILD) { reaped = true; return }
+                usleep(20_000)
+            }
+            _ = kill(-pid, SIGKILL)
+            let killDeadline = ContinuousClock.now.advanced(by: .milliseconds(500))
+            while ContinuousClock.now < killDeadline {
+                let waited = waitpid(pid, &status, WNOHANG)
+                if waited == pid || (waited == -1 && errno == ECHILD) { reaped = true; return }
+                usleep(20_000)
+            }
+        }
+        defer { reapAndTerminate() }
+        while ContinuousClock.now < deadline {
+            try Task.checkCancellation()
+            let waited = waitpid(pid, &status, WNOHANG)
+            if waited == pid {
+                reaped = true
+                let exitedNormally = (status & 0x7f) == 0
+                let exitCode = (status >> 8) & 0xff
+                guard exitedNormally, exitCode == 0 else { throw ProviderCLISetup.Failure.command }
+                return
+            }
+            if waited == -1 {
+                if errno == EINTR { continue }
+                reaped = true
+                throw ProviderCLISetup.Failure.command
+            }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        throw ProviderCLISetup.Failure.timedOut
     }
 
     private static func isValidAuthFile(_ file: URL) -> Bool {

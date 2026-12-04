@@ -79,3 +79,55 @@ test('all six CLI routes have a meter and website models do not', async () => {
   expect(codexModelBuckets('cli/codex/model/gpt-6', [account, special])).toEqual([account]);
   expect(codexModelBuckets('cli/codex/model/special', [account, special])).toEqual([special]);
 });
+
+test('the Codex usage popover exposes Switch account and Sign out below the quota windows and handles exhaustion and signed-out states', () => {
+  const render = (props: Parameters<typeof CodexCLIUsage>[0]) => renderToStaticMarkup(h(CodexCLIUsage, props)).html;
+  const actions: string[] = [];
+  const connected = { route: 'cli/codex', name: 'Codex CLI', connected: true };
+  const exhausted = render({
+    buckets: [{ id: 'codex', primary: { usedPercent: 100, windowDurationMins: 300 } }],
+    refreshing: false, blocked: false, onRefresh: () => {},
+    setup: connected, canManageAccount: true, onAccountAction: (op) => actions.push(op),
+  });
+  expect(exhausted).toContain('Out of Codex usage for this window.');
+  expect(exhausted).toContain('Switch account…');
+  expect(exhausted).toContain('Sign out');
+  expect(exhausted.indexOf('5-hour window')).toBeLessThan(exhausted.indexOf('Switch account…'));
+
+  const normal = render({
+    buckets: [{ id: 'codex', primary: { usedPercent: 40, windowDurationMins: 300 } }],
+    refreshing: false, blocked: false, onRefresh: () => {},
+    setup: connected, canManageAccount: true, onAccountAction: (op) => actions.push(op),
+  });
+  expect(normal).not.toContain('Out of Codex usage');
+  expect(normal).toContain('Switch account…');
+  expect(normal).toContain('Sign out');
+
+  const busy = render({
+    buckets: [{ id: 'codex', primary: { usedPercent: 100 } }],
+    refreshing: false, blocked: false, onRefresh: () => {},
+    setup: connected, canManageAccount: false, onAccountAction: (op) => actions.push(op),
+  });
+  expect(busy).toContain('Account changes are available when agent work finishes.');
+  expect(busy).toContain('disabled');
+
+  const signedOut = render({
+    buckets: undefined, refreshing: false, blocked: false, onRefresh: () => {},
+    setup: { route: 'cli/codex', name: 'Codex CLI', connected: false, checkStatus: 'signInRequired' },
+    canManageAccount: true, onAccountAction: (op) => actions.push(op),
+  });
+  expect(signedOut).toContain('data-hint="Signed out"');
+  expect(signedOut).toContain('Signed out of Codex.');
+  expect(signedOut).toContain('Sign in…');
+  expect(signedOut).not.toContain('Switch account…');
+
+  const settingUp = render({
+    buckets: undefined, refreshing: false, blocked: false, onRefresh: () => {},
+    setup: { route: 'cli/codex', name: 'Codex CLI', connected: false, checkStatus: 'settingUp' },
+    canManageAccount: true, onAccountAction: (op) => actions.push(op),
+  });
+  expect(settingUp).toContain('data-hint="Signing in…"');
+  expect(settingUp).toContain('Continue sign-in in Terminal.');
+  expect(settingUp).toContain('Stop waiting');
+  expect(actions).toEqual([]);
+});

@@ -372,6 +372,106 @@ final class AppStateTests: XCTestCase {
     }
 
     @MainActor
+    func testCodexSignOutAndSwitchAccountResetUsageAndReloadAccountModels() async throws {
+        let modelA = LocalModelOption(id: "cli/codex/model/account-a", label: "Codex CLI / Account A", detail: "", highMemory: false)
+        let modelB = LocalModelOption(id: "cli/codex/model/account-b", label: "Codex CLI / Account B", detail: "", highMemory: false)
+        let runtime = SwitchableCodexRuntime(
+            models: .success([modelA]),
+            usage: CodexCLIUsage.Report(revision: 1, buckets: [.init(id: "codex", label: "Codex", primary: .init(usedPercent: 100, windowDurationMins: 300, resetsAt: nil), secondary: nil)])
+        )
+        let task = AgentTask(id: "codex-task", runtimeThreadID: UUID().uuidString, title: "Codex", summary: "",
+                             status: .completed, workspace: "/tmp", model: modelA.id)
+        let state = AppState(tasks: [task], runtime: runtime, preferences: isolatedTestPreferences())
+        await state.refreshInstalledCLIModels()
+        await state.refreshCodexCLIUsage(taskID: task.id)
+        XCTAssertEqual(state.codexCLIUsage?.first?.primary?.usedPercent, 100)
+        XCTAssertEqual(WebUISnapshot(state: state).providerSetups.first { $0.route == InstalledCodexCLI.route }?.connected, true)
+
+        // Busy turns block account switching and sign-out; non-Codex routes reject them.
+        var intents: [(String, ProviderCLISetup.Intent)] = []
+        state.performCLISetup = { route, intent in
+            intents.append((route, intent))
+        }
+        state.activeTurnTaskIDs.insert("busy-agent")
+        state.manageCLISetup(route: InstalledCodexCLI.route, operation: "signOut")
+        state.manageCLISetup(route: InstalledCodexCLI.route, operation: "switchAccount")
+        XCTAssertTrue(intents.isEmpty)
+        state.activeTurnTaskIDs.remove("busy-agent")
+        state.manageCLISetup(route: ProviderCLI.claude.route, operation: "signOut")
+        state.manageCLISetup(route: ProviderCLI.claude.route, operation: "switchAccount")
+        XCTAssertTrue(intents.isEmpty)
+
+        // Sign out clears cached usage, reports `.checking` (not Terminal `.settingUp`), and lands in `.signInRequired`.
+        var finishSignOut: CheckedContinuation<Void, Never>?
+        state.performCLISetup = { route, intent in
+            intents.append((route, intent))
+            await withCheckedContinuation { finishSignOut = $0 }
+            await runtime.setState(models: .failure(InstalledCodexCLI.Failure.signedOut),
+                                   usage: CodexCLIUsage.Report(revision: 2, buckets: nil))
+        }
+        state.manageCLISetup(route: InstalledCodexCLI.route, operation: "signOut")
+        XCTAssertNil(state.codexCLIUsage)
+        XCTAssertEqual(WebUISnapshot(state: state).providerSetups.first { $0.route == InstalledCodexCLI.route }?.checkStatus, .checking)
+        let enteredSignOut = await eventLifetimeEventually { finishSignOut != nil }
+        XCTAssertTrue(enteredSignOut)
+        finishSignOut?.resume()
+        let signedOut = await eventLifetimeEventually {
+            !state.cliSetupInProgress(InstalledCodexCLI.route) && state.installedCLICheckStatus == .signInRequired
+        }
+        XCTAssertTrue(signedOut)
+        XCTAssertTrue(state.installedCLIOptions.isEmpty)
+        XCTAssertNil(state.codexCLIUsage)
+        XCTAssertEqual(intents.map(\.1), [.signOut])
+
+        // Already signed out: another signOut is ignored; switchAccount still works and reloads Account B's models + fresh quota.
+        state.manageCLISetup(route: InstalledCodexCLI.route, operation: "signOut")
+        XCTAssertEqual(intents.count, 1)
+
+        var finishSwitch: CheckedContinuation<Void, Never>?
+        state.performCLISetup = { route, intent in
+            intents.append((route, intent))
+            await withCheckedContinuation { finishSwitch = $0 }
+            await runtime.setState(
+                models: .success([modelB]),
+                usage: CodexCLIUsage.Report(revision: 3, buckets: [.init(id: "codex", label: "Codex", primary: .init(usedPercent: 0, windowDurationMins: 300, resetsAt: nil), secondary: nil)])
+            )
+        }
+        state.manageCLISetup(route: InstalledCodexCLI.route, operation: "switchAccount")
+        XCTAssertEqual(WebUISnapshot(state: state).providerSetups.first { $0.route == InstalledCodexCLI.route }?.checkStatus, .settingUp)
+        let enteredAccountSwitch = await eventLifetimeEventually { finishSwitch != nil }
+        XCTAssertTrue(enteredAccountSwitch)
+        finishSwitch?.resume()
+        let switched = await eventLifetimeEventually {
+            !state.cliSetupInProgress(InstalledCodexCLI.route)
+                && state.installedCLIOptions == [modelB]
+                && state.codexCLIUsage?.first?.primary?.usedPercent == 0
+        }
+        XCTAssertTrue(switched)
+        XCTAssertNil(state.installedCLICheckStatus)
+        XCTAssertEqual(intents.map(\.1), [.signOut, .switchAccount])
+
+        // Cancelling switchAccount after logout still refreshes so old Account B models do not linger.
+        state.performCLISetup = { route, intent in
+            intents.append((route, intent))
+            await runtime.setState(models: .failure(InstalledCodexCLI.Failure.signedOut),
+                                   usage: CodexCLIUsage.Report(revision: 4, buckets: nil))
+            try await Task.sleep(for: .seconds(30))
+        }
+        state.manageCLISetup(route: InstalledCodexCLI.route, operation: "switchAccount")
+        XCTAssertTrue(state.installedCLIOptions.isEmpty)
+        XCTAssertNil(state.codexCLIUsage)
+        let enteredSwitch = await eventLifetimeEventually { intents.count == 3 }
+        XCTAssertTrue(enteredSwitch)
+        state.manageCLISetup(route: InstalledCodexCLI.route, operation: "stopWaiting")
+        let cancelled = await eventLifetimeEventually {
+            !state.cliSetupInProgress(InstalledCodexCLI.route) && state.installedCLICheckStatus == .signInRequired
+        }
+        XCTAssertTrue(cancelled)
+        XCTAssertTrue(state.installedCLIOptions.isEmpty)
+        XCTAssertEqual(state.installedCLIError, ProviderCLISetup.Failure.cancelled.localizedDescription)
+    }
+
+    @MainActor
     func testTurnDurationBelongsOnlyToFinalReplyAndStopsAtCompletion() async throws {
         let runtime = ModelRecordingRuntime(recorder: ModelSubmissionRecorder())
         let task = AgentTask(
@@ -1596,6 +1696,30 @@ private struct ModelRecordingRuntime: AgentRuntimeClient {
 
     func interrupt(taskID: AgentTask.ID) async throws {}
 
+    func resolveApproval(requestID: String, approved: Bool) async throws {}
+}
+
+private actor SwitchableCodexRuntime: AgentRuntimeClient {
+    nonisolated let providerName = "Switchable Codex runtime"
+    private var models: Result<[LocalModelOption], Error>
+    private var usage: CodexCLIUsage.Report
+
+    init(models: Result<[LocalModelOption], Error>, usage: CodexCLIUsage.Report) {
+        self.models = models
+        self.usage = usage
+    }
+
+    func setState(models: Result<[LocalModelOption], Error>, usage: CodexCLIUsage.Report) {
+        self.models = models
+        self.usage = usage
+    }
+
+    func installedCLIModels() async throws -> [LocalModelOption] { try models.get() }
+    func readCodexCLIUsage() async -> CodexCLIUsage.Report { usage }
+    func loadTasks() async throws -> [AgentTask] { [] }
+    nonisolated func events() -> AsyncStream<AgentRuntimeEvent> { AsyncStream { $0.finish() } }
+    func submit(prompt: String, toTaskID taskID: AgentTask.ID, modelID: String) async throws {}
+    func interrupt(taskID: AgentTask.ID) async throws {}
     func resolveApproval(requestID: String, approved: Bool) async throws {}
 }
 

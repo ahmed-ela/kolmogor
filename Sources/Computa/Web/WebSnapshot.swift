@@ -244,7 +244,7 @@ struct WebUISnapshot: Codable, Equatable, Sendable {
                 connected: state.apiProviders.contains(where: \.isAlibabaModelStudioInference)))
         }
         setups.append(ModelProviderSetup(route: InstalledCodexCLI.route, name: "Codex CLI",
-            connected: !state.installedCLIOptions.isEmpty, checkStatus: state.cliSetupInProgress(InstalledCodexCLI.route) ? .settingUp : state.installedCLICheckStatus,
+            connected: !state.installedCLIOptions.isEmpty, checkStatus: state.cliSetupCheckStatus(InstalledCodexCLI.route) ?? state.installedCLICheckStatus,
             detail: state.installedCLIError))
         setups += state.providerCLISetups
         providerSetups = setups
