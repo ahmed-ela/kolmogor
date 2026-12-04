@@ -248,6 +248,21 @@ struct AppServerTurnIdentityTracker: Sendable {
 }
 
 enum AppServerCompletedToolItemContract {
+    static func recordedFailedCommandExit(_ item: [String: Any]) -> Int? {
+        guard item["type"] as? String == "commandExecution", item["status"] as? String == "failed",
+              let n = ComputerToolArgumentContract.exactInt64(item["exitCode"]), n > 0, n <= 255 else { return nil }
+        return Int(n)
+    }
+
+    static func settledForRecovery(_ item: [String: Any]) -> Bool {
+        switch item["type"] as? String {
+        case "commandExecution", "fileChange", "mcpToolCall", "dynamicToolCall":
+            return (item["status"] as? String == "completed" && status(for: item) == .succeeded)
+                || recordedFailedCommandExit(item) != nil
+        default: return false
+        }
+    }
+
     static func status(for item: [String: Any]) -> ToolRunStatus {
         if let success = item["success"] as? Bool, !success {
             return .failed
@@ -467,6 +482,7 @@ enum AppServerThreadHistoryContract {
 
     static func restartInterruptedTurnID(in turns: [[String: Any]], rejectedTurns: Set<String>, allowOrphanedInProgress: Bool = false) -> String? {
         guard let turn = turns.last, let id = turn["id"] as? String,
+              turn["itemsView"] == nil || turn["itemsView"] as? String == "full",
               (turn["status"] as? String == "interrupted" || (allowOrphanedInProgress && turn["status"] as? String == "inProgress")),
               !hasSavedError(turn), !rejectedTurns.contains(id),
               let items = turn["items"] as? [[String: Any]],
@@ -476,7 +492,7 @@ enum AppServerThreadHistoryContract {
             case "userMessage", "reasoning", "plan", "contextCompaction": continue
             case "agentMessage" where item["phase"] as? String == "commentary": continue
             case "commandExecution", "fileChange", "mcpToolCall", "dynamicToolCall":
-                guard item["status"] as? String == "completed" else { return nil }
+                guard AppServerCompletedToolItemContract.settledForRecovery(item) else { return nil }
             default: return nil
             }
         }
@@ -585,7 +601,8 @@ enum AppServerThreadHistoryContract {
                         toolEvent: ToolEvent(name: name, summary: summary,
                             status: AppServerCompletedToolItemContract.status(for: item),
                             input: String(decoding: input, as: UTF8.self), output: output,
-                            duration: (item["durationMs"] as? NSNumber).map { $0.doubleValue / 1_000 }),
+                            duration: (item["durationMs"] as? NSNumber).map { $0.doubleValue / 1_000 },
+                            recordedNonzeroExit: AppServerCompletedToolItemContract.recordedFailedCommandExit(item)),
                         activityGroupID: userID)
                 default: entry = nil
                 }
@@ -2050,7 +2067,10 @@ private extension CodexAppServerRuntime {
             let candidates = threadForTask.compactMap { taskID, threadID -> AgentRestartStore.Turn? in
                 guard let turn = turnIdentity.activeTurnID(for: taskID), turnSubmissionClaims[taskID] == nil,
                       settledForRestart(taskID: taskID, turn: turn) else { return nil }
-                return .init(taskID: taskID, threadID: threadID, turnID: turn)
+                let proof = crashInferences[taskID].flatMap { $0.isActive ? $0.receipt : nil }
+                if configuration.usesInstalledCLI && (proof?.turnID != turn || proof?.cliProcessGroup == nil) { return nil }
+                return .init(taskID: taskID, threadID: threadID, turnID: turn,
+                    cliCheckpoint: proof?.cliProcessGroup != nil && proof?.turnID == turn ? proof : nil)
             }
             isPreparingCommandShutdown = true
             retireCrashCheckpoints()
@@ -2122,7 +2142,7 @@ private extension CodexAppServerRuntime {
                 group.addTask {
                     var remaining = pending
                     for await turn in completions.stream {
-                        remaining.removeAll { $0 == turn }
+                        remaining.removeAll { $0.taskID == turn.taskID && $0.threadID == turn.threadID && $0.turnID == turn.turnID }
                         if remaining.isEmpty { return }
                     }
                 }
@@ -3868,7 +3888,7 @@ private extension CodexAppServerRuntime {
                 orphanCandidate: AppServerThreadHistoryContract.restartInterruptedTurnID(in: turns, rejectedTurns: rejectedTurns,
                     allowOrphanedInProgress: true),
                 completedItems: Set(((turns.last?["items"] as? [[String: Any]]) ?? []).compactMap {
-                    $0["status"] as? String == "completed" ? $0["id"] as? String : nil
+                    AppServerCompletedToolItemContract.settledForRecovery($0) ? $0["id"] as? String : nil
                 }),
                 rejectedTurns: rejectedTurns,
                 websiteFailures: websiteFailures,
@@ -4071,7 +4091,7 @@ private extension CodexAppServerRuntime {
                                   preparsedHistories: [String: ParsedRestoredHistory] = [:],
                                   requireHistory: Bool = false) async throws -> [AgentTask] {
             var cachedHistories = histories
-            let orphaned = configuration.usesInstalledCLI ? ((try? configuration.crashRestartStore?.pending()) ?? []) : []
+            let orphaned = (try? configuration.crashRestartStore?.pending()) ?? []
             var cachedParsed = preparsedHistories
             var explicitlyNamedTaskIDs = Set<AgentTask.ID>()
             var tasks = records.compactMap { record -> AgentTask? in
@@ -4195,17 +4215,31 @@ private extension CodexAppServerRuntime {
                        let restoredStatus = parsed.restoredStatus {
                         tasks[index].status = restoredStatus
                     }
-                    if let receipt = orphaned.first(where: { $0.cliProcessGroup != nil && $0.threadID == tasks[index].runtimeThreadID }) {
+                    if let receipt = orphaned.first(where: {
+                        $0.threadID == tasks[index].runtimeThreadID && $0.turnID == parsed.latestUserTurnID
+                            && (configuration.usesInstalledCLI ? $0.cliProcessGroup != nil : ($0.inferenceID != nil && $0.cliProcessGroup == nil))
+                    }) {
                         if let candidate = parsed.orphanCandidate, receipt.turnID == candidate,
-                           Set(receipt.cliCompletedItems ?? []).isSubset(of: parsed.completedItems), turnIdentity.activeTurnID(for: taskID) == nil {
+                           receipt.corroborates(parsed.completedItems), turnIdentity.activeTurnID(for: taskID) == nil,
+                           !configuration.usesInstalledCLI || InstalledCLIHistoryMigration.confirmedCallReturns(
+                                profile: configuration.cliProfile, thread: receipt.threadID, turn: candidate) {
                             tasks[index].status = .waiting
                             tasks[index].restartInterruptedTurnID = candidate
                             tasks[index].restartRequiresReceipt = true
                             tasks[index].restartModelFromReceipt = tasksWithUnknownPersistedModel.contains(taskID)
                         }
-                    } else if tasks[index].status == .waiting, let interrupted = parsed.restartInterruptedTurnID {
+                    } else if tasks[index].status == .waiting, let interrupted = parsed.restartInterruptedTurnID,
+                              !configuration.usesInstalledCLI || InstalledCLIHistoryMigration.confirmedCallReturns(
+                                  profile: configuration.cliProfile, thread: tasks[index].runtimeThreadID ?? taskID, turn: interrupted) {
                         tasks[index].restartInterruptedTurnID = interrupted
                         tasks[index].restartModelFromReceipt = tasksWithUnknownPersistedModel.contains(taskID)
+                    }
+                    if configuration.usesInstalledCLI, tasks[index].status == .running, parsed.restoredStatus == .running,
+                       turnIdentity.activeTurnID(for: taskID) == nil, let thread = tasks[index].runtimeThreadID,
+                       InstalledCLIHistoryMigration.hasIdleWriterLock(profile: configuration.cliProfile, thread: thread) {
+                        tasks[index].status = .waiting
+                        tasks[index].entries.append(.init(kind: .system, title: "Interrupted request",
+                            body: "The previous CLI turn ended without a confirmed outcome. Review its last action before continuing. No queued message was sent."))
                     }
                     if let turnDiffs = parsed.turnDiffs {
                         tasks[index].turnDiffs = turnDiffs
@@ -4419,7 +4453,7 @@ private extension CodexAppServerRuntime {
                   cliOpenItems[taskID, default: []].isEmpty, settledForRestart(taskID: taskID, turn: turn) else { return }
             crashInferences[taskID] = try? AgentRestartStore.Inference(store: store,
                 receipt: .init(threadID: thread, turnID: turn, model: model, accessMode: request.mode, requestDigest: request.digest,
-                    cliProcessGroup: pid, cliCompletedItems: cliCompletedItems[taskID]?.sorted()))
+                    cliProcessGroup: pid, cliSettledDigest: AgentRestartStore.settledDigest(cliCompletedItems[taskID] ?? [])))
         }
 
         private func handleNotification(method: String, params: [String: Any]) {
@@ -4450,10 +4484,9 @@ private extension CodexAppServerRuntime {
                     try crashInferences[taskID]?.retire()
                     crashInferences.removeValue(forKey: taskID)
                     if ["commandExecution","fileChange","mcpToolCall","dynamicToolCall"].contains(kind),
-                       let id = item["id"] as? String, !id.isEmpty, id.utf8.count <= 96,
-                       cliCompletedItems[taskID, default: []].count < 48 {
+                       let id = item["id"] as? String, !id.isEmpty, id.utf8.count <= 96 {
                         if method == "item/started" { cliOpenItems[taskID, default: []].insert(id) }
-                        else if item["status"] as? String == "completed" {
+                        else if AppServerCompletedToolItemContract.settledForRecovery(item) {
                             cliOpenItems[taskID]?.remove(id)
                             cliCompletedItems[taskID, default: []].insert(id)
                         } else { try invalidateCrashRecovery(taskID) }

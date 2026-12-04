@@ -4,6 +4,46 @@ import XCTest
 
 @MainActor
 final class AgentRestartTests: XCTestCase {
+    func testLongInterruptedTurnWithRecordedExitResumesBeforeEitherFollowUp() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let receipts = AgentRestartStore(directory: root), id = UUID().uuidString.lowercased()
+        let queues = QueuedPromptStore(fileURL: root.appendingPathComponent("queue.fixture"))
+        var items: [[String: Any]] = [["type": "userMessage", "id": "u", "content": [["type": "text", "text": "Original request"]]]]
+        for i in 0..<71 {
+            items.append(["type": "commandExecution", "id": "c\(i)", "command": "test-" + String(repeating: "x", count: 120),
+                          "status": i == 32 ? "failed" : "completed", "exitCode": i == 32 ? 1 : 0])
+        }
+        let turns: [[String: Any]] = [["id": "t", "status": "interrupted", "items": items]]
+        var row = AgentTask(id: id, runtimeThreadID: id, title: "Agent", summary: "", status: .waiting,
+            workspace: "/synthetic", model: "model", entries: try AppServerThreadHistoryContract.entries(fromTurns: turns))
+        row.restartInterruptedTurnID = AppServerThreadHistoryContract.restartInterruptedTurnID(in: turns, rejectedTurns: [])
+        try receipts.save(.init(threadID: id, turnID: "t", model: row.model, accessMode: .fullAccess,
+                                requestDigest: AgentRestartStore.digest("Original request")))
+        let followups = [QueuedPrompt(text: "First follow-up"), QueuedPrompt(text: "Second follow-up")]
+        try queues.save([id: .init(prompts: followups, paused: false, updatedAtMs: 1)])
+        let runtime = RestartTestRuntime(store: receipts, rows: [row])
+        let state = AppState(tasks: [], runtime: runtime, preferences: isolatedTestPreferences(), queuedPromptStore: queues)
+        await state.startRuntime()
+        let calls = await runtime.submissions
+        XCTAssertEqual(calls.map(\.authority), ["Original request"])
+        XCTAssertTrue(calls.first?.prompt.contains(#""exitCode":1"#) == true)
+        XCTAssertTrue(calls.first?.prompt.contains(#""id":"c70""#) == true)
+        XCTAssertEqual(state.queuedPrompts[id], followups)
+        let resumed = await state.resumeQueue(taskID: id)
+        XCTAssertFalse(resumed)
+        XCTAssertFalse(state.requestSendQueuedPrompt(taskID: id, id: followups[1].id))
+        XCTAssertEqual(state.tasks.first?.entries.filter { $0.kind == .user }.count, 1)
+        for i in 0..<2 {
+            state.apply(.taskStatusChanged(taskID: id, status: .completed))
+            let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+            while state.queuedPrompts[id]?.count != 1 - i && ContinuousClock.now < deadline { await Task.yield() }
+        }
+        let finished = await runtime.submissions
+        XCTAssertEqual(finished.dropFirst().map(\.prompt), followups.map(\.text))
+        _ = await state.shutdownRuntime()
+    }
+
     func testQuitRecoveryContinuesRuntimeRequestDespiteDisplayOnlyFirstMessageHistory() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -53,6 +93,8 @@ final class AgentRestartTests: XCTestCase {
         XCTAssertFalse(calls.contains { $0.prompt == "Separate follow-up" })
         XCTAssertEqual(state.queuedPrompts[id]?.map(\.text), ["Separate follow-up"])
         XCTAssertEqual(state.manualRestartTurnID(for: id), "t1")
+        let head = try XCTUnwrap(state.queuedPrompts[id]?.first)
+        XCTAssertFalse(state.requestSendQueuedPrompt(taskID: id, id: head.id))
         let stale = await state.continueInterruptedRequest(taskID: id, turnID: "another-turn")
         XCTAssertFalse(stale)
         let continued = await state.continueInterruptedRequest(taskID: id, turnID: "t1")
@@ -70,6 +112,42 @@ final class AgentRestartTests: XCTestCase {
         let finished = await runtime.submissions
         XCTAssertEqual(finished.map(\.prompt), [AgentRestartStore.continuation, "Separate follow-up"])
         _ = await state.shutdownRuntime()
+    }
+
+    func testUnconfirmedExitBlocksQueueUntilReviewedEvenAfterEditingAndReopening() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = AgentRestartStore(directory: root.appendingPathComponent("receipts"))
+        let queues = QueuedPromptStore(fileURL: root.appendingPathComponent("queue.json"))
+        let id = UUID().uuidString.lowercased(), item = QueuedPrompt(text: "Separate request")
+        let row = AgentTask(id: id, runtimeThreadID: id, title: "Agent", summary: "", status: .waiting,
+            workspace: "/synthetic", model: "model", entries: [.init(kind: .user, title: "You", body: "Original request", turnID: "t")])
+        try queues.save([id: .init(prompts: [item], paused: false, updatedAtMs: 1)])
+        let runtime = RestartTestRuntime(store: store, rows: [row])
+        var lastToken = ""
+        for attempt in 0..<2 {
+            let state = AppState(tasks: [], runtime: runtime, preferences: isolatedTestPreferences(), queuedPromptStore: queues)
+            await state.startRuntime()
+            XCTAssertEqual(state.queueRecoveryPhase(for: id), "review")
+            let token = try XCTUnwrap(state.queueReviewTokens[id])
+            state.leaveInterruptedQueuePaused(taskID: id, token: lastToken)
+            XCTAssertEqual(state.queueReviewTokens[id], token)
+            lastToken = token
+            let bypass = await state.resumeQueue(taskID: id)
+            XCTAssertFalse(bypass)
+            XCTAssertFalse(state.requestSendQueuedPrompt(taskID: id, id: item.id))
+            if attempt == 0 {
+                XCTAssertTrue(state.editQueuedPrompt(taskID: id, id: item.id, prompt: "Edited separate request"))
+            } else {
+                state.leaveInterruptedQueuePaused(taskID: id, token: token)
+                XCTAssertNil(state.queueRecoveryPhase(for: id))
+                XCTAssertTrue(state.pausedQueueTaskIDs.contains(id))
+                XCTAssertEqual(state.queuedPrompts[id]?.map(\.text), ["Edited separate request"])
+            }
+            _ = await state.shutdownRuntime()
+        }
+        let calls = await runtime.submissions
+        XCTAssertTrue(calls.isEmpty)
     }
 
     func testStitchedSwitchedAgentContinuesOnlyActiveBackendOnce() async throws {
@@ -130,7 +208,11 @@ final class AgentRestartTests: XCTestCase {
         }
         let settled = turn("one", "interrupted", [["type": "fileChange", "status": "completed"]])
         XCTAssertEqual(try eligible([settled]), "one")
+        XCTAssertNil(try eligible([settled.merging(["itemsView": "summary"]) { _, new in new }]))
         XCTAssertNil(try eligible([settled], rejected: ["one"]))
+        for code: Any in [0, -1, true, "1", NSNull()] {
+            XCTAssertNil(try eligible([turn("one", "interrupted", [["type":"commandExecution", "status":"failed", "exitCode":code]])]))
+        }
         XCTAssertNil(try eligible([settled, turn("two", "completed")]))
         for status in ["completed", "failed", "inProgress"] { XCTAssertNil(try eligible([turn("one", status)])) }
         for (status, result) in [("inProgress", "one"), ("completed", nil), ("failed", nil)] {
@@ -152,8 +234,8 @@ final class AgentRestartTests: XCTestCase {
         let text = try XCTUnwrap(AgentRestartStore.continuation(for: [entry][...]))
         XCTAssertTrue(text.contains(#""paths":["old.txt","new.txt"]"#))
         XCTAssertFalse(text.contains("private diff"))
-        XCTAssertNil(AgentRestartStore.continuation(for: Array(repeating: entry, count: 65)[...]))
-        entry.toolEvent?.summary = String(repeating: "é", count: 5_000)
+        XCTAssertNotNil(AgentRestartStore.continuation(for: Array(repeating: entry, count: 65)[...]))
+        entry.toolEvent?.summary = String(repeating: "é", count: 100_000)
         XCTAssertNil(AgentRestartStore.continuation(for: [entry][...]))
         entry.toolEvent?.summary = "Renamed file"
         entry.toolEvent?.status = .running
@@ -196,6 +278,12 @@ final class AgentRestartTests: XCTestCase {
         XCTAssertEqual(Set(submissions.map(\.id)), Set(rows.prefix(3).map(\.id)))
         XCTAssertEqual(submissions.count, 3)
         XCTAssertTrue(submissions.allSatisfy { $0.authority == "original request" })
+        state.apply(.connectionChanged(.disconnected))
+        for row in rows.prefix(3) {
+            XCTAssertEqual(state.queueRecoveryPhase(for: row.id), "review")
+            let resumed = await state.resumeQueue(taskID: row.id)
+            XCTAssertFalse(resumed, "A disconnect does not prove the current request finished")
+        }
         _ = await state.shutdownRuntime()
     }
 

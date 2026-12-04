@@ -62,6 +62,8 @@ struct ToolEvent: Hashable, Codable, Sendable {
     var input: String
     var output: String?
     var duration: TimeInterval?
+    /// Set by the native command-history decoder, never inferred from tool prose.
+    var recordedNonzeroExit: Int? = nil
 }
 
 /// Authoritative App Server patch content, separate from the model's prose.

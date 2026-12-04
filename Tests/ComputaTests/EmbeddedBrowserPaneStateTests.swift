@@ -1388,6 +1388,9 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
             _ = try await chat.evaluateJavaScript(control + ".click(); true")
             let consumed = await waitForScriptBool(on: chat, script: "!(" + control + ")")
             XCTAssertTrue(consumed)
+            let locked = await waitForScriptBool(on: chat, script:
+                "document.querySelector('.queue-warning')?.textContent.includes('Continuing the current request') && !document.querySelector('.queue-resume-button, .queue-review-button')")
+            XCTAssertTrue(locked, "A recovered turn owns the queue; no queue action should take its place.")
             let calls = await runtime.submissions
             XCTAssertEqual(calls.map(\.authority), ["Current work"])
             XCTAssertEqual(calls.map(\.prompt), [AgentRestartStore.continuation])

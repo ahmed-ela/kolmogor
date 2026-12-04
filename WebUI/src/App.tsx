@@ -377,9 +377,13 @@ function PromptQueue({ task }: { task: TaskSnapshot }) {
     >
       <div className="queue-header">
         <div><strong>Up next</strong><span>{task.queuedPrompts.length}</span>{!expanded && editDraft && <span>Editing</span>}</div>
-        {task.queuePaused && !task.interruptedTurnID ? (
+        {task.queueRecovery === 'review' && task.queueReviewToken && !task.isBusy ? (
+          <Button variant="outline" size="sm" className="queue-review-button" onClick={() => {
+            if (task.queueReviewToken) post({ action: 'leaveInterruptedQueuePaused', taskID: task.id, token: task.queueReviewToken });
+          }}>Keep current request stopped</Button>
+        ) : task.queuePaused && !task.queueRecovery && !task.interruptedTurnID && !task.isBusy ? (
           <Button variant="outline" size="sm" className="queue-resume-button" onClick={() => post({ action: 'resumeQueue', taskID: task.id })}>
-            <Icon name="resume" size={13} /> {task.isBusy ? 'Run queue after this turn' : 'Start queued messages'}
+            <Icon name="resume" size={13} /> Start queued messages
           </Button>
         ) : null}
         <button type="button" className="queue-disclosure" aria-controls={listID} aria-expanded={expanded}
@@ -388,14 +392,18 @@ function PromptQueue({ task }: { task: TaskSnapshot }) {
           <Icon name="chevron" size={15} />
         </button>
       </div>
-      {task.queuePaused || hasFailure ? (
+      {task.queuePaused || hasFailure || task.queueRecovery ? (
         <div className="queue-warning" role="status">
           <Icon name="info" size={14} />
-          <span>{hasUncertainFailure
+          <span>{task.queueRecovery === 'checking' ? 'Checking the current request. Your follow-ups are held.'
+            : task.queueRecovery === 'continuing' ? (task.queuePaused ? 'Continuing the current request. The queue will stay paused.' : 'Continuing the current request. Follow-ups wait until it finishes.')
+            : task.queueRecovery === 'review' ? 'Review the previous request before starting another. Your follow-ups are still held.'
+            : hasUncertainFailure
             ? 'Delivery is uncertain and may already have happened. Review this message before resuming or resending.'
             : hasFailure
               ? 'The message was not sent. After fixing the error, send one message or resume the queue.'
               : task.interruptedTurnID ? 'Your follow-ups are still queued. Sending a queued message starts a different request.'
+                : task.isBusy ? 'The current request is still running. The queue is paused.'
                 : 'The queue is paused. Starting it sends the next queued message.'}</span>
         </div>
       ) : null}

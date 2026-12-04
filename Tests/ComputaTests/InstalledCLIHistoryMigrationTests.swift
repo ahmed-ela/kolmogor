@@ -44,10 +44,25 @@ final class InstalledCLIHistoryMigrationTests: XCTestCase {
         let interrupted = try Data(contentsOf: file).split(separator: 10).prefix(3)
         let start = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(interrupted[1])) as? [String: Any])
         let turn = try XCTUnwrap((start["payload"] as? [String: Any])?["turn_id"] as? String)
-        try (Data(interrupted.joined(separator: [10])) + Data([10])).write(to: file)
+        var unfinished = Data(interrupted.joined(separator: [10])) + Data([10])
+        var ids = Set<String>()
+        for index in 0..<71 {
+            let key = "cmd-\(index)"
+            ids.insert(key)
+            let command: [String: Any] = ["type": "CommandExecution", "id": key, "process_id": "1",
+                "command": ["/bin/echo", "fixture"], "cwd": sandbox.absoluteString, "parsed_cmd": [],
+                "source": "unified_exec_startup", "status": index == 32 ? "failed" : "completed",
+                "aggregated_output": "", "exit_code": index == 32 ? 1 : 0, "duration": ["secs": 0, "nanos": 10]]
+            unfinished.append(try JSONSerialization.data(withJSONObject: ["timestamp": "2026-12-01T09:00:00.000Z",
+                "ordinal": 3 + index, "type": "event_msg", "payload": ["type": "item_completed",
+                "thread_id": id, "turn_id": turn, "item": command]]))
+            unfinished.append(10)
+        }
+        try unfinished.write(to: file)
         let store = AgentRestartStore(directory: root.appendingPathComponent("receipts"))
         try store.save(.init(threadID: id, turnID: turn, model: model, accessMode: .askEveryTime,
-            requestDigest: AgentRestartStore.digest("original-marker"), inferenceID: UUID(), cliProcessGroup: Int32.max))
+            requestDigest: AgentRestartStore.digest("original-marker"), inferenceID: UUID(), cliProcessGroup: Int32.max,
+            cliSettledDigest: AgentRestartStore.settledDigest(ids)))
         let client = PrivateCodexCLIClient(candidates: InstalledCodexCLI.candidateURLs, home: sandbox, codexHome: profile)
         do { try await client.indexPrivateRollout(file, id: id) }
         catch { await client.close(); throw error }
@@ -68,10 +83,34 @@ final class InstalledCLIHistoryMigrationTests: XCTestCase {
             let task = try XCTUnwrap(history.tasks.first)
             XCTAssertNil(task.historyLoadError)
             XCTAssertEqual(task.entries.last(where: { $0.kind == .user })?.body, "original-marker")
+            XCTAssertEqual(task.entries.filter { $0.kind == .tool }.count, 71)
+            XCTAssertEqual(task.entries.compactMap { $0.toolEvent?.recordedNonzeroExit }, [1])
             XCTAssertEqual(task.restartInterruptedTurnID, turn, "Restored status: \(task.status)")
             XCTAssertEqual(task.status, .waiting)
         } catch { _ = await runtime.shutdown(); throw error }
         _ = await runtime.shutdown()
+    }
+
+    func testNestedToolMustReturnEvenAfterAllItsCommandItemsHaveExited() throws {
+        let profile = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: profile) }
+        let file = try seedRollout(in: profile)
+        var data = Data(try Data(contentsOf: file).split(separator: 10).prefix(3).joined(separator: [10])) + Data([10])
+        let turn = try XCTUnwrap(((try JSONSerialization.jsonObject(with: Data(data.split(separator: 10)[1])) as? [String: Any])?["payload"] as? [String: Any])?["turn_id"] as? String)
+        func append(_ type: String, _ payload: [String: Any]) throws {
+            data.append(try JSONSerialization.data(withJSONObject: ["type":type, "payload":payload]))
+            data.append(10)
+            try data.write(to: file)
+        }
+        func eligible() -> Bool { InstalledCLIHistoryMigration.confirmedCallReturns(profile: profile, thread: id, turn: turn) }
+        try append("response_item", ["type":"custom_tool_call", "call_id":"poll"])
+        try append("event_msg", ["type":"item_completed", "item":["type":"CommandExecution","status":"completed"]])
+        XCTAssertFalse(eligible())
+        try append("response_item", ["type":"custom_tool_call_output", "call_id":"poll"])
+        XCTAssertTrue(eligible())
+        XCTAssertFalse(InstalledCLIHistoryMigration.confirmedCallReturns(profile: profile, thread: id, turn: "older"))
+        try append("event_msg", ["type":"task_complete", "turn_id":turn])
+        XCTAssertFalse(eligible())
     }
 
     func testBusySourceDefersAndRetryNeverOverwritesThePrivateHistory() throws {
