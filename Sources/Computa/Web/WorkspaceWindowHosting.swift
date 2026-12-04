@@ -123,13 +123,18 @@ final class WorkspaceWindowHosting: NSObject {
         openRestoredScenesIfReady()
         Task { @MainActor [weak self] in self?.finishRestoringFocus() }
         if let move = pending.removeValue(forKey: tabs.id) {
+            // The drop point is an initial placement hint, not a frame to
+            // restore after the scene is presented. A tiler (or the user)
+            // may move the window before the deferred tab handoff runs.
+            if !window.isVisible && !window.isMiniaturized && !window.styleMask.contains(.fullScreen) {
+                place(window, at: move.point)
+            }
             // Scene creation is asynchronous. Keep the original tab until there
             // is a real destination window, then recheck its ownership.
             Task { @MainActor [weak self, weak window] in
                 guard let self, let window, !tabs.isClosed else { return }
                 if self.hosts[move.source.id]?.window?.isVisible == true,
                    state.transferTabs([move.tab], from: move.source, to: tabs) {
-                    self.place(window, at: move.point)
                     self.closeIfEmpty(move.source)
                 } else { window.close() }
             }
@@ -688,10 +693,15 @@ final class WorkspaceWindowHosting: NSObject {
             }
             return
         }
-        guard case .tab(let tab) = drag, let openScene,
-              state.canTransferTabs(from: source.tabs, to: source.tabs), source.tabs.order.contains(tab) else { return }
+        guard case .tab(let tab) = drag else { return }
+        detach(tab, from: source.tabs, at: point)
+    }
+
+    func detach(_ tab: WorkspaceTabID, from source: WorkspaceTabs, at point: CGPoint) {
+        guard let state, let openScene, hosts[source.id] != nil,
+              state.canTransferTabs(from: source, to: source), source.order.contains(tab) else { return }
         let window = state.workspaceWindows.createTemporary()
-        pending[window.id] = PendingDetach(tab: tab, source: source.tabs, point: point)
+        pending[window.id] = PendingDetach(tab: tab, source: source, point: point)
         openScene(window.id)
     }
 
