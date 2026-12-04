@@ -73,8 +73,13 @@ the next launch. Sent conversations stay in agent history.
 Press **⌘F** to find text in the focused pane: the active conversation or the
 current browser page. **Return** and **Shift-Return** step forward and backward;
 **Escape** closes Find. Chat search excludes the sidebar and unsent drafts.
-In the browser, the current text match stays highlighted while you type in Find.
-Next and Previous move the highlight; clearing the query or closing Find removes it.
+In the browser, **⌘F** is delivered to the webpage first so web apps that implement
+their own canvas or virtualized search (such as Google Docs, Sheets, Notion, and code
+editors) can handle it with `event.preventDefault()`. When a page leaves **⌘F**
+unhandled, Kolmogor opens its built-in Find bar (and **Edit → Find in Focused Pane…**
+always opens Kolmogor's Find bar directly). The current text match stays highlighted
+while you type in Find. Next and Previous move the highlight; clearing the query or
+closing Find removes it.
 Clicking non-editable content chooses that pane for Find even if macOS leaves
 keyboard focus in the previous pane. Moving keyboard focus or resuming typing
 takes precedence. You can press **⌘F** immediately after selecting an agent:

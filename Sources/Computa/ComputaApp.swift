@@ -177,7 +177,7 @@ struct WorkspaceCommands: Commands {
         }
         CommandGroup(after: .textEditing) {
             Button("Find in Focused Pane…") {
-                tabWorkspace?.windowHosting.findInFocusedPane(in: NSApp.keyWindow)
+                (tabWorkspace ?? state).windowHosting.findInFocusedPane(in: NSApp.keyWindow ?? NSApp.mainWindow)
             }
             .keyboardShortcut("f", modifiers: .command)
             .disabled(workspaceUnavailable || tabWorkspace == nil || browserPageCommandsAllowed != true)
