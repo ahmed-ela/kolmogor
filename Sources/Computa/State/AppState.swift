@@ -49,6 +49,34 @@ final class AppState {
     @ObservationIgnored private var queuedPromptStoreLoaded = true
     @ObservationIgnored private var persistedQueueRecords: [String: QueuedPromptStore.TaskQueue] = [:]
     @ObservationIgnored private var restoredUnpausedQueueKeys: Set<String> = []
+    // Independent of the paused preference: a recovered turn owns execution
+    // until its terminal event. Neither a stale bridge action nor Send Now may
+    // dispatch (or steer) a follow-up while this fence is held.
+    private var continuingTaskIDs: Set<String> = []
+    private var checkingRestartQueues = false
+    // The launch snapshot is independent of edits while history loads. An edit
+    // may revoke automatic queue rearming, but cannot release the review fence.
+    @ObservationIgnored private var startupQueueKeys: [String: Bool] = [:]
+    private(set) var queueReviewTokens: [String: String] = [:]
+
+    func queueRecoveryPhase(for id: String) -> String? {
+        if checkingRestartQueues || waitingForWorkspaceHistory, let key = canonicalQueueKey(for: id),
+           startupQueueKeys[key] != nil { return "checking" }
+        if continuingTaskIDs.contains(id) { return "continuing" }
+        if queueReviewTokens[id] != nil { return "review" }
+        return nil
+    }
+
+    /// Reviewing does not deliver anything. It only restores the ordinary,
+    /// explicitly paused queue controls, for this exact recovery generation.
+    func leaveInterruptedQueuePaused(taskID: String, token: String) {
+        guard queueReviewTokens[taskID] == token, !isBusy(taskID: taskID), !checkingRestartQueues,
+              !isShuttingDown, let index = tasks.firstIndex(where: { $0.id == taskID }) else { return }
+        queueReviewTokens.removeValue(forKey: taskID)
+        manualRestartCandidates.removeValue(forKey: taskID)
+        tasks[index].restartInterruptedTurnID = nil
+        pauseQueue(taskID: taskID)
+    }
     // Only cold, backend-confirmed interrupted turns can offer manual continuation.
     // Keep the UI snapshot separate: local delivery notices aren't execution evidence.
     private struct RestartCandidate {
@@ -372,6 +400,8 @@ final class AppState {
             let recoveredQueues = QueuedPromptStore.normalizeForRecovery(loadedQueues)
             persistedQueueRecords = recoveredQueues.records
             restoredUnpausedQueueKeys = recoveredQueues.unpausedKeys
+            startupQueueKeys = recoveredQueues.records.filter { !$0.value.prompts.isEmpty }
+                .mapValues { !$0.paused || $0.needsTurnReview == true }
         } catch {
             queuedPromptStoreLoaded = false
             queuedPromptPersistenceFailed = true
@@ -2114,14 +2144,16 @@ final class AppState {
     }
 
     func canStartQueuedTurn(taskID: String) -> Bool {
-        guard queuedPrompts[taskID]?.isEmpty == false, case .connected = connectionState else { return false }
+        guard queueRecoveryPhase(for: taskID) == nil,
+              tasks.first(where: { $0.id == taskID })?.restartInterruptedTurnID == nil,
+              queuedPrompts[taskID]?.isEmpty == false, case .connected = connectionState else { return false }
         return runtime != nil && !isShuttingDown && !approvalGateBlocksInteraction
             && !isBusy(taskID: taskID) && !interruptingTaskIDs.contains(taskID)
             && !dispatchingQueueTaskIDs.contains(taskID) && !missingRuntimeThreads.contains(taskID)
     }
 
     func canSteer(taskID: AgentTask.ID) -> Bool {
-        runtime != nil && !isShuttingDown
+        runtime != nil && !isShuttingDown && queueRecoveryPhase(for: taskID) == nil
             && tasks.contains(where: { $0.id == taskID && $0.status == .running && ProviderCLI(modelID: $0.model) == nil })
             && activeTurnTaskIDs.contains(taskID)
             && compactionStateByTask[taskID] != .running
@@ -2474,6 +2506,8 @@ final class AppState {
         let tasksBeforeLoading = tasks
         let selectionRevisionBeforeLoading = taskSelectionRevision
         let snapshotRevisionBeforeLoading = taskSnapshotRevision
+        checkingRestartQueues = true
+        defer { checkingRestartQueues = false }
         connectionState = .connecting
         if cookieMaintenanceOnlyLaunch {
             await cookieMaintenanceRunner(browserSession)
@@ -2557,6 +2591,14 @@ final class AppState {
                 && candidate.snapshot.status == .waiting && Self.interruptedWork(in: candidate.evidence, digest: nil) != nil {
                 manualRestartCandidates[candidate.snapshot.id] = candidate
             }
+            for task in tasks where queuedPrompts[task.id]?.isEmpty == false && !continuingTaskIDs.contains(task.id) {
+                let key = canonicalQueueKey(for: task.id) ?? ""
+                if task.restartInterruptedTurnID != nil || startupQueueKeys[key] == true || persistedQueueRecords[key]?.needsTurnReview == true {
+                    queueReviewTokens[task.id] = UUID().uuidString
+                }
+            }
+            checkingRestartQueues = false
+            startupQueueKeys.removeAll()
             restoredUnpausedQueueKeys.removeAll()
             startRemoteQueueSync()
             for provider in Set([defaultModel, selectedTask?.model].compactMap { $0 }.compactMap(ProviderCLI.init(modelID:))) {
@@ -2603,11 +2645,13 @@ final class AppState {
               receipt.accessMode == .fullAccess || accessMode == .askEveryTime,
               let work = Self.interruptedWork(in: restored, digest: receipt.requestDigest) else { return }
         tasks[index].model = receipt.model
+        continuingTaskIDs.insert(restored.id)
         let accepted = await AgentRestartStore.$originalRequest.withValue(work.request.body) {
             await AgentRestartStore.$recoveringExternalTurn.withValue(receipt.cliProcessGroup == nil ? nil : receipt.turnID) {
                 await submitDelivery(prompt: work.continuation, toTaskID: restored.id, continuing: work.request.id).wasDelivered
             }
         }
+        if !accepted { continuingTaskIDs.remove(restored.id) }
         // A busy status alone is not proof that this particular turn resumed.
         // Queue mutations while awaiting acceptance invalidate the startup key.
         guard accepted, !Task.isCancelled, !isShuttingDown, activeTurnTaskIDs.contains(restored.id),
@@ -2650,11 +2694,17 @@ final class AppState {
               let work = Self.interruptedWork(in: candidate.evidence, digest: nil) else { return false }
         let key = canonicalQueueKey(for: taskID)
         let before = key.flatMap { persistedQueueRecords[$0] }
+        let previousReview = queueReviewTokens.removeValue(forKey: taskID)
+        continuingTaskIDs.insert(taskID)
         // Without a durable receipt we don't know the previous permission mode.
         // A human can continue the request, but cannot silently inherit Full Access.
         let accepted = await AgentRestartStore.$originalRequest.withValue(work.request.body) {
             await submitDelivery(prompt: work.continuation, toTaskID: taskID, continuing: work.request.id,
                                  recoveryAccess: .askEveryTime).wasDelivered
+        }
+        if !accepted {
+            continuingTaskIDs.remove(taskID)
+            if queueReviewTokens[taskID] == nil { queueReviewTokens[taskID] = previousReview }
         }
         if accepted, !isShuttingDown, activeTurnTaskIDs.contains(taskID), let key, let before,
            !before.paused, !before.prompts.isEmpty, before == persistedQueueRecords[key],
@@ -2723,8 +2773,16 @@ final class AppState {
             do {
                 for turn in report.interruptedTurns {
                     guard let owner = eligible[turn.taskID] else { continue }
-                    try store.save(.init(threadID: turn.threadID, turnID: turn.turnID,
-                        model: owner.model, accessMode: owner.timing.accessMode, requestDigest: owner.timing.requestDigest))
+                    if var proof = turn.cliCheckpoint {
+                        guard proof.threadID == turn.threadID, proof.turnID == turn.turnID,
+                              proof.model == owner.model, proof.accessMode == owner.timing.accessMode,
+                              proof.requestDigest == owner.timing.requestDigest else { continue }
+                        proof.inferenceID = nil
+                        try store.save(proof)
+                    } else {
+                        try store.save(.init(threadID: turn.threadID, turnID: turn.turnID,
+                            model: owner.model, accessMode: owner.timing.accessMode, requestDigest: owner.timing.requestDigest))
+                    }
                 }
             } catch { return RuntimeShutdownReport(issues: ["An interrupted agent could not be saved for relaunch."]) }
             return report
@@ -3162,6 +3220,10 @@ final class AppState {
                     activeTurnTimings.removeValue(forKey: taskID)
                 }
                 activeTurnTaskIDs.remove(taskID)
+                if continuingTaskIDs.remove(taskID) != nil, status != .completed,
+                   !interruptingTaskIDs.contains(taskID), queuedPrompts[taskID]?.isEmpty == false {
+                    queueReviewTokens[taskID] = UUID().uuidString
+                }
                 interruptingTaskIDs.remove(taskID)
                 pendingApprovals.removeAll { $0.taskID == taskID }
                 retireWebsiteModelSelections()
@@ -3265,12 +3327,14 @@ final class AppState {
                 invalidateContextForDisconnectedRuntime()
                 discardAllMessageDrafts()
                 activeTurnTaskIDs.removeAll()
+                holdDisconnectedContinuations()
                 activeTurnTimings.removeAll()
                 interruptingTaskIDs.removeAll()
                 pausedQueueTaskIDs.formUnion(queuedPrompts.keys)
                 persistAllActiveQueues()
                 markDisconnectedTurnsWaiting()
             } else if case .disconnected = state {
+                holdDisconnectedContinuations()
                 invalidateApprovalsForDisconnectedRuntime()
                 invalidateContextForDisconnectedRuntime()
                 discardAllMessageDrafts()
@@ -3698,6 +3762,13 @@ final class AppState {
         return true
     }
 
+    private func holdDisconnectedContinuations() {
+        for id in continuingTaskIDs where queuedPrompts[id]?.isEmpty == false {
+            queueReviewTokens[id] = UUID().uuidString
+        }
+        continuingTaskIDs.removeAll()
+    }
+
     private func markDisconnectedTurnsWaiting() {
         for index in tasks.indices where tasks[index].status == .running {
             tasks[index].status = .waiting
@@ -3812,6 +3883,7 @@ final class AppState {
     @discardableResult
     func resumeQueue(taskID: String) async -> Bool {
         guard !isShuttingDown, let task = tasks.first(where: { $0.id == taskID }), task.restartInterruptedTurnID == nil,
+              queueRecoveryPhase(for: taskID) == nil, !isBusy(taskID: taskID),
               !dispatchingQueueTaskIDs.contains(taskID), !steeringTaskIDs.contains(taskID)
         else { return false }
         pausedQueueTaskIDs.remove(taskID)
@@ -3985,6 +4057,8 @@ final class AppState {
 
     private func drainQueue(taskID: String) async {
         guard !isShuttingDown, !isBusy(taskID: taskID),
+              queueRecoveryPhase(for: taskID) == nil,
+              tasks.first(where: { $0.id == taskID })?.restartInterruptedTurnID == nil,
               !dispatchingQueueTaskIDs.contains(taskID),
               !pausedQueueTaskIDs.contains(taskID),
               let item = queuedPrompts[taskID]?.first, item.status == .queued else { return }
@@ -4084,7 +4158,8 @@ final class AppState {
         let record = QueuedPromptStore.TaskQueue(
             prompts: prompts,
             paused: paused,
-            updatedAtMs: max(nowMs, previousMs + 1)
+            updatedAtMs: max(nowMs, previousMs + 1),
+            needsTurnReview: !prompts.isEmpty && queueReviewTokens[taskID] != nil ? true : nil
         )
         let previous = persistedQueueRecords
         persistedQueueRecords[key] = record
@@ -4202,12 +4277,14 @@ final class AppState {
             let localRecord = persistedQueueRecords[key]
             // Remote clients have only a paused, text-only projection. Do not
             // replace the authoritative local queue while it owns an attachment.
-            if localRecord?.prompts.contains(where: { $0.imageAttachment != nil }) == true { continue }
+            if localRecord?.prompts.contains(where: { $0.imageAttachment != nil }) == true
+                || localRecord?.needsTurnReview == true { continue }
             let localUpdated = localRecord?.updatedAtMs ?? 0
             if remoteQueue.updatedAtMs > localUpdated {
                 let matchingTask = tasks.first { QueuedPromptStore.canonicalKey($0.runtimeThreadID ?? $0.id) == key }
                 if let matchingTask,
-                   dispatchingQueueTaskIDs.contains(matchingTask.id) || steeringTaskIDs.contains(matchingTask.id) {
+                   dispatchingQueueTaskIDs.contains(matchingTask.id) || steeringTaskIDs.contains(matchingTask.id)
+                    || queueRecoveryPhase(for: matchingTask.id) != nil {
                     continue
                 }
                 let pausedRemote = QueuedPromptStore.TaskQueue(

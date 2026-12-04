@@ -128,6 +128,8 @@ export interface TaskSnapshot {
   queuePaused: boolean;
   interruptedTurnID?: string;
   manualRestartTurnID?: string;
+  queueRecovery?: 'checking' | 'continuing' | 'review';
+  queueReviewToken?: string;
   canStartQueuedTurn: boolean;
   canSteer: boolean;
   supportsImageSteering?: boolean;
@@ -291,6 +293,7 @@ export type NativeAction =
   | { action: 'moveQueuedPrompt'; taskID: string; id: string; beforeID: string | null }
   | { action: 'sendQueuedPrompt' | 'steerQueuedPrompt'; taskID: string; id: string }
   | { action: 'resumeQueue'; taskID: string }
+  | { action: 'leaveInterruptedQueuePaused'; taskID: string; token: string }
   | { action: 'continueInterruptedRequest'; taskID: string; turnID: string }
   | { action: 'toggleInspector' }
   | { action: 'setTaskSidebarPeeked'; peeked: boolean }

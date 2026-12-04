@@ -8,9 +8,12 @@ struct QueuedPromptStore: Sendable {
         var prompts: [QueuedPrompt]
         var paused: Bool
         var updatedAtMs: Int64
+        var needsTurnReview: Bool? = nil
 
         var forWorkspaceSync: Self {
-            guard prompts.contains(where: { $0.imageAttachment != nil }) else { return self }
+            guard prompts.contains(where: { $0.imageAttachment != nil }) else {
+                return Self(prompts: prompts, paused: paused || needsTurnReview == true, updatedAtMs: updatedAtMs)
+            }
             let textOnly = prompts.filter { $0.imageAttachment == nil }
             return Self(prompts: textOnly, paused: !textOnly.isEmpty, updatedAtMs: updatedAtMs)
         }
@@ -75,11 +78,12 @@ struct QueuedPromptStore: Sendable {
                 }
                 return copy
             }
-            if !normalizedPrompts.isEmpty && !queue.paused && !hadUncertainOrFailed {
+            if !normalizedPrompts.isEmpty && !queue.paused && !hadUncertainOrFailed && queue.needsTurnReview != true {
                 unpausedKeys.insert(key)
             }
             let paused = !normalizedPrompts.isEmpty && (queue.paused || hadUncertainOrFailed)
-            records[key] = TaskQueue(prompts: normalizedPrompts, paused: paused, updatedAtMs: queue.updatedAtMs)
+            records[key] = TaskQueue(prompts: normalizedPrompts, paused: paused, updatedAtMs: queue.updatedAtMs,
+                                     needsTurnReview: queue.needsTurnReview)
         }
         return (records, unpausedKeys)
     }

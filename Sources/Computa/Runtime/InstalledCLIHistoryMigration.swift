@@ -148,6 +148,63 @@ enum InstalledCLIHistoryMigration {
         AgentCLIError.unavailable("This Codex conversation is still changing. Let its turn finish, then retry in Kolmogor.")
     }
 
+    /// thread/read exposes individual commands but can omit their still-running
+    /// enclosing tool call. Cross-check *this turn* in the private rollout before
+    /// a continuation, never treating a truncated suffix as complete evidence.
+    static func confirmedCallReturns(profile: URL, thread: String, turn: String) -> Bool {
+        guard let id = UUID(uuidString: thread) else { return false }
+        do {
+            let lease = try readLease(profile.appendingPathComponent("thread-writer-locks/\(id.uuidString.lowercased()).lock"))
+            defer { if let fd = lease.fd { close(fd) } }
+            guard !lease.busy, let file = try rollout(id: thread, under: profile.appendingPathComponent("sessions")),
+                  file.pathExtension == "jsonl" else { return false }
+            let before = try stamp(file)
+            let handle = try FileHandle(forReadingFrom: file)
+            defer { try? handle.close() }
+            let end = try handle.seekToEnd(), length = Int(min(end, 16 * 1024 * 1024))
+            try handle.seek(toOffset: end - UInt64(length))
+            guard let data = try handle.read(upToCount: length), data.count == length, data.last == 10 else { return false }
+            var lines = data.split(separator: 10)[...]
+            if UInt64(length) < end { lines = lines.dropFirst() }
+            struct Record: Decodable {
+                struct Payload: Decodable { let type, turn_id, call_id, role, phase: String? }
+                let type: String
+                let payload: Payload
+            }
+            var returns = Set<String>()
+            let decoder = JSONDecoder()
+            for line in lines.reversed() {
+                let record = try decoder.decode(Record.self, from: line)
+                let p = record.payload
+                if record.type == "event_msg" {
+                    if p.type == "task_complete" || p.type == "turn_complete" { return false }
+                    if p.type == "task_started" || p.type == "turn_started" {
+                        return p.turn_id == turn && returns.isEmpty && before == (try? stamp(file))
+                    }
+                } else if record.type == "response_item", let kind = p.type {
+                    if kind == "message", p.role == "assistant", p.phase != "commentary" { return false }
+                    if ["function_call", "custom_tool_call", "function_call_output", "custom_tool_call_output"].contains(kind) {
+                        guard let key = p.call_id, !key.isEmpty else { return false }
+                        let identity = kind.replacingOccurrences(of: "_output", with: "") + ":" + key
+                        if kind.hasSuffix("_output") {
+                            guard returns.insert(identity).inserted else { return false }
+                        } else if returns.remove(identity) == nil { return false }
+                    } else if kind.contains("call") { return false }
+                }
+            }
+        } catch { return false }
+        return false
+    }
+
+    /// Presentation only. An abandoned rollout is not authority to replay it.
+    static func hasIdleWriterLock(profile: URL, thread: String) -> Bool {
+        guard let id = UUID(uuidString: thread),
+              let lease = try? readLease(profile.appendingPathComponent("thread-writer-locks/\(id.uuidString.lowercased()).lock")),
+              let fd = lease.fd else { return false }
+        close(fd)
+        return !lease.busy
+    }
+
     private static func readLease(_ url: URL) throws -> (fd: Int32?, busy: Bool) {
         let fd = open(url.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
         if fd < 0, errno == ENOENT { return (nil, false) }
