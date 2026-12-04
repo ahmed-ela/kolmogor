@@ -54,19 +54,33 @@ enum ProviderCLISetup {
         try await runInTerminal(arguments: arguments, profile: profile)
     }
 
-    @MainActor static func runInTerminal(arguments: [String], profile: URL) async throws {
-        try Task.checkCancellation()
+    @MainActor private static func openSetupDocument(_ document: URL) async throws {
         guard let terminal = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.Terminal") else { throw Failure.terminal }
+        _ = try await NSWorkspace.shared.open([document], withApplicationAt: terminal, configuration: .init())
+    }
+
+    @MainActor static func runInTerminal(arguments: [String], profile: URL,
+                                         home: URL = FileManager.default.homeDirectoryForCurrentUser,
+                                         open: @MainActor (URL) async throws -> Void = openSetupDocument) async throws {
+        try Task.checkCancellation()
         let manager = FileManager.default
-        let directory = manager.temporaryDirectory.appendingPathComponent("kolmogor-setup-" + UUID().uuidString, isDirectory: true)
+        // Use Darwin's private per-user directory, not a possibly shared or
+        // whitespace-containing TMPDIR. Terminal needs just one executable path.
+        var path = [CChar](repeating: 0, count: Int(PATH_MAX))
+        let length = confstr(_CS_DARWIN_USER_TEMP_DIR, &path, path.count)
+        guard length > 1, length <= path.count else { throw Failure.terminal }
+        let root = String(decoding: path.prefix(length - 1).map { UInt8(bitPattern: $0) }, as: UTF8.self)
+        guard root.hasPrefix("/"), root.utf8.allSatisfy({ (65...90).contains($0) || (97...122).contains($0)
+            || (48...57).contains($0) || [45, 46, 47, 95].contains($0) }) else { throw Failure.terminal }
+        let directory = URL(fileURLWithPath: root, isDirectory: true).appendingPathComponent("kolmogor-setup-" + UUID().uuidString, isDirectory: true)
         try manager.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { try? manager.removeItem(at: directory) }
-        let script = directory.appendingPathComponent("Kolmogor Provider Setup.command")
+        let script = directory.appendingPathComponent("setup")
         let result = directory.appendingPathComponent("result")
-        let home = manager.homeDirectoryForCurrentUser
         let body = """
         #!/bin/sh
         umask 077
+        /bin/mkdir \(shellWord(directory.appendingPathComponent("started").path)) || exit 1
         export HOME=\(shellWord(home.path))
         export PATH=\(shellWord(ProviderCLI.directories(home: home).joined(separator: ":")))
         export CODEX_HOME=\(shellWord(profile.path))
@@ -78,7 +92,17 @@ enum ProviderCLISetup {
         """
         try Data(body.utf8).write(to: script, options: .withoutOverwriting)
         try manager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
-        _ = try await NSWorkspace.shared.open([script], withApplicationAt: terminal, configuration: .init())
+        // Opening a .command document feeds its filename to a login shell on
+        // stdin. A read in .zshrc can consume even the leading slash. In a
+        // Terminal profile, RunCommandAsShell means *replace* the shell (the
+        // inverse of Terminal's "Run inside shell" checkbox). Keep a real TTY.
+        let document = directory.appendingPathComponent("Kolmogor Provider Setup.terminal")
+        let settings: [String: Any] = ["type": "Window Settings", "ProfileCurrentVersion": 2.01,
+                                       "name": "Kolmogor Provider Setup", "RunCommandAsShell": true,
+                                       "CommandString": script.path]
+        try PropertyListSerialization.data(fromPropertyList: settings, format: .xml, options: 0)
+            .write(to: document, options: .withoutOverwriting)
+        try await open(document)
         let deadline = ContinuousClock.now.advanced(by: .seconds(900))
         while ContinuousClock.now < deadline {
             try Task.checkCancellation()
