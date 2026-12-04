@@ -216,7 +216,7 @@ enum WebModelResponseCodec {
             offeredEntryMask = entryTools.reduce(0) { mask, entry in
                 mask | (callable.contains(entry.key) ? entry.value.nativeBrowserBit : 0)
             }
-            requestPromptSHA256 = SHA256.hash(data: Data(prompt.utf8)).map { String(format: "%02x", $0) }.joined()
+            requestPromptSHA256 = SHA256.hash(data: Data(prompt.utf8)).toolResultHex
         }
 
         var logFields: String {
@@ -852,7 +852,7 @@ enum WebModelResponseCodec {
             do { description = try LiteralCustomToolTransport.description(for: definition) }
             catch { throw Failure.invalidTools }
             let original = try JSONSerialization.data(withJSONObject: definition, options: [.sortedKeys, .withoutEscapingSlashes])
-            identities[qualified] = SHA256.hash(data: original).map { String(format: "%02x", $0) }.joined()
+            identities[qualified] = SHA256.hash(data: original).toolResultHex
             return ["type": "function", "name": name, "description": description,
                     "parameters": LiteralCustomToolTransport.inputSchema(description: LiteralCustomToolTransport.inputDescription)]
         }

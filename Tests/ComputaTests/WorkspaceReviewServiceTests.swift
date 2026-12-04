@@ -262,6 +262,26 @@ final class WorkspaceReviewServiceTests: XCTestCase, @unchecked Sendable {
         XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("SHOULD_NOT_EXIST").path))
     }
 
+    func testManyHunksKeepExactPatchReviewIdentities() async throws {
+        let count = 256
+        let patch = "diff --git a/code.swift b/code.swift\n--- a/code.swift\n+++ b/code.swift\n"
+            + (1...count).map { "@@ -\($0 * 10) +\($0 * 10) @@\n-old\n+new\n" }.joined()
+        let benchmark = ProcessInfo.processInfo.environment["KOLMOGOR_TOOL_TIMINGS"] == "1"
+        var times = [Double]()
+        for _ in 0..<(benchmark ? 12 : 1) {
+            let start = DispatchTime.now().uptimeNanoseconds
+            let snapshot = try await service.load(workspace: root.path, scope: .lastTurn, turnDiff: patch)
+            times.append(Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6)
+            let file = try XCTUnwrap(snapshot.files.first)
+            XCTAssertEqual(file.diff, patch)
+            XCTAssertEqual(file.hunks.count, count)
+            XCTAssertEqual(Set(file.hunks.map(\.id)).count, count)
+            XCTAssertEqual(file.additions, count)
+            XCTAssertEqual(file.deletions, count)
+        }
+        if benchmark { print("TOOL_TIMINGS patch_review_ms \(Array(times.dropFirst()))") }
+    }
+
     func testLastTurnReadOnlyDiffWorksOutsideGitAndRejectsTraversal() async throws {
         let patch = "diff --git a/code.swift b/code.swift\n--- a/code.swift\n+++ b/code.swift\n@@ -1 +1 @@\n-old\n+new\n"
         let snapshot = try await service.load(workspace: root.path, scope: .lastTurn, turnDiff: patch)

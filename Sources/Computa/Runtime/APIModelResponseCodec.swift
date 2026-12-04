@@ -1956,10 +1956,10 @@ enum APIModelResponseCodec {
         guard text.utf8.count <= maximumText, let data = text.data(using: .utf8) else {
             onRejection?(.oversized); throw Failure.invalidArguments
         }
-        guard let value = try? JSONSerialization.jsonObject(with: data) else {
-            onRejection?(.invalidJSON); throw Failure.invalidArguments
-        }
-        if tool.patchProjection != nil || tool.requiresUnambiguousArguments, !APIModelCorrectionJSON.isUnambiguous(data) {
+        let parsed = tool.patchProjection != nil || tool.requiresUnambiguousArguments
+            ? APIModelCorrectionJSON.decodeUnambiguous(data, options: [])
+            : try? JSONSerialization.jsonObject(with: data)
+        guard let value = parsed else {
             onRejection?(.invalidJSON); throw Failure.invalidArguments
         }
         guard let object = value as? [String: Any] else {

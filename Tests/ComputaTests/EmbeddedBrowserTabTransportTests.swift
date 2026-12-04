@@ -2064,6 +2064,32 @@ final class EmbeddedBrowserTabTransportTests: XCTestCase {
         _ = await controller.shutdown()
     }
 
+    func testDeepDOMBrowserReadReportsOnlyCurrentlyVisibleText() async throws {
+        let body = "<main><section id='articles'>" + String(repeating: "<div>", count: 64)
+            + (0..<160).map { "<p>Article \($0)</p>" }.joined() + "<p>Timing needle</p>"
+            + String(repeating: "</div>", count: 64) + "</section></main>"
+        let (session, transport, view, target) = try await semanticReadinessFixture(body: body)
+        defer { session.shutdown() }
+        let broker = BrowserTabSessionBroker(transport: transport, browserGeneration: UUID(), ownership: .borrowed)
+        let binding = try await broker.bindBorrowed(taskKey: "latency", processIdentifier: 42, target: target)
+        let benchmark = ProcessInfo.processInfo.environment["KOLMOGOR_TOOL_TIMINGS"] == "1"
+        var times = [Double]()
+        for _ in 0..<(benchmark ? 12 : 1) {
+            let start = DispatchTime.now().uptimeNanoseconds
+            let read = try await broker.snapshot(taskKey: "latency", binding: binding, bundleIdentifier: "com.ahmedelamin.LocalCodex",
+                read: .init(query: "Timing needle", view: .all))
+            times.append(Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6)
+            XCTAssertEqual(read.snapshot.elements.map(\.label), ["Timing needle"])
+        }
+        // Leave unrelated readable content so this is a freshness test, not a
+        // ten-second empty-document readiness timeout.
+        _ = try await script(view, "document.getElementById('articles').hidden = true; document.body.appendChild(document.createElement('p')).textContent='Other content'; return true;")
+        let hidden = try await broker.snapshot(taskKey: "latency", binding: binding, bundleIdentifier: "com.ahmedelamin.LocalCodex",
+            read: .init(query: "Timing needle", view: .all))
+        XCTAssertTrue(hidden.snapshot.elements.isEmpty)
+        if benchmark { print("TOOL_TIMINGS webkit_read_ms \(Array(times.dropFirst()))") }
+    }
+
     func testRealWebKitReadWaitsForSemanticDOMWithoutTreatingItsTitleAsContent() async throws {
         let (session, transport, view, target) = try await semanticReadinessFixture()
         defer { session.shutdown() }

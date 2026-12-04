@@ -337,7 +337,7 @@ private enum ReviewGit {
                 offset += 1
             }
         }
-        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        return hasher.finalize().toolResultHex
     }
 
     private static func hashFile(root: URL, path: String, hasher: inout SHA256, budget: inout Int) throws {
@@ -378,14 +378,14 @@ private enum ReviewGit {
         var patches: [String: Data] = [:]
     }
 
-    private static func parsePatch(_ data: Data, fileID: String) -> ParsedPatch {
+    private static func parsePatch(_ data: Data, fileID: String, retainMutationPatches: Bool = true) -> ParsedPatch {
         let text = String(decoding: data, as: UTF8.self)
         let lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
         var result = ParsedPatch()
         result.binary = lines.contains { $0 == "GIT binary patch" || $0.hasPrefix("Binary files ") }
         let starts = lines.indices.filter { lines[$0].hasPrefix("@@ -") && !lines[$0].hasPrefix("@@@") }
         guard let first = starts.first else { return result }
-        let prefix = lines[..<first].joined(separator: "\n") + "\n"
+        let prefix = retainMutationPatches ? lines[..<first].joined(separator: "\n") + "\n" : nil
         for (ordinal, start) in starts.enumerated() {
             let end = ordinal + 1 < starts.count ? starts[ordinal + 1] : lines.count
             let body = lines[start..<end].joined(separator: "\n")
@@ -396,7 +396,7 @@ private enum ReviewGit {
                   let new = Int(parts[2].dropFirst().split(separator: ",")[0]) else { continue }
             let id = digest(Data((fileID + "\u{0}\(ordinal)\u{0}" + body).utf8))
             result.hunks.append(FileReviewHunk(id: id, header: header, oldStart: old, newStart: new))
-            result.patches[id] = Data((prefix + body + (body.hasSuffix("\n") ? "" : "\n")).utf8)
+            if let prefix { result.patches[id] = Data((prefix + body + (body.hasSuffix("\n") ? "" : "\n")).utf8) }
             for line in lines[(start + 1)..<end] {
                 if line.hasPrefix("+") { result.additions += 1 }
                 if line.hasPrefix("-") { result.deletions += 1 }
@@ -441,7 +441,7 @@ private enum ReviewGit {
             let previous = old != nil && new != nil && old != new ? old : nil
             if let previous { _ = try containedURL(root: root, path: previous) }
             let id = digest(Data(("lastTurn\u{0}\(ordinal)\u{0}" + path).utf8))
-            let parsed = parsePatch(Data(patch.utf8), fileID: id)
+            let parsed = parsePatch(Data(patch.utf8), fileID: id, retainMutationPatches: false)
             let truncated = patch.utf8.count > maximumDisplayBytes
             files.append(FileReviewFile(id: id, path: path, previousPath: previous,
                                         status: old == nil ? "added" : new == nil ? "deleted" : previous != nil ? "renamed" : "modified",
@@ -604,7 +604,7 @@ private enum ReviewGit {
     }
 
     private static func digest(_ data: Data) -> String {
-        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        SHA256.hash(data: data).toolResultHex
     }
 
     private static func git(_ root: URL, _ arguments: [String], input: Data? = nil,

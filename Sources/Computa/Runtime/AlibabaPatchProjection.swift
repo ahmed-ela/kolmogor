@@ -19,7 +19,7 @@ enum AlibabaPatchProjection: Sendable, Equatable {
         else { return nil }
         // Exact bytes of core/assets/tools/apply_patch.lark and its environment
         // variant produced by core/src/tools/handlers/apply_patch_spec.rs.
-        let hash = SHA256.hash(data: Data(grammar.utf8)).map { String(format: "%02x", $0) }.joined()
+        let hash = SHA256.hash(data: Data(grammar.utf8)).toolResultHex
         switch hash {
         case "d6367f4826ed608c424b0a308f3d6163527df63c22513d089b91863552f8bfeb": return .local
         case "2c1d2069867f720f53f5c8e08100287d56c0b4818e2921067de5c6614fb7ca5e": return .environments

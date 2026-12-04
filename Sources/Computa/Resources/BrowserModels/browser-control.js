@@ -24,8 +24,13 @@ const idFor = node => {
   if (!id) { id = state.nextID++; state.ids.set(node, id); }
   return id;
 };
-const subtreeExclusion = element => {
+// Only share ancestor walks inside one synchronous read capture. Never carry
+// style evidence across a wait, callback, later capture, or input preflight.
+let captureExclusions = null;
+const computeExclusion = element => {
   for (let node = element; node; node = node.parentElement) {
+    const known = captureExclusions?.get(node);
+    if (known !== undefined) return known;
     // Form named properties can shadow HTMLElement.hidden with a child input.
     // Only the actual attribute hides this ancestor.
     if (Element.prototype.hasAttribute.call(node, 'hidden')
@@ -33,6 +38,11 @@ const subtreeExclusion = element => {
     if (getComputedStyle(node).display === 'none') return 'display_none';
   }
   return null;
+};
+const subtreeExclusion = element => {
+  const result = computeExclusion(element);
+  captureExclusions?.set(element, result);
+  return result;
 };
 const allowedByAncestors = element => subtreeExclusion(element) === null;
 // Visibility is inherited but a descendant can explicitly restore it. It
@@ -181,6 +191,11 @@ const metaFor = (element, role, boxlessContents = false) => {
     ...(['group','region'].includes(role) ? {isExplicitlyNamedContainer:!!explicitContainerName(element)} : {})};
 };
 const capture = () => {
+  captureExclusions = new WeakMap();
+  try { return captureOnce(); }
+  finally { captureExclusions = null; }
+};
+const captureOnce = () => {
   const root = document.body || document.documentElement;
   // The source budget is independent of native result pagination. Traversing
   // a long inbox first can permanently omit its appended compose dialog from
@@ -360,8 +375,9 @@ const capture = () => {
     }
     if (node.nodeType !== Node.ELEMENT_NODE || ['SCRIPT','STYLE','NOSCRIPT','TEMPLATE'].includes(node.tagName)
         || !allowedByAncestors(node)) continue;
-    const boxlessContents = node.getClientRects().length === 0 && getComputedStyle(node).display === 'contents';
-    if (!boxlessContents && node.getClientRects().length === 0) continue;
+    const boxless = node.getClientRects().length === 0;
+    const boxlessContents = boxless && getComputedStyle(node).display === 'contents';
+    if (boxless && !boxlessContents) continue;
     if (boxlessContents) diagnostics.boxlessContents++;
     // This backend covers the main light DOM only. Never imply exhaustive
     // document coverage when a frame or shadow tree is not traversed.

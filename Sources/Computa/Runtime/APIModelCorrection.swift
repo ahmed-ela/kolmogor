@@ -409,6 +409,28 @@ private struct APICorrectionJSONScanner {
     mutating func string(decoded: Bool) throws -> Data {
         let start = index
         guard consume(34) else { throw rejected(.stringSyntax) }
+        // Foundation already validated the JSON. Opaque values need only the
+        // closing delimiter; avoid a Swift iteration for every byte of a patch
+        // or browser result. Key decoding and duplicate checks stay unchanged.
+        if !decoded, bytes.count - index >= 128 {
+            let first = index
+            let end: Int? = bytes.withUnsafeBufferPointer { buffer in
+                guard let base = buffer.baseAddress else { return nil }
+                var cursor = first
+                while cursor < buffer.count,
+                      let found = memchr(base + cursor, 34, buffer.count - cursor) {
+                    let quote = base.distance(to: found.assumingMemoryBound(to: UInt8.self))
+                    var slash = quote
+                    while slash > first, buffer[slash - 1] == 92 { slash -= 1 }
+                    if (quote - slash).isMultiple(of: 2) { return quote + 1 }
+                    cursor = quote + 1
+                }
+                return nil
+            }
+            guard let end else { throw rejected(.stringSyntax) }
+            index = end
+            return Data()
+        }
         while index < bytes.count {
             let byte = bytes[index]; index += 1
             if byte == 92 { guard index < bytes.count else { throw rejected(.stringSyntax) }; index += 1 }
@@ -496,11 +518,18 @@ enum APIModelCorrectionJSON {
         catch { return scanner.rejection ?? .init(reason: .unknown, keyCategory: .none) }
     }
     static func isUnambiguous(_ data: Data) -> Bool {
+        decodeUnambiguous(data, options: [.fragmentsAllowed]) != nil
+    }
+
+    /// Return the very object checked by Foundation and the raw-byte scanner.
+    /// Do not let a consumer pair a validation flag with other bytes.
+    static func decodeUnambiguous(_ data: Data, options: JSONSerialization.ReadingOptions) -> Any? {
         do {
-            guard data.count <= APIProviderHTTPClient.maximumResponseBytes else { return false }
-            _ = try JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])
-            var scanner = APICorrectionJSONScanner(bytes: Array(data)); try scanner.parse(); return true
+            guard data.count <= APIProviderHTTPClient.maximumResponseBytes else { return nil }
+            let value = try JSONSerialization.jsonObject(with: data, options: options)
+            var scanner = APICorrectionJSONScanner(bytes: Array(data)); try scanner.parse()
+            return value
         }
-        catch { return false }
+        catch { return nil }
     }
 }
