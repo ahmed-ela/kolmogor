@@ -24,7 +24,7 @@ brew_install() {
     elif [ -x /usr/local/bin/brew ]; then brew=/usr/local/bin/brew
     else
         echo "Install Homebrew from https://brew.sh, then choose Install again in Kolmogor."
-        /usr/bin/open https://brew.sh
+        [ "${KOLMOGOR_HEADLESS:-0}" = "1" ] || /usr/bin/open https://brew.sh
         exit 1
     fi
     "$brew" install "$@"

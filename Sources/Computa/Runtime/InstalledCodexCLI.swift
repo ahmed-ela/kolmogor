@@ -275,6 +275,148 @@ enum InstalledCodexCLI {
         throw ProviderCLISetup.Failure.timedOut
     }
 
+    enum LoginFallback: Error {
+        case unsupportedRPC
+    }
+
+    private struct LoginCompletion: Sendable {
+        let loginId: String?
+        let success: Bool
+        let error: String?
+    }
+
+    /// Sign in to Kolmogor's private Codex CLI profile via `codex app-server`'s
+    /// native OAuth RPC (`account/login/start`), opening the authorization URL
+    /// inside Kolmogor's built-in browser without spawning Terminal.
+    static func signInWithAppServer(
+        profile: URL,
+        executable: URL,
+        home: URL = FileManager.default.homeDirectoryForCurrentUser,
+        timeout: Duration = .seconds(900),
+        openURL: @escaping @MainActor (URL) throws -> Void
+    ) async throws {
+        try FileManager.default.createDirectory(at: profile, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        var environment = AgentRuntimeIsolation.environment(
+            inheriting: ProcessInfo.processInfo.environment,
+            userHomePath: home.path,
+            codexHomePath: profile.path
+        )
+        environment["HOME"] = home.path
+        environment["CODEX_HOME"] = profile.path
+        environment["PATH"] = ProviderCLI.directories(home: home).joined(separator: ":")
+        let (notifications, notify) = AsyncStream<LoginCompletion>.makeStream()
+        let connection = try AgentCLIConnection(
+            executable: executable,
+            arguments: arguments,
+            directory: home,
+            environment: environment,
+            codexProtocol: true,
+            reportInvalidRequests: true,
+            onClose: { notify.finish() }
+        ) { data in
+            guard let msg = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  msg["method"] as? String == "account/login/completed",
+                  let params = msg["params"] as? [String: Any],
+                  let success = params["success"] as? Bool else { return }
+            notify.yield(LoginCompletion(
+                loginId: params["loginId"] as? String,
+                success: success,
+                error: params["error"] as? String
+            ))
+        }
+        var activeLoginID: String?
+        func cancelAndClose() async {
+            if let loginID = activeLoginID,
+               let params = try? JSONSerialization.data(withJSONObject: ["loginId": loginID]) {
+                // Run cancel outside caller cancellation so the CLI stops its loopback listener cleanly.
+                let cancelTask = Task {
+                    _ = try? await connection.request("account/login/cancel", params: params, timeout: .seconds(2))
+                }
+                await cancelTask.value
+            }
+            _ = await connection.close()
+        }
+        do {
+            _ = try await connection.request(
+                "initialize",
+                params: Data(#"{"clientInfo":{"name":"kolmogor_cli_login","version":"1"},"capabilities":{"experimentalApi":true}}"#.utf8),
+                timeout: .seconds(10)
+            )
+            try await connection.send(Data(#"{"method":"initialized"}"#.utf8))
+            let replyData: Data
+            do {
+                replyData = try await connection.request(
+                    "account/login/start",
+                    params: Data(#"{"type":"chatgpt"}"#.utf8),
+                    timeout: .seconds(15)
+                )
+            } catch let error as AgentCLIInvalidRequest where error.code == -32601 {
+                throw LoginFallback.unsupportedRPC
+            }
+            struct StartReply: Decodable {
+                let type: String
+                let loginId: String?
+                let authUrl: String?
+            }
+            let reply = try JSONDecoder().decode(StartReply.self, from: replyData)
+            guard reply.type == "chatgpt", let loginID = reply.loginId, !loginID.isEmpty,
+                  let rawURL = reply.authUrl, let authURL = URL(string: rawURL),
+                  authURL.scheme?.lowercased() == "https" else {
+                throw ProviderCLISetup.Failure.command
+            }
+            try EmbeddedBrowserURLPolicy.validate(authURL)
+            activeLoginID = loginID
+            try await openURL(authURL)
+
+            enum WaitOutcome: Sendable { case completed(LoginCompletion), closed, timedOut }
+            let outcome: WaitOutcome = try await withThrowingTaskGroup(of: WaitOutcome.self) { group in
+                group.addTask {
+                    for await event in notifications {
+                        if event.loginId == nil || event.loginId == loginID {
+                            return .completed(event)
+                        }
+                    }
+                    try Task.checkCancellation()
+                    return .closed
+                }
+                group.addTask {
+                    try await Task.sleep(for: timeout)
+                    return .timedOut
+                }
+                guard let first = try await group.next() else {
+                    group.cancelAll()
+                    try Task.checkCancellation()
+                    return .closed
+                }
+                group.cancelAll()
+                return first
+            }
+            try Task.checkCancellation()
+            switch outcome {
+            case .completed(let event):
+                activeLoginID = nil
+                _ = await connection.close()
+                if event.success { return }
+                let detail = event.error?.trimmingCharacters(in: .whitespacesAndNewlines)
+                if let detail, !detail.isEmpty {
+                    throw ProviderCLISetup.Failure.message(String(detail.prefix(240)))
+                }
+                throw ProviderCLISetup.Failure.command
+            case .timedOut:
+                await cancelAndClose()
+                throw ProviderCLISetup.Failure.timedOut
+            case .closed:
+                activeLoginID = nil
+                _ = await connection.close()
+                throw ProviderCLISetup.Failure.command
+            }
+        } catch {
+            await cancelAndClose()
+            throw error
+        }
+    }
+
     private static func isValidAuthFile(_ file: URL) -> Bool {
         var st = stat()
         guard stat(file.path, &st) == 0,

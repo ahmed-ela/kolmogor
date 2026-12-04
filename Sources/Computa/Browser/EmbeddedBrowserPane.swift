@@ -443,6 +443,26 @@ struct EmbeddedBrowserPane: View {
                 .font(.callout)
                 .padding(10)
                 Divider()
+            } else if let tab = selectedTab, tab.cliSignInRoute != nil {
+                HStack(spacing: 10) {
+                    ProgressView().controlSize(.small)
+                    Text("Sign in to \(tab.cliSignInName ?? "provider"). This tab closes automatically when finished.")
+                    Spacer()
+                    if let launchURL = tab.cliSignInLaunchURL {
+                        Button("Open in Default Browser") {
+                            NSWorkspace.shared.open(launchURL)
+                        }
+                        .buttonStyle(.link)
+                        .disabled(isInteractionBlocked)
+                    }
+                    Button("Cancel") {
+                        session.closeTab(tab.id)
+                    }
+                    .disabled(isInteractionBlocked)
+                }
+                .font(.callout)
+                .padding(10)
+                Divider()
             }
 
             if let error = addressError ?? selectedTab?.error ?? (workspacePageID == nil ? session.errorMessage : nil) {

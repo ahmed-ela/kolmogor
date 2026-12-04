@@ -191,7 +191,9 @@ function ProviderSetupActions({ setup, hasModels, disabled, cliDiscoveryDisabled
 }) {
   if (setup.route.startsWith('cli/')) {
     if (setup.checkStatus === 'settingUp') return <>
-      <div role="status" className="model-setup-detail">Continue setup in Terminal. Kolmogor will check the connection when it finishes.</div>
+      <div role="status" className="model-setup-detail">{setup.route === 'cli/codex'
+        ? 'Finish signing in using Kolmogor’s browser. Models will refresh automatically.'
+        : 'Setup is in progress. Kolmogor will check the connection automatically when it finishes.'}</div>
       <DropdownMenuItem onSelect={() => onCLISetup('stopWaiting')}>Stop waiting</DropdownMenuItem>
     </>;
     const isCodex = setup.route === 'cli/codex';

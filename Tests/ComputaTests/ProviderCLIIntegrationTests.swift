@@ -70,6 +70,54 @@ final class ProviderCLIIntegrationTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testHeadlessSetupAndOAuthProcessRouteURLsToBuiltInBrowserWithoutTerminal() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("headless-setup-\(UUID())")
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        let profile = root.appendingPathComponent("profile")
+        try fm.createDirectory(at: profile, withIntermediateDirectories: true)
+
+        // Headless install succeeds with KOLMOGOR_HEADLESS=1 and no Terminal.
+        let okMarker = root.appendingPathComponent("installed")
+        try await ProviderCLISetup.runHeadless(
+            arguments: ["/bin/sh", "-c", "[ \"$KOLMOGOR_HEADLESS\" = 1 ] && printf ok > \"$1\"", "sh", okMarker.path],
+            profile: profile,
+            home: root
+        )
+        XCTAssertEqual(try String(contentsOf: okMarker, encoding: .utf8), "ok")
+
+        // Headless failure extracts an https:// guidance URL (e.g. Homebrew) and surfaces the error message.
+        var surfacedURL: URL?
+        do {
+            try await ProviderCLISetup.runHeadless(
+                arguments: ["/bin/sh", "-c", "echo 'Install Homebrew from https://brew.sh, then retry.'; exit 1"],
+                profile: profile,
+                home: root
+            ) { url in surfacedURL = url }
+            XCTFail("Expected non-zero headless install to fail")
+        } catch ProviderCLISetup.Failure.message(let message) {
+            XCTAssertEqual(message, "Install Homebrew from https://brew.sh, then retry.")
+        }
+        XCTAssertEqual(surfacedURL?.absoluteString, "https://brew.sh")
+
+        // OAuth CLI login intercepts `open` and `$BROWSER` and routes URLs to Kolmogor's built-in browser.
+        var opened: [String] = []
+        let oauthScript = """
+        open "https://auth.example.com/oauth?state=abc"
+        "$BROWSER" "https://auth.example.com/oauth?state=abc"
+        printf 'Visit https://auth.example.com/device to finish\\n'
+        exit 0
+        """
+        try await ProviderCLISetup.runOAuthProcess(
+            arguments: ["/bin/sh", "-c", oauthScript],
+            profile: profile,
+            home: root
+        ) { url in opened.append(url.absoluteString) }
+        XCTAssertEqual(opened, ["https://auth.example.com/oauth?state=abc", "https://auth.example.com/device"])
+    }
+
     func testKilledACPHostResumesExactSessionWithoutRepeatingACompletedWrite() async throws {
         let fm = FileManager.default, env = ProcessInfo.processInfo.environment
         let root = env["KOLMOGOR_ACP_CRASH_FIXTURE"].map { URL(fileURLWithPath: $0) }

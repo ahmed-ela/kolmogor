@@ -127,7 +127,8 @@ test('the Codex usage popover exposes Switch account and Sign out below the quot
     canManageAccount: true, onAccountAction: (op) => actions.push(op),
   });
   expect(settingUp).toContain('data-hint="Signing in…"');
-  expect(settingUp).toContain('Continue sign-in in Terminal.');
+  expect(settingUp).toContain('Finish signing in using Kolmogor’s browser.');
+  expect(settingUp).not.toContain('Terminal');
   expect(settingUp).toContain('Stop waiting');
   expect(actions).toEqual([]);
 });
