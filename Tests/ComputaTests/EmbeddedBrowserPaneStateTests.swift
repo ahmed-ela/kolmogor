@@ -5,6 +5,74 @@ import XCTest
 @testable import Computa
 
 final class EmbeddedBrowserPaneStateTests: XCTestCase {
+    /// Exercise ordered and pre-order lifecycle states without ordering a real desktop window.
+    private final class DetachTestWindow: NSWindow {
+        var reportsOrdered = false
+        override var isVisible: Bool { reportsOrdered }
+    }
+
+    @MainActor
+    func testDetachingTabDoesNotOverwriteWindowManagerPlacement() async throws {
+        let area = try XCTUnwrap(NSScreen.main).visibleFrame
+        // The offline test can also consume a frame exported by AeroSpace's
+        // layoutWorkspace() using two test windows and its horizontal tiles command.
+        let tile: CGRect
+        if let raw = ProcessInfo.processInfo.environment["KOLMOGOR_TEST_WINDOW_MANAGER_TILE"] {
+            let values = try JSONDecoder().decode([CGFloat].self, from: Data(raw.utf8))
+            guard values.count == 4, values.allSatisfy(\.isFinite), values[2] > 0, values[3] > 0 else {
+                return XCTFail("Expected a window-manager frame [x,y,width,height]")
+            }
+            tile = CGRect(x: values[0], y: values[1], width: values[2], height: values[3])
+        } else {
+            tile = CGRect(x: area.midX, y: area.minY, width: floor(area.width / 2), height: area.height)
+        }
+        for alreadyOrdered in [false, true] {
+            let prefs = isolatedTestPreferences()
+            let session = EmbeddedBrowserSession(persistent: false, defaults: prefs)
+            defer { session.shutdown() }
+            let state = AppState(tasks: [], preferences: prefs, browserSession: session)
+            let tabs = state.workspaceWindows.primary
+            let hosting = WorkspaceWindowHosting(state: state)
+            let id = try session.createTab()
+            let page = try XCTUnwrap(session.humanTab(id: id))
+            let tab = WorkspaceTabID.browser(page.workspaceID)
+            state.selectWorkspaceTab(tab)
+            let windows = (0..<2).map { _ in
+                let w = DetachTestWindow(contentRect: CGRect(x: 80, y: 80, width: 560, height: 520),
+                                         styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: true)
+                w.isReleasedWhenClosed = false
+                return w
+            }
+            let bars = [WKWebView(), WKWebView()]
+            defer { for w in windows { w.reportsOrdered = false; w.close() } }
+            windows[0].reportsOrdered = true
+            hosting.attach(windows[0], tabs: tabs, sidebar: bars[0], width: { 0 })
+            var requested: UUID?
+            hosting.openScene = { requested = $0 }
+            let drop = CGPoint(x: area.minX + 24, y: area.maxY - 30)
+            hosting.detach(tab, from: tabs, at: drop)
+            let moved = try XCTUnwrap(state.workspaceWindows.temporary.first { $0.id == requested })
+            let w = windows[1]
+            if alreadyOrdered { w.setFrame(tile, display: false); w.reportsOrdered = true }
+            let placementBeforeAttach = w.frame
+            hosting.attach(w, tabs: moved, sidebar: bars[1], width: { 0 })
+            if alreadyOrdered {
+                XCTAssertEqual(w.frame, placementBeforeAttach, "A tile assigned before attach belongs to the window manager")
+            } else {
+                let expectedX = min(max(area.minX, drop.x - 64), area.maxX - w.frame.width)
+                XCTAssertEqual(w.frame.minX, max(area.minX, expectedX), accuracy: 1,
+                               "The drop point still places an ordinary new window before presentation")
+                w.setFrame(tile, display: false)
+                w.reportsOrdered = true
+            }
+            let assigned = w.frame
+            for _ in 0..<50 where !moved.order.contains(tab) { await Task.yield() }
+            XCTAssertTrue(moved.order.contains(tab))
+            XCTAssertFalse(tabs.order.contains(tab))
+            XCTAssertEqual(w.frame, assigned, "Completing a tab transfer must not reposition its window")
+        }
+    }
+
     @MainActor
     func testAddressSuggestionEnterOpensAndTabOnlyFillsInBothLayouts() async throws {
         let site = try InitialRequestHTTPFixture(finalStatus: 200, finalHTML: "<title>Address keys fixture</title>")

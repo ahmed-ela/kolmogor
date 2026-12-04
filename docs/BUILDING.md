@@ -169,6 +169,23 @@ Provisioning and
 synthetic downloader tests are not evidence of a fresh multi-gigabyte model
 download; that end-to-end download has not been repeated during packaging.
 
+### Tiled window placement
+
+The detach regression uses real AppKit frames without ordering any desktop
+windows. It exercises both sides of the handoff: the manager can assign a tile
+before the scene attaches or between attach and the deferred tab transfer.
+To replay the right-hand tile exported from AeroSpace `v0.21.3-Beta`'s
+`layoutWorkspace()` on its 1920×1080 test monitor (two windows, horizontal
+accordion switched to horizontal tiles), run:
+
+```sh
+KOLMOGOR_TEST_WINDOW_MANAGER_TILE='[960,1,960,1079]' swift test --filter testDetachingTabDoesNotOverwriteWindowManagerPlacement
+```
+
+The array is an AppKit frame in points: x, y, width, height. This checks
+Kolmogor's handling of a manager-assigned frame, not live macOS Accessibility
+permissions, window discovery, or the user's key bindings.
+
 ## Limits of this release
 
 A successful build is not proof that every computer-use task succeeds. The
