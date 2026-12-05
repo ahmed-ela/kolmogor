@@ -1,6 +1,7 @@
 #!/usr/bin/env bun
 // Sign a COPY of a completed build. Never edits the source bundle or installation.
 import { createHash } from "node:crypto";
+import { fileURLToPath } from "node:url";
 import { rejectRetiredBundleResources } from "./retired-bundle-resources";
 import { lstat, mkdir, readFile, readdir, readlink, realpath, writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve, sep } from "node:path";
@@ -11,6 +12,7 @@ const bundleID = "com.ahmedelamin.LocalCodex";
 // Keep the public app eligible for grants made to earlier notarized releases,
 // including after certificate renewal by the same team.
 const publicRequirementFile = new URL("../Config/PublicApp.requirement", import.meta.url);
+const appEntitlementsFile = fileURLToPath(new URL("../Config/Kolmogor.entitlements", import.meta.url));
 const digest = (data: Uint8Array) => createHash("sha256").update(data).digest("hex");
 const help = "Usage: bun Scripts/sign-release.ts --app BUILD.app --output NEW.app --identity 'Developer ID Application: …'";
 
@@ -133,7 +135,7 @@ export async function signRelease(options: SignOptions, run: SignRunner): Promis
   manifest.binarySHA256 = digest(signedRuntime);
   manifest.binarySize = signedRuntime.length;
   await writeFile(join(output, manifestPath), JSON.stringify(manifest, null, 2) + "\n");
-  await run(["/usr/bin/codesign", "--force", "--options", "runtime", "--timestamp", "--sign", identity, output]);
+  await run(["/usr/bin/codesign", "--force", "--options", "runtime", "--entitlements", appEntitlementsFile, "--timestamp", "--sign", identity, output]);
   const publicRequirement = (await readFile(publicRequirementFile, "utf8")).trim();
   await run(["/usr/bin/codesign", "--verify", "--deep", "--strict", "-R", publicRequirement, output]);
   return { app: output, mainSHA256: digest(await readFile(join(output, "Contents/MacOS/Kolmogor"))), runtimeSHA256: manifest.binarySHA256 };

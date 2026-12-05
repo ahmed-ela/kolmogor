@@ -5,6 +5,7 @@ import { pipeline } from 'node:stream';
 import { WebSocketServer, createWebSocketStream } from 'ws';
 import { workspaceFor } from './identity.mjs';
 import { WorkspaceChats, ChatError, chatRoute } from './chats.mjs';
+import { dictationProxy } from './dictation.mjs';
 import { WorkspaceError } from './broker-client.mjs';
 
 const staticFiles = new Map([
@@ -34,7 +35,14 @@ async function body(req) {
   return Object.fromEntries(new URLSearchParams(data));
 }
 
-export function accountServer({ origin, accounts, google, broker, admit = () => true }) {
+export function accountServer({
+  origin,
+  accounts,
+  google,
+  broker,
+  admit = () => true,
+  dictation = dictationProxy(),
+}) {
   const chats = new WorkspaceChats(accounts.db, (owner, turn, onDelta) => broker.chat(owner, turn, onDelta));
   const base = new URL(origin),
     local = base.protocol === 'http:' && base.hostname === '127.0.0.1';
@@ -164,6 +172,8 @@ export function accountServer({ origin, accounts, google, broker, admit = () => 
       }
       if (path === '/api/chats' || path.startsWith('/api/chats/'))
         return await chatRoute({ chats, workspace, req, res, url, json, authorized: () => Boolean(currentUser(token)) });
+      if (path === '/api/dictation/status' || path === '/api/dictation/transcribe')
+        return await dictation.route({ workspace, path, req, res, json });
       if (post && path === '/auth/logout') {
         accounts.logout(token);
         res.setHeader('Set-Cookie', cookie('session', '', 0));

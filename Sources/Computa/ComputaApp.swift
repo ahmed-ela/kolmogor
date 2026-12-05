@@ -181,6 +181,21 @@ struct WorkspaceCommands: Commands {
             }
             .keyboardShortcut("f", modifiers: .command)
             .disabled(workspaceUnavailable || tabWorkspace == nil || browserPageCommandsAllowed != true)
+
+            let dictationTaskID: String? = (!workspaceUnavailable)
+                ? (tabWorkspace?.workspaceTabs.showsNewAgent == true
+                    ? tabWorkspace?.workspaceTabs.newAgentDraft?.task.id
+                    : tabWorkspace?.selectedTaskID)
+                : nil
+            Button(state.voiceDictation.snapshot.phase == .recording ? "Stop Voice Dictation" : "Start Voice Dictation") {
+                if state.voiceDictation.snapshot.phase == .recording {
+                    state.voiceDictation.stopAndTranscribe()
+                } else if let taskID = dictationTaskID {
+                    state.voiceDictation.toggle(taskID: taskID)
+                }
+            }
+            .keyboardShortcut("d", modifiers: [.command, .shift])
+            .disabled(workspaceUnavailable || (state.voiceDictation.snapshot.phase == .idle && dictationTaskID == nil) || state.voiceDictation.snapshot.phase == .transcribing)
         }
         CommandGroup(after: .toolbar) {
             Button(sidebarCollapsed == true ? "Expand Sidebar" : "Collapse Sidebar") {

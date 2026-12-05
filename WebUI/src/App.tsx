@@ -34,6 +34,13 @@ import { formatWorkedFor } from './duration';
 import { displayedConversationID, observeDisplayedCompletion } from './completionAcknowledgment';
 import { previewSnapshot, installPreviewBridge } from './preview';
 import {
+  dictationMeterHeights,
+  dispatchDictationLevel,
+  formatDictationElapsed,
+  insertDictationTranscript,
+  subscribeDictationLevel,
+} from './voiceDictation';
+import {
   composerKeyAction,
   composerPrimaryAction,
   dropQueuedPrompt,
@@ -561,6 +568,117 @@ function availableForNewPrompt(model: string, snapshot: AppSnapshot): boolean {
   return snapshot.modelOptions.some(option => option.id === model && option.available !== false && option.selectable !== false);
 }
 
+function VoiceDictationMeter() {
+  const [level, setLevel] = useState(0);
+  const [tick, setTick] = useState(0);
+  useEffect(() => subscribeDictationLevel((next) => {
+    setLevel(next);
+    setTick((current) => (current + 1) % 1000);
+  }), []);
+  const heights = dictationMeterHeights(level, tick);
+  return (
+    <span className="composer-dictation-meter" aria-hidden="true">
+      {heights.map((height, index) => (
+        <span key={index} style={{ height: `${height}px` }} />
+      ))}
+    </span>
+  );
+}
+
+function VoiceDictationElapsed({ startedAt }: { startedAt?: number }) {
+  const [now, setNow] = useState(() => Date.now() / 1000);
+  useEffect(() => {
+    setNow(Date.now() / 1000);
+    const id = window.setInterval(() => setNow(Date.now() / 1000), 500);
+    return () => window.clearInterval(id);
+  }, [startedAt]);
+  const elapsed = startedAt ? Math.max(0, now - startedAt) : 0;
+  return <span className="composer-dictation-time">{formatDictationElapsed(elapsed)}</span>;
+}
+
+function VoiceDictationControls({
+  taskID,
+  dictation,
+  disabled,
+}: {
+  taskID: string;
+  dictation?: AppSnapshot['dictation'];
+  disabled: boolean;
+}) {
+  const phase = dictation?.phase ?? 'idle';
+  useEffect(() => {
+    if (phase !== 'recording') return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !event.defaultPrevented) {
+        event.preventDefault();
+        post({ action: 'cancelVoiceDictation' });
+      }
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [phase]);
+
+  if (phase === 'recording') {
+    return (
+      <div className="composer-dictation-pill is-recording" role="status" aria-live="polite">
+        <button
+          type="button"
+          className="composer-dictation-cancel"
+          aria-label="Cancel dictation"
+          title="Cancel dictation · Esc"
+          onClick={() => post({ action: 'cancelVoiceDictation' })}
+        >
+          <Icon name="x" size={13} />
+        </button>
+        <span className="composer-dictation-dot" aria-hidden="true" />
+        <VoiceDictationMeter />
+        <VoiceDictationElapsed startedAt={dictation?.startedAt} />
+        <button
+          type="button"
+          className="composer-dictation-stop"
+          aria-label="Finish dictation"
+          title="Finish dictation · ⌘⇧D"
+          onClick={() => post({ action: 'stopVoiceDictation' })}
+        >
+          <Icon name="stop" size={11} />
+        </button>
+      </div>
+    );
+  }
+
+  if (phase === 'transcribing') {
+    return (
+      <div className="composer-dictation-pill is-transcribing" role="status" aria-live="polite">
+        <span className="composer-dictation-spinner" aria-hidden="true" />
+        <span className="composer-dictation-label">Transcribing…</span>
+        <button
+          type="button"
+          className="composer-dictation-cancel"
+          aria-label="Cancel transcription"
+          title="Cancel transcription"
+          onClick={() => post({ action: 'cancelVoiceDictation' })}
+        >
+          <Icon name="x" size={13} />
+        </button>
+      </div>
+    );
+  }
+
+  return (
+    <Button
+      variant="ghost"
+      size="icon"
+      className="composer-dictation-trigger"
+      disabled={disabled}
+      aria-label="Voice dictation"
+      title="Voice dictation (English) · ⌘⇧D"
+      onClick={() => post({ action: 'toggleVoiceDictation', taskID })}
+    >
+      <Icon name="mic" size={16} />
+    </Button>
+  );
+}
+
 function Composer({
   task,
   snapshot,
@@ -635,6 +753,7 @@ function Composer({
             onInput={(event) => {
               setValue((event.currentTarget as HTMLTextAreaElement).value);
               prepareWebsiteModel();
+              if (snapshot.dictation?.error) post({ action: 'clearVoiceDictationError' });
             }}
             onKeyDown={(event) => {
               const action = composerKeyAction(event, willQueue);
@@ -678,6 +797,11 @@ function Composer({
             */}
           </div>
           <div className="composer-right">
+            <VoiceDictationControls
+              taskID={task.id}
+              dictation={snapshot.dictation}
+              disabled={pending || snapshot.pendingApprovalCount > 0}
+            />
             <Button variant={stopsTask ? 'outline' : 'default'} size="icon" className="composer-action"
               disabled={!stopsTask && !canSubmit}
               aria-label={savingMemory ? 'Save memory' : stopsTask ? 'Stop task' : primaryAction === 'queue' ? 'Queue prompt' : 'Send prompt'}
@@ -695,6 +819,20 @@ function Composer({
           aria-live="polite"
         >
           {submissionError ?? 'Submitting…'}
+        </span>
+      ) : snapshot.dictation?.error ? (
+        <span className="composer-submit-status tone-red composer-dictation-error" role="status" aria-live="polite">
+          <span>{snapshot.dictation.error}</span>
+          {snapshot.dictation.needsMicrophoneSettings && (
+            <button type="button" className="composer-inline-action" onClick={() => post({ action: 'openMicrophoneSettings' })}>
+              Open Microphone Settings
+            </button>
+          )}
+          {snapshot.dictation.needsAccountSignIn && (
+            <button type="button" className="composer-inline-action" onClick={() => post({ action: 'openWorkspaceAccountForDictation' })}>
+              Sign in
+            </button>
+          )}
         </span>
       ) : null}
       {selectedModel?.highMemory && <span className="composer-memory-warning">35B needs a separate download and may exceed available memory on this Mac.</span>}
@@ -1226,7 +1364,38 @@ export function App() {
   const focusSearchOnExpand = useRef(false);
   const currentSnapshot = useRef(snapshot);
   currentSnapshot.current = snapshot;
+  const currentDrafts = useRef(draftState.drafts);
+  currentDrafts.current = draftState.drafts;
+  const appliedDictationID = useRef<string | null>(null);
   const selectedTask = snapshot?.newAgentDraft ?? snapshot?.tasks.find((candidate) => candidate.id === snapshot.selectedTaskID);
+
+  useEffect(() => {
+    const delivery = snapshot?.dictation?.delivery;
+    if (!delivery || appliedDictationID.current === delivery.id) return;
+    appliedDictationID.current = delivery.id;
+    const isDisplayedTask = delivery.taskID === selectedTask?.id;
+    const activeField = isDisplayedTask
+      ? (document.getElementById('task-prompt') as HTMLTextAreaElement | null)
+      : null;
+    const existing = currentDrafts.current[delivery.taskID] ?? '';
+    const inserted = insertDictationTranscript(
+      existing,
+      activeField ? activeField.selectionStart : null,
+      activeField ? activeField.selectionEnd : null,
+      delivery.text,
+    );
+    draftState.setDrafts((current) => ({ ...current, [delivery.taskID]: inserted.value }));
+    post({ action: 'setComposerDraft', taskID: delivery.taskID, text: inserted.value });
+    post({ action: 'acknowledgeDictationDelivery', id: delivery.id });
+    if (isDisplayedTask) {
+      requestAnimationFrame(() => {
+        const el = document.getElementById('task-prompt') as HTMLTextAreaElement | null;
+        if (!el) return;
+        el.focus();
+        el.setSelectionRange(inserted.caret, inserted.caret);
+      });
+    }
+  }, [snapshot?.dictation?.delivery?.id, selectedTask?.id]);
 
   useEffect(() => observeDisplayedCompletion(() => currentSnapshot.current, {
     visible: () => document.visibilityState === 'visible',
@@ -1259,10 +1428,12 @@ export function App() {
     if (import.meta.env.DEV && !nativeHost) return installPreviewBridge(receive);
     window.__localCodexReceiveState = receive;
     window.__localCodexAppendReply = liveReply.append.bind(liveReply);
+    window.__localCodexDictationLevel = dispatchDictationLevel;
     post({ action: 'ready' });
     return () => {
       delete window.__localCodexReceiveState;
       delete window.__localCodexAppendReply;
+      delete window.__localCodexDictationLevel;
     };
   }, []);
 

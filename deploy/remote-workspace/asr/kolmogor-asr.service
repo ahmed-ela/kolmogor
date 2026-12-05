@@ -1,0 +1,31 @@
+[Unit]
+Description=Kolmogor loopback English speech-to-text service (Parakeet TDT 0.6B v2)
+After=network-online.target
+
+[Service]
+Type=simple
+User=kolmogor-asr
+Group=kolmogor-asr
+WorkingDirectory=/opt/kolmogor-asr
+Environment=ASR_HOST=127.0.0.1
+Environment=ASR_PORT=8787
+Environment=ASR_MODEL_DIR=/opt/kolmogor-asr/models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8
+Environment=ASR_NUM_THREADS=4
+Environment=OMP_NUM_THREADS=4
+Environment=ORT_LOG_SEVERITY_LEVEL=3
+ExecStart=/opt/kolmogor-asr/venv/bin/python /opt/kolmogor-asr/asr_server.py
+Restart=on-failure
+RestartSec=2
+MemoryMax=4G
+CPUQuota=600%
+UMask=0077
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+NoNewPrivileges=true
+CapabilityBoundingSet=
+RestrictSUIDSGID=true
+
+[Install]
+WantedBy=multi-user.target

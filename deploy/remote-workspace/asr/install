@@ -1,0 +1,33 @@
+#!/bin/bash
+# Run as root on the workspace node (e.g. t5810-u01) to install/upgrade kolmogor-asr.
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+TARGET_DIR="/opt/kolmogor-asr"
+MODEL_NAME="sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8"
+MODEL_URL="https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/${MODEL_NAME}.tar.bz2"
+
+getent passwd kolmogor-asr >/dev/null || useradd --system --user-group --no-create-home --shell /usr/sbin/nologin kolmogor-asr
+install -d -m 0755 "$TARGET_DIR" "$TARGET_DIR/models"
+
+if [[ ! -x "$TARGET_DIR/venv/bin/python" ]]; then
+  python3 -m venv "$TARGET_DIR/venv"
+fi
+"$TARGET_DIR/venv/bin/pip" install --upgrade --quiet pip
+"$TARGET_DIR/venv/bin/pip" install --quiet "sherpa-onnx>=1.12.0" "numpy>=1.26.0"
+
+if [[ ! -f "$TARGET_DIR/models/$MODEL_NAME/encoder.int8.onnx" ]]; then
+  tmp_tar="$(mktemp /tmp/parakeet-tdt.XXXXXX.tar.bz2)"
+  trap 'rm -f "$tmp_tar"' EXIT
+  curl -fSL --retry 3 -o "$tmp_tar" "$MODEL_URL"
+  tar -xjf "$tmp_tar" -C "$TARGET_DIR/models"
+  rm -f "$tmp_tar"
+fi
+
+install -m 0644 "$SCRIPT_DIR/asr_server.py" "$TARGET_DIR/asr_server.py"
+install -m 0644 "$SCRIPT_DIR/kolmogor-asr.service" /etc/systemd/system/kolmogor-asr.service
+chown -R root:kolmogor-asr "$TARGET_DIR"
+chmod -R a+rX "$TARGET_DIR"
+
+systemctl daemon-reload
+systemctl enable kolmogor-asr
+systemctl restart kolmogor-asr
