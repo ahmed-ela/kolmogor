@@ -178,10 +178,12 @@ actor ProviderCLIChats {
         environment.removeValue(forKey: "CODEX_HOME")
         environment["PATH"] = searchDirectories.joined(separator: ":")
         if provider == .claude {
-            guard let claude = ProviderCLI.locate("claude", directories: searchDirectories) else { throw AgentCLIError.installationRequired("Install Claude Code, run claude auth login in Terminal, then return to Kolmogor.") }
             // Claude Code uses the macOS short user name to locate its Keychain login.
             environment["USER"] = NSUserName()
-            environment["CLAUDE_CODE_EXECUTABLE"] = claude.path
+            // Let @agentclientprotocol/claude-agent-acp run its own version-matched bundled
+            // Claude Code binary rather than overriding it with a separately-installed `claude`
+            // on PATH that can lag behind SDK stdin/MCP protocol requirements.
+            environment.removeValue(forKey: "CLAUDE_CODE_EXECUTABLE")
         }
         return try AgentCLIConnection(executable: executable, arguments: provider.arguments, directory: directory,
                                       environment: environment, handler: handler)

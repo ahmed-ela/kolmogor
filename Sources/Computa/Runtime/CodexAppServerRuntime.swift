@@ -923,7 +923,7 @@ final class CodexAppServerRuntime: AgentRuntimeClient, @unchecked Sendable {
     struct PromptNotDispatched: LocalizedError, Sendable {
         private let originalDescription: String
 
-        fileprivate init(preparationError: any Error) {
+        init(preparationError: any Error) {
             originalDescription = preparationError.localizedDescription
         }
 
@@ -2350,10 +2350,10 @@ private extension CodexAppServerRuntime {
             defer { dispatchProfile?.mark(.coreExited) }
             let cleanupStarted = ContinuousClock.now
             guard !isConfiguringAPIProviders else {
-                throw RuntimeError.serverError("Wait for API provider configuration to finish.")
+                throw PromptNotDispatched(preparationError: RuntimeError.serverError("Wait for API provider configuration to finish."))
             }
             guard manualWebCleanupTasks.isEmpty else {
-                throw RuntimeError.serverError("Wait for this task's website session cleanup to finish.")
+                throw PromptNotDispatched(preparationError: RuntimeError.serverError("Wait for this task's website session cleanup to finish."))
             }
             if let cleanup = webCleanupTasks[taskID] { _ = await cleanup.value }
             if let cleanup = apiCleanupTasks[taskID] { _ = await cleanup.value }
@@ -2366,17 +2366,19 @@ private extension CodexAppServerRuntime {
             _ = persistPendingBrowserCleanupReceipt(taskID: taskID, threadID: threadForTask[taskID],
                 turnID: turnIdentity.latestTurnID(for: taskID), generation: serverGeneration)
             guard !isPreparingCommandShutdown, !commandCleanupTasks.contains(taskID) else {
-                throw RuntimeError.serverError("Wait for this task's command cleanup to finish.")
+                throw PromptNotDispatched(preparationError: RuntimeError.serverError("Wait for this task's command cleanup to finish."))
             }
             guard thinkingEffort == nil || configuration.usesInstalledCLI else { throw AgentRuntimeCapabilityError.thinkingEffortUnsupported }
-            try configuration.validateSelectedModel(modelID)
-            try requireHeadlessInferenceIdle(for: modelID)
+            try beforeUserTurnSync {
+                try configuration.validateSelectedModel(modelID)
+                try requireHeadlessInferenceIdle(for: modelID)
+            }
             guard turnIdentity.activeTurnID(for: taskID) == nil,
                   manualWebCleanupTasks.isEmpty,
                   turnSubmissionClaims[taskID] == nil, !compactionReservations.contains(taskID),
                   !compactionTracker.isRunning(taskID: taskID),
                   contextStoppedTurns[taskID] == nil || turnIdentity.activeTurnID(for: taskID) == nil else {
-                throw RuntimeError.serverError("Wait for context compaction to finish before sending another prompt.")
+                throw PromptNotDispatched(preparationError: RuntimeError.serverError("Wait for context compaction to finish before sending another prompt."))
             }
             dispatchProfile?.mark(.cleanupGatesPassed, since: cleanupStarted)
             let claim = UUID()
@@ -2387,14 +2389,14 @@ private extension CodexAppServerRuntime {
                 cancelledSubmissions.remove(claim)
             }
             let runtimeStarted = ContinuousClock.now
-            try await start()
+            try await beforeUserTurn { try await start() }
             var turnEffort: String? = configuration.reasoningEffort
             if configuration.usesInstalledCLI {
-                guard let option = try await installedCLIModels().first(where: { $0.id == modelID }) else { throw InstalledCodexCLI.Failure.unavailable }
+                guard let option = try await beforeUserTurn({ try await installedCLIModels() }).first(where: { $0.id == modelID }) else { throw InstalledCodexCLI.Failure.unavailable }
                 guard option.allowsThinkingEffort(thinkingEffort) else { throw AgentRuntimeCapabilityError.thinkingEffortUnsupported }
                 turnEffort = thinkingEffort ?? option.defaultThinkingEffort
                 if threadForTask[taskID] == nil, UUID(uuidString: taskID) != nil,
-                   try cliThreads.model(threadID: taskID) != nil {
+                   try beforeUserTurnSync({ try cliThreads.model(threadID: taskID) }) != nil {
                     threadForTask[taskID] = taskID
                     taskForThread[taskID] = taskID
                 }
@@ -2402,11 +2404,11 @@ private extension CodexAppServerRuntime {
             dispatchProfile?.mark(.runtimeReady, since: runtimeStarted)
             if let existing = threadForTask[taskID], let loaded = contextForLoadedThread[existing],
                !loaded.supportsModelSwitch(to: modelID, apiModel: apiModel(for: modelID), apiProviderURL: apiProviderURL(for: modelID)) {
-                throw RuntimeError.contextChangeRequiresNewTask
+                throw PromptNotDispatched(preparationError: RuntimeError.contextChangeRequiresNewTask)
             }
             let providerStarted = ContinuousClock.now
-            if LocalModelCatalog.isWebBrowser(modelID) { try await ensureWebProvider(modelID: modelID) }
-            if modelID.hasPrefix("api/") { try await ensureAPIProvider(modelID: modelID) }
+            if LocalModelCatalog.isWebBrowser(modelID) { try await beforeUserTurn { try await ensureWebProvider(modelID: modelID) } }
+            if modelID.hasPrefix("api/") { try await beforeUserTurn { try await ensureAPIProvider(modelID: modelID) } }
             dispatchProfile?.mark(.providerReady, since: providerStarted)
             let generation = serverGeneration
             // Loaded threads keep their current model for a pre-turn compact
@@ -2416,7 +2418,7 @@ private extension CodexAppServerRuntime {
                 contextForLoadedThread[threadID] == nil ? nil : modelForTask[taskID]
             } ?? modelID
             let maintenanceModelStarted = ContinuousClock.now
-            try await prepareInferenceModel(maintenanceModelID, taskID: taskID, claim: claim)
+            try await beforeUserTurn { try await prepareInferenceModel(maintenanceModelID, taskID: taskID, claim: claim) }
             dispatchProfile?.mark(.maintenanceModelReady, since: maintenanceModelStarted)
             if !isRemoteInference(modelID), configuration.requiresLocalModelPreflight {
                 let endpoint = try LocalModelServerPreflight.endpoint(launchEnvironment: localProviderLaunchEnvironment)
@@ -2430,11 +2432,11 @@ private extension CodexAppServerRuntime {
                 taskID: taskID,
                 supportsSidecar: supportsVisualGrounding
             ) else {
-                throw RuntimeError.serverError(
+                throw PromptNotDispatched(preparationError: RuntimeError.serverError(
                     "A turn using the other local-model memory profile is already running. "
                         + "Wait for it to finish before switching between the 4B/9B visual "
                         + "sidecar profile and the 27B/35B high-memory profile."
-                )
+                ))
             }
             var turnAccepted = false
             let originalModel = modelForTask[taskID]
@@ -2455,7 +2457,7 @@ private extension CodexAppServerRuntime {
                     // App Server ignores config overrides when thread/resume
                     // rejoins a loaded thread; turn/start has no config field.
                     guard loadedContext.supportsModelSwitch(to: modelID, apiModel: apiModel(for: modelID), apiProviderURL: apiProviderURL(for: modelID)) else {
-                        throw RuntimeError.contextChangeRequiresNewTask
+                        throw PromptNotDispatched(preparationError: RuntimeError.contextChangeRequiresNewTask)
                     }
                 } else {
                     // Native resume publishes its persisted token usage as a
@@ -2506,7 +2508,7 @@ private extension CodexAppServerRuntime {
             } else {
                 let threadStarted = ContinuousClock.now
                 dispatchProfile?.mark(.threadStartRequested)
-                let response = try await request(
+                let response = try await requestBeforeUserTurn(
                     method: "thread/start",
                     params: [
                         "modelProvider": configuration.modelProvider(for: modelID),
@@ -2527,10 +2529,12 @@ private extension CodexAppServerRuntime {
                         "dynamicTools": dynamicToolSpecs(for: modelID),
                     ]
                 )
-                threadID = try parseThreadID(from: response)
+                threadID = try beforeUserTurnSync { try parseThreadID(from: response) }
                 if configuration.usesInstalledCLI {
-                    try verifyCLIModel(response, selected: modelID)
-                    try cliThreads.save(threadID: threadID, modelID: modelID)
+                    try beforeUserTurnSync {
+                        try verifyCLIModel(response, selected: modelID)
+                        try cliThreads.save(threadID: threadID, modelID: modelID)
+                    }
                 }
                 dispatchProfile?.mark(.threadStarted, since: threadStarted)
                 isNewThread = true
@@ -2564,14 +2568,14 @@ private extension CodexAppServerRuntime {
             let compactLimit = (threadConfig(for: modelID)["model_auto_compact_token_limit"] as? Int) ?? 3_072
             let contextMaintenanceStarted = ContinuousClock.now
             if !configuration.usesInstalledCLI && (resumedWithoutUsage || (measuredContext[taskID]?.usedTokens ?? 0) >= compactLimit) {
-                try await runManagedCompaction(taskID: taskID, threadID: threadID, modelID: maintenanceModelID)
+                try await beforeUserTurn { try await runManagedCompaction(taskID: taskID, threadID: threadID, modelID: maintenanceModelID) }
             }
             dispatchProfile?.mark(.contextMaintenanceFinished, since: contextMaintenanceStarted)
             guard serverGeneration == generation, turnSubmissionClaims[taskID] == claim,
                   !cancelledSubmissions.contains(claim) else { throw CancellationError() }
 
             let inferenceModelStarted = ContinuousClock.now
-            try await prepareInferenceModel(modelID, taskID: taskID, claim: claim)
+            try await beforeUserTurn { try await prepareInferenceModel(modelID, taskID: taskID, claim: claim) }
             dispatchProfile?.mark(.inferenceModelReady, since: inferenceModelStarted)
 
             // Bindings and screenshot coordinates are valid for one turn only.
@@ -2581,7 +2585,7 @@ private extension CodexAppServerRuntime {
 
             let authorizedRequest = AgentRestartStore.originalRequest ?? prompt
             if configuration.crashRestartStore != nil, isRemoteInference(modelID) || configuration.usesInstalledCLI {
-                try invalidateCrashRecovery(taskID)
+                try beforeUserTurnSync { try invalidateCrashRecovery(taskID) }
                 if image == nil { crashRequests[taskID] = (AgentRestartStore.digest(authorizedRequest), accessMode) }
             }
             computerTaskScopes[taskID] = ComputerTaskScope(userPrompt: authorizedRequest)
@@ -2599,7 +2603,7 @@ private extension CodexAppServerRuntime {
             var inferencePreparation: UUID?
             do {
                 if !isRemoteInference(modelID), !supportsVisualGrounding {
-                    try await suspendVisualGrounderForHighMemoryModel()
+                    try await beforeUserTurn { try await suspendVisualGrounderForHighMemoryModel() }
                 }
                 try Task.checkCancellation()
                 guard serverGeneration == generation, turnSubmissionClaims[taskID] == claim,
@@ -2620,13 +2624,16 @@ private extension CodexAppServerRuntime {
                 dispatchProfile?.mark(.turnPrepared, since: turnPreparationStarted)
                 guard serverGeneration == generation, turnSubmissionClaims[taskID] == claim,
                       !cancelledSubmissions.contains(claim) else { throw CancellationError() }
+                let turnInput = try beforeUserTurnSync {
+                    try computerTurnInput(prompt: prompt, threadID: threadID, modelID: modelID) + (image.map { [$0.codexInput] } ?? [])
+                }
                 let turnStartRequested = ContinuousClock.now
                 dispatchProfile?.mark(.turnStartRequested)
                 turnResponse = try await request(
                     method: "turn/start",
                     params: [
                         "threadId": threadID,
-                        "input": try computerTurnInput(prompt: prompt, threadID: threadID, modelID: modelID) + (image.map { [$0.codexInput] } ?? []),
+                        "input": turnInput,
                         "effort": turnEffort as Any,
                         "model": InstalledCodexCLI.slug(modelID) ?? modelID,
                         "sandboxPolicy": accessMode.sandboxPolicy,
@@ -3763,7 +3770,31 @@ private extension CodexAppServerRuntime {
             return (records, summaries)
         }
 
-        /// A failed resume RPC happens before the user turn can be sent.
+        /// Wraps any pre-turn/start failure in `PromptNotDispatched` while preserving
+        /// cancellation and explicitly typed pre-dispatch errors expected by callers.
+        private func classifyBeforeUserTurn(_ error: any Error) -> any Error {
+            if error is CancellationError || error is PromptNotDispatched
+                || error is AgentRuntimeCapabilityError
+                || error is InstalledCodexCLI.Failure
+                || error is LocalModelServerPreflight.Failure {
+                return error
+            }
+            if case .embeddedRequired? = error as? WebModelServer.Failure { return error }
+            if case .invalidModelID? = error as? WebsiteModelCatalog.Failure { return error }
+            return PromptNotDispatched(preparationError: error)
+        }
+
+        private func beforeUserTurnSync<T>(_ operation: () throws -> T) throws -> T {
+            do { return try operation() }
+            catch { throw classifyBeforeUserTurn(error) }
+        }
+
+        private func beforeUserTurn<T>(_ operation: () async throws -> T) async throws -> T {
+            do { return try await operation() }
+            catch { throw classifyBeforeUserTurn(error) }
+        }
+
+        /// A failed thread setup/resume RPC happens before the user turn can be sent.
         private func requestBeforeUserTurn(method: String, params: [String: Any]) async throws -> Data {
             do { return try await request(method: method, params: params) }
             catch is CancellationError { throw CancellationError() }

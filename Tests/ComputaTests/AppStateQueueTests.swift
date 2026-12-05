@@ -814,6 +814,65 @@ final class AppStateQueueTests: XCTestCase {
         XCTAssertEqual(state.selectedTask?.entries.map(\.kind), [.user, .assistant])
     }
 
+    func testThinkingEffortUnsupportedIsClassifiedAsNotDeliveredAndKeepsModelSelectable() async throws {
+        let (state, runtime) = fixture()
+        await runtime.rejectNextSubmission(with: AgentRuntimeCapabilityError.thinkingEffortUnsupported)
+        let accepted = await state.submitOrQueue(prompt: "Check effort refusal", toTaskID: taskID)
+        XCTAssertTrue(accepted)
+        let failed = try XCTUnwrap(state.queuedPrompts[taskID]?.first)
+        XCTAssertEqual(failed.status, .failed)
+        XCTAssertEqual(failed.deliveryUncertain, false)
+        XCTAssertTrue(state.canChangeModel(for: taskID))
+        XCTAssertEqual(state.selectedTask?.entries.last?.title, "Prompt was not delivered")
+    }
+
+    func testInFlightSendingDoesNotSyncSyntheticRestartErrorToRemoteQueue() async throws {
+        final class RecordingQueueTransport: WorkspaceQueueSyncTransport, @unchecked Sendable {
+            private let lock = NSLock()
+            private var calls: [(chatID: String, queue: QueuedPromptStore.TaskQueue)] = []
+            func fetchQueues() async throws -> [String: QueuedPromptStore.TaskQueue] { [:] }
+            func syncQueue(chatID: String, queue: QueuedPromptStore.TaskQueue) async throws {
+                lock.withLock { calls.append((chatID, queue)) }
+            }
+            func snapshot() -> [(chatID: String, queue: QueuedPromptStore.TaskQueue)] {
+                lock.withLock { calls }
+            }
+        }
+
+        let threadID = UUID().uuidString.lowercased()
+        let runtime = QueueControlledRuntime()
+        await runtime.holdNextSubmission()
+        let storeURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("KolmogorQueueSyncTest-\(UUID().uuidString)/queues-v1.json")
+        defer { try? FileManager.default.removeItem(at: storeURL.deletingLastPathComponent()) }
+        let store = QueuedPromptStore(fileURL: storeURL)
+        let transport = RecordingQueueTransport()
+        let task = AgentTask(id: threadID, runtimeThreadID: threadID, title: "Sync test", summary: "",
+                             status: .waiting, workspace: "/tmp", model: "lmstudio-community/Qwen3.5-4B-MLX-4bit")
+        let state = AppState(tasks: [task], runtime: runtime, preferences: isolatedTestPreferences(),
+                             queuedPromptStore: store, queueSyncTransport: transport)
+        state.connectionState = .connected(provider: runtime.providerName)
+
+        let submitTask = Task { @MainActor in
+            await state.submitOrQueue(prompt: "Send cleanly", toTaskID: threadID)
+        }
+        try await waitForSubmissionCount(1, runtime: runtime)
+        try await Task.sleep(for: .milliseconds(50))
+
+        // Local disk persists `.sending` for crash safety, while remote cloud sync never pushes `.sending` as an interrupted restart error.
+        let disk = try store.load()
+        XCTAssertEqual(disk[threadID]?.prompts.first?.status, .sending)
+        XCTAssertFalse(transport.snapshot().contains { call in
+            call.queue.prompts.contains { $0.status == .sending || $0.deliveryUncertain == true }
+        }, "Active in-flight sending must not push synthetic restart-interrupted failures to remote queue sync")
+
+        await runtime.finishSubmission(failing: false)
+        _ = await submitTask.value
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertTrue(state.queuedPrompts[threadID, default: []].isEmpty)
+        XCTAssertEqual(transport.snapshot().last?.queue.prompts.isEmpty, true)
+    }
+
     private func fixture(running: Bool = false, spacesEnabled: Bool = WorkspaceFeatures.spaces) -> (AppState, QueueControlledRuntime) {
         let runtime = QueueControlledRuntime()
         let state = AppState(tasks: [makeTask(id: taskID, running: running)], runtime: runtime, preferences: isolatedTestPreferences(), spacesEnabled: spacesEnabled)
@@ -875,6 +934,7 @@ actor QueueControlledRuntime: AgentRuntimeClient {
     private(set) var interruptions = [String]()
     private var shouldHoldSubmission = false
     private var shouldRejectSubmission = false
+    private var customSubmissionRejection: (any Error & Sendable)?
     private var shouldRejectBeforeDispatch = false
     private var unprovenPersistenceFailureAsRPC: Bool?
     private var validatesWebsiteSelection = false
@@ -893,6 +953,7 @@ actor QueueControlledRuntime: AgentRuntimeClient {
         try await submit(prompt: prompt, toTaskID: taskID, modelID: modelID)
     }
     func rejectNextSubmission() { shouldRejectSubmission = true }
+    func rejectNextSubmission(with error: any Error & Sendable) { customSubmissionRejection = error }
     func rejectNextSubmissionBeforeDispatch() { shouldRejectBeforeDispatch = true }
     func rejectNextSubmissionWithUnprovenPersistenceFailure(asRPC: Bool) {
         unprovenPersistenceFailureAsRPC = asRPC
@@ -919,6 +980,10 @@ actor QueueControlledRuntime: AgentRuntimeClient {
         if shouldRejectBeforeDispatch {
             shouldRejectBeforeDispatch = false
             throw WebModelServer.Failure.embeddedRequired
+        }
+        if let customError = customSubmissionRejection {
+            customSubmissionRejection = nil
+            throw customError
         }
         if shouldRejectSubmission {
             shouldRejectSubmission = false
