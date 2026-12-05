@@ -204,7 +204,9 @@ Inference-owned pages cannot create or close browser tabs this way.
 
 Browser tools also reject popups from a human document after attempting input on it, including delayed callbacks after task cleanup. Human popup use on that document requires a reload or fresh document navigation that commits; a SPA route change is insufficient. Untouched documents and declined tool actions retain normal human popup behavior. This is a conservative ownership boundary, not precise attribution of concurrent human and agent input.
 
-Downloads, native file-picker dialogs, camera/microphone requests, external-app schemes and
+Human browser tabs support web downloads (`http`, `https`, and page-initiated `blob:`/`data:` exports) with modern browser security controls: private staging before finalization, fail-closed macOS Gatekeeper quarantine (`com.apple.quarantine`) and `kMDItemWhereFroms` metadata, execute-bit stripping, filename sanitization (path traversal, dotfiles, control/BiDi spoofing characters), atomic non-overwriting symlink-safe placement in `~/Downloads`, HTTPS→HTTP redirect blocking, per-origin rapid multi-download throttling, and explicit Keep/Discard confirmation for dangerous file types, executable binaries, and insecure mixed-content downloads. Downloaded files are never auto-opened. Inference tabs, background browser-tool tabs, borrowed tabs, tool-touched documents, and dedicated sign-in tabs cannot perform downloads.
+
+Native file-picker dialogs, camera/microphone requests, external-app schemes and
 JavaScript modal dialogs are declined. An agent can hand one approved workspace document
 to a supported upload control without opening a native picker; see [built-in browser tools](BUILT-IN-BROWSER-TOOLS.md).
 Google can independently reject embedded
