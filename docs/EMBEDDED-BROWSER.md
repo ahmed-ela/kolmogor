@@ -197,9 +197,12 @@ those IDs; browser addresses start persisting with the first build that records 
 Human browser pages can open pop-ups as visible tabs, using WebKit's supplied
 configuration so the opener relationship and signed-in profile remain intact.
 Closing a child from the website returns selection to its surviving opener.
-Ordinary tabs and agent tasks do not consume the pop-up allowance, so opening
-more user tabs leaves room for flows such as Google Docs sign-in. Closing a
-pop-up releases its slot. The same URL policy applies.
+Ordinary tabs, agent tasks, and child tabs that have committed a normal non-sign-in
+`http(s)` web page (such as links opened via `target="_blank"` or `window.open`) do
+not consume the pop-up allowance, so keeping many web pages open never blocks new
+tabs or flows such as Google Docs sign-in. Blank, uncommitted, active sign-in/OAuth,
+and dedicated provider sign-in pop-ups remain bounded by the pop-up limit to prevent
+pop-up floods; closing or settling a pop-up releases its slot. The same URL policy applies.
 Inference-owned pages cannot create or close browser tabs this way.
 
 Browser tools also reject popups from a human document after attempting input on it, including delayed callbacks after task cleanup. Human popup use on that document requires a reload or fresh document navigation that commits; a SPA route change is insufficient. Untouched documents and declined tool actions retain normal human popup behavior. This is a conservative ownership boundary, not precise attribution of concurrent human and agent input.
