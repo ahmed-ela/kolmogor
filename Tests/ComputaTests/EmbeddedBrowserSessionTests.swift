@@ -1303,6 +1303,91 @@ final class EmbeddedBrowserSessionTests: XCTestCase {
         XCTAssertTrue(modelSession.webView(for: modelID) === model)
     }
 
+    func testSettledWebPagePopupsDoNotConsumePopupLimitWhileBlankAndSignInPopupsRemainCapped() async throws {
+        let server = try InitialRequestHTTPFixture(
+            finalStatus: 200,
+            finalHTML: """
+            <p id='arrived'>Loaded</p>
+            <a id='doc-link' href='/model/final' target='_blank'>Open Doc</a>
+            """
+        )
+        let base = try await server.start()
+        defer { server.stop() }
+
+        let session = EmbeddedBrowserSession(persistent: false, maximumPopups: 1)
+        defer { session.shutdown() }
+        func waitForDocument(_ view: WKWebView, _ elementID: String) async throws {
+            let deadline = ContinuousClock.now + .seconds(5)
+            var ready = false
+            while ContinuousClock.now < deadline {
+                if !view.isLoading {
+                    ready = (try? await script(view, "return !!document.getElementById('\(elementID)');")) == Data("true".utf8)
+                }
+                if ready { break }
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            XCTAssertTrue(ready, "Timed out waiting for #\(elementID)")
+        }
+        let openerID = try session.createTab(url: base.appendingPathComponent("human/final"))
+        let opener = try XCTUnwrap(session.webView(for: openerID))
+        try await waitForDocument(opener, "arrived")
+
+        // 1. Opening multiple real web pages via target="_blank" and window.open()
+        // must not hit maximumPopups once each child commits its http(s) document.
+        _ = try await script(opener, "document.getElementById('doc-link').click(); return true;")
+        try await waitForPopupCount(2, session: session)
+        let firstChildID = try XCTUnwrap(session.tabs.last?.id)
+        try await waitForDocument(try XCTUnwrap(session.webView(for: firstChildID)), "arrived")
+
+        _ = try await script(opener, "return window.open('/model/final', '_blank') !== null;")
+        try await waitForPopupCount(3, session: session)
+        let secondChildID = try XCTUnwrap(session.tabs.last?.id)
+        try await waitForDocument(try XCTUnwrap(session.webView(for: secondChildID)), "arrived")
+
+        _ = try await script(opener, "document.getElementById('doc-link').click(); return true;")
+        try await waitForPopupCount(4, session: session)
+        let thirdChildID = try XCTUnwrap(session.tabs.last?.id)
+        try await waitForDocument(try XCTUnwrap(session.webView(for: thirdChildID)), "arrived")
+        XCTAssertNil(session.errorMessage)
+        XCTAssertNil(session.tabs.first(where: { $0.id == openerID })?.error)
+
+        // 2. A synchronous multi-popup flood still hits maximumPopups before the first child commits.
+        let burstResult = try await script(opener, """
+            const a = window.open('/model/final', '_blank');
+            const b = window.open('/model/final', '_blank');
+            return (a !== null) && (b === null);
+            """)
+        XCTAssertEqual(burstResult, Data("true".utf8))
+        try await waitForPopupCount(5, session: session)
+        let burstChildID = try XCTUnwrap(session.tabs.last?.id)
+        try await waitForDocument(try XCTUnwrap(session.webView(for: burstChildID)), "arrived")
+
+        // 3. An active sign-in/OAuth pop-up continues consuming the pop-up slot until it settles on a normal page.
+        let signInOpened = try await script(opener, "return window.open('/model/final#access_token=temporary', '_blank') !== null;")
+        XCTAssertEqual(signInOpened, Data("true".utf8))
+        try await waitForPopupCount(6, session: session)
+        let signInID = try XCTUnwrap(session.tabs.last?.id)
+        let signInView = try XCTUnwrap(session.webView(for: signInID))
+        try await waitForDocument(signInView, "arrived")
+        let blockedWhileSigningIn = try await script(opener, "return window.open('/model/final', '_blank') === null;")
+        XCTAssertEqual(blockedWhileSigningIn, Data("true".utf8))
+        XCTAssertEqual(session.tabs.first(where: { $0.id == openerID })?.error,
+                       EmbeddedBrowserSession.Failure.popupLimit(1).localizedDescription)
+
+        // Navigating the sign-in tab onto an ordinary page releases its pop-up slot and clears the opener error on next open.
+        _ = try await script(signInView, "location.replace('/human/final'); return true;")
+        let settledDeadline = ContinuousClock.now + .seconds(5)
+        while signInView.url?.path != "/human/final" || signInView.url?.fragment != nil, ContinuousClock.now < settledDeadline {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        try await waitForDocument(signInView, "arrived")
+
+        let openedAfterSettling = try await script(opener, "return window.open('/model/final', '_blank') !== null;")
+        XCTAssertEqual(openedAfterSettling, Data("true".utf8))
+        try await waitForPopupCount(7, session: session)
+        XCTAssertNil(session.tabs.first(where: { $0.id == openerID })?.error)
+    }
+
     private func loadPopupFixture(_ view: WKWebView) async throws {
         view.frame = NSRect(x: 0, y: 0, width: 800, height: 600)
         view.loadHTMLString("<p id='ready'>Opener fixture</p><a id='blank-link' href='about:blank' target='_blank'>New tab</a>",

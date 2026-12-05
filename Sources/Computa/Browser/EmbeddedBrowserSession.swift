@@ -619,6 +619,23 @@ final class EmbeddedBrowserSession {
         var everInspected = false
         let defaultSchedulingPolicy: WKPreferences.InactiveSchedulingPolicy
         var isRestorable: Bool { isAvailableToBrowserTools && !isToolOwned && !tab.isPopup }
+        /// Active/transient pop-ups (blank, uncommitted, OAuth/sign-in routes, or dedicated
+        /// provider sign-in children) consume a pop-up slot to prevent floods. Once a human
+        /// child tab commits a standalone non-sign-in http(s) document (e.g. a Google Doc,
+        /// ChatGPT link, or GitHub page opened via `target="_blank"` or `window.open`), it
+        /// behaves like an ordinary open tab and releases its pop-up slot.
+        var countsAgainstPopupLimit: Bool {
+            guard tab.isPopup else { return false }
+            if tab.setupProvider != nil || tab.cliSignInRoute != nil { return true }
+            guard humanCommittedNavigation != nil,
+                  let url = view.url,
+                  let scheme = url.scheme?.lowercased(),
+                  ["http", "https"].contains(scheme),
+                  !EmbeddedBrowserURLPolicy.isSignInAddress(url) else {
+                return true
+            }
+            return false
+        }
         var isRegularBrowserTab: Bool { !isModelOwned && tab.kimiProfileID == nil }
         var isDesktopHumanRecoverySource: Bool { isRegularBrowserTab && !isToolOwned && !tab.requestsMobileSite }
         var isAvailableToBrowserTools: Bool { isRegularBrowserTab && tab.setupProvider == nil && tab.cliSignInRoute == nil }
@@ -752,7 +769,7 @@ final class EmbeddedBrowserSession {
 
     /// `persistent: false` makes an isolated, nonpersistent test/private session.
     /// An explicit profile ID avoids reading or writing the production preference in tests.
-    init(persistent: Bool = true, maximumAgentTabs: Int = 8, maximumPopups: Int = 4, profileID: UUID? = nil, defaults: UserDefaults = .standard,
+    init(persistent: Bool = true, maximumAgentTabs: Int = 8, maximumPopups: Int = 8, profileID: UUID? = nil, defaults: UserDefaults = .standard,
          cookieRetirementDirectory: URL? = nil, geminiDiagnosticDirectory: URL? = nil, faviconCacheDirectory: URL? = nil,
          placesDatabaseURL: URL? = nil, downloadDestinationDirectory: (() -> URL)? = nil, downloadStagingDirectory: URL? = nil) {
         self.maximumAgentTabs = max(1, maximumAgentTabs)
@@ -1339,7 +1356,7 @@ final class EmbeddedBrowserSession {
                              kimiProfileID: UUID? = nil, requestsMobileSite: Bool = false, workspaceID: UUID = UUID(), waking: EmbeddedBrowserTab? = nil, linkSourcePage: UUID? = nil) throws -> Entry {
         guard !isShutdown else { throw Failure.sessionClosed }
         guard exclusiveCookieMaintenance == nil else { throw Failure.cookieMaintenancePending }
-        if popupOpenerTabID != nil, entries.values.lazy.filter({ $0.tab.isPopup }).count >= maximumPopups {
+        if popupOpenerTabID != nil, entries.values.lazy.filter(\.countsAgainstPopupLimit).count >= maximumPopups {
             throw Failure.popupLimit(maximumPopups)
         }
         // Apply before construction/initial navigation for human, tool, model
@@ -1463,6 +1480,7 @@ final class EmbeddedBrowserSession {
             popup.tab.cliSignInName = opener.tab.cliSignInName
             popup.tab.cliSignInLaunchURL = opener.tab.cliSignInLaunchURL
             opener.openedPopup = true
+            opener.tab.error = nil
             if popup.tab.setupProvider != nil || popup.tab.cliSignInRoute != nil { popup.tab.isWebInspectorAvailable = false }
             return popup.view
         } catch {
