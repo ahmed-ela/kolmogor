@@ -164,7 +164,16 @@ actor SelectableCodexRuntime: AgentRuntimeClient {
             let previous = providerOwners[taskID]
             providerOwners[taskID] = provider
             do { try await providerChats.submit(prompt, image: image, id: taskID, provider: provider, modelID: modelID, thinkingEffort: thinkingEffort, accessMode: accessMode) }
-            catch { providerOwners[taskID] = previous; throw error }
+            catch {
+                providerOwners[taskID] = previous
+                // ProviderCLIChats.submit only launches session/prompt asynchronously after all
+                // setup succeeds, so any error thrown here occurred strictly before prompt dispatch.
+                if error is CancellationError || error is AgentRuntimeCapabilityError
+                    || error is InstalledCodexCLI.Failure || error is CodexAppServerRuntime.PromptNotDispatched {
+                    throw error
+                }
+                throw CodexAppServerRuntime.PromptNotDispatched(preparationError: error)
+            }
             return
         }
         guard providerOwners[taskID] == nil else { throw InstalledCodexCLI.Failure.differentRuntime }

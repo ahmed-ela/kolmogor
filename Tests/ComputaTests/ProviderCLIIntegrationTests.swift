@@ -1206,6 +1206,119 @@ final class ProviderCLIIntegrationTests: XCTestCase {
         _ = await runtime.shutdown()
     }
 
+    @MainActor
+    func testClaudeACPDoesNotOverrideBundledCLIWithPATHClaudeAndClassifiesSessionStartupFailureAsNotDelivered() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("KolmogorClaudeACP-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        // Place a decoy older `claude` binary on PATH to ensure Kolmogor does NOT force CLAUDE_CODE_EXECUTABLE to it.
+        let decoyClaude = root.appendingPathComponent("claude")
+        try Data("#!/bin/sh\nexit 1\n".utf8).write(to: decoyClaude)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: decoyClaude.path)
+
+        let envLog = root.appendingPathComponent("env.json")
+        let promptLog = root.appendingPathComponent("prompts.jsonl")
+        let failFlag = root.appendingPathComponent("fail-session")
+        try Data("1".utf8).write(to: failFlag)
+
+        let claudeAcpScript = #"""
+        #!/usr/bin/python3
+        import json, os, sys
+        from pathlib import Path
+        root = Path(os.environ["FIXTURE_ROOT"])
+        (root / "env.json").write_text(json.dumps({
+            "CLAUDE_CODE_EXECUTABLE": os.environ.get("CLAUDE_CODE_EXECUTABLE"),
+            "USER": os.environ.get("USER"),
+        }))
+        for line in sys.stdin:
+            m = json.loads(line); method = m["method"]; p = m.get("params", {})
+            if method == "initialize":
+                result = {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}
+            elif method == "session/new":
+                if (root / "fail-session").exists():
+                    print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "error": {
+                        "code": -32603,
+                        "message": "Internal error: session startup rejected before prompt dispatch"
+                    }}), flush=True)
+                    continue
+                result = {
+                    "sessionId": "claude-bundled-session",
+                    "configOptions": [{
+                        "id": "model", "category": "model", "currentValue": "sonnet",
+                        "options": [{"value": "sonnet", "name": "Sonnet"}],
+                    }],
+                }
+            elif method == "session/set_config_option":
+                result = {"configOptions": [{
+                    "id": "model", "category": "model", "currentValue": p["value"],
+                    "options": [{"value": "sonnet", "name": "Sonnet"}],
+                }]}
+            elif method == "session/prompt":
+                with (root / "prompts.jsonl").open("a") as f:
+                    f.write(json.dumps(p["prompt"]) + "\n")
+                print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+                    "sessionId": "claude-bundled-session",
+                    "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "bundled-claude-ok"}},
+                }}), flush=True)
+                result = {"stopReason": "end_turn"}
+            else:
+                raise Exception(method)
+            print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": result}), flush=True)
+        """#
+        let claudeAcpPy = root.appendingPathComponent("claude-acp.py")
+        try Data(claudeAcpScript.utf8).write(to: claudeAcpPy)
+        let claudeAcpBin = root.appendingPathComponent("claude-agent-acp")
+        let wrapper = "#!/bin/sh\nFIXTURE_ROOT=\(ProviderCLISetup.shellWord(root.path)) exec /usr/bin/python3 \(ProviderCLISetup.shellWord(claudeAcpPy.path)) \"$@\"\n"
+        try Data(wrapper.utf8).write(to: claudeAcpBin)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: claudeAcpBin.path)
+
+        var config = CodexAppServerRuntime.Configuration.localQwen
+        config.codexHomePath = root.appendingPathComponent("store").path
+        let runtime = SelectableCodexRuntime(configuration: config, providerCLISearchDirectories: [root.path, "/usr/bin"])
+        let state = AppState(tasks: [], runtime: runtime, preferences: isolatedTestPreferences())
+        state.connectionState = .connected(provider: runtime.providerName)
+        let listener = Task { @MainActor in
+            for await event in runtime.events() { state.apply(event) }
+        }
+        defer { listener.cancel() }
+
+        let taskID = UUID().uuidString.lowercased()
+        let task = AgentTask(id: taskID, title: "Claude test", summary: "", status: .draft,
+                             workspace: root.path, model: "cli/claude/model/sonnet")
+        state.replaceTasks(with: [task])
+        state.selectTask(taskID)
+
+        // 1. Session startup failure must be proven pre-dispatch: never "Delivery is uncertain" and never lock model picker.
+        let accepted = await state.submitOrQueue(prompt: "fix the title spacing", toTaskID: taskID)
+        XCTAssertTrue(accepted)
+        let envRecorded = try JSONDecoder().decode([String: String?].self, from: Data(contentsOf: envLog))
+        XCTAssertNil(envRecorded["CLAUDE_CODE_EXECUTABLE"] ?? nil,
+                     "Kolmogor must not force CLAUDE_CODE_EXECUTABLE over claude-agent-acp's bundled Claude CLI")
+        XCTAssertEqual(envRecorded["USER"] ?? nil, NSUserName())
+        XCTAssertFalse(FileManager.default.fileExists(atPath: promptLog.path), "session/prompt must never be called when session/new fails")
+
+        let failed = try XCTUnwrap(state.queuedPrompts[taskID]?.first)
+        XCTAssertEqual(failed.status, .failed)
+        XCTAssertEqual(failed.deliveryUncertain, false, "Pre-dispatch ACP setup failure must never mark delivery as uncertain")
+        XCTAssertTrue(state.canChangeModel(for: taskID), "Pre-dispatch failure must leave the model picker unlocked")
+        XCTAssertEqual(state.selectedTask?.entries.last?.title, "Prompt was not delivered")
+
+        // 2. Also works without any standalone `claude` binary on PATH once session/new succeeds.
+        try FileManager.default.removeItem(at: decoyClaude)
+        try FileManager.default.removeItem(at: failFlag)
+        let resumed = await state.resumeQueue(taskID: taskID)
+        XCTAssertTrue(resumed)
+        let deadline = ContinuousClock.now + .seconds(10)
+        while state.tasks.first(where: { $0.id == taskID })?.status != .completed, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertEqual(state.tasks.first(where: { $0.id == taskID })?.status, .completed)
+        XCTAssertEqual(state.tasks.first(where: { $0.id == taskID })?.entries.last?.body, "bundled-claude-ok")
+        XCTAssertTrue(state.queuedPrompts[taskID, default: []].isEmpty)
+        _ = await runtime.shutdown()
+    }
+
     private static func answer(_ events: AsyncStream<AgentRuntimeEvent>, id: String,
                                decide: @escaping @Sendable (ActionApprovalRequest) async throws -> Void) async throws -> String {
         try await withThrowingTaskGroup(of: String.self) { group in

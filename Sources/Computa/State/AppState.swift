@@ -3566,7 +3566,9 @@ final class AppState {
                 // Bind the persisted native choice to this submission, rather
                 // than racing a global mode update against another task.
                 if newThread, (isHandoff || workspaceTabs.agent(for: task)?.history.isEmpty == false), task.workspace.hasPrefix("/") {
-                    try await runtime.configureWorkspace(path: task.workspace, forTaskID: submitTaskID)
+                    do { try await runtime.configureWorkspace(path: task.workspace, forTaskID: submitTaskID) }
+                    catch is CancellationError { throw CancellationError() }
+                    catch { throw CodexAppServerRuntime.PromptNotDispatched(preparationError: error) }
                 }
                 if boundModelByTask[taskID] == nil || isHandoff {
                     boundModelByTask[taskID] = modelID
@@ -3609,9 +3611,7 @@ final class AppState {
                     rejectedBeforeDispatch = true
                 } else if error is InstalledCodexCLI.Failure || error is LocalModelServerPreflight.Failure {
                     rejectedBeforeDispatch = true
-                } else if case .accessModeUnsupported? = error as? AgentRuntimeCapabilityError {
-                    rejectedBeforeDispatch = true
-                } else if case .imageUnsupported? = error as? AgentRuntimeCapabilityError {
+                } else if error is AgentRuntimeCapabilityError {
                     rejectedBeforeDispatch = true
                 } else { rejectedBeforeDispatch = false }
                 let failure = TimelineEntry(
@@ -4052,7 +4052,7 @@ final class AppState {
         queuedDispatchProfiles.removeValue(forKey: item.id)
         steeringTaskIDs.insert(taskID)
         queuedPrompts[taskID]?[index].status = .sending
-        if !persistQueuedPrompts(for: taskID), item.imageAttachment != nil {
+        if !persistQueuedPrompts(for: taskID, syncRemote: false), item.imageAttachment != nil {
             steeringTaskIDs.remove(taskID)
             failQueuedPrompt(taskID: taskID, id: item.id, message: "Could not save the queue. The image was not sent.", deliveryUncertain: false)
             return nil
@@ -4153,7 +4153,7 @@ final class AppState {
         dispatchingQueueTaskIDs.insert(taskID)
         queuedPrompts[taskID]?[index].status = .sending
         queuedPrompts[taskID]?[index].error = nil
-        if !persistQueuedPrompts(for: taskID), item.imageAttachment != nil {
+        if !persistQueuedPrompts(for: taskID, syncRemote: false), item.imageAttachment != nil {
             dispatchingQueueTaskIDs.remove(taskID)
             failQueuedPrompt(taskID: taskID, id: item.id, message: "Could not save the queue. The image was not sent.", deliveryUncertain: false)
             return false
@@ -4230,7 +4230,7 @@ final class AppState {
     }
 
     @discardableResult
-    private func persistQueuedPrompts(for taskID: AgentTask.ID) -> Bool {
+    private func persistQueuedPrompts(for taskID: AgentTask.ID, syncRemote: Bool = true) -> Bool {
         guard let key = canonicalQueueKey(for: taskID) else { return false }
         restoredUnpausedQueueKeys.remove(key)
         let prompts = queuedPrompts[taskID] ?? []
@@ -4254,7 +4254,9 @@ final class AppState {
             let kept = Set(persistedQueueRecords.values.flatMap { $0.prompts.compactMap { $0.imageAttachment?.id } })
             transientQueueImages = transientQueueImages.filter { kept.contains($0.key) }
         }
-        scheduleServerQueueSync(canonicalKey: key)
+        if syncRemote {
+            scheduleServerQueueSync(canonicalKey: key)
+        }
         return true
     }
 
@@ -4324,7 +4326,8 @@ final class AppState {
         queueSyncTasks[canonicalKey] = Task { @MainActor [weak self] in
             _ = await previous?.value
             guard let self, let transport = self.queueSyncTransport,
-                  let latest = self.persistedQueueRecords[canonicalKey] else { return }
+                  let latest = self.persistedQueueRecords[canonicalKey],
+                  !latest.prompts.contains(where: { $0.status == .sending }) else { return }
             do {
                 try await transport.syncQueue(chatID: canonicalKey, queue: latest.forWorkspaceSync)
             } catch is CancellationError {
