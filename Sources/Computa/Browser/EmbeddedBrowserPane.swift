@@ -963,6 +963,9 @@ struct EmbeddedBrowserPane: View {
                 BrowserTitlebarAddressControls(session: session, tab: tab, rowHeight: tabRowHeight, edit: openTitlebarAddress,
                                               allowSiteInfo: { siteControlsAllowed(for: tab.id) })
             }
+            if usesSidebarTabs {
+                BrowserDownloadsButton(downloads: session.downloads, isInteractionBlocked: isInteractionBlocked)
+            }
 
             if showsNewTabButton && !vertical {
                 Button { createTab() } label: {
@@ -1185,6 +1188,8 @@ struct EmbeddedBrowserPane: View {
             .onHover { addressHovered = $0 }
             .overlay { Capsule().strokeBorder(Color.secondary.opacity(addressFocused ? 0.7 : 0), lineWidth: 1.5).allowsHitTesting(false) }
             .anchorPreference(key: InlineBrowserAddressBounds.self, value: .bounds) { $0 }
+
+            BrowserDownloadsButton(downloads: session.downloads, isInteractionBlocked: isInteractionBlocked)
         }
         .buttonStyle(.borderless)
     }

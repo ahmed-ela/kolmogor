@@ -95,6 +95,7 @@ final class EmbeddedBrowserSession {
     private(set) var autofillPromptTabID: UUID?
     private(set) var pendingLoginSave: PendingLoginSave?
     @ObservationIgnored var savedLoginsVaultOverrideForTesting: BrowserSavedLogins?
+    let downloads: BrowserDownloadManager
     @ObservationIgnored private var pendingHumanFocusTabID: UUID?
     @ObservationIgnored private var dismissedAutofillDocuments: [UUID: UUID] = [:]
     @ObservationIgnored private var rememberedLoginUsernames: [UUID: (origin: String, username: String)] = [:]
@@ -654,6 +655,7 @@ final class EmbeddedBrowserSession {
         var pendingTypedNavigationURL: URL?
         var lastRecordedHistoryURL: URL?
         var navigation: WKNavigation?
+        var convertedNavigationToDownload = false
         var geminiPostBlockObservation: (lease: GeminiPostBlockNativeLease, callback: @MainActor (GeminiPostBlockNativeEvent) -> Void)?
         var geminiResponseObservationGeneration: UUID?
         var geminiResponseObservationsInGeneration = 0
@@ -752,7 +754,7 @@ final class EmbeddedBrowserSession {
     /// An explicit profile ID avoids reading or writing the production preference in tests.
     init(persistent: Bool = true, maximumAgentTabs: Int = 8, maximumPopups: Int = 4, profileID: UUID? = nil, defaults: UserDefaults = .standard,
          cookieRetirementDirectory: URL? = nil, geminiDiagnosticDirectory: URL? = nil, faviconCacheDirectory: URL? = nil,
-         placesDatabaseURL: URL? = nil) {
+         placesDatabaseURL: URL? = nil, downloadDestinationDirectory: (() -> URL)? = nil, downloadStagingDirectory: URL? = nil) {
         self.maximumAgentTabs = max(1, maximumAgentTabs)
         self.maximumPopups = max(1, maximumPopups)
         self.persistent = persistent
@@ -761,6 +763,13 @@ final class EmbeddedBrowserSession {
         self.cookieRetirementDirectory = cookieRetirementDirectory
         self.faviconCacheDirectory = faviconCacheDirectory
         self.placesDatabaseURL = placesDatabaseURL
+        let stagingDir = downloadStagingDirectory ?? (persistent ? nil : FileManager.default.temporaryDirectory
+            .appendingPathComponent("KolmogorTestDownloads-\(UUID().uuidString)", isDirectory: true))
+        self.downloads = BrowserDownloadManager(
+            destinationDirectory: downloadDestinationDirectory,
+            stagingRootDirectory: stagingDir,
+            notifyDock: persistent
+        )
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
         self.geminiDiagnosticDirectory = geminiDiagnosticDirectory ?? (persistent ? support.appendingPathComponent(
@@ -4338,6 +4347,7 @@ final class EmbeddedBrowserSession {
         onSetupPageReady = nil
         onProviderSignInRecoveryCandidate = nil
         for id in tabs.map(\.id) { closeTab(id) }
+        downloads.shutdown()
         temporaryCookieRetirement?.stop()
         modelRenderHost = nil
         modelRenderHosts.removeAll()
@@ -4571,6 +4581,68 @@ final class EmbeddedBrowserSession {
     }
 
     fileprivate func owns(_ view: WKWebView, tabID: UUID) -> Bool { entries[tabID]?.view === view }
+
+    /// Only interactive human tabs (not inference tabs, background browser-tool tabs,
+    /// tool-leased tabs, tool-touched documents, or dedicated sign-in tabs) may download.
+    fileprivate func canPerformDownload(view: WKWebView, tabID: UUID) -> Bool {
+        guard !isShutdown, let entry = entries[tabID], entry.view === view else { return false }
+        guard !entry.isModelOwned, !entry.isToolOwned,
+              entry.toolRenderLeases.isEmpty,
+              entry.toolPopupContext?.documentID != entry.humanCommittedDocumentID,
+              entry.tab.setupProvider == nil,
+              entry.tab.cliSignInRoute == nil else { return false }
+        return true
+    }
+
+    fileprivate func isHumanFacingTab(view: WKWebView, tabID: UUID) -> Bool {
+        guard let entry = entries[tabID], entry.view === view else { return false }
+        return !entry.isModelOwned && !entry.isToolOwned
+    }
+
+    fileprivate func downloadPageURL(view: WKWebView, tabID: UUID) -> URL? {
+        if let url = view.url, ["http", "https"].contains(url.scheme?.lowercased() ?? "") {
+            return url
+        }
+        if let entry = entries[tabID], entry.tab.isPopup,
+           let openerID = entry.popupOpenerTabID, let openerURL = entries[openerID]?.view.url,
+           ["http", "https"].contains(openerURL.scheme?.lowercased() ?? "") {
+            return openerURL
+        }
+        return nil
+    }
+
+    fileprivate func markConvertedNavigationToDownload(view: WKWebView, tabID: UUID) {
+        guard let entry = entries[tabID], entry.view === view else { return }
+        entry.convertedNavigationToDownload = true
+    }
+
+    fileprivate func admitDownload(_ download: WKDownload, from view: WKWebView, tabID: UUID) {
+        guard canPerformDownload(view: view, tabID: tabID), let entry = entries[tabID] else {
+            download.cancel { _ in }
+            return
+        }
+        let pageURL = downloadPageURL(view: view, tabID: tabID)
+        entry.tab.error = nil
+        if selectedTabID == tabID { errorMessage = nil }
+
+        // Blank target=_blank / window.open('about:blank') popups created purely to serve a download
+        // return selection to their opener immediately and auto-close once the download settles.
+        let isBlankURL = view.url == nil || view.url?.absoluteString == "about:blank"
+        let isBlankDownloadPopup = entry.tab.isPopup && entry.humanCommittedNavigation == nil && isBlankURL
+        if isBlankDownloadPopup, let openerID = entry.popupOpenerTabID, entries[openerID] != nil, selectedTabID == tabID {
+            selectTab(openerID, notifyWorkspace: true, focusPage: false)
+        }
+        let onTerminal: (@MainActor () -> Void)? = isBlankDownloadPopup ? { @MainActor [weak self] in
+            guard let self, !self.isShutdown,
+                  let current = self.entries[tabID],
+                  current.tab.isPopup,
+                  current.humanCommittedNavigation == nil,
+                  (current.view.url == nil || current.view.url?.absoluteString == "about:blank") else { return }
+            self.closeTab(tabID)
+        } : nil
+
+        downloads.attach(download: download, pageURL: pageURL, onTerminal: onTerminal)
+    }
 
     enum CacheNavigationAdmission { case allowed, cancelled, timedOut }
 
@@ -4827,6 +4899,7 @@ final class EmbeddedBrowserSession {
             && entry.pendingConversationURL?.absoluteString == "https://chatgpt.com/"
             && entry.view.url?.absoluteString == "https://chatgpt.com/"
         prepareNavigation(entry, claudeInitialStart: true)
+        entry.convertedNavigationToDownload = false
         if !prepared { entry.tab.documentGeneration = UUID() }
         entry.authorizedChatRootRequest = nil
         entry.initialChatRootTransition = exactRoot ? (prior, entry.tab.documentGeneration) : nil
@@ -4935,8 +5008,17 @@ final class EmbeddedBrowserSession {
         if !entry.isModelOwned && !entry.isToolOwned {
             refreshSavedLogins(for: tabID)
         }
-        if let error, (error as NSError).code != NSURLErrorCancelled {
-            report("The page could not load. \(error.localizedDescription)", tabID: tabID)
+        let wasConvertedToDownload = entry.convertedNavigationToDownload
+        entry.convertedNavigationToDownload = false
+        if let error {
+            let nsError = error as NSError
+            let isCancelled = nsError.code == NSURLErrorCancelled
+            let isDownloadConversionInterrupt = wasConvertedToDownload
+                && nsError.domain == "WebKitErrorDomain"
+                && nsError.code == 102
+            if !isCancelled && !isDownloadConversionInterrupt {
+                report("The page could not load. \(error.localizedDescription)", tabID: tabID)
+            }
         }
         if error == nil, let navigation, entry.humanCommittedNavigation === navigation,
            entry.recoveryCommittedGeneration == entry.tab.documentGeneration {
@@ -4956,6 +5038,7 @@ final class EmbeddedBrowserSession {
 
     fileprivate func committed(_ view: WKWebView, navigation: WKNavigation?, tabID: UUID) {
         guard let entry = entries[tabID], entry.view === view, entry.navigation === navigation else { return }
+        entry.convertedNavigationToDownload = false
         if entry.isModelOwned, navigation != nil {
             entry.modelCommittedGeneration = entry.tab.documentGeneration
             if entry.modelNavigationGeneration == entry.tab.documentGeneration,
@@ -5493,8 +5576,25 @@ private final class EmbeddedBrowserDelegate: NSObject, WKNavigationDelegate, WKU
             session?.invalidateChatRootRequest(webView, tabID: tabID)
         }
         if navigationAction.shouldPerformDownload {
-            deny("Downloads are not enabled. No file was saved.", view: webView)
-            decisionHandler(.cancel)
+            guard let session, session.canPerformDownload(view: webView, tabID: tabID) else {
+                if session?.isHumanFacingTab(view: webView, tabID: tabID) == true {
+                    deny("Downloads are not available on this tab.", view: webView)
+                }
+                decisionHandler(.cancel)
+                return
+            }
+            do {
+                guard let url = navigationAction.request.url else { throw EmbeddedBrowserURLPolicy.Rejection.invalidAddress }
+                let pageURL = session.downloadPageURL(view: webView, tabID: tabID)
+                try EmbeddedBrowserURLPolicy.validateDownload(url, from: pageURL)
+                if navigationAction.targetFrame?.isMainFrame ?? true {
+                    session.markConvertedNavigationToDownload(view: webView, tabID: tabID)
+                }
+                decisionHandler(.download)
+            } catch {
+                deny(error.localizedDescription, view: webView)
+                decisionHandler(.cancel)
+            }
             return
         }
         do {
@@ -5528,6 +5628,30 @@ private final class EmbeddedBrowserDelegate: NSObject, WKNavigationDelegate, WKU
     func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse,
                  decisionHandler: @escaping @MainActor @Sendable (WKNavigationResponsePolicy) -> Void) {
         guard session?.owns(webView, tabID: tabID) == true else { decisionHandler(.cancel); return }
+        let disposition = (navigationResponse.response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Disposition")
+        let wantsDownload = !navigationResponse.canShowMIMEType || EmbeddedBrowserURLPolicy.isAttachmentDisposition(disposition)
+        if wantsDownload {
+            guard let session, session.canPerformDownload(view: webView, tabID: tabID) else {
+                if session?.isHumanFacingTab(view: webView, tabID: tabID) == true {
+                    deny("Downloads are not available on this tab.", view: webView)
+                }
+                decisionHandler(.cancel)
+                return
+            }
+            do {
+                guard let url = navigationResponse.response.url else { throw EmbeddedBrowserURLPolicy.Rejection.invalidAddress }
+                let pageURL = session.downloadPageURL(view: webView, tabID: tabID)
+                try EmbeddedBrowserURLPolicy.validateDownload(url, from: pageURL)
+                if navigationResponse.isForMainFrame {
+                    session.markConvertedNavigationToDownload(view: webView, tabID: tabID)
+                }
+                decisionHandler(.download)
+            } catch {
+                deny(error.localizedDescription, view: webView)
+                decisionHandler(.cancel)
+            }
+            return
+        }
         do {
             guard let url = navigationResponse.response.url else { throw EmbeddedBrowserURLPolicy.Rejection.invalidAddress }
             try EmbeddedBrowserURLPolicy.validateNavigation(url,
@@ -5539,12 +5663,6 @@ private final class EmbeddedBrowserDelegate: NSObject, WKNavigationDelegate, WKU
             }
         } catch {
             deny(error.localizedDescription, view: webView)
-            decisionHandler(.cancel)
-            return
-        }
-        let disposition = (navigationResponse.response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Disposition") ?? ""
-        guard navigationResponse.canShowMIMEType, !disposition.lowercased().contains("attachment") else {
-            deny("Downloads are not enabled. No file was saved.", view: webView)
             decisionHandler(.cancel)
             return
         }
@@ -5577,12 +5695,18 @@ private final class EmbeddedBrowserDelegate: NSObject, WKNavigationDelegate, WKU
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { session?.terminated(webView, tabID: tabID) }
 
     func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
-        deny("Downloads are not enabled. The download was cancelled.", view: webView)
-        download.cancel { _ in }
+        guard let session, session.owns(webView, tabID: tabID) else {
+            download.cancel { _ in }
+            return
+        }
+        session.admitDownload(download, from: webView, tabID: tabID)
     }
     func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
-        deny("Downloads are not enabled. The download was cancelled.", view: webView)
-        download.cancel { _ in }
+        guard let session, session.owns(webView, tabID: tabID) else {
+            download.cancel { _ in }
+            return
+        }
+        session.admitDownload(download, from: webView, tabID: tabID)
     }
 
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,

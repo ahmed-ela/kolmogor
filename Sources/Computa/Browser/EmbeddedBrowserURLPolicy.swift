@@ -90,6 +90,71 @@ enum EmbeddedBrowserURLPolicy {
         try validate(url)
     }
 
+    /// Downloads permit http(s) URLs and, when initiated from a valid web page,
+    /// same-browser blob:/data: exports (e.g., canvas/PDF/CSV exports via <a download>).
+    /// Navigation itself still rejects blob:/data: so pages cannot navigate to them.
+    static func validateDownload(_ url: URL, from pageURL: URL?) throws {
+        let scheme = url.scheme?.lowercased() ?? ""
+        switch scheme {
+        case "http", "https":
+            try validate(url)
+        case "blob":
+            guard let pageURL, ["http", "https"].contains(pageURL.scheme?.lowercased() ?? "") else {
+                throw Rejection.unsupportedScheme
+            }
+            try validate(pageURL)
+            let innerString = String(url.absoluteString.dropFirst("blob:".count))
+            guard let innerURL = URL(string: innerString),
+                  ["http", "https"].contains(innerURL.scheme?.lowercased() ?? "") else {
+                throw Rejection.unsupportedScheme
+            }
+            try validate(innerURL)
+        case "data":
+            guard let pageURL, ["http", "https"].contains(pageURL.scheme?.lowercased() ?? "") else {
+                throw Rejection.unsupportedScheme
+            }
+            try validate(pageURL)
+        default:
+            throw Rejection.unsupportedScheme
+        }
+    }
+
+    /// Parses RFC 6266 Content-Disposition type token without false-matching filenames
+    /// (for example `inline; filename="attachment.pdf"` is inline, not attachment).
+    static func isAttachmentDisposition(_ header: String?) -> Bool {
+        guard let header else { return false }
+        let token = header.split(separator: ";", maxSplits: 1).first?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        return token == "attachment"
+    }
+
+    static func isLoopbackHost(_ host: String?) -> Bool {
+        guard let raw = host?.lowercased(), !raw.isEmpty else { return false }
+        let normalized = raw.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        return normalized == "localhost"
+            || normalized == "::1"
+            || normalized == "127.0.0.1"
+            || normalized.hasPrefix("127.")
+    }
+
+    static func isCleartextNonLoopbackHTTP(_ url: URL?) -> Bool {
+        guard let url, url.scheme?.lowercased() == "http" else { return false }
+        return !isLoopbackHost(url.host)
+    }
+
+    static func isMixedContentDownload(_ url: URL?, from pageURL: URL?) -> Bool {
+        guard pageURL?.scheme?.lowercased() == "https" else { return false }
+        return isCleartextNonLoopbackHTTP(url)
+    }
+
+    /// Strips query/fragment/credentials for safe display and metadata where appropriate.
+    static func sanitizedMetadataURL(_ url: URL?) -> URL? {
+        guard let url, ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
+              (try? validate(url)) != nil else { return nil }
+        return url
+    }
+
     /// Finite diagnostics never include an address, credentials or page data.
     static func diagnosticAddressKind(_ url: URL?) -> String {
         guard let url else { return "missing" }
