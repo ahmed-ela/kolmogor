@@ -218,6 +218,9 @@ export class WorkspaceChats {
   setHooks(hooks) {
     this.hooks = hooks || {};
     this.agentsReady = true;
+    for (const { owner } of this.db.prepare('SELECT DISTINCT owner FROM workspace_prompt_queue').all()) {
+      this.drain(owner);
+    }
   }
 
   list(owner, before) {
@@ -806,7 +809,7 @@ export class WorkspaceChats {
       }
       if (!allowQueue &&
         this.db
-          .prepare("SELECT count(*) AS n FROM workspace_turns WHERE owner=? AND state='working'")
+          .prepare("SELECT count(*) AS n FROM workspace_turns WHERE owner=? AND state='working' AND COALESCE(source,'server')!='mac'")
           .get(owner).n >= 2
       )
         throw new ChatError(429, 'Two replies are already running in this workspace.');
@@ -902,9 +905,13 @@ export class WorkspaceChats {
   }
 
   drain(owner) {
+    // Retire any abandoned Mac-mirrored working turns before checking per-chat availability.
+    this.hooks.onBeforeDrain?.(owner);
     // Single writer. Claim and remove the entry in one transaction before calling a provider.
     // An interrupted working turn is never placed back in the queue.
-    while (this.db.prepare("SELECT count(*) AS n FROM workspace_turns WHERE owner=? AND state='working'").get(owner).n < 2) {
+    // Mac-mirrored turns run on the user's Mac rather than a server worker pod, so only count
+    // server-executed turns against the server concurrency limit while still serializing per chat.
+    while (this.db.prepare("SELECT count(*) AS n FROM workspace_turns WHERE owner=? AND state='working' AND COALESCE(source,'server')!='mac'").get(owner).n < 2) {
       const next = this.db.prepare(`SELECT q.*,c.id,CASE WHEN c.native_tool_thread=1 THEN c.provider_thread END AS provider_thread,c.thread_provider,c.thread_profile,c.profile
         FROM workspace_prompt_queue q JOIN workspace_chats c ON c.owner=q.owner AND c.id=q.chat
         WHERE q.owner=? AND c.queue_held=0 AND NOT EXISTS (

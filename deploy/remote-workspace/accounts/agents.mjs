@@ -518,6 +518,9 @@ export class WorkspaceAgents {
 
   chatHooks() {
     return {
+      onBeforeDrain: (owner) => {
+        this.retireStaleMacMirrors(owner);
+      },
       getInstructions: (owner, chatId) => {
         const row = this.db
           .prepare(
@@ -970,6 +973,9 @@ export class WorkspaceAgents {
   }
 
   list(owner, { includeDeleted = false, includeTurns = false, limit = 100 } = {}) {
+    if (this.retireStaleMacMirrors(owner) > 0) {
+      this.chats.drain(owner);
+    }
     const capped = Math.max(1, Math.min(200, Number(limit) || 100));
     const rows = this.db
       .prepare(
@@ -1406,6 +1412,9 @@ export class WorkspaceAgents {
     if (!agent || agent.deleted) throw new ChatError(404, 'Agent not found.');
     const chat = this.resolveChat(owner, rawChatId);
     if (!chat || (chat.agentId && chat.agentId !== agentId)) throw new ChatError(404, 'Conversation not found.');
+    if (this.retireStaleMacMirrors(owner, chat.id) > 0) {
+      this.chats.drain(owner);
+    }
     const page = this.chats.read(owner, chat.id, before);
     const syncedQueue = this.readSyncedQueueForChat(owner, chat);
     return {
@@ -1559,24 +1568,73 @@ export class WorkspaceAgents {
     return { ...result, agentId };
   }
 
-  retireStaleMacMirror(owner, chatId) {
-    const working = this.db
-      .prepare("SELECT request, source, updated_at AS updatedAt FROM workspace_turns WHERE owner=? AND chat=? AND state='working'")
-      .get(owner, chatId);
-    if (!working || working.source !== 'mac') return;
-    const key = owner + ':' + chatId;
-    const lastSeen = Math.max(Number(working.updatedAt || 0), this.macLiveUpdated.get(key) || 0);
-    if (Date.now() - lastSeen < staleMacMirrorMs) return;
-    const live = this.chats.live.get(chatId);
-    const partial = live?.request === working.request && live.text ? live.text : null;
-    this.db
-      .prepare("UPDATE workspace_turns SET state='interrupted', reply=coalesce(?, reply), error='Mac disconnected before finishing this reply.', updated_at=? WHERE owner=? AND chat=? AND request=? AND state='working'")
-      .run(partial, Date.now(), owner, chatId, working.request);
-    if (live?.request === working.request) {
-      this.chats.live.delete(chatId);
-      live.finish();
+  retireStaleMacMirrors(owner, chatId = null) {
+    const rows = chatId
+      ? this.db
+          .prepare(
+            `SELECT seq, chat, request, prompt, reply, model, requested_model AS requestedModel,
+                    started_at AS startedAt, updated_at AS updatedAt, activity_json AS activityJson
+             FROM workspace_turns
+             WHERE owner=? AND chat=? AND state='working' AND source='mac'`,
+          )
+          .all(owner, chatId)
+      : this.db
+          .prepare(
+            `SELECT seq, chat, request, prompt, reply, model, requested_model AS requestedModel,
+                    started_at AS startedAt, updated_at AS updatedAt, activity_json AS activityJson
+             FROM workspace_turns
+             WHERE owner=? AND state='working' AND source='mac'`,
+          )
+          .all(owner);
+    const now = Date.now();
+    let retired = 0;
+    for (const working of rows) {
+      const key = owner + ':' + working.chat;
+      const lastSeen = Math.max(Number(working.updatedAt || 0), this.macLiveUpdated.get(key) || 0);
+      if (now - lastSeen < staleMacMirrorMs) continue;
+      const live = this.chats.live.get(working.chat);
+      const partial = live?.request === working.request && live.text ? live.text : null;
+      const startedAt = typeof working.startedAt === 'number' && working.startedAt > 0 ? working.startedAt : null;
+      const workedForSeconds = startedAt ? Math.max(0, (now - startedAt) / 1000) : null;
+      const info = this.db
+        .prepare("UPDATE workspace_turns SET state='interrupted', reply=coalesce(?, reply), error='Mac disconnected before finishing this reply.', worked_for_seconds=coalesce(worked_for_seconds, ?), updated_at=? WHERE owner=? AND chat=? AND request=? AND state='working' AND source='mac'")
+        .run(partial, workedForSeconds, now, owner, working.chat, working.request);
+      if (live?.request === working.request) {
+        this.chats.live.delete(working.chat);
+        live.finish();
+      }
+      this.macLiveUpdated.delete(key);
+      if (info.changes > 0) {
+        retired++;
+        const agentId = this.agentIdForChat(owner, working.chat);
+        this.hub.publish(owner, 'turn_settled', {
+          agentId,
+          chatId: working.chat,
+          request: working.request,
+          payload: {
+            seq: Number(working.seq),
+            request: working.request,
+            prompt: working.prompt,
+            images: this.chats.imagesForTurn(owner, working.request),
+            reply: partial ?? working.reply ?? null,
+            error: 'Mac disconnected before finishing this reply.',
+            state: 'interrupted',
+            model: working.model ?? null,
+            requestedModel: working.requestedModel ?? null,
+            source: 'mac',
+            startedAt,
+            workedForSeconds,
+            activity: parseActivityJSON(working.activityJson),
+            updatedAt: now,
+          },
+        });
+      }
     }
-    this.macLiveUpdated.delete(key);
+    return retired;
+  }
+
+  retireStaleMacMirror(owner, chatId) {
+    return this.retireStaleMacMirrors(owner, chatId);
   }
 
   mirrorTurnStart(owner, rawAgentId, rawChatId, payload, clientId = null) {
