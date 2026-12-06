@@ -22,6 +22,27 @@ enum LoopbackHTTP {
         }
     }
 
+    static func stop(_ listener: NWListener, queue: DispatchQueue) async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let once = LoopbackListenerStopped(continuation)
+            queue.async {
+                switch listener.state {
+                case .setup, .cancelled, .failed:
+                    listener.cancel()
+                    once.finish()
+                default:
+                    listener.stateUpdateHandler = { state in
+                        switch state {
+                        case .cancelled, .failed: once.finish()
+                        default: break
+                        }
+                    }
+                    listener.cancel()
+                }
+            }
+        }
+    }
+
     struct HTTPRequest: Sendable { let method: String; let path: String; let headers: [String: String]; let body: Data }
     static func parseRequest(_ data: Data) throws -> HTTPRequest? {
         guard data.count <= 2_097_152 else { throw Failure.invalidRequest }
@@ -76,5 +97,14 @@ private final class LoopbackListenerReady: @unchecked Sendable {
     init(_ continuation: CheckedContinuation<UInt16, Error>) { self.continuation = continuation }
     func finish(_ result: Result<UInt16, Error>) {
         lock.lock(); let value = continuation; continuation = nil; lock.unlock(); value?.resume(with: result)
+    }
+}
+
+private final class LoopbackListenerStopped: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Void, Never>?
+    init(_ continuation: CheckedContinuation<Void, Never>) { self.continuation = continuation }
+    func finish() {
+        lock.lock(); let value = continuation; continuation = nil; lock.unlock(); value?.resume()
     }
 }

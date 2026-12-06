@@ -15,18 +15,19 @@ actor OpenCodeBrowserBridge {
     private let definitions: [[String: Any]]
     private let allowedNames: Set<String>
     private let instructions: String
-    private let call: Call
+    private var call: Call?
     private let queue = DispatchQueue(label: "Computa.OpenCodeBrowser")
     private let credential = UUID().uuidString + UUID().uuidString
     private var listener: NWListener?
     private var port: UInt16?
     private var closed = false
-    private var initialized = false
+    private var suspended = false
     private var sockets: [UUID: NWConnection] = [:]
     private var busy = false
     private var inFlight: (id: Data, operation: Task<[String], Error>)?
     private var pendingCalls: [PendingCall] = []
     private var dispatched = Set<Data>()
+    private var initialized = false
 
     init(
         includeBrowserTools: Bool = true,
@@ -81,48 +82,75 @@ actor OpenCodeBrowserBridge {
         }
 
         private static let stdioBridgeScript = """
-        import os, sys, urllib.error, urllib.request
-        url = os.environ["KOLMOGOR_MCP_URL"]
+        import http.client, json, os, sys
+        raw_url = os.environ["KOLMOGOR_MCP_URL"]
+        host_port, sep, rest = raw_url.split("://", 1)[1].partition("/")
+        host, port_s = host_port.rsplit(":", 1)
+        port = int(port_s)
+        path = "/" + rest if sep else "/"
         headers = {"Content-Type": "application/json", "Authorization": "Bearer " + os.environ["KOLMOGOR_MCP_TOKEN"]}
         for raw in sys.stdin:
             line = raw.strip()
             if not line:
                 continue
-            req = urllib.request.Request(url, data=line.encode("utf-8"), headers=headers, method="POST")
+            conn = http.client.HTTPConnection(host, port, timeout=600)
             try:
-                with urllib.request.urlopen(req, timeout=600) as resp:
-                    body = resp.read()
-                    if body:
-                        sys.stdout.write(body.decode("utf-8").rstrip("\\r\\n") + "\\n")
-                        sys.stdout.flush()
-            except urllib.error.HTTPError as err:
-                body = err.read()
+                conn.request("POST", path, body=line.encode("utf-8"), headers=headers)
+                body = conn.getresponse().read()
                 if body:
                     sys.stdout.write(body.decode("utf-8").rstrip("\\r\\n") + "\\n")
                     sys.stdout.flush()
             except Exception:
-                break
+                try:
+                    msg = json.loads(line)
+                    if isinstance(msg, dict) and msg.get("id") is not None:
+                        err = {"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32000, "message": "Kolmogor MCP bridge is not active for this turn."}}
+                        sys.stdout.write(json.dumps(err) + "\\n")
+                        sys.stdout.flush()
+                except Exception:
+                    pass
+            finally:
+                conn.close()
         """
     }
 
     func start() async throws -> Endpoint {
         guard !closed, listener == nil else { throw AgentCLIError.cancelled }
         let parameters = NWParameters.tcp
+        parameters.allowLocalEndpointReuse = true
         parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
         let server = try NWListener(using: parameters)
         listener = server
         server.newConnectionHandler = { [weak self] socket in
             Task { guard let self else { socket.cancel(); return }; await self.accept(socket) }
         }
-        let port = try await LoopbackHTTP.start(server, queue: queue)
-        guard !closed else { throw AgentCLIError.cancelled }
+        let port: UInt16
+        do {
+            port = try await LoopbackHTTP.start(server, queue: queue)
+        } catch {
+            if listener === server { listener = nil }
+            await LoopbackHTTP.stop(server, queue: queue)
+            throw error
+        }
+        guard !closed else {
+            if listener === server { listener = nil }
+            await LoopbackHTTP.stop(server, queue: queue)
+            throw AgentCLIError.cancelled
+        }
         self.port = port
+        self.suspended = false
         return Endpoint(port: port, credential: credential)
     }
 
-    func close() {
-        closed = true
-        listener?.cancel()
+    /// Close the loopback listener and active sockets between turns while retaining
+    /// the bound port, bearer credential, and MCP initialization state so a warm ACP
+    /// session can resume on the next turn without leaving any open port while idle.
+    func suspend() async {
+        guard !closed else { return }
+        suspended = true
+        call = nil
+        let activeListener = listener
+        listener = nil
         inFlight?.operation.cancel()
         let waiters = pendingCalls
         pendingCalls.removeAll()
@@ -130,10 +158,78 @@ actor OpenCodeBrowserBridge {
             waiter.continuation.resume(throwing: AgentCLIError.cancelled)
         }
         for socket in sockets.values { socket.cancel() }
+        sockets.removeAll()
+        dispatched.removeAll()
+        if let activeListener {
+            await LoopbackHTTP.stop(activeListener, queue: queue)
+        }
+    }
+
+    /// Rebind the loopback listener on the previously assigned port with a fresh
+    /// per-turn tool callback and clean per-turn request-ID tracking.
+    func resume(call: @escaping Call) async throws {
+        guard !closed, suspended, listener == nil, let port,
+              let endpointPort = NWEndpoint.Port(rawValue: port) else {
+            throw closed ? AgentCLIError.cancelled : LoopbackHTTP.Failure.disconnected
+        }
+        let parameters = NWParameters.tcp
+        parameters.allowLocalEndpointReuse = true
+        parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: endpointPort)
+        let server: NWListener
+        do {
+            server = try NWListener(using: parameters)
+        } catch {
+            throw LoopbackHTTP.Failure.disconnected
+        }
+        listener = server
+        server.newConnectionHandler = { [weak self] socket in
+            Task { guard let self else { socket.cancel(); return }; await self.accept(socket) }
+        }
+        do {
+            let boundPort = try await LoopbackHTTP.start(server, queue: queue)
+            guard !closed else {
+                if listener === server { listener = nil }
+                await LoopbackHTTP.stop(server, queue: queue)
+                throw AgentCLIError.cancelled
+            }
+            guard boundPort == port else {
+                if listener === server { listener = nil }
+                await LoopbackHTTP.stop(server, queue: queue)
+                throw LoopbackHTTP.Failure.disconnected
+            }
+            self.call = call
+            self.dispatched.removeAll()
+            self.suspended = false
+        } catch {
+            if listener === server { listener = nil }
+            await LoopbackHTTP.stop(server, queue: queue)
+            if error is AgentCLIError { throw error }
+            throw LoopbackHTTP.Failure.disconnected
+        }
+    }
+
+    func close() async {
+        closed = true
+        suspended = false
+        call = nil
+        let activeListener = listener
+        listener = nil
+        inFlight?.operation.cancel()
+        let waiters = pendingCalls
+        pendingCalls.removeAll()
+        for waiter in waiters {
+            waiter.continuation.resume(throwing: AgentCLIError.cancelled)
+        }
+        for socket in sockets.values { socket.cancel() }
+        sockets.removeAll()
+        dispatched.removeAll()
+        if let activeListener {
+            await LoopbackHTTP.stop(activeListener, queue: queue)
+        }
     }
 
     private func accept(_ socket: NWConnection) async {
-        guard !closed, sockets.count < 8 else { socket.cancel(); return }
+        guard !closed, !suspended, sockets.count < 8 else { socket.cancel(); return }
         let id = UUID()
         sockets[id] = socket
         socket.start(queue: queue)
@@ -154,7 +250,7 @@ actor OpenCodeBrowserBridge {
     }
 
     private func handle(_ request: LoopbackHTTP.HTTPRequest) async throws -> (String, Data) {
-        guard !closed, let port, request.headers["origin"] == nil,
+        guard !closed, !suspended, let port, request.headers["origin"] == nil,
               request.headers["host"] == "127.0.0.1:\(port)" else { return ("403 Forbidden", Data()) }
         guard request.headers["authorization"] == "Bearer " + credential else { return ("401 Unauthorized", Data()) }
         guard request.path == "/mcp" else { return ("404 Not Found", Data()) }
@@ -216,20 +312,23 @@ actor OpenCodeBrowserBridge {
                 } catch {
                     return try reply(["isError": true, "content": [["type": "text", "text": error.localizedDescription]]])
                 }
-                guard !closed else {
+                guard !closed, !suspended else {
                     return try reply(["isError": true, "content": [["type": "text", "text": AgentCLIError.cancelled.localizedDescription]]])
                 }
             }
+            guard !closed, !suspended, let activeCall = call else {
+                return try reply(["isError": true, "content": [["type": "text", "text": AgentCLIError.cancelled.localizedDescription]]])
+            }
             busy = true
             let input = try JSONSerialization.data(withJSONObject: args, options: .sortedKeys)
-            let operation = Task { try await call(tool, input) }
+            let operation = Task { try await activeCall(tool, input) }
             inFlight = (key, operation)
             defer {
                 inFlight = nil
                 busy = false
                 if !pendingCalls.isEmpty {
                     let next = pendingCalls.removeFirst()
-                    if closed {
+                    if closed || suspended {
                         next.continuation.resume(throwing: AgentCLIError.cancelled)
                     } else {
                         next.continuation.resume()

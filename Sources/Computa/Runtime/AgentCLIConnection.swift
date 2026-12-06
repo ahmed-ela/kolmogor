@@ -29,11 +29,16 @@ actor AgentCLIConnection {
     private let input: FileHandle
     private let output: FileHandle
     private let onClose: (@Sendable () -> Void)?
-    private let handler: MessageHandler
+    private var handler: MessageHandler
     private var reader: Task<Void, Never>?
     private var sequence = 0
     private var stopped = false
     private var requests: [Int: CheckedContinuation<Data, Error>] = [:]
+    var isStopped: Bool { stopped }
+
+    func setHandler(_ handler: @escaping MessageHandler) {
+        self.handler = handler
+    }
 
     init(executable: URL, arguments: [String], directory: URL, environment: [String: String],
          codexProtocol: Bool = false, reportInvalidRequests: Bool = false, onClose: (@Sendable () -> Void)? = nil, handler: @escaping MessageHandler) throws {
