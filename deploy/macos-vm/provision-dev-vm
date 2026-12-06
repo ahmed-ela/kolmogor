@@ -19,10 +19,14 @@ DIR="$(CDPATH='' cd "$(dirname "$0")" && pwd -P)"
 REPO_URL="${KOLMOGOR_REPO_URL:-https://github.com/ahmed-ela/kolmogor.git}"
 REPO_BRANCH="${KOLMOGOR_REPO_BRANCH:-kolmogor}"
 
-GUEST_IP="$("$DIR/vm" ip)"
+GUEST_IP="${KOLMOGOR_VM_IP:-$("$DIR/vm" ip)}"
+SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new)
+if [[ -n "${KOLMOGOR_VM_SSH_KEY:-}" ]]; then
+  SSH_OPTS+=(-i "$KOLMOGOR_VM_SSH_KEY")
+fi
 echo "Provisioning reproducible macOS dev template at ${GUEST_USER}@${GUEST_IP}..."
 
-ssh -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new \
+ssh "${SSH_OPTS[@]}" \
   "${GUEST_USER}@${GUEST_IP}" \
   REPO_URL="$REPO_URL" REPO_BRANCH="$REPO_BRANCH" \
   '/bin/bash -seu' <<'REMOTE'
@@ -34,14 +38,17 @@ if ! xcode-select -p >/dev/null 2>&1; then
 fi
 
 if ! command -v brew >/dev/null 2>&1; then
-  NONINTERACTIVE=1 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+  NONINTERACTIVE=1 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)" </dev/null
   export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
 fi
 
-brew update --quiet
-for pkg in git gh node python@3.12 ripgrep jq oven-sh/bun/bun; do
-  brew list "$pkg" >/dev/null 2>&1 || brew install "$pkg"
+brew update --quiet </dev/null
+for pkg in git gh node python@3.12 ripgrep jq xcodegen oven-sh/bun/bun; do
+  brew list "$pkg" >/dev/null 2>&1 || brew install "$pkg" </dev/null
 done
+if ! command -v bun >/dev/null 2>&1; then
+  brew link --overwrite oven-sh/bun/bun </dev/null || brew link --overwrite bun </dev/null || true
+fi
 
 mkdir -p "$HOME/dev"
 if [[ ! -d "$HOME/dev/kolmogor/.git" ]]; then
@@ -51,6 +58,7 @@ else
   git -C "$HOME/dev/kolmogor" checkout --quiet "$REPO_BRANCH"
   git -C "$HOME/dev/kolmogor" reset --hard "origin/$REPO_BRANCH"
 fi
+mkdir -p "$HOME/dev/kolmogor/Sources/Computa/Resources/AgentRuntime"
 
 python3 - <<'PY'
 import json, shutil, subprocess
