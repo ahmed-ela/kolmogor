@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import socket
 import socketserver
 import struct
@@ -16,10 +17,10 @@ import time
 from urllib.parse import parse_qs, urlsplit
 
 ROOT = Path(__file__).resolve().parent
-K3S = ["/usr/local/bin/k3s", "kubectl"]
+K3S = shlex.split(os.environ.get("KUBECTL_CMD", "/usr/local/bin/k3s kubectl"))
 WORKSPACE = ROOT.parent / "k3s" / "workspace"
 STATE = Path(os.environ.get("STATE_DIRECTORY", "/var/lib/kolmogor-broker"))
-SOCKET = Path("/run/kolmogor-broker/accounts.sock")
+SOCKET = Path(os.environ.get("BROKER_SOCKET", "/run/kolmogor-broker/accounts.sock"))
 NAMESPACE = re.compile(r"kolmogor-ws-u-[0-9a-f]{40}")
 DEPLOYMENTS = {"codex": "cli", "claude": "claude", "antigravity": "antigravity"}
 LOGIN_COMMANDS = {
@@ -422,10 +423,16 @@ class Server(socketserver.ThreadingUnixStreamServer):
 
 if __name__ == "__main__":
     os.umask(0o077)
+    SOCKET.parent.mkdir(parents=True, exist_ok=True)
     SOCKET.unlink(missing_ok=True)
     with Server(str(SOCKET), Handler) as server:
-        account = pwd.getpwnam("kolmogor-accounts")
-        server.account_uid = account.pw_uid
-        os.chown(SOCKET, account.pw_uid, account.pw_gid)
-        os.chmod(SOCKET, 0o600)
+        peer_uid_env = os.environ.get("BROKER_PEER_UID")
+        if peer_uid_env is not None:
+            server.account_uid = int(peer_uid_env)
+            os.chmod(SOCKET, 0o600)
+        else:
+            account = pwd.getpwnam("kolmogor-accounts")
+            server.account_uid = account.pw_uid
+            os.chown(SOCKET, account.pw_uid, account.pw_gid)
+            os.chmod(SOCKET, 0o600)
         server.serve_forever()

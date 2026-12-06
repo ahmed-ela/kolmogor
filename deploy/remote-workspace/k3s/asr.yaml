@@ -1,0 +1,274 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: kolmogor-asr
+  labels:
+    kolmogor.com/component: asr
+    pod-security.kubernetes.io/enforce: restricted
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: asr-batch
+  namespace: kolmogor-asr
+  labels:
+    app: asr-batch
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: asr-batch
+  template:
+    metadata:
+      labels:
+        app: asr-batch
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 128Mi
+      containers:
+        - name: asr-batch
+          image: localhost/kolmogor-asr:v1
+          imagePullPolicy: IfNotPresent
+          command: ["python3", "/app/asr_server.py"]
+          ports:
+            - name: http
+              containerPort: 8787
+          env:
+            - name: ASR_HOST
+              value: "0.0.0.0"
+            - name: ASR_PORT
+              value: "8787"
+            - name: ASR_ALLOW_NON_LOOPBACK
+              value: "1"
+            - name: ASR_MODEL_DIR
+              value: "/models/parakeet-tdt-0.6b-v2-int8"
+            - name: ASR_NUM_THREADS
+              value: "4"
+            - name: OMP_NUM_THREADS
+              value: "4"
+          resources:
+            requests:
+              cpu: 500m
+              memory: 1400Mi
+            limits:
+              cpu: "4"
+              memory: 3500Mi
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+          startupProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 2
+            failureThreshold: 30
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 15
+            timeoutSeconds: 5
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: asr-batch
+  namespace: kolmogor-asr
+  labels:
+    app: asr-batch
+spec:
+  type: ClusterIP
+  selector:
+    app: asr-batch
+  ports:
+    - name: http
+      port: 8787
+      targetPort: http
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: asr-batch
+  namespace: kolmogor-asr
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: asr-batch
+  minReplicas: 1
+  maxReplicas: 4
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: asr-stream
+  namespace: kolmogor-asr
+  labels:
+    app: asr-stream
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: asr-stream
+  template:
+    metadata:
+      labels:
+        app: asr-stream
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 128Mi
+      containers:
+        - name: asr-stream
+          image: localhost/kolmogor-asr:v1
+          imagePullPolicy: IfNotPresent
+          command: ["python3", "/app/asr_stream_server.py"]
+          ports:
+            - name: ws
+              containerPort: 8788
+          env:
+            - name: ASR_STREAM_HOST
+              value: "0.0.0.0"
+            - name: ASR_STREAM_PORT
+              value: "8788"
+            - name: ASR_ALLOW_NON_LOOPBACK
+              value: "1"
+            - name: ASR_STREAM_MODEL_DIR
+              value: "/models/nemotron-speech-streaming-en-0.6b-560ms-int8"
+            - name: ASR_STREAM_NUM_THREADS
+              value: "4"
+            - name: OMP_NUM_THREADS
+              value: "4"
+          resources:
+            requests:
+              cpu: 500m
+              memory: 1400Mi
+            limits:
+              cpu: "4"
+              memory: 3500Mi
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+          startupProbe:
+            httpGet:
+              path: /health
+              port: ws
+            periodSeconds: 2
+            failureThreshold: 30
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: ws
+            periodSeconds: 5
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: ws
+            periodSeconds: 15
+            timeoutSeconds: 5
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: asr-stream
+  namespace: kolmogor-asr
+  labels:
+    app: asr-stream
+spec:
+  type: ClusterIP
+  selector:
+    app: asr-stream
+  ports:
+    - name: ws
+      port: 8788
+      targetPort: ws
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: asr-stream
+  namespace: kolmogor-asr
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: asr-stream
+  minReplicas: 1
+  maxReplicas: 4
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: asr-isolation
+  namespace: kolmogor-asr
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kolmogor.com/component: control-plane
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kolmogor
+      ports:
+        - protocol: TCP
+          port: 8787
+        - protocol: TCP
+          port: 8788
+  egress: []

@@ -1,0 +1,275 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: kolmogor-control
+  labels:
+    kolmogor.com/component: control-plane
+    pod-security.kubernetes.io/enforce: restricted
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: kolmogor-broker
+  namespace: kolmogor-control
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: kolmogor-broker
+rules:
+  - apiGroups: [""]
+    resources:
+      - namespaces
+      - pods
+      - pods/exec
+      - pods/portforward
+      - pods/log
+      - services
+      - secrets
+      - configmaps
+      - persistentvolumeclaims
+      - limitranges
+      - resourcequotas
+      - serviceaccounts
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["apps"]
+    resources:
+      - deployments
+      - deployments/scale
+      - replicasets
+      - statefulsets
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["networkpolicies"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["roles", "rolebindings"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: kolmogor-broker
+subjects:
+  - kind: ServiceAccount
+    name: kolmogor-broker
+    namespace: kolmogor-control
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: kolmogor-broker
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: accounts-state
+  namespace: kolmogor-control
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 2Gi
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: broker-state
+  namespace: kolmogor-control
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 128Mi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: control-plane
+  namespace: kolmogor-control
+  labels:
+    app: control-plane
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: control-plane
+  template:
+    metadata:
+      labels:
+        app: control-plane
+    spec:
+      serviceAccountName: kolmogor-broker
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      volumes:
+        - name: accounts-state
+          persistentVolumeClaim:
+            claimName: accounts-state
+        - name: broker-state
+          persistentVolumeClaim:
+            claimName: broker-state
+        - name: broker-run
+          emptyDir:
+            sizeLimit: 16Mi
+        - name: google-oauth
+          secret:
+            secretName: google-oauth-client
+            defaultMode: 0440
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+      containers:
+        - name: broker
+          image: localhost/kolmogor-broker:v1
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: STATE_DIRECTORY
+              value: "/var/lib/kolmogor-broker"
+            - name: BROKER_SOCKET
+              value: "/run/kolmogor-broker/accounts.sock"
+            - name: BROKER_PEER_UID
+              value: "1000"
+            - name: KUBECTL_CMD
+              value: "kubectl"
+            - name: MAX_WORKSPACES
+              value: "4"
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          volumeMounts:
+            - name: broker-state
+              mountPath: /var/lib/kolmogor-broker
+            - name: broker-run
+              mountPath: /run/kolmogor-broker
+            - name: tmp
+              mountPath: /tmp
+          readinessProbe:
+            exec:
+              command: ["python3", "-c", "import os, sys; sys.exit(0 if os.path.exists('/run/kolmogor-broker/accounts.sock') else 1)"]
+            periodSeconds: 3
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+        - name: accounts
+          image: localhost/kolmogor-accounts:v1
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8786
+          envFrom:
+            - configMapRef:
+                name: accounts-pilot-config
+          env:
+            - name: ACCOUNT_ORIGIN
+              value: "https://accounts.kolmogor.com"
+            - name: LISTEN_HOST
+              value: "0.0.0.0"
+            - name: LISTEN_PORT
+              value: "8786"
+            - name: GOOGLE_CLIENT_FILE
+              value: "/etc/kolmogor-accounts/google-web.json"
+            - name: STATE_DIRECTORY
+              value: "/var/lib/kolmogor-accounts"
+            - name: BROKER_SOCKET
+              value: "/run/kolmogor-broker/accounts.sock"
+            - name: ASR_URL
+              value: "http://asr-batch.kolmogor-asr.svc.cluster.local:8787"
+            - name: ASR_STREAM_URL
+              value: "http://asr-stream.kolmogor-asr.svc.cluster.local:8788"
+            - name: ASR_ALLOW_CLUSTER_INTERNAL
+              value: "1"
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          volumeMounts:
+            - name: accounts-state
+              mountPath: /var/lib/kolmogor-accounts
+            - name: broker-run
+              mountPath: /run/kolmogor-broker
+            - name: google-oauth
+              mountPath: /etc/kolmogor-accounts
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+          readinessProbe:
+            httpGet:
+              path: /api/me
+              port: http
+              httpHeaders:
+                - name: Host
+                  value: accounts.kolmogor.com
+            periodSeconds: 5
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /api/me
+              port: http
+              httpHeaders:
+                - name: Host
+                  value: accounts.kolmogor.com
+            periodSeconds: 15
+            timeoutSeconds: 5
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: accounts
+  namespace: kolmogor-control
+  labels:
+    app: control-plane
+spec:
+  type: ClusterIP
+  selector:
+    app: control-plane
+  ports:
+    - name: http
+      port: 8786
+      targetPort: http
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: control-plane-ingress
+  namespace: kolmogor-control
+spec:
+  podSelector:
+    matchLabels:
+      app: control-plane
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: cloudflared
+      ports:
+        - protocol: TCP
+          port: 8786

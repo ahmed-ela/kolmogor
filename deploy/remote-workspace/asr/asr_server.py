@@ -301,9 +301,10 @@ def create_server(
     max_bytes: int = DEFAULT_MAX_BYTES,
     max_duration_sec: float = DEFAULT_MAX_DURATION_SEC,
     max_inflight: int = DEFAULT_MAX_INFLIGHT,
+    allow_non_loopback: bool = False,
 ) -> ThreadingHTTPServer:
     address = ipaddress.ip_address(host)
-    if not address.is_loopback:
+    if not allow_non_loopback and not address.is_loopback:
         raise ValueError("kolmogor-asr must bind to a loopback address only.")
 
     handler = make_handler(
@@ -337,12 +338,14 @@ def main() -> None:
         f"[kolmogor-asr] loaded {MODEL_ID} threads={num_threads} load_ms={load_ms} listening={host}:{port}\n"
     )
 
+    allow_non_loopback = os.environ.get("ASR_ALLOW_NON_LOOPBACK", "0") == "1"
     server = create_server(
         host,
         port,
         engine.transcribe,
         max_bytes=max_bytes,
         max_duration_sec=max_duration_sec,
+        allow_non_loopback=allow_non_loopback,
     )
 
     def _shutdown(_signum, _frame) -> None:
