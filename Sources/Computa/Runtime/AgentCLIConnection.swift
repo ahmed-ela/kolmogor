@@ -115,17 +115,16 @@ actor AgentCLIConnection {
 
     private func receive(_ data: Data) async throws {
         guard !stopped else { return }
-        guard let msg = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        guard let envelope = SIMDJSONScanner.classifyRPCEnvelope(data) else {
             throw AgentCLIError.protocolError("Invalid CLI protocol message.")
         }
-        let hasVersion = msg["jsonrpc"] != nil
-        let version = msg["jsonrpc"] as? String
-        guard version == "2.0" || (codexProtocol && !hasVersion) else {
+        guard envelope.isJSONRPC20 || (codexProtocol && !envelope.hasJSONRPC) else {
             throw AgentCLIError.protocolError("Invalid CLI protocol message.")
         }
-        if msg["method"] != nil { await handler(data); return }
-        guard let id = msg["id"] as? Int, let waiting = requests.removeValue(forKey: id) else { return }
-        if let error = msg["error"] as? [String: Any] {
+        if envelope.hasMethod { await handler(data); return }
+        guard let id = envelope.idInt, let waiting = requests.removeValue(forKey: id) else { return }
+        if let errorRange = envelope.errorObjectRange,
+           let error = try? JSONSerialization.jsonObject(with: Data(data[errorRange])) as? [String: Any] {
             let reason = error["message"] as? String ?? "CLI request failed."
             let detail = String(reason.prefix(1200))
             let code = error["code"] as? Int
@@ -134,15 +133,18 @@ actor AgentCLIConnection {
             } else {
                 waiting.resume(throwing: code == -32000 ? AgentCLIError.signInRequired(detail) : .protocolError(detail))
             }
-        } else if let result = msg["result"], JSONSerialization.isValidJSONObject(result) {
-            do { waiting.resume(returning: try JSONSerialization.data(withJSONObject: result)) }
-            catch { waiting.resume(throwing: error) }
+        } else if let resultRange = envelope.resultObjectOrArrayRange {
+            // Zero-copy slice of the validated result JSON object/array (no decode + re-encode).
+            waiting.resume(returning: Data(data[resultRange]))
         } else { waiting.resume(throwing: AgentCLIError.protocolError("The CLI omitted its result.")) }
     }
 
     func send(_ data: Data) throws {
         guard !stopped else { throw AgentCLIError.cancelled }
-        try input.write(contentsOf: data + Data([10]))
+        var framed = Data(capacity: data.count + 1)
+        framed.append(data)
+        framed.append(10)
+        try input.write(contentsOf: framed)
     }
 
     func request(_ method: String, params: Data, timeout: Duration?) async throws -> Data {
@@ -150,9 +152,12 @@ actor AgentCLIConnection {
         startReading()
         sequence += 1
         let id = sequence
-        var frame: [String: Any] = ["method": method, "id": id, "params": try JSONSerialization.jsonObject(with: params)]
-        if !codexProtocol { frame["jsonrpc"] = "2.0" }
-        let message = try JSONSerialization.data(withJSONObject: frame)
+        let message = try SIMDJSONWriter.makeRPCRequestFrame(
+            id: id,
+            method: method,
+            paramsJSON: params,
+            includeJSONRPC: !codexProtocol
+        )
         let timer: Task<Void, Never>?
         if let timeout {
             timer = Task {

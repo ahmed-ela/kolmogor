@@ -46,27 +46,97 @@ enum LoopbackHTTP {
     struct HTTPRequest: Sendable { let method: String; let path: String; let headers: [String: String]; let body: Data }
     static func parseRequest(_ data: Data) throws -> HTTPRequest? {
         guard data.count <= 2_097_152 else { throw Failure.invalidRequest }
-        guard let separator = data.range(of: Data("\r\n\r\n".utf8)) else {
+        guard let headEnd = SIMDHTTPScanner.findHeaderTerminator(data, maxHeaderBytes: 16_384) else {
             guard data.count <= 16_384 else { throw Failure.invalidRequest }; return nil
         }
-        guard separator.lowerBound <= 16_384, let head = String(data: data[..<separator.lowerBound], encoding: .utf8) else { throw Failure.invalidRequest }
-        let lines = head.components(separatedBy: "\r\n"), start = lines[0].components(separatedBy: " ")
-        guard start.count == 3, start[2] == "HTTP/1.1", ["GET", "POST"].contains(start[0]) else { throw Failure.invalidRequest }
-        var headers: [String: String] = [:]
-        for line in lines.dropFirst() {
-            guard let colon = line.firstIndex(of: ":") else { throw Failure.invalidRequest }
-            let name = String(line[..<colon]).lowercased(), value = String(line[line.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
-            guard !name.isEmpty, name.utf8.allSatisfy({ (97...122).contains($0) || (48...57).contains($0) || $0 == 45 }), headers[name] == nil,
-                  !value.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else { throw Failure.invalidRequest }
-            headers[name] = value
+        guard headEnd <= 16_384 else { throw Failure.invalidRequest }
+        let bodyStart = headEnd + 4
+
+        let (method, path, headers): (String, String, [String: String]) = try data.withUnsafeBytes { raw in
+            guard let ptr = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { throw Failure.invalidRequest }
+            guard SIMDJSONScanner.isValidUTF8(ptr, count: headEnd) else { throw Failure.invalidRequest }
+
+            // Parse request line: METHOD SP PATH SP HTTP/1.1
+            var lineStart = 0
+            var lineEnd = headEnd
+            var j = 0
+            while j + 1 < headEnd {
+                if ptr[j] == 0x0D && ptr[j + 1] == 0x0A { lineEnd = j; break }
+                j += 1
+            }
+            var firstSpace = -1
+            var secondSpace = -1
+            var extraSpace = false
+            var k = lineStart
+            while k < lineEnd {
+                if ptr[k] == 0x20 {
+                    if firstSpace < 0 { firstSpace = k }
+                    else if secondSpace < 0 { secondSpace = k }
+                    else { extraSpace = true; break }
+                }
+                k += 1
+            }
+            guard !extraSpace, firstSpace > 0, secondSpace > firstSpace + 1 else { throw Failure.invalidRequest }
+            let methodLen = firstSpace - lineStart
+            let methodStr: String
+            if methodLen == 3 && ptr[0] == 0x47 && ptr[1] == 0x45 && ptr[2] == 0x54 {
+                methodStr = "GET"
+            } else if methodLen == 4 && ptr[0] == 0x50 && ptr[1] == 0x4F && ptr[2] == 0x53 && ptr[3] == 0x54 {
+                methodStr = "POST"
+            } else {
+                throw Failure.invalidRequest
+            }
+            let versionStart = secondSpace + 1
+            let versionLen = lineEnd - versionStart
+            guard versionLen == 8,
+                  ptr[versionStart] == 0x48, ptr[versionStart + 1] == 0x54, ptr[versionStart + 2] == 0x54,
+                  ptr[versionStart + 3] == 0x50, ptr[versionStart + 4] == 0x2F, ptr[versionStart + 5] == 0x31,
+                  ptr[versionStart + 6] == 0x2E, ptr[versionStart + 7] == 0x31 else { throw Failure.invalidRequest }
+            let pathStr = String(decoding: UnsafeBufferPointer(start: ptr.advanced(by: firstSpace + 1), count: secondSpace - (firstSpace + 1)), as: UTF8.self)
+
+            var parsedHeaders: [String: String] = [:]
+            parsedHeaders.reserveCapacity(8)
+            lineStart = lineEnd + 2
+            while lineStart <= headEnd {
+                var nextEnd = headEnd
+                var scan = lineStart
+                while scan + 1 < headEnd {
+                    if ptr[scan] == 0x0D && ptr[scan + 1] == 0x0A { nextEnd = scan; break }
+                    scan += 1
+                }
+                var colon = -1
+                var c = lineStart
+                while c < nextEnd {
+                    if ptr[c] == 0x3A { colon = c; break }
+                    c += 1
+                }
+                guard colon > lineStart,
+                      let name = SIMDHTTPScanner.lowercaseAndValidateHeaderName(ptr.advanced(by: lineStart), count: colon - lineStart),
+                      parsedHeaders[name] == nil else { throw Failure.invalidRequest }
+                var valStart = colon + 1
+                var valEnd = nextEnd
+                while valStart < valEnd && (ptr[valStart] == 0x20 || ptr[valStart] == 0x09) { valStart += 1 }
+                while valEnd > valStart && (ptr[valEnd - 1] == 0x20 || ptr[valEnd - 1] == 0x09) { valEnd -= 1 }
+                let valLen = valEnd - valStart
+                guard !SIMDHTTPScanner.hasControlCharacters(ptr.advanced(by: valStart), count: valLen) else {
+                    throw Failure.invalidRequest
+                }
+                let valStr = String(decoding: UnsafeBufferPointer(start: ptr.advanced(by: valStart), count: valLen), as: UTF8.self)
+                    .trimmingCharacters(in: .whitespaces)
+                parsedHeaders[name] = valStr
+                if nextEnd == headEnd { break }
+                lineStart = nextEnd + 2
+            }
+            return (methodStr, pathStr, parsedHeaders)
         }
+
         guard headers["transfer-encoding"] == nil,
-              let length = Int(headers["content-length"] ?? (start[0] == "GET" ? "0" : "")), (0...2_000_000).contains(length),
-              start[0] != "POST" || length > 0, start[0] != "GET" || length == 0 else { throw Failure.invalidRequest }
-        let available = data.count - separator.upperBound
+              let length = Int(headers["content-length"] ?? (method == "GET" ? "0" : "")), (0...2_000_000).contains(length),
+              method != "POST" || length > 0, method != "GET" || length == 0 else { throw Failure.invalidRequest }
+        let available = data.count - bodyStart
         if available < length { return nil }
         guard available == length else { throw Failure.invalidRequest }
-        return HTTPRequest(method: start[0], path: start[1], headers: headers, body: Data(data[separator.upperBound...]))
+        return HTTPRequest(method: method, path: path, headers: headers, body: Data(data[bodyStart...]))
     }
     static func readRequest(_ connection: NWConnection) async throws -> HTTPRequest {
         var data = Data()

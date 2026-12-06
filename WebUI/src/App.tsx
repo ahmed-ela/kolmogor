@@ -63,6 +63,7 @@ import type {
   QueuedPromptSnapshot,
   TaskSnapshot,
   Tone,
+  WebSnapshotPatch,
 } from './types';
 
 // Keep both project-folder entry points available for a future UI revision.
@@ -1582,22 +1583,49 @@ export function App() {
 
   useEffect(() => {
     let revision = -1;
+    let latestApplied: AppSnapshot | null = null;
     const receive = (next: AppSnapshot) => {
       if (next.revision < revision) return;
       revision = next.revision;
+      latestApplied = next;
       updateWithResponseSelection(currentSnapshot.current, next, () => {
         liveReply.baseline(next);
         setSnapshot(current => !current || next.revision >= current.revision ? next : current);
       });
     };
+    const patchState = (patch: WebSnapshotPatch): boolean => {
+      const prev = latestApplied ?? currentSnapshot.current;
+      if (!prev || prev.revision !== patch.baseRevision) return false;
+      const prevTask = prev.tasks[patch.taskIndex];
+      if (!prevTask || prevTask.id !== patch.taskID) return false;
+      if (prevTask.entries.length < patch.prefixCount) return false;
+      const mergedEntries =
+        patch.prefixCount === prevTask.entries.length && patch.tailEntries.length === 0
+          ? prevTask.entries
+          : prevTask.entries.slice(0, patch.prefixCount).concat(patch.tailEntries);
+      const nextTask = { ...patch.taskWithoutEntries, entries: mergedEntries };
+      const nextTasks = prev.tasks.slice();
+      nextTasks[patch.taskIndex] = nextTask;
+      const next: AppSnapshot = {
+        ...prev,
+        revision: patch.revision,
+        selectedEntryID: patch.selectedEntryID ?? undefined,
+        nativeSidebarControls: patch.nativeSidebarControls,
+        tasks: nextTasks,
+      };
+      receive(next);
+      return true;
+    };
     if (import.meta.env.DEV && !nativeHost) return installPreviewBridge(receive);
     window.__localCodexReceiveState = receive;
+    window.__localCodexPatchState = patchState;
     window.__localCodexAppendReply = liveReply.append.bind(liveReply);
     window.__localCodexDictationLevel = dispatchDictationLevel;
     window.__localCodexDictationStream = dispatchDictationStream;
     post({ action: 'ready' });
     return () => {
       delete window.__localCodexReceiveState;
+      delete window.__localCodexPatchState;
       delete window.__localCodexAppendReply;
       delete window.__localCodexDictationLevel;
       delete window.__localCodexDictationStream;

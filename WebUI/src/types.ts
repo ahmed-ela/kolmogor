@@ -375,6 +375,18 @@ export type NativeAction =
   | { action: 'openMicrophoneSettings' }
   | { action: 'openWorkspaceAccountForDictation' };
 
+export interface WebSnapshotPatch {
+  baseRevision: number;
+  revision: number;
+  selectedEntryID?: string | null;
+  nativeSidebarControls: boolean;
+  taskIndex: number;
+  taskID: string;
+  taskWithoutEntries: TaskSnapshot;
+  prefixCount: number;
+  tailEntries: EntrySnapshot[];
+}
+
 declare global {
   interface Window {
     webkit?: {
@@ -386,6 +398,7 @@ declare global {
       };
     };
     __localCodexReceiveState?: (snapshot: AppSnapshot) => void;
+    __localCodexPatchState?: (patch: WebSnapshotPatch) => boolean;
     __localCodexAppendReply?: (revision: number, task: string, item: string, offset: number, delta: string) => boolean;
     __localCodexDictationLevel?: (level: number) => void;
     __localCodexDictationStream?: (event: VoiceDictationStreamEvent) => void;
