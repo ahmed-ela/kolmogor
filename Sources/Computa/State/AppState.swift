@@ -52,9 +52,11 @@ final class AppState {
     @ObservationIgnored var isApplyingRemoteSync = false
     @ObservationIgnored var remoteSyncStream: (any RemoteAgentEventConnection)?
     @ObservationIgnored var remoteSyncLifecycleTask: Task<Void, Never>?
+    @ObservationIgnored var remoteReconcileTask: Task<Void, Never>?
     @ObservationIgnored var remoteSyncReconnectTask: Task<Void, Never>?
     @ObservationIgnored var remoteSyncReconnectAttempt = 0
     @ObservationIgnored var remoteSyncOutboundTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored var syncedRemoteProfileAgentIDs: Set<String> = []
     @ObservationIgnored var activeMirroredTurns: [AgentTask.ID: ActiveMirroredTurn] = [:]
     @ObservationIgnored var remoteSyncNeedsContextHandoff: Set<AgentTask.ID> = []
     @ObservationIgnored var remoteSyncedTaskIDs: Set<AgentTask.ID> = []
@@ -1669,6 +1671,7 @@ final class AppState {
                 if !tasks.contains(where: { $0.id == id }) { tasks.append(chat) }
                 savedChats.removeAll { $0.id == id }
                 selectTask(id)
+                syncTaskAndTurnsToServer(taskID: id)
             } catch {
                 guard !isShuttingDown, taskSelectionRevision == revision, savedChatSelection?.id == id else { return }
                 savedChatSelection?.error = error.localizedDescription
@@ -2733,6 +2736,7 @@ final class AppState {
             startupQueueKeys.removeAll()
             restoredUnpausedQueueKeys.removeAll()
             startRemoteQueueSync()
+            triggerRemoteAgentReconcileAfterHistoryLoad()
             for provider in Set([defaultModel, selectedTask?.model].compactMap { $0 }.compactMap(ProviderCLI.init(modelID:))) {
                 Task { await refreshProviderCLI(provider) }
             }
@@ -3009,8 +3013,21 @@ final class AppState {
         // while startup awaits disk history. Those newer task values win.
         let loadedTasks = loadedTasks.map { reconcileFirstMessage(with: $0) }
         let loadedIDs = Set(loadedTasks.map { AgentTask.identityKey($0.runtimeThreadID ?? $0.id) })
+        // If remote server reconciliation hydrated a shell copy of a local task before disk history
+        // finished loading, let the authoritative local disk task win (preserving runtimeThreadID,
+        // workspace, and full local history); post-history reconciliation immediately merges any
+        // newer remote turns and pushes missing local avatars/turns back up.
+        let supersededRemoteShellIDs = Set(tasks.compactMap { task -> String? in
+            guard remoteSyncedTaskIDs.contains(task.id) else { return nil }
+            let key = AgentTask.identityKey(task.runtimeThreadID ?? task.id)
+            return loadedIDs.contains(key) ? task.id : nil
+        })
+        if !supersededRemoteShellIDs.isEmpty {
+            remoteSyncedTaskIDs.subtract(supersededRemoteShellIDs)
+        }
         let changedTasks = tasks.filter { task in
-            baselineByID[task.id] != task || (!loadedIDs.contains(AgentTask.identityKey(task.runtimeThreadID ?? task.id))
+            if supersededRemoteShellIDs.contains(task.id) { return false }
+            return baselineByID[task.id] != task || (!loadedIDs.contains(AgentTask.identityKey(task.runtimeThreadID ?? task.id))
                 && (firstMessages[task.id.lowercased()] != nil || restoredWorkspaceDraftIDs.contains(task.id)))
         }
         let changedIDs = Set(changedTasks.map(\.id))
