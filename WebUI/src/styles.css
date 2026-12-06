@@ -525,6 +525,7 @@ pre { max-height: 240px; margin: 0; padding: 12px; overflow: auto; border: 1px s
 .setting-row strong { font-size: 13px; font-weight: 400; }
 .setting-row small { margin-top: 3px; color: var(--text-secondary); font-size: 11px; line-height: 1.6; }
 .setting-row > [data-slot="native-select-wrapper"] { max-width: 240px; flex-shrink: 0; }
+.setting-actions { display: flex; flex-shrink: 0; align-items: center; gap: 8px; }
 .model-note { margin: 8px 0 2px; color: var(--text-secondary); font-size: 11px; line-height: 1.65; }
 .model-note.high-memory { color: var(--orange); }
 .setting-state { display: inline-flex; align-items: center; gap: 6px; font-size: 11px; text-transform: capitalize; white-space: nowrap; }

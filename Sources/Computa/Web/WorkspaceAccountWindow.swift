@@ -10,6 +10,7 @@ final class WorkspaceAccountWindow: NSObject, NSWindowDelegate, WKNavigationDele
     static let shared = WorkspaceAccountWindow()
     nonisolated static let dataStoreIdentifier = UUID(uuidString: "55E68BF1-A880-4C3C-A0DE-039D23F04A84")!
     nonisolated static let defaultOrigin = URL(string: "https://accounts.kolmogor.com")!
+    var onSessionChanged: (() -> Void)?
     private let origin = WorkspaceAccountWindow.defaultOrigin
     private func makeWebView() -> WKWebView {
         let configuration = WKWebViewConfiguration()
@@ -59,6 +60,11 @@ final class WorkspaceAccountWindow: NSObject, NSWindowDelegate, WKNavigationDele
         }
     }
 
+    func reloadIfOpen() {
+        guard window.isVisible, let web else { return }
+        web.load(URLRequest(url: origin))
+    }
+
     func windowWillClose(_ notification: Notification) {
         activeAttempt = nil
         authentication?.cancel()
@@ -66,6 +72,13 @@ final class WorkspaceAccountWindow: NSObject, NSWindowDelegate, WKNavigationDele
         web?.stopLoading()
         window.contentView = nil
         web = nil
+        onSessionChanged?()
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        if webView.url?.host == origin.host {
+            onSessionChanged?()
+        }
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {

@@ -658,6 +658,19 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKScriptMessageHandlerW
                   !state.approvalGateBlocksInteraction else { return }
             WorkspaceAccountWindow.shared.open()
 
+        case "signInWithGoogle":
+            guard Set(body.keys) == ["action"], !state.approvalGateBlocksInteraction else { return }
+            state.workspaceAccount.signInWithGoogle(anchor: webView?.window)
+
+        case "cancelWorkspaceSignIn":
+            guard Set(body.keys) == ["action"] else { return }
+            state.workspaceAccount.cancelSignIn()
+
+        case "signOutWorkspaceAccount":
+            guard Set(body.keys) == ["action"], state.presentedSheet == .settings,
+                  !state.approvalGateBlocksInteraction else { return }
+            state.workspaceAccount.signOut()
+
         case "importChromeProfile":
             guard Set(body.keys) == ["action"], state.presentedSheet == .settings, !state.approvalGateBlocksInteraction else { return }
             guard let window = webView?.window else {
@@ -774,7 +787,7 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKScriptMessageHandlerW
 
         case "openWorkspaceAccountForDictation":
             guard Set(body.keys) == ["action"], !state.approvalGateBlocksInteraction else { return }
-            WorkspaceAccountWindow.shared.open()
+            state.workspaceAccount.signInWithGoogle(anchor: webView?.window)
 
         default:
             return

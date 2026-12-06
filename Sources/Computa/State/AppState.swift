@@ -89,6 +89,7 @@ final class AppState {
     private(set) var queuedPromptPersistenceFailed = false
     private static let queueLog = Logger(subsystem: "com.ahmedelamin.LocalCodex", category: "ChatQueueState")
     let voiceDictation: VoiceDictationController
+    let workspaceAccount: WorkspaceAccountController
     @ObservationIgnored private let cookieMaintenanceOnlyLaunch: Bool
     @ObservationIgnored private let cookieMaintenanceRunner: @MainActor (EmbeddedBrowserSession) async -> Void
     @ObservationIgnored private var embeddedModelTransport: EmbeddedWebModelTransport?
@@ -361,6 +362,7 @@ final class AppState {
         queueSyncTransport: (any WorkspaceQueueSyncTransport)? = nil,
         browserSession: EmbeddedBrowserSession? = nil,
         voiceDictation: VoiceDictationController? = nil,
+        workspaceAccount: WorkspaceAccountController? = nil,
         agentAvatarStore: AgentAvatarStore = .shared,
         modelSwitchTranscriptStore: ModelSwitchTranscriptStore = .shared,
         workspaceLayout: WorkspaceLayout = .chatListWithSidePane,
@@ -417,6 +419,7 @@ final class AppState {
         self.websiteModeDiscovery = websiteModeDiscovery
         self.browserSession = browserSession ?? EmbeddedBrowserSession(defaults: preferences)
         self.voiceDictation = voiceDictation ?? VoiceDictationController()
+        self.workspaceAccount = workspaceAccount ?? WorkspaceAccountController()
         let storedAccessMode = preferences.object(forKey: Self.accessModePreferenceKey) as? String
         accessMode = storedAccessMode.flatMap(AccessMode.init(rawValue:)) ?? .askEveryTime
         let storedAPIProviders = APIProviderCatalog.load(from: preferences)
@@ -530,6 +533,15 @@ final class AppState {
             let save: () -> Void = { [weak self] in self?.saveWorkspace() }
             for window in workspaceWindows.all { window.onChange = save }
             self.browserSession.onWorkspacePageChanged = save
+        }
+        if runtime != nil {
+            WorkspaceAccountWindow.shared.onSessionChanged = { [weak self] in
+                guard let self else { return }
+                Task { @MainActor in await self.workspaceAccount.refresh() }
+            }
+            Task { @MainActor [weak self] in
+                await self?.workspaceAccount.refresh()
+            }
         }
         self.browserSession.onWorkspaceTabOpened = { [weak self] page, opener in
             guard let self else { return }
@@ -1761,6 +1773,9 @@ final class AppState {
             return false
         }
         refreshAutomationPermissions()
+        if runtime != nil {
+            Task { @MainActor [weak self] in await self?.workspaceAccount.refresh() }
+        }
         presentedSheet = .settings
         return true
     }
@@ -2806,6 +2821,7 @@ final class AppState {
         isShuttingDown = true
         startupQueueSyncTask?.cancel()
         voiceDictation.cancel()
+        workspaceAccount.shutdown()
     }
 
     func shutdownRuntime() async -> RuntimeShutdownReport {
