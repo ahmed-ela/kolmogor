@@ -35,6 +35,8 @@
 	<false/>
 	<key>NSCameraUsageDescription</key>
 	<string>Kolmogor uses the camera when you take a profile photo for an agent.</string>
+	<key>NSFaceIDUsageDescription</key>
+	<string>Approve one use of your saved login in the original workspace Chrome tab.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Kolmogor uses the microphone for live voice dictation into your agent messages.</string>
 	<key>NSPhotoLibraryUsageDescription</key>

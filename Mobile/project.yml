@@ -27,6 +27,7 @@ targets:
             CFBundleURLSchemes: [kolmogor-account]
         ITSAppUsesNonExemptEncryption: false
         NSCameraUsageDescription: Kolmogor uses the camera when you take a profile photo for an agent.
+        NSFaceIDUsageDescription: Approve one use of your saved login in the original workspace Chrome tab.
         NSMicrophoneUsageDescription: Kolmogor uses the microphone for live voice dictation into your agent messages.
         NSPhotoLibraryUsageDescription: Kolmogor accesses your photo library when you choose a profile photo for an agent.
         UILaunchScreen: {}

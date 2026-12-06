@@ -398,4 +398,38 @@ test('mobile voice-dictation helpers resample 48kHz to 16kHz PCM16, encode WAV, 
   assert.equal(String.fromCharCode(dv.getUint8(8), dv.getUint8(9), dv.getUint8(10), dv.getUint8(11)), 'WAVE');
   assert.equal(dv.getUint32(24, true), 16000);
   assert.equal(dv.getUint32(40, true), 3200);
+
+  // Mic button stays visible even when navigator.mediaDevices is missing (e.g. older iOS WKWebView)
+  const classes = new Set();
+  const micButton = {
+    hidden: true,
+    disabled: false,
+    title: '',
+    attrs: {},
+    classList: { toggle: (name, on) => (on ? classes.add(name) : classes.delete(name)) },
+    setAttribute(k, v) { this.attrs[k] = v; },
+    querySelector() { return null; },
+    onclick: null,
+  };
+  const bar = { hidden: true, dataset: {} };
+  const labelEl = { textContent: '' };
+  const ctrl = vd.createMobileDictationController({
+    input: { value: '' },
+    micButton,
+    bar,
+    meter: null,
+    timerEl: null,
+    labelEl,
+    cancelButton: null,
+  });
+  assert.equal(micButton.hidden, false);
+  assert.equal(classes.has('is-unsupported'), true);
+  await ctrl.start();
+  assert.equal(bar.hidden, false);
+  assert.equal(bar.dataset.state, 'error');
+  assert.match(labelEl.textContent, /Kolmogor iOS app/i);
+  assert.match(
+    vd.unsupportedDictationMessage({ isPhoneUI: true, userAgent: 'Mozilla/5.0 KolmogorPhoneUI/1' }),
+    /TestFlight/i,
+  );
 });

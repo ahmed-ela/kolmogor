@@ -160,6 +160,13 @@ export function encodeWAV(pcmChunks, sampleRate = TARGET_SAMPLE_RATE) {
   return buffer;
 }
 
+export function unsupportedDictationMessage({ isPhoneUI = false, userAgent = '' } = {}) {
+  const inApp = isPhoneUI || /KolmogorPhoneUI\//.test(userAgent) || (/AppleWebKit/.test(userAgent) && /iPhone|iPad|iPod/.test(userAgent) && !/Safari\//.test(userAgent));
+  return inApp
+    ? 'Update the Kolmogor iOS app in TestFlight to enable microphone dictation.'
+    : 'Voice dictation needs microphone access. Open in Safari or update the Kolmogor iOS app.';
+}
+
 export function createMobileDictationController({
   input,
   micButton,
@@ -236,9 +243,10 @@ export function createMobileDictationController({
     clearTimeout(errorResetTimer);
     const active = state !== 'idle';
     if (micButton) {
-      micButton.hidden = !supported();
+      micButton.hidden = false;
       micButton.disabled = state === 'starting' || state === 'transcribing';
       micButton.classList.toggle('recording', state === 'recording');
+      micButton.classList.toggle('is-unsupported', !supported());
       micButton.setAttribute('aria-pressed', String(state === 'recording'));
       const title =
         state === 'recording'
@@ -448,7 +456,9 @@ export function createMobileDictationController({
   async function start() {
     if (state !== 'idle') return;
     if (!supported()) {
-      setError('Voice dictation is not supported in this browser.');
+      const isPhoneUI = typeof document !== 'undefined' && document.documentElement?.dataset?.ui === 'iphone';
+      const userAgent = typeof navigator !== 'undefined' ? navigator.userAgent || '' : '';
+      setError(unsupportedDictationMessage({ isPhoneUI, userAgent }));
       return;
     }
     const gen = ++generation;
@@ -463,7 +473,12 @@ export function createMobileDictationController({
     try {
       // Create and resume AudioContext synchronously within the tap gesture for iOS Safari/WKWebView.
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
-      const ctx = new AudioCtx({ sampleRate: TARGET_SAMPLE_RATE });
+      let ctx;
+      try {
+        ctx = new AudioCtx({ sampleRate: TARGET_SAMPLE_RATE });
+      } catch {
+        ctx = new AudioCtx();
+      }
       audioCtx = ctx;
       if (ctx.state === 'suspended') {
         await ctx.resume();
