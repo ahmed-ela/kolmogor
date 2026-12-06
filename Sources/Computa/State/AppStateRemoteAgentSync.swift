@@ -1,0 +1,1285 @@
+import Foundation
+import OSLog
+
+@MainActor
+extension AppState {
+    struct ActiveMirroredTurn {
+        let agentID: String
+        let chatID: String
+        let requestID: String
+        let prompt: String
+        var model: String
+        var latestReply: String = ""
+        var lastStreamPush: ContinuousClock.Instant?
+        var pendingDeltaTask: Task<Void, Never>?
+    }
+
+    static let remoteSyncLog = Logger(subsystem: "com.ahmedelamin.LocalCodex", category: "RemoteAgentSync")
+
+    // MARK: - Startup Cache & Lifecycle
+
+    func loadCachedRemoteSyncedAgents() {
+        guard let store = syncedAgentLocalStore else { return }
+        remoteSyncCache = store.load()
+        let deleted = workspaceWindows.primary.deletedAgentIDs
+        for cached in remoteSyncCache.conversations.values.sorted(by: { $0.updatedAt > $1.updatedAt }) {
+            let lowerChat = cached.chatID.lowercased()
+            let lowerAgent = cached.agentID.lowercased()
+            guard !deleted.contains(lowerChat), !deleted.contains(lowerAgent) else { continue }
+            if cached.needsLocalContextHandoff {
+                remoteSyncNeedsContextHandoff.insert(cached.chatID)
+            }
+            if !tasks.contains(where: { $0.id.lowercased() == lowerChat || $0.runtimeThreadID?.lowercased() == lowerChat }) {
+                let task = AgentTask(
+                    id: cached.chatID,
+                    runtimeThreadID: nil,
+                    title: cached.title,
+                    summary: cached.entries.last(where: { $0.kind == .user })?.body ?? cached.title,
+                    status: .completed,
+                    updatedAt: Date(timeIntervalSince1970: cached.updatedAt),
+                    workspace: "No workspace selected",
+                    model: cached.model.isEmpty ? defaultModel : cached.model,
+                    thinkingEffort: defaultThinkingEffort,
+                    entries: cached.entries
+                )
+                tasks.append(task)
+                remoteSyncedTaskIDs.insert(task.id)
+                if !workspaceTabs.order.contains(.agent(task.id)) {
+                    workspaceTabs.open(.agent(task.id), atEnd: true)
+                }
+            }
+        }
+    }
+
+    func persistRemoteSyncCache() {
+        syncedAgentLocalStore?.save(remoteSyncCache)
+    }
+
+    func handleWorkspaceAccountStatusChange(_ status: WorkspaceAccountSnapshot.Status) {
+        switch status {
+        case .signedIn:
+            startRemoteAgentSync()
+            startRemoteQueueSync()
+        case .signedOut:
+            stopRemoteAgentSync()
+        case .signingIn:
+            break
+        }
+    }
+
+    func startRemoteAgentSync() {
+        guard agentSyncTransport != nil, !isShuttingDown, !cookieMaintenanceOnlyLaunch else { return }
+        guard remoteSyncLifecycleTask == nil else { return }
+        remoteSyncReconnectAttempt = 0
+        remoteSyncLifecycleTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.reconcileAgentsWithServer()
+            guard !Task.isCancelled, !self.isShuttingDown else { return }
+            await self.connectRemoteAgentEventStream()
+        }
+    }
+
+    func stopRemoteAgentSync() {
+        remoteSyncLifecycleTask?.cancel()
+        remoteSyncLifecycleTask = nil
+        remoteSyncReconnectTask?.cancel()
+        remoteSyncReconnectTask = nil
+        remoteSyncStream?.close()
+        remoteSyncStream = nil
+        for task in remoteSyncOutboundTasks.values { task.cancel() }
+        remoteSyncOutboundTasks.removeAll()
+        for active in activeMirroredTurns.values { active.pendingDeltaTask?.cancel() }
+        activeMirroredTurns.removeAll()
+    }
+
+    private func connectRemoteAgentEventStream() async {
+        guard let transport = agentSyncTransport, !isShuttingDown else { return }
+        remoteSyncStream?.close()
+        remoteSyncStream = nil
+        do {
+            let connection = try await transport.openEventStream(
+                sinceSeq: remoteSyncCache.lastSyncSeq,
+                onFrame: { [weak self] frame in
+                    Task { @MainActor [weak self] in
+                        self?.handleRemoteSyncFrame(frame)
+                    }
+                },
+                onClose: { [weak self] error in
+                    Task { @MainActor [weak self] in
+                        self?.handleRemoteSyncStreamClosed(error: error)
+                    }
+                }
+            )
+            guard !Task.isCancelled, !isShuttingDown else {
+                connection.close()
+                return
+            }
+            remoteSyncStream = connection
+        } catch is CancellationError {
+            return
+        } catch RemoteAgentSyncError.signedOut, RemoteAgentSyncError.sessionExpired {
+            remoteSyncLifecycleTask = nil
+            return
+        } catch {
+            scheduleRemoteSyncReconnect()
+        }
+    }
+
+    private func handleRemoteSyncStreamClosed(error: RemoteAgentSyncError?) {
+        remoteSyncStream = nil
+        guard !isShuttingDown, agentSyncTransport != nil else { return }
+        if error == .signedOut || error == .sessionExpired {
+            remoteSyncLifecycleTask = nil
+            return
+        }
+        scheduleRemoteSyncReconnect()
+    }
+
+    private func scheduleRemoteSyncReconnect() {
+        guard !isShuttingDown, agentSyncTransport != nil else { return }
+        remoteSyncReconnectTask?.cancel()
+        let attempt = min(remoteSyncReconnectAttempt, 4)
+        remoteSyncReconnectAttempt += 1
+        let delaySeconds = min(15, 1 << attempt)
+        remoteSyncReconnectTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(delaySeconds))
+            guard let self, !Task.isCancelled, !self.isShuttingDown else { return }
+            await self.connectRemoteAgentEventStream()
+        }
+    }
+
+    // MARK: - Reconciliation (Mac <-> Server)
+
+    func reconcileAgentsWithServer() async {
+        guard let transport = agentSyncTransport, !isShuttingDown else { return }
+        let response: RemoteAgentListResponse
+        do {
+            response = try await transport.fetchAgents(includeDeleted: true, includeTurns: true)
+        } catch is CancellationError {
+            return
+        } catch RemoteAgentSyncError.signedOut, RemoteAgentSyncError.sessionExpired {
+            return
+        } catch {
+            Self.remoteSyncLog.debug("remote agent fetch skipped due to network error")
+            return
+        }
+        guard !Task.isCancelled, !isShuttingDown else { return }
+
+        if response.syncSeq > remoteSyncCache.lastSyncSeq {
+            remoteSyncCache.lastSyncSeq = response.syncSeq
+        }
+
+        var serverAgentIDs = Set<String>()
+        var serverChatIDs = Set<String>()
+        withRemoteSyncSuppression {
+            for remote in response.agents {
+                serverAgentIDs.insert(remote.id.lowercased())
+                if let activeId = remote.activeChatId?.lowercased() {
+                    serverChatIDs.insert(activeId)
+                }
+                if let aliasId = remote.activeChatAlias?.lowercased() {
+                    serverChatIDs.insert(aliasId)
+                }
+                for h in remote.history {
+                    serverChatIDs.insert(h.id.lowercased())
+                    if let alias = h.aliasId?.lowercased() { serverChatIDs.insert(alias) }
+                }
+                if remote.deleted {
+                    applyRemoteAgentDeleted(agentID: remote.id, chatIds: [remote.activeChatId].compactMap { $0 } + remote.history.map(\.id))
+                } else {
+                    applyRemoteAgentSnapshot(remote, includeTurns: true)
+                }
+            }
+        }
+        persistRemoteSyncCache()
+
+        // Push local Mac agents and their completed conversation turns that aren't on the server yet.
+        let snapshotTasks = Array(tasks.prefix(40))
+        for task in snapshotTasks {
+            guard !Task.isCancelled, !isShuttingDown else { break }
+            guard !task.matchesAnyAgentID(in: workspaceWindows.primary.deletedAgentIDs) else { continue }
+            // Skip completely empty unsent default drafts with no custom profile.
+            let profile = workspaceTabs.agent(for: task)
+            if task.entries.isEmpty && profile == nil { continue }
+
+            let identity = resolveSyncIdentity(for: task)
+            let remoteMatch = response.agents.first { $0.id.lowercased() == identity.agentID.lowercased() }
+            if remoteMatch?.deleted == true { continue }
+
+            let needsAgentPush = remoteMatch == nil
+                || !serverChatIDs.contains(identity.chatID.lowercased())
+            if needsAgentPush {
+                let payload = makeAgentUpsertPayload(for: task, profile: profile, identity: identity, includeAvatar: true)
+                _ = try? await transport.upsertAgent(agentID: identity.agentID, payload: payload)
+            }
+
+            // Backfill any completed local turns not yet present on the server.
+            let existingRequests = Set((remoteMatch?.activeChat?.turns ?? []).map { $0.request.lowercased() })
+            let localTurns = extractBackfillTurns(from: task, excludingRequests: existingRequests)
+            if !localTurns.isEmpty {
+                let backfill = RemoteBackfillPayload(
+                    title: task.title,
+                    agentName: profile?.name ?? (task.title == "Untitled task" ? "New agent" : task.title),
+                    archived: false,
+                    turns: localTurns,
+                    clientId: transport.clientID
+                )
+                _ = try? await transport.backfillTurns(
+                    agentID: identity.agentID,
+                    chatID: identity.chatID,
+                    payload: backfill
+                )
+            }
+        }
+    }
+
+    // MARK: - Inbound Real-Time Frame Handling
+
+    func handleRemoteSyncFrame(_ frame: RemoteAgentSyncFrame) {
+        switch frame {
+        case .ready(let syncSeq):
+            remoteSyncReconnectAttempt = 0
+            if syncSeq > remoteSyncCache.lastSyncSeq {
+                remoteSyncCache.lastSyncSeq = syncSeq
+                persistRemoteSyncCache()
+            }
+        case .resync(let syncSeq):
+            remoteSyncReconnectAttempt = 0
+            if syncSeq > remoteSyncCache.lastSyncSeq {
+                remoteSyncCache.lastSyncSeq = syncSeq
+            }
+            Task { @MainActor [weak self] in
+                await self?.reconcileAgentsWithServer()
+            }
+        case .event(let event):
+            if event.seq > remoteSyncCache.lastSyncSeq {
+                remoteSyncCache.lastSyncSeq = event.seq
+            }
+            if let origin = event.originClientId, origin == agentSyncTransport?.clientID {
+                persistRemoteSyncCache()
+                return
+            }
+            applyRemoteSyncEvent(event)
+            persistRemoteSyncCache()
+        }
+    }
+
+    func applyRemoteSyncEvent(_ event: RemoteAgentSyncEvent) {
+        withRemoteSyncSuppression {
+            switch event.payload {
+            case .agentUpserted(let agent):
+                applyRemoteAgentSnapshot(agent, includeTurns: false)
+
+            case .agentDeleted(let agentId, let chatIds):
+                applyRemoteAgentDeleted(agentID: agentId, chatIds: chatIds)
+
+            case .agentStartedFresh(let agent, let previousChatId, let activeChatId):
+                applyRemoteAgentStartedFresh(agent: agent, previousChatId: previousChatId, activeChatId: activeChatId)
+
+            case .turnStarted(_, let request, let prompt, let reply, let model, _):
+                guard let chatId = event.chatId else { return }
+                applyRemoteTurnStarted(
+                    agentID: event.agentId,
+                    chatID: chatId,
+                    requestID: request,
+                    prompt: prompt,
+                    reply: reply,
+                    model: model
+                )
+
+            case .turnDelta(let request, let delta, let text, _):
+                guard let chatId = event.chatId else { return }
+                applyRemoteTurnDelta(
+                    agentID: event.agentId,
+                    chatID: chatId,
+                    requestID: request,
+                    delta: delta,
+                    fullText: text
+                )
+
+            case .turnSettled(_, let request, let prompt, let reply, let error, let state, let model, _):
+                guard let chatId = event.chatId else { return }
+                applyRemoteTurnSettled(
+                    agentID: event.agentId,
+                    chatID: chatId,
+                    requestID: request,
+                    prompt: prompt,
+                    reply: reply,
+                    error: error,
+                    state: state,
+                    model: model
+                )
+
+            case .chatUpdated(let agentId, let chatId):
+                if let agentId, let chatId {
+                    Task { @MainActor [weak self] in
+                        await self?.hydrateRemoteConversation(agentID: agentId, chatID: chatId)
+                    }
+                }
+
+            case .unknown:
+                break
+            }
+        }
+    }
+
+    private func withRemoteSyncSuppression(_ body: () -> Void) {
+        let previous = isApplyingRemoteSync
+        isApplyingRemoteSync = true
+        defer { isApplyingRemoteSync = previous }
+        body()
+    }
+
+    private func findLocalTask(agentID: String?, chatID: String?, aliasID: String? = nil) -> Int? {
+        var candidates: [String] = []
+        if let chatID { candidates.append(chatID.lowercased()) }
+        if let aliasID { candidates.append(aliasID.lowercased()) }
+        if let chatID {
+            let lower = chatID.lowercased()
+            for (localKey, mappedServerChat) in remoteSyncCache.serverChatIDByLocalKey where mappedServerChat.lowercased() == lower {
+                candidates.append(localKey.lowercased())
+            }
+        }
+        let candidateSet = Set(candidates)
+        if !candidateSet.isEmpty, let idx = tasks.firstIndex(where: { task in
+            candidateSet.contains(task.id.lowercased())
+                || task.runtimeThreadID.map { candidateSet.contains($0.lowercased()) } == true
+        }) {
+            return idx
+        }
+        if let agentID, let targetUUID = UUID(uuidString: agentID) {
+            if let idx = tasks.firstIndex(where: { workspaceTabs.agent(for: $0)?.id == targetUUID }) {
+                return idx
+            }
+        }
+        return nil
+    }
+
+    private func applyRemoteAgentSnapshot(_ remote: RemoteSyncedAgent, includeTurns: Bool) {
+        guard let chatID = remote.activeChatId ?? remote.activeChat?.id else { return }
+        let lowerChat = chatID.lowercased()
+        let lowerAgent = remote.id.lowercased()
+        guard !workspaceWindows.primary.deletedAgentIDs.contains(lowerAgent),
+              !workspaceWindows.primary.deletedAgentIDs.contains(lowerChat) else { return }
+
+        remoteSyncCache.agentIDByChatID[lowerChat] = lowerAgent
+        remoteSyncCache.serverChatIDByLocalKey[lowerChat] = lowerChat
+        if let alias = remote.activeChatAlias?.lowercased() {
+            remoteSyncCache.serverChatIDByLocalKey[alias] = lowerChat
+            remoteSyncCache.agentIDByChatID[alias] = lowerAgent
+        }
+
+        let targetIndex: Int
+        if let existing = findLocalTask(agentID: remote.id, chatID: chatID, aliasID: remote.activeChatAlias) {
+            targetIndex = existing
+        } else {
+            let initialTitle = remote.activeChat?.title.isEmpty == false ? remote.activeChat!.title : remote.name
+            let initialModel = resolvedLocalModel(from: remote.activeChat?.model ?? remote.model)
+            let created = AgentTask(
+                id: chatID,
+                runtimeThreadID: nil,
+                title: initialTitle,
+                summary: remote.activeChat?.lastPrompt ?? remote.name,
+                status: remote.activeChat?.working == true ? .running : (remote.activeChat?.turnCount ?? 0) > 0 ? .completed : .draft,
+                updatedAt: Date(timeIntervalSince1970: Double(remote.updatedAt) / 1000.0),
+                workspace: "No workspace selected",
+                model: initialModel,
+                thinkingEffort: defaultThinkingEffort,
+                entries: []
+            )
+            tasks.insert(created, at: 0)
+            remoteSyncedTaskIDs.insert(created.id)
+            workspaceTabs.open(.agent(created.id), atEnd: false)
+            targetIndex = 0
+        }
+
+        let localTaskID = tasks[targetIndex].id
+        remoteSyncCache.serverChatIDByLocalKey[localTaskID.lowercased()] = lowerChat
+        if let rt = tasks[targetIndex].runtimeThreadID {
+            remoteSyncCache.serverChatIDByLocalKey[rt.lowercased()] = lowerChat
+        }
+
+        // Update agent profile (name, instructions, history, and async avatar hydration if changed).
+        let existingProfile = workspaceTabs.agent(for: tasks[targetIndex])
+        let stableUUID = UUID(uuidString: remote.id) ?? existingProfile?.id ?? UUID()
+        var profile = existingProfile ?? SavedWorkspace.Agent(id: stableUUID, name: remote.name)
+        profile.id = stableUUID
+        profile.name = remote.name
+        profile.instructions = remote.instructions
+        let mergedHistory = remote.history.map { SavedWorkspace.Agent.Conversation(id: $0.id, title: $0.title) }
+        if !mergedHistory.isEmpty {
+            var seen = Set(mergedHistory.map { $0.id.lowercased() })
+            let extraLocal = profile.history.filter { seen.insert($0.id.lowercased()).inserted }
+            profile.history = mergedHistory + extraLocal
+        }
+        workspaceTabs.setAgent(profile, for: tasks[targetIndex])
+
+        // Sync avatar image if remote provides one and local doesn't match.
+        if let avatarDataUrl = remote.avatarDataUrl, !avatarDataUrl.isEmpty {
+            let currentDataUrl = profile.avatarFile.flatMap { encodeAvatarDataURL(filename: $0) }
+            if currentDataUrl != avatarDataUrl {
+                Task { @MainActor [weak self] in
+                    guard let self, !self.isShuttingDown else { return }
+                    guard let filename = try? await self.agentAvatarStore.saveImage(fromBase64: avatarDataUrl) else { return }
+                    self.withRemoteSyncSuppression {
+                        if let task = self.resolveAgentTask(id: localTaskID) {
+                            var updated = self.workspaceTabs.agent(for: task) ?? profile
+                            let old = updated.avatarFile
+                            updated.avatarFile = filename
+                            self.workspaceTabs.setAgent(updated, for: task)
+                            if let old, old != filename { self.agentAvatarStore.delete(filename: old) }
+                            self.saveWorkspace()
+                        }
+                    }
+                }
+            }
+        } else if remote.avatarDataUrl == nil, let oldAvatar = existingProfile?.avatarFile,
+                  remote.updatedAt > Int64(tasks[targetIndex].updatedAt.timeIntervalSince1970 * 1000) {
+            var updated = profile
+            updated.avatarFile = nil
+            workspaceTabs.setAgent(updated, for: tasks[targetIndex])
+            agentAvatarStore.delete(filename: oldAvatar)
+        }
+
+        if includeTurns, let turns = remote.activeChat?.turns, !turns.isEmpty {
+            mergeRemoteTurns(turns, intoTaskAt: targetIndex, agentID: remote.id, chatID: chatID)
+        }
+        saveWorkspace()
+    }
+
+    private func mergeRemoteTurns(_ turns: [RemoteSyncedTurn], intoTaskAt index: Int, agentID: String, chatID: String) {
+        guard tasks.indices.contains(index) else { return }
+        var addedRemoteNonMacTurn = false
+        for turn in turns {
+            let userID = "remote-user-\(turn.request.lowercased())"
+            let assistantID = "remote-assistant-\(turn.request.lowercased())"
+            let errorID = "remote-error-\(turn.request.lowercased())"
+            let timestamp = turn.updatedAt.map { Date(timeIntervalSince1970: Double($0) / 1000.0) } ?? Date.now
+
+            // Match either our deterministic remote entry ID OR a local Mac entry with the same UUID/prompt.
+            let hasUser = tasks[index].entries.contains {
+                $0.id.lowercased() == userID
+                    || $0.id.lowercased() == turn.request.lowercased()
+                    || ($0.kind == .user && $0.body.trimmingCharacters(in: .whitespacesAndNewlines) == turn.prompt.trimmingCharacters(in: .whitespacesAndNewlines))
+            }
+            if !hasUser && !turn.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                var userEntry = TimelineEntry(id: userID, kind: .user, title: "You", body: turn.prompt, timestamp: timestamp)
+                userEntry.activityGroupID = userID
+                tasks[index].entries.append(userEntry)
+                if turn.source != "mac" { addedRemoteNonMacTurn = true }
+            }
+
+            let replyBody = turn.state == "working" ? (turn.liveReply ?? turn.reply ?? "") : (turn.reply ?? "")
+            if !replyBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if let existingIdx = tasks[index].entries.firstIndex(where: { $0.id.lowercased() == assistantID }) {
+                    tasks[index].entries[existingIdx].body = replyBody
+                    tasks[index].entries[existingIdx].isStreaming = (turn.state == "working")
+                } else {
+                    let alreadyMatchingBody = tasks[index].entries.contains {
+                        $0.kind == .assistant && $0.body.trimmingCharacters(in: .whitespacesAndNewlines) == replyBody.trimmingCharacters(in: .whitespacesAndNewlines)
+                    }
+                    if !alreadyMatchingBody {
+                        let assistantEntry = TimelineEntry(
+                            id: assistantID,
+                            kind: .assistant,
+                            title: "Kolmogor",
+                            body: replyBody,
+                            timestamp: timestamp,
+                            isStreaming: turn.state == "working",
+                            activityGroupID: userID
+                        )
+                        tasks[index].entries.append(assistantEntry)
+                        if turn.source != "mac" { addedRemoteNonMacTurn = true }
+                    }
+                }
+            }
+
+            if let err = turn.error, !err.isEmpty,
+               !tasks[index].entries.contains(where: { $0.id.lowercased() == errorID }) {
+                tasks[index].entries.append(TimelineEntry(
+                    id: errorID,
+                    kind: .system,
+                    title: turn.state == "paused" ? "Paused" : "Workspace",
+                    body: err,
+                    timestamp: timestamp,
+                    activityGroupID: userID
+                ))
+            }
+        }
+
+        if let last = turns.last {
+            switch last.state {
+            case "working": tasks[index].status = .running
+            case "failed": tasks[index].status = .failed
+            case "completed": tasks[index].status = .completed
+            default: tasks[index].status = .waiting
+            }
+            if let ts = last.updatedAt {
+                tasks[index].updatedAt = max(tasks[index].updatedAt, Date(timeIntervalSince1970: Double(ts) / 1000.0))
+            }
+            if !last.prompt.isEmpty {
+                tasks[index].summary = last.prompt
+            }
+        }
+
+        if addedRemoteNonMacTurn || (remoteSyncedTaskIDs.contains(tasks[index].id) && tasks[index].runtimeThreadID == nil && !tasks[index].entries.isEmpty) {
+            remoteSyncNeedsContextHandoff.insert(tasks[index].id)
+        }
+        cacheConversation(for: tasks[index], agentID: agentID, chatID: chatID)
+    }
+
+    private func applyRemoteAgentDeleted(agentID: String, chatIds: [String]) {
+        let lowerAgent = agentID.lowercased()
+        let lowerChats = Set(chatIds.map { $0.lowercased() })
+        let matchingTaskIDs = tasks.filter { task in
+            let matchesProfile = workspaceTabs.agent(for: task)?.id.uuidString.lowercased() == lowerAgent
+            let matchesID = lowerChats.contains(task.id.lowercased())
+                || task.runtimeThreadID.map { lowerChats.contains($0.lowercased()) } == true
+            return matchesProfile || matchesID
+        }.map(\.id)
+
+        for taskID in matchingTaskIDs {
+            _ = try? deleteAgent(id: taskID, preserveInFlightTurn: false)
+            remoteSyncedTaskIDs.remove(taskID)
+            remoteSyncNeedsContextHandoff.remove(taskID)
+        }
+        var idsToMark = [lowerAgent] + Array(lowerChats)
+        idsToMark.append(contentsOf: matchingTaskIDs.map { $0.lowercased() })
+        workspaceWindows.primary.markAgentsDeleted(idsToMark)
+        for cid in lowerChats {
+            remoteSyncCache.conversations.removeValue(forKey: cid)
+            remoteSyncCache.agentIDByChatID.removeValue(forKey: cid)
+        }
+        saveWorkspace()
+    }
+
+    private func applyRemoteAgentStartedFresh(agent: RemoteSyncedAgent, previousChatId: String?, activeChatId: String) {
+        if let existingIndex = findLocalTask(agentID: agent.id, chatID: previousChatId, aliasID: nil) {
+            let old = tasks[existingIndex]
+            let lowerNew = activeChatId.lowercased()
+            if old.id.lowercased() != lowerNew && old.runtimeThreadID?.lowercased() != lowerNew {
+                let fresh = AgentTask(
+                    id: activeChatId,
+                    runtimeThreadID: nil,
+                    title: "Untitled task",
+                    summary: "",
+                    status: .draft,
+                    workspace: old.workspace,
+                    model: old.model,
+                    thinkingEffort: old.thinkingEffort
+                )
+                let owner = workspaceWindows.owner(of: .agent(old.id)) ?? workspaceTabs
+                let wasSelected = owner.selectedTaskID == old.id
+                tasks.insert(fresh, at: 0)
+                remoteSyncedTaskIDs.insert(fresh.id)
+                if !owner.order.contains(.agent(old.id)) {
+                    owner.open(.agent(old.id))
+                }
+                owner.startConversation(after: old, newID: fresh.id)
+                if wasSelected {
+                    workspaceWindows.withWindow(owner) {
+                        updateSelectedConversation(fresh.id, acknowledging: false)
+                    }
+                }
+            }
+        }
+        applyRemoteAgentSnapshot(agent, includeTurns: false)
+    }
+
+    private func applyRemoteTurnStarted(
+        agentID: String?,
+        chatID: String,
+        requestID: String,
+        prompt: String,
+        reply: String?,
+        model: String?
+    ) {
+        let index: Int
+        if let existing = findLocalTask(agentID: agentID, chatID: chatID) {
+            index = existing
+        } else {
+            let created = AgentTask(
+                id: chatID,
+                runtimeThreadID: nil,
+                title: String(prompt.prefix(80)),
+                summary: prompt,
+                status: .running,
+                updatedAt: .now,
+                workspace: "No workspace selected",
+                model: resolvedLocalModel(from: model),
+                thinkingEffort: defaultThinkingEffort,
+                entries: []
+            )
+            tasks.insert(created, at: 0)
+            remoteSyncedTaskIDs.insert(created.id)
+            if let agentID, let uuid = UUID(uuidString: agentID) {
+                let profile = SavedWorkspace.Agent(id: uuid, name: created.title)
+                workspaceTabs.setAgent(profile, for: created)
+            }
+            workspaceTabs.open(.agent(created.id), atEnd: false)
+            index = 0
+        }
+
+        let userID = "remote-user-\(requestID.lowercased())"
+        if !tasks[index].entries.contains(where: { $0.id.lowercased() == userID || $0.id.lowercased() == requestID.lowercased() }) {
+            var userEntry = TimelineEntry(id: userID, kind: .user, title: "You", body: prompt, timestamp: .now)
+            userEntry.activityGroupID = userID
+            tasks[index].entries.append(userEntry)
+        }
+        if let reply, !reply.isEmpty {
+            let assistantID = "remote-assistant-\(requestID.lowercased())"
+            if !tasks[index].entries.contains(where: { $0.id.lowercased() == assistantID }) {
+                tasks[index].entries.append(TimelineEntry(
+                    id: assistantID,
+                    kind: .assistant,
+                    title: "Kolmogor",
+                    body: reply,
+                    timestamp: .now,
+                    isStreaming: true,
+                    activityGroupID: userID
+                ))
+            }
+        }
+        tasks[index].status = .running
+        tasks[index].summary = prompt
+        tasks[index].updatedAt = .now
+        if tasks[index].title == "Untitled task" || tasks[index].title == "New agent" {
+            tasks[index].title = String(prompt.prefix(80))
+        }
+        remoteSyncNeedsContextHandoff.insert(tasks[index].id)
+        if selectedTaskID == tasks[index].id {
+            selectedEntryID = tasks[index].entries.last?.id
+        }
+        if let agentID {
+            remoteSyncCache.agentIDByChatID[chatID.lowercased()] = agentID.lowercased()
+            remoteSyncCache.serverChatIDByLocalKey[tasks[index].id.lowercased()] = chatID.lowercased()
+            cacheConversation(for: tasks[index], agentID: agentID, chatID: chatID)
+        }
+    }
+
+    private func applyRemoteTurnDelta(
+        agentID: String?,
+        chatID: String,
+        requestID: String,
+        delta: String,
+        fullText: String
+    ) {
+        guard let index = findLocalTask(agentID: agentID, chatID: chatID) else { return }
+        let taskID = tasks[index].id
+        let assistantID = "remote-assistant-\(requestID.lowercased())"
+        let userID = "remote-user-\(requestID.lowercased())"
+
+        if let anchor = replyAnchor[taskID],
+           anchor.item == assistantID,
+           taskStorage[index].entries.indices.contains(anchor.index),
+           taskStorage[index].entries[anchor.index].id == assistantID,
+           taskStorage[index].entries[anchor.index].isStreaming,
+           !delta.isEmpty {
+            let current = taskStorage[index].entries[anchor.index].body
+            let nextDelta = !fullText.isEmpty && fullText.hasPrefix(current)
+                ? String(fullText.dropFirst(current.count))
+                : delta
+            if !nextDelta.isEmpty {
+                let offset = current.utf8.count
+                taskStorage[index].entries[anchor.index].body.append(contentsOf: nextDelta)
+                taskStorage[index].updatedAt = .now
+                replyAppends.send(.init(task: taskID, item: assistantID, text: nextDelta, index: anchor.index, offset: offset))
+                return
+            }
+        }
+
+        let slot: Int
+        if let entryIndex = tasks[index].entries.firstIndex(where: { $0.id.lowercased() == assistantID }) {
+            let existingBody = tasks[index].entries[entryIndex].body
+            tasks[index].entries[entryIndex].body = !fullText.isEmpty ? fullText : (existingBody + delta)
+            tasks[index].entries[entryIndex].isStreaming = true
+            slot = entryIndex
+        } else {
+            let initial = !fullText.isEmpty ? fullText : delta
+            guard !initial.isEmpty else { return }
+            slot = tasks[index].entries.count
+            tasks[index].entries.append(TimelineEntry(
+                id: assistantID,
+                kind: .assistant,
+                title: "Kolmogor",
+                body: initial,
+                timestamp: .now,
+                isStreaming: true,
+                activityGroupID: userID
+            ))
+        }
+        tasks[index].status = .running
+        tasks[index].updatedAt = .now
+        if selectedTaskID == taskID { selectedEntryID = assistantID }
+        if !taskStorage[index].entries[slot].body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            replyAnchor[taskID] = (assistantID, slot)
+        }
+    }
+
+    private func applyRemoteTurnSettled(
+        agentID: String?,
+        chatID: String,
+        requestID: String,
+        prompt: String,
+        reply: String?,
+        error: String?,
+        state: String,
+        model: String?
+    ) {
+        if findLocalTask(agentID: agentID, chatID: chatID) == nil {
+            applyRemoteTurnStarted(agentID: agentID, chatID: chatID, requestID: requestID, prompt: prompt, reply: nil, model: model)
+        }
+        guard let index = findLocalTask(agentID: agentID, chatID: chatID) else { return }
+        let taskID = tasks[index].id
+        replyAnchor.removeValue(forKey: taskID)
+        let userID = "remote-user-\(requestID.lowercased())"
+        let assistantID = "remote-assistant-\(requestID.lowercased())"
+        let errorID = "remote-error-\(requestID.lowercased())"
+
+        if !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           !tasks[index].entries.contains(where: { $0.id.lowercased() == userID || $0.id.lowercased() == requestID.lowercased() }) {
+            var userEntry = TimelineEntry(id: userID, kind: .user, title: "You", body: prompt, timestamp: .now)
+            userEntry.activityGroupID = userID
+            tasks[index].entries.append(userEntry)
+        }
+
+        if let reply, !reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if let entryIdx = tasks[index].entries.firstIndex(where: { $0.id.lowercased() == assistantID }) {
+                tasks[index].entries[entryIdx].body = reply
+                tasks[index].entries[entryIdx].isStreaming = false
+            } else {
+                tasks[index].entries.append(TimelineEntry(
+                    id: assistantID,
+                    kind: .assistant,
+                    title: "Kolmogor",
+                    body: reply,
+                    timestamp: .now,
+                    isStreaming: false,
+                    activityGroupID: userID
+                ))
+            }
+        } else if let entryIdx = tasks[index].entries.firstIndex(where: { $0.id.lowercased() == assistantID }) {
+            tasks[index].entries[entryIdx].isStreaming = false
+        }
+
+        if let error, !error.isEmpty,
+           !tasks[index].entries.contains(where: { $0.id.lowercased() == errorID }) {
+            tasks[index].entries.append(TimelineEntry(
+                id: errorID,
+                kind: .system,
+                title: state == "paused" ? "Paused" : "Workspace",
+                body: error,
+                timestamp: .now,
+                activityGroupID: userID
+            ))
+        }
+
+        switch state {
+        case "completed": tasks[index].status = .completed
+        case "failed": tasks[index].status = .failed
+        default: tasks[index].status = .waiting
+        }
+        tasks[index].updatedAt = .now
+        remoteSyncNeedsContextHandoff.insert(taskID)
+        if selectedTaskID == taskID {
+            selectedEntryID = tasks[index].entries.last?.id
+        }
+        if let agentID = agentID ?? remoteSyncCache.agentIDByChatID[chatID.lowercased()] {
+            cacheConversation(for: tasks[index], agentID: agentID, chatID: chatID)
+        }
+    }
+
+    private func hydrateRemoteConversation(agentID: String, chatID: String) async {
+        guard let transport = agentSyncTransport, !isShuttingDown else { return }
+        guard let response = try? await transport.fetchConversation(agentID: agentID, chatID: chatID) else { return }
+        guard !Task.isCancelled, !isShuttingDown else { return }
+        withRemoteSyncSuppression {
+            applyRemoteAgentSnapshot(response.agent, includeTurns: false)
+            if let idx = findLocalTask(agentID: agentID, chatID: chatID) {
+                mergeRemoteTurns(response.chat.turns, intoTaskAt: idx, agentID: agentID, chatID: chatID)
+            }
+        }
+        persistRemoteSyncCache()
+    }
+
+    // MARK: - Outbound Mirroring (Mac -> Server -> Phone)
+
+    func resolveSyncIdentity(for task: AgentTask) -> (agentID: String, chatID: String, aliasID: String?) {
+        let lowerTaskID = task.id.lowercased()
+        let lowerThreadID = task.runtimeThreadID?.lowercased()
+
+        let existingServerChat = lowerThreadID.flatMap { remoteSyncCache.serverChatIDByLocalKey[$0] }
+            ?? remoteSyncCache.serverChatIDByLocalKey[lowerTaskID]
+        let canonicalChatID: String
+        if let existingServerChat {
+            canonicalChatID = existingServerChat
+        } else if let rt = task.runtimeThreadID, let uuid = UUID(uuidString: rt) {
+            canonicalChatID = uuid.uuidString.lowercased()
+        } else if let uuid = UUID(uuidString: task.id) {
+            canonicalChatID = uuid.uuidString.lowercased()
+        } else {
+            canonicalChatID = UUID().uuidString.lowercased()
+        }
+
+        let agentID: String
+        if let profile = workspaceTabs.agent(for: task) {
+            agentID = profile.id.uuidString.lowercased()
+        } else if let mapped = remoteSyncCache.agentIDByChatID[canonicalChatID] {
+            agentID = mapped
+        } else {
+            let uuid = UUID(uuidString: canonicalChatID) ?? UUID()
+            agentID = uuid.uuidString.lowercased()
+            let fallbackName = (task.title == "Untitled task" || task.title.isEmpty) ? "New agent" : task.title
+            let createdProfile = SavedWorkspace.Agent(id: uuid, name: fallbackName)
+            workspaceTabs.setAgent(createdProfile, for: task)
+        }
+
+        remoteSyncCache.serverChatIDByLocalKey[lowerTaskID] = canonicalChatID
+        if let lowerThreadID {
+            remoteSyncCache.serverChatIDByLocalKey[lowerThreadID] = canonicalChatID
+        }
+        remoteSyncCache.agentIDByChatID[canonicalChatID] = agentID
+
+        let alias: String? = (lowerThreadID != nil && lowerThreadID != canonicalChatID) ? lowerThreadID : nil
+        return (agentID: agentID, chatID: canonicalChatID, aliasID: alias)
+    }
+
+    private func enqueueOutboundSync(key: String, operation: @escaping @MainActor () async -> Void) {
+        let previous = remoteSyncOutboundTasks[key]
+        remoteSyncOutboundTasks[key] = Task { @MainActor [weak self] in
+            _ = await previous?.value
+            guard let self, !Task.isCancelled, !self.isShuttingDown else { return }
+            await operation()
+        }
+    }
+
+    func syncAgentProfileToServer(taskID: String, includeAvatar: Bool = true) {
+        guard !isApplyingRemoteSync, let transport = agentSyncTransport, !isShuttingDown,
+              let task = resolveAgentTask(id: taskID) else { return }
+        let profile = workspaceTabs.agent(for: task)
+        let identity = resolveSyncIdentity(for: task)
+        let payload = makeAgentUpsertPayload(for: task, profile: profile, identity: identity, includeAvatar: includeAvatar)
+        persistRemoteSyncCache()
+        enqueueOutboundSync(key: "agent:\(identity.agentID)") { [weak self] in
+            guard let self else { return }
+            do {
+                let res = try await transport.upsertAgent(agentID: identity.agentID, payload: payload)
+                if let seq = res.syncSeq, seq > self.remoteSyncCache.lastSyncSeq {
+                    self.remoteSyncCache.lastSyncSeq = seq
+                }
+            } catch {
+                Self.remoteSyncLog.debug("outbound agent upsert skipped")
+            }
+        }
+    }
+
+    func syncStartFreshToServer(oldTask: AgentTask, newTask: AgentTask) {
+        guard !isApplyingRemoteSync, let transport = agentSyncTransport, !isShuttingDown else { return }
+        let profile = workspaceTabs.agent(for: newTask) ?? workspaceTabs.agent(for: oldTask)
+        let agentID = (profile?.id ?? UUID(uuidString: oldTask.id) ?? UUID()).uuidString.lowercased()
+        let newChatID = (UUID(uuidString: newTask.id) ?? UUID()).uuidString.lowercased()
+        remoteSyncCache.serverChatIDByLocalKey[newTask.id.lowercased()] = newChatID
+        remoteSyncCache.agentIDByChatID[newChatID] = agentID
+        persistRemoteSyncCache()
+        let title = profile?.name ?? newTask.title
+        let model = newTask.model
+        enqueueOutboundSync(key: "agent:\(agentID)") { [weak self] in
+            guard let self else { return }
+            do {
+                let res = try await transport.startFresh(agentID: agentID, newChatID: newChatID, title: title, model: model)
+                if let seq = res.syncSeq, seq > self.remoteSyncCache.lastSyncSeq {
+                    self.remoteSyncCache.lastSyncSeq = seq
+                }
+            } catch {
+                Self.remoteSyncLog.debug("outbound start-fresh skipped")
+            }
+        }
+    }
+
+    func syncDeleteAgentToServer(agentID: String) {
+        guard !isApplyingRemoteSync, let transport = agentSyncTransport, !isShuttingDown else { return }
+        let lower = agentID.lowercased()
+        enqueueOutboundSync(key: "agent:\(lower)") {
+            _ = try? await transport.deleteAgent(agentID: lower)
+        }
+    }
+
+    func syncChatRebindToServer(taskID: String, draftID: String, threadID: String) {
+        guard !isApplyingRemoteSync, let transport = agentSyncTransport, !isShuttingDown,
+              let task = tasks.first(where: { $0.id == taskID }) else { return }
+        let identity = resolveSyncIdentity(for: task)
+        let lowerThread = threadID.lowercased()
+        remoteSyncCache.serverChatIDByLocalKey[lowerThread] = identity.chatID
+        persistRemoteSyncCache()
+        guard lowerThread != identity.chatID else { return }
+        enqueueOutboundSync(key: "agent:\(identity.agentID)") {
+            _ = try? await transport.rebindChat(agentID: identity.agentID, chatID: identity.chatID, aliasID: lowerThread)
+        }
+    }
+
+    func mirrorLocalTurnStarted(taskID: AgentTask.ID, requestID: String, prompt: String, model: String) {
+        guard !isApplyingRemoteSync, let transport = agentSyncTransport, !isShuttingDown,
+              let task = tasks.first(where: { $0.id == taskID }) else { return }
+        let profile = workspaceTabs.agent(for: task)
+        let identity = resolveSyncIdentity(for: task)
+        let normalizedRequest = (UUID(uuidString: requestID) ?? UUID()).uuidString.lowercased()
+        activeMirroredTurns[taskID]?.pendingDeltaTask?.cancel()
+        activeMirroredTurns[taskID] = ActiveMirroredTurn(
+            agentID: identity.agentID,
+            chatID: identity.chatID,
+            requestID: normalizedRequest,
+            prompt: prompt,
+            model: model
+        )
+        persistRemoteSyncCache()
+
+        let payload = RemoteMirrorTurnStartPayload(
+            request: normalizedRequest,
+            prompt: prompt,
+            reply: nil,
+            error: nil,
+            state: "working",
+            model: model,
+            source: "mac",
+            title: task.title == "Untitled task" ? String(prompt.prefix(80)) : task.title,
+            agentName: profile?.name,
+            instructions: profile?.instructions,
+            updatedAt: Int64(Date.now.timeIntervalSince1970 * 1000),
+            clientId: transport.clientID
+        )
+        enqueueOutboundSync(key: "turn:\(identity.chatID)") {
+            _ = try? await transport.mirrorTurnStart(agentID: identity.agentID, chatID: identity.chatID, payload: payload)
+        }
+    }
+
+    func mirrorLocalTurnDelta(taskID: AgentTask.ID, delta: String, fullText: String) {
+        guard !isApplyingRemoteSync, let transport = agentSyncTransport, !isShuttingDown,
+              var active = activeMirroredTurns[taskID] else { return }
+        active.latestReply = fullText
+        let now = ContinuousClock.now
+        let shouldPushNow: Bool
+        if let last = active.lastStreamPush {
+            shouldPushNow = (now - last) >= .milliseconds(150)
+        } else {
+            shouldPushNow = true
+        }
+        if shouldPushNow {
+            active.lastStreamPush = now
+            active.pendingDeltaTask?.cancel()
+            active.pendingDeltaTask = nil
+            activeMirroredTurns[taskID] = active
+            let payload = RemoteMirrorTurnUpdatePayload(
+                delta: delta,
+                reply: fullText,
+                error: nil,
+                state: "working",
+                model: active.model,
+                clientId: transport.clientID
+            )
+            enqueueOutboundSync(key: "turn:\(active.chatID)") {
+                _ = try? await transport.mirrorTurnUpdate(
+                    agentID: active.agentID,
+                    chatID: active.chatID,
+                    requestID: active.requestID,
+                    payload: payload
+                )
+            }
+        } else {
+            active.pendingDeltaTask?.cancel()
+            active.pendingDeltaTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(160))
+                guard let self, !Task.isCancelled, !self.isShuttingDown,
+                      var latest = self.activeMirroredTurns[taskID] else { return }
+                latest.lastStreamPush = .now
+                latest.pendingDeltaTask = nil
+                self.activeMirroredTurns[taskID] = latest
+                let payload = RemoteMirrorTurnUpdatePayload(
+                    delta: nil,
+                    reply: latest.latestReply,
+                    error: nil,
+                    state: "working",
+                    model: latest.model,
+                    clientId: transport.clientID
+                )
+                self.enqueueOutboundSync(key: "turn:\(latest.chatID)") {
+                    _ = try? await transport.mirrorTurnUpdate(
+                        agentID: latest.agentID,
+                        chatID: latest.chatID,
+                        requestID: latest.requestID,
+                        payload: payload
+                    )
+                }
+            }
+            activeMirroredTurns[taskID] = active
+        }
+    }
+
+    func observeLocalAssistantEntry(taskID: AgentTask.ID, body: String) {
+        guard var active = activeMirroredTurns[taskID], !body.isEmpty else { return }
+        active.latestReply = body
+        activeMirroredTurns[taskID] = active
+    }
+
+    func mirrorLocalTurnFinished(taskID: AgentTask.ID, status: TaskStatus, explicitError: String? = nil) {
+        guard !isApplyingRemoteSync, let transport = agentSyncTransport, !isShuttingDown,
+              let active = activeMirroredTurns.removeValue(forKey: taskID) else { return }
+        active.pendingDeltaTask?.cancel()
+
+        let task = tasks.first(where: { $0.id == taskID })
+        let finalReply: String? = {
+            if !active.latestReply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return active.latestReply
+            }
+            if let lastAssistant = task?.entries.last(where: { $0.kind == .assistant && !$0.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) {
+                return lastAssistant.body
+            }
+            return nil
+        }()
+        let finalError: String? = explicitError ?? (status == .failed
+            ? task?.entries.last(where: { $0.kind == .system })?.body ?? "The agent failed to complete this reply."
+            : nil)
+        let wireState: String
+        switch status {
+        case .completed: wireState = finalReply != nil ? "completed" : "interrupted"
+        case .failed: wireState = "failed"
+        default: wireState = "interrupted"
+        }
+
+        let payload = RemoteMirrorTurnUpdatePayload(
+            delta: nil,
+            reply: finalReply,
+            error: finalError,
+            state: wireState,
+            model: task?.model ?? active.model,
+            clientId: transport.clientID
+        )
+        enqueueOutboundSync(key: "turn:\(active.chatID)") {
+            _ = try? await transport.mirrorTurnUpdate(
+                agentID: active.agentID,
+                chatID: active.chatID,
+                requestID: active.requestID,
+                payload: payload
+            )
+        }
+    }
+
+    // MARK: - Context Handoff When Continuing a Phone Conversation on Mac
+
+    func needsRemoteSyncContextHandoff(for task: AgentTask) -> Bool {
+        if remoteSyncNeedsContextHandoff.contains(task.id) { return true }
+        return remoteSyncedTaskIDs.contains(task.id) && task.runtimeThreadID == nil && !task.entries.isEmpty
+    }
+
+    func prepareRemoteSyncContextHandoff(taskIndex index: Int, userText: String) -> (backendTaskID: String, displayPrompt: String, wirePrompt: String) {
+        let task = tasks[index]
+        let taskID = task.id
+        let agentInstructions = workspaceTabs.agent(for: task)?.instructions ?? ""
+        let targetLabel = modelDisplayLabel(for: task.model)
+        let budget = ModelSwitchCompatibility.handoffByteBudget(for: task.model, apiProviders: apiProviders)
+
+        let wirePrompt = ModelSwitchHandoff.buildWirePrompt(
+            userPrompt: userText,
+            priorEntries: task.entries,
+            previousModelLabel: "Kolmogor Sync",
+            targetModelLabel: targetLabel,
+            agentInstructions: agentInstructions,
+            byteBudget: budget
+        )
+        let nextBackendID: String
+        if task.runtimeThreadID != nil {
+            let fresh = UUID().uuidString.lowercased()
+            backendTaskIDByTask[taskID] = fresh
+            taskIDByBackendTaskID[fresh] = taskID
+            tasks[index].runtimeThreadID = nil
+            nextBackendID = fresh
+        } else {
+            nextBackendID = backendTaskID(for: taskID)
+        }
+        remoteSyncNeedsContextHandoff.remove(taskID)
+        return (backendTaskID: nextBackendID, displayPrompt: userText, wirePrompt: wirePrompt)
+    }
+
+    // MARK: - Preserving Remote-Only Tasks Across Local Runtime Snapshots
+
+    func remoteOnlyTasksPreserved(over localTasks: [AgentTask]) -> [AgentTask] {
+        let deleted = workspaceWindows.primary.deletedAgentIDs
+        let localIDs = Set(localTasks.flatMap { [$0.id.lowercased(), $0.runtimeThreadID?.lowercased()].compactMap { $0 } })
+        return tasks.filter { task in
+            guard remoteSyncedTaskIDs.contains(task.id) else { return false }
+            guard !task.matchesAnyAgentID(in: deleted) else { return false }
+            return !localIDs.contains(task.id.lowercased())
+                && task.runtimeThreadID.map { !localIDs.contains($0.lowercased()) } != false
+        }
+    }
+
+    // MARK: - Opening Archived Server Conversations on Mac
+
+    func openRemoteArchivedConversation(taskID: String, conversationID: String) {
+        guard let transport = agentSyncTransport, !isShuttingDown,
+              let task = resolveAgentTask(id: taskID) else { return }
+        let identity = resolveSyncIdentity(for: task)
+        Task { @MainActor [weak self] in
+            guard let self, !self.isShuttingDown else { return }
+            do {
+                let res = try await transport.fetchConversation(agentID: identity.agentID, chatID: conversationID)
+                guard !self.isShuttingDown else { return }
+                self.withRemoteSyncSuppression {
+                    let existingIdx = self.tasks.firstIndex { $0.id.lowercased() == conversationID.lowercased() }
+                    let idx: Int
+                    if let existingIdx {
+                        idx = existingIdx
+                    } else {
+                        let archivedTask = AgentTask(
+                            id: res.chat.id,
+                            runtimeThreadID: nil,
+                            title: res.chat.title,
+                            summary: res.chat.turns.last?.prompt ?? res.chat.title,
+                            status: .completed,
+                            updatedAt: .now,
+                            workspace: task.workspace,
+                            model: self.resolvedLocalModel(from: res.chat.model),
+                            thinkingEffort: self.defaultThinkingEffort,
+                            entries: []
+                        )
+                        self.tasks.append(archivedTask)
+                        self.remoteSyncedTaskIDs.insert(archivedTask.id)
+                        idx = self.tasks.count - 1
+                    }
+                    self.mergeRemoteTurns(res.chat.turns, intoTaskAt: idx, agentID: identity.agentID, chatID: res.chat.id)
+                    self.selectTask(self.tasks[idx].id)
+                }
+            } catch {
+                Self.remoteSyncLog.debug("archived remote conversation load failed")
+            }
+        }
+    }
+
+    // MARK: - Helpers
+
+    private func makeAgentUpsertPayload(
+        for task: AgentTask,
+        profile: SavedWorkspace.Agent?,
+        identity: (agentID: String, chatID: String, aliasID: String?),
+        includeAvatar: Bool
+    ) -> RemoteAgentUpsertPayload {
+        let avatarDataURL: String? = includeAvatar
+            ? profile?.avatarFile.flatMap { encodeAvatarDataURL(filename: $0) }
+            : nil
+        let name = profile?.name ?? (task.title == "Untitled task" || task.title.isEmpty ? "New agent" : task.title)
+        let historyItems = (profile?.history ?? []).map {
+            RemoteAgentUpsertPayload.HistoryItem(id: $0.id.lowercased(), title: $0.title)
+        }
+        return RemoteAgentUpsertPayload(
+            name: name,
+            instructions: profile?.instructions ?? "",
+            avatarDataUrl: avatarDataURL,
+            includeAvatarField: includeAvatar,
+            activeChatId: identity.chatID,
+            activeChatAlias: identity.aliasID,
+            model: task.model,
+            title: task.title == "Untitled task" ? name : task.title,
+            updatedAt: Int64(task.updatedAt.timeIntervalSince1970 * 1000),
+            history: historyItems.isEmpty ? nil : historyItems,
+            clientId: agentSyncTransport?.clientID
+        )
+    }
+
+    private func encodeAvatarDataURL(filename: String) -> String? {
+        guard let data = agentAvatarStore.data(forFilename: filename), !data.isEmpty else { return nil }
+        let encoded = "data:image/png;base64," + data.base64EncodedString()
+        guard encoded.utf8.count <= 250_000 else { return nil }
+        return encoded
+    }
+
+    private func extractBackfillTurns(from task: AgentTask, excludingRequests: Set<String>) -> [RemoteBackfillTurnItem] {
+        var result: [RemoteBackfillTurnItem] = []
+        var currentPrompt: String?
+        var currentRequestID: String?
+        var currentReplies: [String] = []
+        var currentError: String?
+        var currentTimestamp: Date = task.updatedAt
+
+        func flush() {
+            guard let prompt = currentPrompt, let reqID = currentRequestID else { return }
+            let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+            let replyText = currentReplies.joined(separator: "\n\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedPrompt.isEmpty || !replyText.isEmpty else { return }
+            let uuidKey = deterministicUUID(from: "\(task.id.lowercased()):\(reqID.lowercased())")
+            guard !excludingRequests.contains(uuidKey), !excludingRequests.contains(reqID.lowercased()) else { return }
+            let state = !replyText.isEmpty ? "completed" : (currentError != nil ? "failed" : "interrupted")
+            result.append(RemoteBackfillTurnItem(
+                request: UUID(uuidString: reqID)?.uuidString.lowercased() ?? uuidKey,
+                prompt: prompt,
+                reply: replyText.isEmpty ? nil : replyText,
+                error: replyText.isEmpty ? currentError : nil,
+                state: state,
+                model: task.model,
+                updatedAt: Int64(currentTimestamp.timeIntervalSince1970 * 1000)
+            ))
+        }
+
+        for entry in task.entries where !entry.isStreaming {
+            switch entry.kind {
+            case .user:
+                flush()
+                currentPrompt = entry.body
+                currentRequestID = entry.id.hasPrefix("remote-user-")
+                    ? String(entry.id.dropFirst("remote-user-".count))
+                    : entry.id
+                currentReplies = []
+                currentError = nil
+                currentTimestamp = entry.timestamp
+            case .assistant:
+                if currentPrompt != nil && !entry.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    currentReplies.append(entry.body)
+                    currentTimestamp = max(currentTimestamp, entry.timestamp)
+                }
+            case .system:
+                if currentPrompt != nil && !entry.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    currentError = entry.body
+                }
+            case .reasoning, .tool:
+                break
+            }
+        }
+        flush()
+        return Array(result.suffix(100))
+    }
+
+    private func deterministicUUID(from input: String) -> String {
+        // Stable UUIDv4-formatted hash so repeated Mac backfills deduplicate cleanly on the server.
+        var hash = [UInt8](repeating: 0, count: 16)
+        let bytes = Array(input.utf8)
+        for (i, b) in bytes.enumerated() {
+            hash[i % 16] = hash[i % 16] &+ b &+ UInt8(truncatingIfNeeded: i &* 31)
+            hash[(i + 7) % 16] ^= b &* 17
+        }
+        hash[6] = (hash[6] & 0x0F) | 0x40
+        hash[8] = (hash[8] & 0x3F) | 0x80
+        let hex = hash.map { String(format: "%02x", $0) }.joined()
+        let a = hex.prefix(8)
+        let b = hex.dropFirst(8).prefix(4)
+        let c = hex.dropFirst(12).prefix(4)
+        let d = hex.dropFirst(16).prefix(4)
+        let e = hex.dropFirst(20).prefix(12)
+        return "\(a)-\(b)-\(c)-\(d)-\(e)"
+    }
+
+    private func resolvedLocalModel(from remoteModel: String?) -> String {
+        guard let remoteModel, !remoteModel.isEmpty else { return defaultModel }
+        if modelOptions.contains(where: { $0.id == remoteModel }) { return remoteModel }
+        return defaultModel
+    }
+
+    private func cacheConversation(for task: AgentTask, agentID: String, chatID: String) {
+        remoteSyncCache.conversations[chatID.lowercased()] = SyncedAgentLocalStore.CachedConversation(
+            agentID: agentID.lowercased(),
+            chatID: chatID.lowercased(),
+            title: task.title,
+            model: task.model,
+            updatedAt: task.updatedAt.timeIntervalSince1970,
+            needsLocalContextHandoff: remoteSyncNeedsContextHandoff.contains(task.id),
+            entries: task.entries
+        )
+    }
+}

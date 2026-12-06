@@ -189,6 +189,7 @@ extension AppState {
             updateSelectedConversation(task.id, acknowledging: false)
         }
         saveWorkspace()
+        syncAgentProfileToServer(taskID: task.id)
         return AgentManagementSummary(
             id: task.id,
             name: profile.name,
@@ -302,6 +303,7 @@ extension AppState {
             }
         }
         saveWorkspace()
+        syncStartFreshToServer(oldTask: old, newTask: fresh)
         let profile = owner.agent(for: fresh)
         let name = profile?.name ?? "New agent"
         let avatarFile = profile?.avatarFile
@@ -347,6 +349,7 @@ extension AppState {
             workspaceTabs.setAgent(profile, forKey: target.profileKey)
         }
         saveWorkspace()
+        if let task = target.task { syncAgentProfileToServer(taskID: task.id, includeAvatar: false) }
         return AgentManagementSummary(
             id: target.task?.id ?? target.savedChat?.id ?? id,
             name: profile.name,
@@ -384,6 +387,7 @@ extension AppState {
             agentAvatarStore.delete(filename: previous)
         }
         saveWorkspace()
+        if let task = target.task { syncAgentProfileToServer(taskID: task.id, includeAvatar: true) }
         return AgentManagementSummary(
             id: target.task?.id ?? target.savedChat?.id ?? id,
             name: profile.name,
@@ -415,6 +419,7 @@ extension AppState {
         }
         agentAvatarStore.delete(filename: previous)
         saveWorkspace()
+        if let task = target.task { syncAgentProfileToServer(taskID: task.id, includeAvatar: true) }
         return AgentManagementSummary(
             id: target.task?.id ?? target.savedChat?.id ?? id,
             name: profile.name,
@@ -444,6 +449,9 @@ extension AppState {
         }
         agentAvatarStore.delete(filename: profile?.avatarFile)
         if let profile { agentMemory.delete(profile.id) }
+        let remoteDeleteAgentID = profile?.id.uuidString.lowercased()
+            ?? remoteSyncCache.agentIDByChatID[canonicalID.lowercased()]
+            ?? (UUID(uuidString: canonicalID)?.uuidString.lowercased())
 
         if let runtime = conversationRuntime {
             if !preserveInFlightTurn, let task = target.task, isBusy(taskID: task.id) {
@@ -500,6 +508,9 @@ extension AppState {
             updateSelectedConversation(nextID, acknowledging: false)
         }
         saveWorkspace()
+        if let remoteDeleteAgentID {
+            syncDeleteAgentToServer(agentID: remoteDeleteAgentID)
+        }
         return canonicalID
     }
 

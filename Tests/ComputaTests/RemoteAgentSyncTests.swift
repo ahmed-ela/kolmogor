@@ -1,0 +1,477 @@
+import Combine
+import Foundation
+import XCTest
+@testable import Computa
+
+final class RemoteAgentSyncTests: XCTestCase {
+    private final class MockEventConnection: RemoteAgentEventConnection, @unchecked Sendable {
+        private let lock = NSLock()
+        private var _closed = false
+        var isClosed: Bool { lock.withLock { _closed } }
+        func close() { lock.withLock { _closed = true } }
+    }
+
+    @MainActor
+    private final class InertCookieStore: WorkspaceAccountCookieStore {
+        func sessionCookieHeader(for origin: URL) async -> String? { nil }
+        func storeSessionCookie(_ cookie: HTTPCookie) async {}
+        func clearSessionCookie(for origin: URL) async {}
+    }
+
+    @MainActor
+    private func makeTestAccountController() -> WorkspaceAccountController {
+        WorkspaceAccountController(cookieStore: InertCookieStore(), onSessionMutated: {})
+    }
+
+    private final class MockAgentSyncTransport: RemoteAgentSyncTransport, @unchecked Sendable {
+        struct MirrorStartCall: Sendable {
+            let agentID: String
+            let chatID: String
+            let request: String
+            let prompt: String
+            let state: String
+        }
+        struct MirrorUpdateCall: Sendable {
+            let agentID: String
+            let chatID: String
+            let requestID: String
+            let delta: String?
+            let reply: String?
+            let error: String?
+            let state: String?
+        }
+
+        let clientID: String
+        private let lock = NSLock()
+        private var _fetchAgentsResponse: RemoteAgentListResponse
+        private var _conversations: [String: RemoteAgentConversationResponse] = [:]
+        private var _upsertedAgentIDs: [String] = []
+        private var _startFreshCalls: [(agentID: String, newChatID: String?)] = []
+        private var _deletedAgentIDs: [String] = []
+        private var _rebindCalls: [(agentID: String, chatID: String, aliasID: String)] = []
+        private var _mirrorStarts: [MirrorStartCall] = []
+        private var _mirrorUpdates: [MirrorUpdateCall] = []
+        private var _backfills: [(agentID: String, chatID: String, turnCount: Int)] = []
+        private var _frameHandler: (@Sendable (RemoteAgentSyncFrame) -> Void)?
+        private var _closeHandler: (@Sendable (RemoteAgentSyncError?) -> Void)?
+        private var _connection: MockEventConnection?
+
+        init(
+            clientID: String = "mac-test-client",
+            agents: [RemoteSyncedAgent] = [],
+            syncSeq: Int64 = 10
+        ) {
+            self.clientID = clientID
+            self._fetchAgentsResponse = RemoteAgentListResponse(agents: agents, syncSeq: syncSeq)
+        }
+
+        var upsertedAgentIDs: [String] { lock.withLock { _upsertedAgentIDs } }
+        var startFreshCalls: [(agentID: String, newChatID: String?)] { lock.withLock { _startFreshCalls } }
+        var deletedAgentIDs: [String] { lock.withLock { _deletedAgentIDs } }
+        var rebindCalls: [(agentID: String, chatID: String, aliasID: String)] { lock.withLock { _rebindCalls } }
+        var mirrorStarts: [MirrorStartCall] { lock.withLock { _mirrorStarts } }
+        var mirrorUpdates: [MirrorUpdateCall] { lock.withLock { _mirrorUpdates } }
+        var backfills: [(agentID: String, chatID: String, turnCount: Int)] { lock.withLock { _backfills } }
+
+        func setConversation(_ response: RemoteAgentConversationResponse, for chatID: String) {
+            lock.withLock { _conversations[chatID.lowercased()] = response }
+        }
+
+        func emit(_ frame: RemoteAgentSyncFrame) {
+            let handler = lock.withLock { _frameHandler }
+            handler?(frame)
+        }
+
+        func fetchAgents(includeDeleted _: Bool, includeTurns _: Bool) async throws -> RemoteAgentListResponse {
+            lock.withLock { _fetchAgentsResponse }
+        }
+
+        func fetchConversation(agentID _: String, chatID: String) async throws -> RemoteAgentConversationResponse {
+            if let hit = lock.withLock({ _conversations[chatID.lowercased()] }) {
+                return hit
+            }
+            throw RemoteAgentSyncError.invalidResponse(404)
+        }
+
+        func upsertAgent(agentID: String, payload _: RemoteAgentUpsertPayload) async throws -> RemoteAgentMutationResponse {
+            lock.withLock { _upsertedAgentIDs.append(agentID.lowercased()) }
+            return RemoteAgentMutationResponse(agent: nil, previousChatId: nil, activeChatId: nil, skippedDeleted: false, syncSeq: 11)
+        }
+
+        func startFresh(agentID: String, newChatID: String?, title _: String?, model _: String?) async throws -> RemoteAgentMutationResponse {
+            lock.withLock { _startFreshCalls.append((agentID.lowercased(), newChatID?.lowercased())) }
+            return RemoteAgentMutationResponse(agent: nil, previousChatId: nil, activeChatId: newChatID, skippedDeleted: false, syncSeq: 12)
+        }
+
+        func deleteAgent(agentID: String) async throws {
+            lock.withLock { _deletedAgentIDs.append(agentID.lowercased()) }
+        }
+
+        func rebindChat(agentID: String, chatID: String, aliasID: String) async throws {
+            lock.withLock { _rebindCalls.append((agentID.lowercased(), chatID.lowercased(), aliasID.lowercased())) }
+        }
+
+        func mirrorTurnStart(agentID: String, chatID: String, payload: RemoteMirrorTurnStartPayload) async throws {
+            lock.withLock {
+                _mirrorStarts.append(MirrorStartCall(
+                    agentID: agentID.lowercased(),
+                    chatID: chatID.lowercased(),
+                    request: payload.request.lowercased(),
+                    prompt: payload.prompt,
+                    state: payload.state
+                ))
+            }
+        }
+
+        func mirrorTurnUpdate(agentID: String, chatID: String, requestID: String, payload: RemoteMirrorTurnUpdatePayload) async throws {
+            lock.withLock {
+                _mirrorUpdates.append(MirrorUpdateCall(
+                    agentID: agentID.lowercased(),
+                    chatID: chatID.lowercased(),
+                    requestID: requestID.lowercased(),
+                    delta: payload.delta,
+                    reply: payload.reply,
+                    error: payload.error,
+                    state: payload.state
+                ))
+            }
+        }
+
+        func backfillTurns(agentID: String, chatID: String, payload: RemoteBackfillPayload) async throws {
+            lock.withLock {
+                _backfills.append((agentID.lowercased(), chatID.lowercased(), payload.turns.count))
+            }
+        }
+
+        func openEventStream(
+            sinceSeq _: Int64,
+            onFrame: @escaping @Sendable (RemoteAgentSyncFrame) -> Void,
+            onClose: @escaping @Sendable (RemoteAgentSyncError?) -> Void
+        ) async throws -> any RemoteAgentEventConnection {
+            let conn = MockEventConnection()
+            lock.withLock {
+                _frameHandler = onFrame
+                _closeHandler = onClose
+                _connection = conn
+            }
+            return conn
+        }
+    }
+
+    private func makePreferences() -> UserDefaults {
+        let suite = "Computa.RemoteAgentSyncTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        return defaults
+    }
+
+    private func makeTempStore() -> SyncedAgentLocalStore {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("RemoteAgentSyncTests-\(UUID().uuidString)", isDirectory: true)
+        return SyncedAgentLocalStore(fileURL: dir.appendingPathComponent("cache-v1.json"))
+    }
+
+    @MainActor
+    func testReconcileHydratesPhoneAgentAndBackfillsLocalAgent() async throws {
+        let phoneAgentID = UUID().uuidString.lowercased()
+        let phoneChatID = UUID().uuidString.lowercased()
+        let archivedChatID = UUID().uuidString.lowercased()
+        let turnReqID = UUID().uuidString.lowercased()
+        let nowMs = Int64(Date.now.timeIntervalSince1970 * 1000)
+
+        let phoneAgent = RemoteSyncedAgent(
+            id: phoneAgentID,
+            name: "Phone Researcher",
+            instructions: "Always answer in bullet points.",
+            avatarDataUrl: nil,
+            activeChatId: phoneChatID,
+            activeChatAlias: nil,
+            model: "gpt-5.4",
+            deleted: false,
+            createdAt: nowMs - 5000,
+            updatedAt: nowMs,
+            activeChat: RemoteSyncedConversationSummary(
+                id: phoneChatID,
+                aliasId: nil,
+                title: "Phone chat",
+                model: "gpt-5.4",
+                updated: 1,
+                createdAt: nowMs - 5000,
+                turnCount: 1,
+                working: false,
+                workingRequest: nil,
+                workingSource: nil,
+                lastPrompt: "Summarize Q4",
+                lastReply: "- Revenue up 20%",
+                turns: [
+                    RemoteSyncedTurn(
+                        seq: 1,
+                        request: turnReqID,
+                        prompt: "Summarize Q4",
+                        reply: "- Revenue up 20%",
+                        error: nil,
+                        state: "completed",
+                        model: "gpt-5.4",
+                        requestedModel: "gpt-5.4",
+                        source: "phone",
+                        updatedAt: nowMs,
+                        liveReply: nil
+                    )
+                ]
+            ),
+            history: [
+                RemoteSyncedConversationSummary(
+                    id: archivedChatID,
+                    aliasId: nil,
+                    title: "Earlier Q3 Thread",
+                    model: "gpt-5.4",
+                    updated: 0,
+                    createdAt: nowMs - 10_000,
+                    turnCount: 2,
+                    working: false,
+                    workingRequest: nil,
+                    workingSource: nil,
+                    lastPrompt: nil,
+                    lastReply: nil,
+                    turns: nil
+                )
+            ]
+        )
+
+        let localTaskID = UUID().uuidString.lowercased()
+        let localTask = AgentTask(
+            id: localTaskID,
+            runtimeThreadID: localTaskID,
+            title: "Local Mac Agent",
+            summary: "Check builds",
+            status: .completed,
+            workspace: "/tmp",
+            model: "gpt-5.4",
+            entries: [
+                TimelineEntry(id: UUID().uuidString, kind: .user, title: "You", body: "Check builds"),
+                TimelineEntry(id: UUID().uuidString, kind: .assistant, title: "Kolmogor", body: "All green."),
+            ]
+        )
+
+        let transport = MockAgentSyncTransport(agents: [phoneAgent], syncSeq: 42)
+        let store = makeTempStore()
+        let state = AppState(
+            tasks: [localTask],
+            runtime: nil,
+            preferences: makePreferences(),
+            agentSyncTransport: transport,
+            syncedAgentLocalStore: store,
+            workspaceAccount: makeTestAccountController()
+        )
+
+        await state.reconcileAgentsWithServer()
+
+        // Phone agent hydrated on Mac with profile, instructions, history, and transcript!
+        let hydrated = try XCTUnwrap(state.tasks.first { $0.id.lowercased() == phoneChatID })
+        let profile = try XCTUnwrap(state.workspaceTabs.agent(for: hydrated))
+        XCTAssertEqual(profile.name, "Phone Researcher")
+        XCTAssertEqual(profile.instructions, "Always answer in bullet points.")
+        XCTAssertEqual(profile.history.map(\.id), [archivedChatID])
+        XCTAssertEqual(hydrated.entries.count, 2)
+        XCTAssertEqual(hydrated.entries[0].kind, .user)
+        XCTAssertEqual(hydrated.entries[0].body, "Summarize Q4")
+        XCTAssertEqual(hydrated.entries[1].kind, .assistant)
+        XCTAssertEqual(hydrated.entries[1].body, "- Revenue up 20%")
+        XCTAssertTrue(state.remoteSyncNeedsContextHandoff.contains(hydrated.id))
+
+        // Local Mac agent was pushed up and its history turn was backfilled!
+        XCTAssertTrue(transport.upsertedAgentIDs.contains(localTaskID))
+        XCTAssertEqual(transport.backfills.count, 1)
+        XCTAssertEqual(transport.backfills[0].chatID, localTaskID)
+        XCTAssertEqual(transport.backfills[0].turnCount, 1)
+
+        // Preserves remote-only Phone agent when local runtime emits an empty snapshot!
+        state.replaceTasks(with: [localTask])
+        XCTAssertTrue(state.tasks.contains { $0.id.lowercased() == phoneChatID })
+
+        // Local cache persists across restarts!
+        let reloaded = store.load()
+        XCTAssertEqual(reloaded.lastSyncSeq, 42)
+        XCTAssertEqual(reloaded.conversations[phoneChatID]?.entries.count, 2)
+    }
+
+    @MainActor
+    func testLivePhoneTurnStreamsIntoMacAndSuppressesOwnEcho() async throws {
+        let agentID = UUID().uuidString.lowercased()
+        let chatID = UUID().uuidString.lowercased()
+        let phoneReqID = UUID().uuidString.lowercased()
+        let transport = MockAgentSyncTransport(clientID: "mac-1")
+        let state = AppState(
+            tasks: [],
+            runtime: nil,
+            preferences: makePreferences(),
+            agentSyncTransport: transport,
+            syncedAgentLocalStore: makeTempStore(),
+            workspaceAccount: makeTestAccountController()
+        )
+
+        var replyChunks: [String] = []
+        let cancellable = state.replyAppends.sink { append in
+            replyChunks.append(append.text)
+        }
+        defer { cancellable.cancel() }
+
+        // Phone sends a turn -> streams deltas -> settles
+        state.handleRemoteSyncFrame(.event(RemoteAgentSyncEvent(
+            seq: 11,
+            kind: "turn_started",
+            agentId: agentID,
+            chatId: chatID,
+            request: phoneReqID,
+            originClientId: "phone-1",
+            payload: .turnStarted(seq: 1, request: phoneReqID, prompt: "Ping from iPhone", reply: nil, model: "gpt-5.4", source: "phone")
+        )))
+
+        let task = try XCTUnwrap(state.tasks.first { $0.id.lowercased() == chatID })
+        XCTAssertEqual(task.status, .running)
+        XCTAssertEqual(task.entries.last?.kind, .user)
+        XCTAssertEqual(task.entries.last?.body, "Ping from iPhone")
+
+        state.handleRemoteSyncFrame(.event(RemoteAgentSyncEvent(
+            seq: 11,
+            kind: "turn_delta",
+            agentId: agentID,
+            chatId: chatID,
+            request: phoneReqID,
+            originClientId: "phone-1",
+            payload: .turnDelta(request: phoneReqID, delta: "Pong ", text: "Pong ", source: "phone")
+        )))
+        state.handleRemoteSyncFrame(.event(RemoteAgentSyncEvent(
+            seq: 11,
+            kind: "turn_delta",
+            agentId: agentID,
+            chatId: chatID,
+            request: phoneReqID,
+            originClientId: "phone-1",
+            payload: .turnDelta(request: phoneReqID, delta: "live!", text: "Pong live!", source: "phone")
+        )))
+        XCTAssertEqual(replyChunks, ["live!"])
+
+        state.handleRemoteSyncFrame(.event(RemoteAgentSyncEvent(
+            seq: 12,
+            kind: "turn_settled",
+            agentId: agentID,
+            chatId: chatID,
+            request: phoneReqID,
+            originClientId: "phone-1",
+            payload: .turnSettled(seq: 1, request: phoneReqID, prompt: "Ping from iPhone", reply: "Pong live!", error: nil, state: "completed", model: "gpt-5.4", source: "phone")
+        )))
+
+        let settled = try XCTUnwrap(state.tasks.first { $0.id.lowercased() == chatID })
+        XCTAssertEqual(settled.status, .completed)
+        XCTAssertEqual(settled.entries.last?.kind, .assistant)
+        XCTAssertEqual(settled.entries.last?.body, "Pong live!")
+        XCTAssertEqual(settled.entries.last?.isStreaming, false)
+
+        // Echo of Mac's own clientID must be ignored without duplicating anything!
+        let echoReq = UUID().uuidString.lowercased()
+        state.handleRemoteSyncFrame(.event(RemoteAgentSyncEvent(
+            seq: 13,
+            kind: "turn_started",
+            agentId: agentID,
+            chatId: chatID,
+            request: echoReq,
+            originClientId: "mac-1",
+            payload: .turnStarted(seq: 2, request: echoReq, prompt: "Echo should be skipped", reply: nil, model: "gpt-5.4", source: "mac")
+        )))
+        let afterEcho = try XCTUnwrap(state.tasks.first { $0.id.lowercased() == chatID })
+        XCTAssertEqual(afterEcho.entries.count, 2)
+        XCTAssertEqual(state.remoteSyncCache.lastSyncSeq, 13)
+    }
+
+    @MainActor
+    func testMacMutationsAndTurnMirrorToServerAndCarryPhoneContext() async throws {
+        let runtime = SwitchRecordingRuntime()
+        let transport = MockAgentSyncTransport(clientID: "mac-2")
+        let state = AppState(
+            tasks: [],
+            runtime: runtime,
+            preferences: makePreferences(),
+            agentSyncTransport: transport,
+            syncedAgentLocalStore: makeTempStore(),
+            workspaceAccount: makeTestAccountController()
+        )
+
+        // 1. Create agent on Mac -> mirrors upsert
+        let created = try state.createAgent(name: "Ops Bot", instructions: "Be terse.", select: true)
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(transport.upsertedAgentIDs.count, 1)
+
+        // 2. Phone sends turn 1 into this agent
+        let task = try XCTUnwrap(state.resolveAgentTask(id: created.id))
+        let identity = state.resolveSyncIdentity(for: task)
+        let phoneReq = UUID().uuidString.lowercased()
+        state.handleRemoteSyncFrame(.event(RemoteAgentSyncEvent(
+            seq: 20,
+            kind: "turn_settled",
+            agentId: identity.agentID,
+            chatId: identity.chatID,
+            request: phoneReq,
+            originClientId: "phone-2",
+            payload: .turnSettled(seq: 1, request: phoneReq, prompt: "Phone question", reply: "Server answer", error: nil, state: "completed", model: "gpt-5.4", source: "phone")
+        )))
+
+        // 3. Now Mac sends turn 2 -> local runtime receives Phone history + instructions, AND server receives live mirror!
+        let delivered = await state.submit(prompt: "Mac follow-up", toTaskID: created.id)
+        XCTAssertTrue(delivered)
+        let sub = await runtime.lastSubmission()
+        let wirePrompt = try XCTUnwrap(sub?.prompt)
+        XCTAssertTrue(wirePrompt.contains("Phone question"))
+        XCTAssertTrue(wirePrompt.contains("Server answer"))
+        XCTAssertTrue(wirePrompt.contains("Be terse."))
+        XCTAssertTrue(wirePrompt.contains("Mac follow-up"))
+
+        // Stream delta and finish locally -> mirrors to server!
+        state.apply(.taskStatusChanged(taskID: created.id, status: .running))
+        state.apply(.assistantMessageDelta(taskID: created.id, itemID: "a1", delta: "Mac live answer"))
+        state.apply(.timelineEntryAppended(taskID: created.id, entry: TimelineEntry(id: "a1", kind: .assistant, title: "Kolmogor", body: "Mac live answer")))
+        state.apply(.taskStatusChanged(taskID: created.id, status: .completed))
+
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(transport.mirrorStarts.count, 1)
+        XCTAssertEqual(transport.mirrorStarts[0].prompt, "Mac follow-up")
+        XCTAssertEqual(transport.mirrorStarts[0].state, "working")
+        XCTAssertTrue(transport.mirrorUpdates.contains { $0.state == "working" && $0.reply == "Mac live answer" })
+        XCTAssertTrue(transport.mirrorUpdates.contains { $0.state == "completed" && $0.reply == "Mac live answer" })
+
+        // 4. Start fresh + Delete mirror to server!
+        let freshResult = try state.startFreshAgent(id: created.id)
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(transport.startFreshCalls.count, 1)
+        XCTAssertEqual(transport.startFreshCalls[0].newChatID, freshResult.agent.id.lowercased())
+
+        _ = try state.deleteAgent(id: freshResult.agent.id)
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(transport.deletedAgentIDs.count, 1)
+    }
+
+    func testWebSocketFrameDecoderParsesServerProtocolFrames() throws {
+        let ready = LiveRemoteAgentSyncTransport.decodeFrame(from: #"{"type":"ready","syncSeq":77}"#)
+        XCTAssertEqual(ready, .ready(syncSeq: 77))
+
+        let resync = LiveRemoteAgentSyncTransport.decodeFrame(from: #"{"type":"resync","syncSeq":99}"#)
+        XCTAssertEqual(resync, .resync(syncSeq: 99))
+
+        let deltaJSON = """
+        {"type":"event","seq":78,"kind":"turn_delta","agentId":"a1","chatId":"c1","request":"r1","originClientId":"phone-1","payload":{"request":"r1","delta":"hi","text":"hi","source":"phone"}}
+        """
+        let delta = LiveRemoteAgentSyncTransport.decodeFrame(from: deltaJSON)
+        XCTAssertEqual(
+            delta,
+            .event(RemoteAgentSyncEvent(
+                seq: 78,
+                kind: "turn_delta",
+                agentId: "a1",
+                chatId: "c1",
+                request: "r1",
+                originClientId: "phone-1",
+                payload: .turnDelta(request: "r1", delta: "hi", text: "hi", source: "phone")
+            ))
+        )
+    }
+}

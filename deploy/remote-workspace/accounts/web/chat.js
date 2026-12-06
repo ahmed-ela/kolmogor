@@ -1,5 +1,9 @@
+import { renderReply } from './reply-markdown.js';
+import { phoneUsage } from './usage.js';
+
 const $ = (id) => document.getElementById(id);
-const sourceName = model => model?.startsWith('gemini/') ? 'Gemini' : model?.startsWith('claude/') ? 'Claude' : 'Codex';
+const sourceName = (model) =>
+  model?.startsWith('gemini/') ? 'Gemini' : model?.startsWith('claude/') ? 'Claude' : 'Codex';
 
 function icon(name, className) {
   const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
@@ -9,6 +13,26 @@ function icon(name, className) {
   use.setAttribute('href', '#i-' + name);
   svg.append(use);
   return svg;
+}
+
+function renderAvatar(el, agent) {
+  el.replaceChildren();
+  if (agent?.avatarDataUrl) {
+    const img = document.createElement('img');
+    img.src = agent.avatarDataUrl;
+    img.alt = '';
+    el.append(img);
+    el.classList.add('has-image');
+    return;
+  }
+  el.classList.remove('has-image');
+  const name = (agent?.name || '').trim();
+  const initial = name ? Array.from(name)[0].toUpperCase() : '';
+  if (initial && /[A-Z0-9]/.test(initial)) {
+    el.textContent = initial;
+  } else {
+    el.append(icon('brand'));
+  }
 }
 
 async function api(path, data) {
@@ -32,33 +56,79 @@ async function api(path, data) {
   return body;
 }
 
+const clientId = 'web-' + (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()));
+
+async function agentApi(path, { method = 'GET', data } = {}) {
+  const headers = { 'X-Kolmogor-Client-ID': clientId };
+  if (data !== undefined) headers['Content-Type'] = 'application/json';
+  const response = await fetch('/api/agents' + path, {
+    method,
+    headers,
+    ...(data !== undefined ? { body: JSON.stringify({ ...data, clientId }) } : {}),
+  });
+  const body = await response.json();
+  if (response.status === 401) {
+    location.replace('/');
+    throw new Error('Sign in to reopen your workspace.');
+  }
+  if (!response.ok)
+    throw Object.assign(new Error(body.error || 'Could not update agents.'), { status: response.status });
+  return body;
+}
+
 export function openChats(account) {
-  const key = 'kolmogor.workspace.selectedChat.' + account;
-  let selected = null,
-    generation = 0,
+  const key = 'kolmogor.workspace.selectedAgent.' + account;
+  const legacyKey = 'kolmogor.workspace.selectedChat.' + account;
+  let selectedAgentId = null;
+  let selectedChatId = null; // active chat or archived chat ID
+  let viewingArchived = false;
+  let generation = 0,
     next,
     working = false,
+    workingSource = null,
     sending = false,
     retry;
   let rows = new Map(),
-    list = new Map(),
+    agentsMap = new Map(),
     busyRead = false,
     timer;
 
+  const usage = document.documentElement.dataset.ui === 'iphone' ? phoneUsage(api) : undefined;
+  const phone = document.documentElement.dataset.ui === 'iphone';
+  let workingRequest, pausePosting, pauseRequested = false;
+  let queue = [], queueHeld = false;
+  const sendButton = $('chat-send');
+  const browserChoices = new Map();
+  const browserPicker = $('chat-browser');
+  browserPicker.onchange = () => browserChoices.set(selectedChatId || selectedAgentId, browserPicker.value);
+  let savedBrowserMode = 'model';
   const drafts = new Map();
   const choices = new Map();
   const picker = $('chat-model');
-  let catalog = [], providers = {}, loadingModels, catalogError = '', storedModel, historyReady = false;
+  const profilePicker = $('chat-profile'), providerPicker = $('chat-provider');
+  let modelRequest = 0, draftProfile, catalogProfile;
+  let catalog = [], providers = {}, catalogError = '', storedModel, historyReady = false;
+
+  // Global real-time agent sync SSE stream (receives Mac & server events live!)
+  let syncSource = null;
+  let lastSyncSeq = 0;
+  let syncReconnectTimer = null;
+
+  function currentAgent() {
+    return selectedAgentId ? agentsMap.get(selectedAgentId) ?? null : null;
+  }
+
   function renderPicker() {
-    const choice = choices.get(selected) || storedModel || catalog.find((m) => m.isDefault)?.id || catalog[0]?.id;
+    const scopeKey = selectedChatId || selectedAgentId || '';
+    const choice = choices.get(scopeKey) || storedModel || catalog.find((m) => m.isDefault)?.id || catalog[0]?.id;
     const options = [];
-    for (const [key,label] of [['codex','Codex'],['gemini','Gemini']]) {
-      const models = catalog.filter(row => row.provider === key);
+    for (const [k, label] of [['codex', 'Codex'], ['gemini', 'Gemini'], ['claude', 'Claude']]) {
+      const models = catalog.filter((row) => row.provider === k);
       if (!models.length) continue;
       const group = document.createElement('optgroup');
-      const tier = providers[key]?.plan;
+      const tier = providers[k]?.plan;
       group.label = tier ? label + ' · ' + tier[0].toUpperCase() + tier.slice(1) : label;
-      for (const {id,name} of models) group.append(new Option(name,id));
+      for (const { id, name } of models) group.append(new Option(name, id));
       options.push(group);
     }
     if (!options.length) options.push(new Option(catalogError || 'Loading models…', ''));
@@ -68,29 +138,73 @@ export function openChats(account) {
     picker.value = catalog.some((m) => m.id === choice) ? choice : '';
     controls();
   }
+
   async function loadModels() {
-    if (loadingModels) return loadingModels;
+    const current = ++modelRequest;
+    const agentId = selectedAgentId;
+    const chat = selectedChatId;
+    const isEmptyDraft = Boolean(agentId && !rows.size && !viewingArchived);
+    const query = new URLSearchParams(chat && !isEmptyDraft ? { chat } : draftProfile ? { profile: draftProfile } : {});
+    if (isEmptyDraft) query.set('provider', providerPicker.value);
+    catalog = [];
+    catalogProfile = undefined;
     catalogError = '';
-    loadingModels = api('/models').then((result) => {
+    renderPicker();
+    try {
+      const result = await api('/models' + (query.size ? '?' + query : ''));
+      if (current !== modelRequest || selectedAgentId !== agentId || selectedChatId !== chat) return;
+      catalogProfile = result.profile;
       catalog = result.models || [];
       providers = result.providers || {};
-      if (!catalog.length) catalogError = 'Connect a provider in Connections';
-      else if (Object.values(providers).some(p => p.status === 'unavailable')) catalogError = 'Some models are unavailable';
-    }).catch(() => {
-      catalog = [];
+      const profileChoices = result.profiles ?? [];
+      const actual = providers[providerPicker.value]?.account;
+      profilePicker.replaceChildren(
+        ...profileChoices.map(
+          (p) =>
+            new Option(
+              p.id === 'primary' && ((p.id === catalogProfile && actual) || p.email)
+                ? 'Primary · ' + ((p.id === catalogProfile && actual) || p.email)
+                : p.label,
+              p.id,
+            ),
+        ),
+      );
+      profilePicker.value = catalogProfile;
+      profilePicker.hidden = !isEmptyDraft || profileChoices.length < 2;
+      const indicator = $('thread-profile');
+      indicator.hidden = !chat || isEmptyDraft || profileChoices.length < 2;
+      indicator.textContent = 'Account · ' + (result.profileLabel ?? profileChoices.find((p) => p.id === catalogProfile)?.label ?? '');
+      if (Object.values(providers).some((p) => p.status === 'identity_mismatch'))
+        catalogError = 'Signed in with a different account. Check Connections.';
+      else if (!catalog.length) catalogError = 'Connect this account in Connections';
+      else if (Object.values(providers).some((p) => p.status === 'unavailable'))
+        catalogError = 'Some models are unavailable';
+    } catch {
+      if (current !== modelRequest || selectedAgentId !== agentId) return;
       catalogError = 'Models unavailable';
-    }).finally(() => {
-      loadingModels = undefined;
-      renderPicker();
-    });
+    }
     renderPicker();
-    return loadingModels;
   }
+
+  providerPicker.onchange = () => {
+    if (rows.size || sending || (retry && retry.prompt === input.value)) return;
+    draftProfile = undefined;
+    choices.delete(selectedChatId || selectedAgentId || '');
+    void loadModels();
+  };
+  profilePicker.onchange = () => {
+    if (rows.size || sending || (retry && retry.prompt === input.value)) return;
+    retry = undefined;
+    draftProfile = profilePicker.value;
+    choices.delete(selectedChatId || selectedAgentId || '');
+    void loadModels();
+  };
   picker.onchange = () => {
-    choices.set(selected, picker.value);
+    choices.set(selectedChatId || selectedAgentId || '', picker.value);
     controls();
   };
   $('retry-models').onclick = loadModels;
+
   const input = $('chat-input');
   const scroller = $('conversation');
   let followReply = true;
@@ -111,22 +225,28 @@ export function openChats(account) {
     if (!line) return;
     const atEnd = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 48;
     line.hidden = !preview;
-    line.lastElementChild.textContent = preview;
+    renderReply(line.lastElementChild, preview);
     if (atEnd) scroller.scrollTop = scroller.scrollHeight;
   }
 
   function watchReply(request) {
     if (request && streamRequest === request) return;
     closeStream();
-    if (!request || document.hidden) return;
-    const events = new EventSource('/api/chats/' + selected + '/turns/' + request + '/events');
+    if (!request || !selectedChatId || document.hidden) return;
+    const events = new EventSource('/api/chats/' + selectedChatId + '/turns/' + request + '/events');
     streamRequest = request;
     source = events;
+    for (const type of ['actions', 'queue']) {
+      events.addEventListener(type, () => {
+        if (source === events) requestRefresh();
+      });
+    }
     for (const type of ['snapshot', 'delta']) {
       events.addEventListener(type, (event) => {
         if (source !== events) return;
         const text = JSON.parse(event.data);
         preview = type === 'snapshot' ? text : preview + text;
+        if (type === 'snapshot') requestRefresh();
         paint ??= requestAnimationFrame(showPreview);
       });
     }
@@ -138,8 +258,6 @@ export function openChats(account) {
     events.onerror = () => {
       if (source !== events) return;
       if (events.readyState === EventSource.CLOSED) closeStream();
-      // The scheduled read rechecks authorization and history. A rejected subscription
-      // must not immediately create another one; EventSource retries transient disconnects.
       schedule();
     };
   }
@@ -149,85 +267,609 @@ export function openChats(account) {
     input.style.height = input.scrollHeight + 'px';
   }
 
+  function updateHeader() {
+    const agent = currentAgent();
+    const visible = selectedAgentId !== null;
+    const avatarEl = $('agent-header-avatar');
+    avatarEl.hidden = !visible;
+    if (visible) {
+      renderAvatar(avatarEl, agent);
+      $('chat-heading').textContent = agent?.name || 'Agent';
+      $('draft-agent-title').textContent = agent?.name ? agent.name : 'Kolmogor will take care of it.';
+      const pill = $('agent-instructions-pill');
+      const instr = (agent?.instructions || '').trim();
+      pill.hidden = !instr;
+      pill.textContent = instr;
+    } else {
+      $('chat-heading').textContent = 'Agents';
+    }
+  }
+
   function controls() {
-    const visible = selected !== null;
+    const visible = selectedAgentId !== null;
+    const isEmptyActive = visible && !viewingArchived && rows.size === 0 && !working;
     $('all-chats').hidden = !visible;
+    $('agent-manage').hidden = !visible;
     $('chat-index').hidden = visible;
     $('conversation').hidden = !visible;
-    $('chat-form').hidden = !visible;
+    $('archived-banner').hidden = !visible || !viewingArchived;
+    $('chat-form').hidden = !visible || viewingArchived;
     $('new-chat').hidden = visible;
-    $('draft-greeting').hidden = selected !== '';
+    $('draft-greeting').hidden = !isEmptyActive;
     $('workspace').toggleAttribute('data-thread', visible);
     $('destinations').hidden = visible;
-    picker.hidden = !visible;
-    picker.disabled = !historyReady || !catalog.length || sending || working || Boolean(retry && retry.prompt === input.value);
-    $('retry-models').hidden = !visible || !catalogError;
-    $('chat-send').disabled = sending || working || !historyReady || !picker.value || !$('chat-input').value.trim();
+    picker.hidden = !visible || viewingArchived;
+    usage?.select(selectedChatId, catalogProfile, picker.value, picker.selectedOptions[0]?.text);
+    $('browser-profile-choice').hidden = !visible || viewingArchived || !catalogProfile || catalogProfile === 'primary';
+    browserPicker.value = browserChoices.get(selectedChatId || selectedAgentId) ?? savedBrowserMode;
+    browserPicker.disabled = !historyReady || sending || Boolean(retry && retry.prompt === input.value);
+    profilePicker.disabled = sending || Boolean(retry && retry.prompt === input.value);
+    providerPicker.disabled = profilePicker.disabled;
+    picker.disabled = !historyReady || !catalog.length || sending || Boolean(retry && retry.prompt === input.value);
+    $('retry-models').hidden = !visible || viewingArchived || !catalogError;
+    const canPause = phone && working && workingSource !== 'mac' && Boolean(workingRequest) && !input.value.trim();
+    const enqueue = working || queue.length > 0;
+    const label = canPause ? 'Pause reply' : enqueue ? 'Queue message' : 'Send';
+    input.placeholder = enqueue ? 'Queue a message' : 'Message';
+    sendButton.type = canPause ? 'button' : 'submit';
+    sendButton.setAttribute('aria-label', label);
+    sendButton.title = label;
+    sendButton.lastElementChild.hidden = canPause || !enqueue || !input.value.trim();
+    sendButton.classList.toggle('enqueue', !sendButton.lastElementChild.hidden);
+    sendButton.querySelector('use').setAttribute('href', canPause ? '#i-pause' : '#i-send');
+    sendButton.disabled = canPause
+      ? pauseRequested || pausePosting === workingRequest
+      : sending || !historyReady || !picker.value || !input.value.trim() || viewingArchived;
     input.readOnly = sending;
-    $('new-chat').disabled = sending || selected === '';
+    $('new-chat').disabled = sending;
     $('all-chats').disabled = sending;
   }
 
-  function select(id, moveFocus = false) {
-    if (selected !== null) {
-      if (input.value) drafts.set(selected, { value: input.value, retry });
-      else drafts.delete(selected);
+  // --- Sign-in dialog (preserved verbatim) ---
+  const signInDialog = $('chat-sign-in');
+  const signInStatus = signInDialog.querySelector('[role=status]');
+  let signInAttempt = 0, disconnectSignIn, signInTimer;
+  const unavailableSignIns = new Set();
+  const signInRoute = (chat, request, id) => '/' + chat + '/turns/' + request + '/actions/' + id + '/sign-in';
+  const verifiedLegacySignIns = new Set();
+  let legacyChecks = Promise.resolve();
+  const legacyObserver = new IntersectionObserver((entries) => {
+    for (const { target, isIntersecting } of entries) {
+      if (!isIntersecting) continue;
+      legacyObserver.unobserve(target);
+      legacyChecks = legacyChecks.then(async () => {
+        if (!target.isConnected) return;
+        const route = target.dataset.signInRoute;
+        try {
+          if (!verifiedLegacySignIns.has(route)) await api(route + '/status', {});
+          if (!target.isConnected) return;
+          verifiedLegacySignIns.add(route);
+        } catch (error) {
+          if (!target.isConnected) return;
+          if (error.status === 409) {
+            unavailableSignIns.add(route);
+            return;
+          }
+        }
+        const button = target.querySelector('button[data-sign-in-route]');
+        if (button) button.hidden = false;
+      });
+    }
+  });
+  function closeSignIn() {
+    signInAttempt++;
+    clearTimeout(signInTimer);
+    const disconnect = disconnectSignIn;
+    disconnectSignIn = undefined;
+    disconnect?.();
+    if (signInDialog.open) signInDialog.close();
+  }
+  signInDialog.addEventListener('close', () => {
+    if (!signInDialog.open) closeSignIn();
+  });
+  async function openSignIn(chat, request, id) {
+    if (selectedChatId !== chat || signInDialog.open) return;
+    const attempt = ++signInAttempt;
+    const current = () => attempt === signInAttempt && selectedChatId === chat && signInDialog.open;
+    const route = signInRoute(chat, request, id);
+    const title = $('chat-sign-in-title'), check = $('check-chat-sign-in'), browser = $('show-chat-sign-in-tab');
+    const handoff = $('chat-provider-handoff'), display = signInDialog.querySelector('.browser-display');
+    display.hidden = true;
+    display.replaceChildren();
+    signInDialog.classList.remove('display-open', 'phone-display');
+    title.textContent = 'Continue sign-in';
+    signInStatus.textContent = 'Checking the original tab…';
+    signInDialog.showModal();
+
+    let priorStep, showingGitHub = false, opened = false;
+    const isNarrow = matchMedia('(max-width: 600px)').matches;
+    const result = $('chat-sign-in-result');
+    result.hidden = true;
+    let checkingReturn = false, keyboardField, layoutVersion = 0;
+    const fieldChanges = new EventTarget();
+    function setKeyboardField(field) {
+      keyboardField = field;
+      fieldChanges.dispatchEvent(new Event('change'));
+    }
+    function refreshKeyboardLayout(invalidate = true) {
+      if (invalidate) setKeyboardField(undefined);
+      layoutVersion++;
+      scheduleReturnCheck(0);
+    }
+    const watchUntil = Date.now() + 15 * 60_000;
+    function scheduleReturnCheck(ms) {
+      clearTimeout(signInTimer);
+      if (current() && Date.now() < watchUntil) signInTimer = setTimeout(verifyReturn, ms);
+    }
+    function finishGitHub(login) {
+      closeSignIn();
+      result.textContent = 'Signed in to GitHub as ' + login + '.';
+      result.hidden = false;
+    }
+    async function verifyReturn() {
+      if (!current() || checkingReturn) return;
+      checkingReturn = true;
+      const version = layoutVersion;
+      try {
+        if (!document.hidden) {
+          const status = await api(route + '/status', {});
+          if (!current()) return;
+          if (version === layoutVersion) {
+            setKeyboardField(status.host === 'github.com' && status.step === 'github-sms' ? status.keyboardField : undefined);
+          }
+          if (status.host === 'github.com' && status.step === 'signed-in' && status.login) {
+            finishGitHub(status.login);
+            return;
+          }
+        }
+      } catch {
+        setKeyboardField(undefined);
+      } finally {
+        checkingReturn = false;
+      }
+      scheduleReturnCheck(version === layoutVersion ? 5000 : 0);
+    }
+    async function checkTab() {
+      signInStatus.textContent = 'Checking the original tab…';
+      check.disabled = true;
+      browser.hidden = handoff.hidden = true;
+      handoff.removeAttribute('href');
+      try {
+        const { host, step, login } = await api(route + '/status', {});
+        if (!current()) return;
+        const same = priorStep === step + '@' + host;
+        priorStep = step + '@' + host;
+        browser.textContent = 'Open workspace browser';
+        browser.dataset.variant = 'ghost';
+        title.textContent = 'Sign in to ' + host;
+        check.hidden = step === 'signed-in';
+        browser.hidden = step === 'signed-in';
+        if (step === 'signed-in') {
+          if (showingGitHub && host === 'github.com' && login) { finishGitHub(login); return; }
+          title.textContent = 'Signed in to ' + host;
+          signInStatus.textContent = 'The original tab is signed in as ' + login + '.';
+        } else if (host === 'login.microsoftonline.com' && step === 'outlook-saved-login') {
+          title.textContent = 'Use your saved Microsoft login';
+          signInStatus.textContent = 'Approve on your iPhone to use the login filled by workspace Chrome.';
+          handoff.href = '/api/chats' + route + '/saved-login/review';
+          handoff.textContent = 'Approve with Face ID';
+          handoff.hidden = false;
+        } else if (host === 'login.microsoftonline.com' && step === 'outlook-choose-login') {
+          signInStatus.textContent = 'Choose your saved Microsoft login in workspace Chrome, or add it in Chrome Password Manager. Then tap Check again.';
+          browser.textContent = 'Open Microsoft sign-in';
+        } else if (step === 'codex-device' && ['auth.openai.com', 'chatgpt.com'].includes(host)) {
+          signInStatus.textContent = 'Open the provider’s form on this device and enter your device code there.';
+          handoff.textContent = 'Continue on this device';
+          handoff.href = 'https://' + host + '/codex/device';
+          handoff.hidden = false;
+        } else if (host === 'github.com' && step === 'github-sms') {
+          title.textContent = 'GitHub verification code';
+          signInStatus.textContent = same ? 'GitHub is still waiting for the code it texted you.' : 'Enter the code GitHub texted you.';
+          browser.textContent = 'Enter code on GitHub';
+          browser.dataset.variant = 'primary';
+          if (isNarrow && !opened) await openBrowser(true);
+        } else if (host === 'github.com' && step === 'github-passkey') {
+          signInStatus.textContent = same ? 'GitHub is still asking for a passkey in this tab.' : 'GitHub is asking for a passkey in this tab.';
+        } else {
+          signInStatus.textContent = 'The website needs you to continue in its original tab.';
+        }
+      } catch (error) {
+        if (current()) {
+          signInStatus.textContent = error.message;
+          check.hidden = error.status === 409;
+          if (check.hidden) {
+            unavailableSignIns.add(route);
+            for (const button of $('messages').querySelectorAll('button[data-sign-in-route]'))
+              if (button.dataset.signInRoute === route) button.remove();
+          }
+        }
+      } finally {
+        if (current()) check.disabled = false;
+      }
+    }
+    check.hidden = true;
+    check.onclick = checkTab;
+    async function openBrowser(mobile) {
+      if (opened) return;
+      opened = true;
+      showingGitHub = priorStep === 'github-sms@github.com' || priorStep === 'github-passkey@github.com';
+      browser.hidden = check.hidden = handoff.hidden = true;
+      signInStatus.textContent = 'Opening the original tab…';
+      try {
+        const { view } = await import('/display.js');
+        if (!current()) return;
+        const { profile, password, inset } = await api(route, {});
+        if (!current()) return;
+        signInDialog.classList.add('display-open');
+        signInDialog.classList.toggle('phone-display', mobile);
+        display.style.visibility = mobile ? 'hidden' : '';
+        display.hidden = false;
+        title.textContent = showingGitHub ? 'Sign in on github.com' : 'Workspace browser';
+        signInStatus.textContent = 'Connecting to the workspace browser…';
+        disconnectSignIn = view(
+          display,
+          password,
+          () => {
+            if (!current()) return;
+            display.hidden = true;
+            opened = false;
+            signInDialog.classList.remove('display-open', 'phone-display');
+            signInStatus.textContent = 'The browser view has closed. Check the sign-in or reopen the tab.';
+            browser.hidden = check.hidden = false;
+            if (showingGitHub) scheduleReturnCheck(0);
+          },
+          profile,
+          mobile ? '/api/chats' + route + '/display' : undefined,
+          inset,
+          async () => {
+            if (!current()) return;
+            if (mobile && priorStep === 'github-sms@github.com') {
+              await verifyReturn();
+              if (!current() || !opened) return;
+              display.style.visibility = '';
+              signInStatus.textContent = keyboardField ? 'Tap the code field to type.' : 'Tap the code field, then Keyboard to type.';
+            } else {
+              display.style.visibility = '';
+              signInStatus.textContent = showingGitHub
+                ? 'This card closes when GitHub confirms your account.'
+                : 'Finish signing in here, then return to the chat.';
+            }
+          },
+          signInDialog.querySelector('header form'),
+          { field: () => keyboardField, refresh: refreshKeyboardLayout, changes: fieldChanges },
+        );
+        if (showingGitHub && !mobile) scheduleReturnCheck(2000);
+      } catch (error) {
+        if (current()) {
+          opened = false;
+          signInStatus.textContent = error.message;
+          browser.hidden = check.hidden = false;
+        }
+      }
+    }
+    browser.onclick = () => openBrowser(isNarrow && priorStep === 'github-sms@github.com');
+    await checkTab();
+  }
+
+  // --- Agent Creation & Agent Settings / History Dialogs ---
+  const newAgentDialog = $('new-agent-dialog');
+  const agentSheet = $('agent-sheet');
+  let confirmDeleteArmed = false;
+
+  function openNewAgentDialog() {
+    $('new-agent-name').value = '';
+    $('new-agent-instructions').value = '';
+    $('new-agent-status').textContent = '';
+    $('create-agent-submit').disabled = false;
+    newAgentDialog.showModal();
+    $('new-agent-name').focus();
+  }
+
+  $('new-agent-form').onsubmit = async (event) => {
+    event.preventDefault();
+    const btn = $('create-agent-submit');
+    const name = $('new-agent-name').value.trim() || 'New agent';
+    const instructions = $('new-agent-instructions').value.trim();
+    btn.disabled = true;
+    $('new-agent-status').textContent = 'Creating agent…';
+    try {
+      const res = await agentApi('', { method: 'POST', data: { name, instructions } });
+      if (res.syncSeq) lastSyncSeq = Math.max(lastSyncSeq, res.syncSeq);
+      agentsMap.set(res.agent.id, res.agent);
+      newAgentDialog.close();
+      selectAgent(res.agent.id, res.agent.activeChatId, true);
+      input.focus();
+    } catch (err) {
+      $('new-agent-status').textContent = err.message;
+    } finally {
+      btn.disabled = false;
+    }
+  };
+
+  function renderAgentHistoryList(agent) {
+    const listEl = $('agent-history-list');
+    listEl.replaceChildren();
+    if (!agent) return;
+    const entries = [];
+    if (agent.activeChat) {
+      entries.push({
+        id: agent.activeChat.id,
+        title: agent.activeChat.title || 'Current conversation',
+        turnCount: agent.activeChat.turnCount ?? 0,
+        isCurrent: true,
+      });
+    }
+    for (const h of agent.history || []) {
+      entries.push({
+        id: h.id,
+        title: h.title || 'Previous conversation',
+        turnCount: h.turnCount ?? 0,
+        isCurrent: false,
+      });
+    }
+    for (const entry of entries) {
+      const li = document.createElement('li');
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'history-row' + (selectedChatId === entry.id ? ' active' : '');
+      const title = document.createElement('span');
+      title.className = 'history-title';
+      title.textContent = entry.title;
+      const meta = document.createElement('span');
+      meta.className = 'history-meta';
+      meta.textContent = (entry.isCurrent ? 'Current · ' : '') + entry.turnCount + (entry.turnCount === 1 ? ' turn' : ' turns');
+      btn.append(title, meta);
+      btn.onclick = () => {
+        agentSheet.close();
+        selectAgent(agent.id, entry.id, true);
+      };
+      li.append(btn);
+      listEl.append(li);
+    }
+  }
+
+  function openAgentSheet() {
+    const agent = currentAgent();
+    if (!agent) return;
+    confirmDeleteArmed = false;
+    $('agent-delete').textContent = 'Delete agent';
+    $('agent-edit-name').value = agent.name || '';
+    $('agent-edit-instructions').value = agent.instructions || '';
+    $('agent-sheet-status').textContent = '';
+    $('agent-save-btn').disabled = false;
+    $('agent-start-fresh').disabled = working;
+    renderAgentHistoryList(agent);
+    agentSheet.showModal();
+  }
+
+  $('agent-manage').onclick = openAgentSheet;
+  $('chat-heading').onclick = () => {
+    if (selectedAgentId) openAgentSheet();
+  };
+
+  $('agent-edit-form').onsubmit = async (event) => {
+    event.preventDefault();
+    const agent = currentAgent();
+    if (!agent) return;
+    const name = $('agent-edit-name').value.trim();
+    const instructions = $('agent-edit-instructions').value.trim();
+    if (!name) {
+      $('agent-sheet-status').textContent = 'Enter a name for this agent.';
+      return;
+    }
+    $('agent-save-btn').disabled = true;
+    $('agent-sheet-status').textContent = 'Saving…';
+    try {
+      const res = await agentApi('/' + agent.id, { method: 'PATCH', data: { name, instructions } });
+      if (res.syncSeq) lastSyncSeq = Math.max(lastSyncSeq, res.syncSeq);
+      agentsMap.set(res.agent.id, res.agent);
+      updateHeader();
+      renderList();
+      $('agent-sheet-status').textContent = 'Saved and synced.';
+    } catch (err) {
+      $('agent-sheet-status').textContent = err.message;
+    } finally {
+      $('agent-save-btn').disabled = false;
+    }
+  };
+
+  $('agent-start-fresh').onclick = async () => {
+    const agent = currentAgent();
+    if (!agent) return;
+    const btn = $('agent-start-fresh');
+    btn.disabled = true;
+    $('agent-sheet-status').textContent = 'Starting fresh conversation…';
+    try {
+      const res = await agentApi('/' + agent.id + '/start-fresh', { method: 'POST', data: {} });
+      if (res.syncSeq) lastSyncSeq = Math.max(lastSyncSeq, res.syncSeq);
+      agentsMap.set(res.agent.id, res.agent);
+      agentSheet.close();
+      selectAgent(res.agent.id, res.activeChatId, true);
+    } catch (err) {
+      $('agent-sheet-status').textContent = err.message;
+    } finally {
+      btn.disabled = false;
+    }
+  };
+
+  $('agent-delete').onclick = async () => {
+    const agent = currentAgent();
+    if (!agent) return;
+    const btn = $('agent-delete');
+    if (!confirmDeleteArmed) {
+      confirmDeleteArmed = true;
+      btn.textContent = 'Tap again to delete agent';
+      return;
+    }
+    btn.disabled = true;
+    $('agent-sheet-status').textContent = 'Deleting…';
+    try {
+      const res = await agentApi('/' + agent.id, { method: 'DELETE' });
+      if (res.syncSeq) lastSyncSeq = Math.max(lastSyncSeq, res.syncSeq);
+      agentsMap.delete(agent.id);
+      agentSheet.close();
+      selectAgent(null, null, true);
+    } catch (err) {
+      $('agent-sheet-status').textContent = err.message;
+    } finally {
+      btn.disabled = false;
+      confirmDeleteArmed = false;
+      btn.textContent = 'Delete agent';
+    }
+  };
+
+  $('back-to-active-chat').onclick = () => {
+    const agent = currentAgent();
+    if (agent) selectAgent(agent.id, agent.activeChatId, true);
+  };
+
+  function selectAgent(agentId, chatId = null, moveFocus = false) {
+    closeSignIn();
+    const prevKey = selectedChatId || selectedAgentId;
+    if (prevKey !== null) {
+      if (input.value) drafts.set(prevKey, { value: input.value, retry });
+      else drafts.delete(prevKey);
+    }
+    if (selectedAgentId !== agentId || selectedChatId !== chatId) {
+      $('chat-sign-in-result').hidden = true;
+      unavailableSignIns.clear();
+      verifiedLegacySignIns.clear();
     }
     generation++;
     closeStream();
-    selected = id;
-    storedModel = undefined;
-    historyReady = id === '';
-    if (id) localStorage.setItem(key, id);
-    else localStorage.removeItem(key);
+    selectedAgentId = agentId;
+    const agent = agentId ? agentsMap.get(agentId) : null;
+    selectedChatId = agentId ? chatId || agent?.activeChatId || null : null;
+    viewingArchived = Boolean(agent && selectedChatId && agent.activeChatId && selectedChatId !== agent.activeChatId);
+
+    modelRequest++;
+    catalog = [];
+    catalogProfile = undefined;
+    $('thread-profile').hidden = true;
+    profilePicker.hidden = true;
+    storedModel = agent?.model || undefined;
+    savedBrowserMode = 'model';
+    historyReady = false;
+    if (agentId) {
+      localStorage.setItem(key, agentId);
+      localStorage.removeItem(legacyKey);
+    } else {
+      localStorage.removeItem(key);
+      localStorage.removeItem(legacyKey);
+    }
     next = null;
     rows = new Map();
-    list = new Map();
     busyRead = false;
     sending = false;
     working = false;
-    retry = drafts.get(id)?.retry;
+    workingSource = null;
+    workingRequest = undefined;
+    pausePosting = undefined;
+    pauseRequested = false;
+    const nextKey = selectedChatId || selectedAgentId;
+    retry = nextKey ? drafts.get(nextKey)?.retry : undefined;
     followReply = true;
-    $('chat-heading').textContent = id === null ? 'Chats' : 'New chat';
-    input.value = drafts.get(id)?.value || '';
+    input.value = (nextKey ? drafts.get(nextKey)?.value : '') || '';
     $('chat-status').textContent = '';
+    queue = [];
+    queueHeld = false;
+    $('chat-queue').hidden = true;
     $('messages').replaceChildren();
-    $('chat-list').replaceChildren();
     $('more-chats').hidden = true;
     $('older-turns').hidden = true;
     $('chat-empty').hidden = true;
+    updateHeader();
     renderPicker();
-    if (id !== null) void loadModels();
-    if (id !== null) sizeInput();
-    if (id === '') {
-      input.focus();
-      return;
+    if (agentId !== null) {
+      void loadModels();
+      sizeInput();
+    } else {
+      renderList();
     }
     if (moveFocus) $('chat-heading').focus();
     void refresh();
   }
 
   function renderList() {
-    const items = [...list.values()]
-      .sort((a, b) => b.updated - a.updated)
-      .map((chat) => {
-        const li = document.createElement('li'),
-          button = document.createElement('button');
+    const items = [...agentsMap.values()]
+      .filter((a) => !a.deleted)
+      .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+      .map((agent) => {
+        const li = document.createElement('li');
+        const button = document.createElement('button');
         button.type = 'button';
-        const glyph = document.createElement('span'), title = document.createElement('span');
-        glyph.className = 'chat-glyph';
-        glyph.append(icon('chats'));
+        const avatar = document.createElement('span');
+        avatar.className = 'agent-avatar';
+        renderAvatar(avatar, agent);
+
+        const body = document.createElement('span');
+        body.className = 'agent-row-body';
+        const titleRow = document.createElement('span');
+        titleRow.className = 'agent-row-head';
+        const title = document.createElement('span');
         title.className = 'row-title';
-        title.textContent = chat.title;
-        button.append(glyph, title, icon('next', 'chevron'));
-        button.onclick = () => select(chat.id, true);
+        title.textContent = agent.name || 'New agent';
+        titleRow.append(title);
+        if (agent.activeChat?.working) {
+          const dot = document.createElement('span');
+          dot.className = 'live-dot';
+          dot.title = agent.activeChat.workingSource === 'mac' ? 'Running on Mac' : 'Replying';
+          titleRow.append(dot);
+        }
+
+        const previewEl = document.createElement('span');
+        previewEl.className = 'row-preview';
+        if (agent.activeChat?.working) {
+          previewEl.textContent = agent.activeChat.workingSource === 'mac' ? 'Replying on Mac…' : 'Replying…';
+        } else if (agent.activeChat?.lastReply) {
+          previewEl.textContent = agent.activeChat.lastReply.replace(/\s+/g, ' ').slice(0, 96);
+        } else if (agent.activeChat?.lastPrompt) {
+          previewEl.textContent = agent.activeChat.lastPrompt.replace(/\s+/g, ' ').slice(0, 96);
+        } else if (agent.instructions) {
+          previewEl.textContent = agent.instructions.replace(/\s+/g, ' ').slice(0, 96);
+        } else {
+          previewEl.textContent = 'New agent · ready to chat';
+        }
+
+        body.append(titleRow, previewEl);
+        button.append(avatar, body, icon('next', 'chevron'));
+        button.onclick = () => selectAgent(agent.id, agent.activeChatId, true);
         li.append(button);
         return li;
       });
     $('chat-list').replaceChildren(...items);
     $('chat-empty').hidden = items.length !== 0;
-    $('more-chats').hidden = !next;
+    $('more-chats').hidden = true;
   }
+
+  function renderQueue(page) {
+    queue = page.queue ?? [];
+    queueHeld = Boolean(page.queueHeld);
+    $('chat-queue').hidden = !queue.length;
+    $('queue-heading').textContent = queueHeld ? 'Queue paused' : 'Queued';
+    $('resume-queue').hidden = !queueHeld;
+    $('queued-prompts').replaceChildren(
+      ...queue.map((item) => {
+        const li = document.createElement('li');
+        li.textContent = item.prompt;
+        return li;
+      }),
+    );
+  }
+
+  $('resume-queue').onclick = async () => {
+    const chat = selectedChatId, first = queue[0]?.request, button = $('resume-queue');
+    if (!chat || !queueHeld || !first) return;
+    button.disabled = true;
+    try {
+      await api('/' + chat + '/queue/' + first + '/resume', {});
+    } catch (err) {
+      if (chat === selectedChatId) $('chat-status').textContent = err.message;
+    } finally {
+      button.disabled = false;
+      if (chat === selectedChatId) requestRefresh();
+    }
+  };
 
   function renderTurns(older) {
     const anchor = scroller.scrollHeight - scroller.scrollTop;
@@ -235,6 +877,8 @@ export function openChats(account) {
     const jumpToEnd = followReply || atEnd;
     const turns = [...rows.values()].sort((a, b) => a.seq - b.seq);
     const messages = [];
+    legacyObserver.disconnect();
+    const agentName = currentAgent()?.name || '';
     const line = (role, text, modelLabel) => {
       const li = document.createElement('li'),
         who = document.createElement('strong'),
@@ -242,125 +886,523 @@ export function openChats(account) {
       li.className = role === 'You' ? 'user-message' : 'agent-message';
       if (role === 'Codex' || role === 'Gemini' || role === 'Claude') who.append(icon('brand'));
       who.append(modelLabel || role);
-      content.textContent = text;
+      if (role === 'You' || role === 'Workspace') content.textContent = text;
+      else renderReply(content, text);
       li.append(who, content);
       messages.push(li);
       return li;
     };
     for (const turn of turns) {
       if (turn.prompt) line('You', turn.prompt);
-      if (turn.state === 'completed') {
-        const label = turn.model && (turn.requestedModel && turn.requestedModel !== turn.model
-          ? turn.model + ' (requested ' + turn.requestedModel + ')' : turn.model.replace(/^(?:gemini|claude)\//,''));
-        line(sourceName(turn.model), turn.reply, label);
+      const signIns = new Map();
+      for (const item of turn.actions || []) {
+        const a = item.action;
+        const card = document.createElement('li');
+        card.className = 'action-card card';
+        const title = document.createElement('strong'), details = document.createElement('pre');
+        const methodLabel = { menu: 'Open verification options', sms: 'Select text message', send: 'Request verification text' };
+        const toolName =
+          a.tool === 'browser_choose_method'
+            ? methodLabel[a.ref?.split('.')[0]] || 'Choose verification method'
+            : a.tool === 'browser_resend_sms'
+              ? 'Resend GitHub SMS'
+              : a.tool === 'contacts_list'
+                ? 'List Apple Contacts'
+                : a.tool === 'contacts_get'
+                  ? 'Read contact details'
+                  : a.tool === 'imessage_send'
+                    ? 'Send iMessage'
+                    : a.tool === 'imessage_status'
+                      ? 'Check iMessage connection'
+                      : a.tool.replaceAll('_', ' ');
+        title.textContent = toolName + ' · ' + (item.state === 'pending' ? 'Approval needed' : item.state);
+        details.textContent =
+          a.tool === 'browser_choose_method'
+            ? 'Use the original sign-in tab'
+            : a.tool === 'terminal'
+              ? a.command
+              : a.tool === 'connections'
+                ? 'Read provider connection statuses'
+                : a.tool === 'contacts_list'
+                  ? (a.query ? 'Search for ' + a.query : 'List contact names') + (a.offset ? ' (from ' + (a.offset + 1) + ')' : '')
+                  : a.tool === 'contacts_get'
+                    ? 'Read phone numbers and emails for ' + a.name + (a.offset ? ' (from ' + (a.offset + 1) + ')' : '')
+                    : a.tool === 'imessage_send'
+                      ? 'To: ' + a.recipient + '\n' + a.text
+                      : a.tool === 'imessage_status'
+                        ? 'Check the paired Mac’s Messages worker'
+                        : Object.entries(a)
+                            .filter(([k]) => k !== 'tool')
+                            .map(([k, v]) => k + ': ' + v)
+                            .join('\n') || 'List workspace browser tabs';
+        card.append(title, details);
+        const selectedAccount = ['browser_choose_account', 'browser_resume_sms', 'browser_resend_sms'].includes(a.tool) && item.state === 'completed';
+        if (selectedAccount || (a.tool === 'browser_read' && item.state === 'sign_in_required')) {
+          if (!selectedAccount) title.textContent = 'Browser · Sign-in needed';
+          signIns.set(JSON.stringify([a.tab, a.url]), { item, card });
+        } else if (a.tool === 'browser_read' && item.state === 'failed') {
+          const button = document.createElement('button'), chat = selectedChatId;
+          button.type = 'button';
+          button.className = 'btn';
+          button.dataset.variant = 'outline';
+          button.dataset.signInRoute = signInRoute(chat, turn.request, item.id);
+          button.textContent = 'Check for sign-in tab';
+          button.onclick = () => openSignIn(chat, turn.request, item.id);
+          if (!unavailableSignIns.has(button.dataset.signInRoute)) {
+            button.hidden = !verifiedLegacySignIns.has(button.dataset.signInRoute);
+            card.append(button);
+            if (button.hidden) {
+              card.dataset.signInRoute = button.dataset.signInRoute;
+              legacyObserver.observe(card);
+            }
+          }
+        }
+        if (item.state === 'pending') {
+          const buttons = document.createElement('div'), error = document.createElement('p');
+          const chat = selectedChatId;
+          for (const choice of ['Allow once', 'Deny']) {
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.className = 'btn';
+            button.dataset.variant = choice === 'Deny' ? 'outline' : 'primary';
+            button.textContent = choice;
+            button.onclick = async () => {
+              for (const b of buttons.children) b.disabled = true;
+              try {
+                const response = await fetch('/api/chats/' + chat + '/turns/' + turn.request + '/actions/' + item.id, {
+                  method: 'POST',
+                  body: new URLSearchParams({ decision: choice === 'Deny' ? 'deny' : 'allow' }),
+                });
+                if (!response.ok) throw Error((await response.json()).error);
+              } catch (err) {
+                error.textContent = err.message;
+                for (const b of buttons.children) b.disabled = false;
+              }
+              if (selectedChatId === chat) void refresh();
+            };
+            buttons.append(button);
+          }
+          card.append(buttons, error);
+        }
+        messages.push(card);
       }
-      if (turn.state === 'working') {
-        const text = streamRequest === turn.request ? preview : '';
-        const live = line(sourceName(turn.requestedModel), text);
+      if (turn.pauseRequested && turn.reply) line(sourceName(turn.requestedModel), turn.reply, 'Partial reply');
+      if (turn.state === 'paused') line('Workspace', 'Reply paused.');
+      if (turn.state === 'completed') {
+        const rawModel = turn.model ? turn.model.replace(/^gemini\//, '') : '';
+        const label =
+          rawModel && turn.requestedModel && turn.requestedModel !== turn.model
+            ? rawModel + ' (requested ' + turn.requestedModel + ')'
+            : rawModel || agentName || sourceName(turn.model);
+        line(sourceName(turn.model), turn.reply ?? '', label);
+      }
+      if (turn.state === 'working' && !turn.pauseRequested) {
+        const text = streamRequest === turn.request ? preview : turn.liveReply || '';
+        const live = line(sourceName(turn.requestedModel), text, agentName || sourceName(turn.requestedModel));
         live.id = 'live-reply';
         live.hidden = !text;
       }
       if (turn.error) line('Workspace', turn.error);
+      for (const { item, card } of signIns.values()) {
+        const chat = selectedChatId, button = document.createElement('button');
+        const url = URL.canParse(item.action.url) ? new URL(item.action.url) : null;
+        const host = url?.protocol === 'https:' ? url.hostname : '';
+        const label = item.state === 'sign_in_required' || item.action.tool === 'browser_resume_sms' ? 'Continue sign-in' : 'Check sign-in';
+        button.type = 'button';
+        button.className = 'btn';
+        button.dataset.variant = 'primary';
+        button.dataset.signInRoute = signInRoute(chat, turn.request, item.id);
+        if (unavailableSignIns.has(button.dataset.signInRoute)) continue;
+        button.textContent = host ? label + ' for ' + host : label;
+        button.onclick = () => openSignIn(chat, turn.request, item.id);
+        if (signIns.size === 1) {
+          const li = document.createElement('li');
+          li.className = 'sign-in-action';
+          li.append(button);
+          messages.push(li);
+        } else {
+          card.append(button);
+        }
+      }
     }
-    working = turns.at(-1)?.state === 'working';
+    const latest = turns.at(-1);
+    working = latest?.state === 'working';
+    workingSource = working ? latest.source || 'server' : null;
     $('messages').replaceChildren(...messages);
     $('older-turns').hidden = !next;
-    $('chat-status').textContent = working ? sourceName(turns.at(-1).requestedModel) + ' is replying…' : '';
+    workingRequest = working ? latest.request : undefined;
+    pauseRequested = Boolean(working && latest.pauseRequested);
+    $('chat-status').textContent = !working
+      ? ''
+      : pauseRequested
+        ? latest.actions?.at(-1)?.state === 'running'
+          ? 'Pausing after the current action…'
+          : 'Pausing…'
+        : latest.actions?.at(-1)?.state === 'pending'
+          ? 'Waiting for your approval'
+          : workingSource === 'mac'
+            ? 'Replying on Mac…'
+            : sourceName(latest.requestedModel) + ' is replying…';
     controls();
     if (older) scroller.scrollTop = scroller.scrollHeight - anchor;
     else if (jumpToEnd) scroller.scrollTop = scroller.scrollHeight;
     followReply = false;
   }
 
+  let refreshPending = false;
+  function requestRefresh() {
+    refreshPending = true;
+    if (!busyRead && !sending) void refresh();
+  }
+
   async function refresh(older = false) {
-    if (selected === '' || busyRead || sending || (older && !next)) return;
-    const epoch = generation,
-      before = older ? '?before=' + next : '';
+    if (busyRead || sending || (older && !next)) return;
+    const epoch = generation;
     busyRead = true;
+    refreshPending = false;
     try {
-      const page = await api((selected ? '/' + selected : '') + before);
+      if (!selectedAgentId) {
+        const res = await agentApi('?limit=150');
+        if (epoch !== generation) return;
+        if (res.syncSeq) lastSyncSeq = Math.max(lastSyncSeq, res.syncSeq);
+        agentsMap.clear();
+        for (const a of res.agents || []) agentsMap.set(a.id, a);
+        renderList();
+        $('chat-status').textContent = '';
+        return;
+      }
+
+      if (!selectedChatId) {
+        const res = await agentApi('/' + selectedAgentId);
+        if (epoch !== generation) return;
+        if (res.syncSeq) lastSyncSeq = Math.max(lastSyncSeq, res.syncSeq);
+        agentsMap.set(res.agent.id, res.agent);
+        selectedChatId = res.agent.activeChatId;
+        updateHeader();
+      }
+
+      const before = older ? '?before=' + next : '';
+      const res = await agentApi('/' + selectedAgentId + '/chats/' + selectedChatId + before);
       if (epoch !== generation) return;
-      // Retain older pages during a refresh. A page cursor always refers to the oldest loaded page.
-      const cache = selected ? rows : list,
-        incoming = selected ? page.turns : page.chats;
-      const idOf = (row) => (selected ? row.seq : row.id);
-      const oldest = selected
-        ? Math.min(...rows.keys())
-        : Math.min(...[...list.values()].map((chat) => chat.updated));
-      const order = (row) => (selected ? row.seq : row.updated);
-      if (!cache.size || older || incoming.some((row) => order(row) <= oldest)) next = page.next;
-      else if (incoming.length && !incoming.some((row) => cache.has(idOf(row)))) {
-        cache.clear();
+      if (res.syncSeq) lastSyncSeq = Math.max(lastSyncSeq, res.syncSeq);
+      if (res.agent) {
+        agentsMap.set(res.agent.id, res.agent);
+        viewingArchived = Boolean(res.agent.activeChatId && selectedChatId !== res.agent.activeChatId);
+        updateHeader();
+      }
+      const page = res.chat;
+      const incoming = page.turns || [];
+      const oldest = rows.size ? Math.min(...rows.keys()) : Infinity;
+      if (!rows.size || older || incoming.some((row) => row.seq <= oldest)) next = page.next;
+      else if (incoming.length && !incoming.some((row) => rows.has(row.seq))) {
+        rows.clear();
         next = page.next;
       }
       let changed = false;
       for (const row of incoming) {
-        const id = idOf(row),
-          prior = cache.get(id);
-        if (!prior || (selected ? prior.state !== row.state : prior.updated !== row.updated))
+        const prior = rows.get(row.seq);
+        if (
+          !prior ||
+          prior.state !== row.state ||
+          prior.reply !== row.reply ||
+          prior.error !== row.error ||
+          prior.pauseRequested !== row.pauseRequested ||
+          JSON.stringify(prior.actions) !== JSON.stringify(row.actions)
+        ) {
           changed = true;
-        cache.set(id, row);
-      }
-      if (selected) {
-        const latestTurn = incoming.at(-1);
-        const currentModel = !older && latestTurn?.state === 'working' ? latestTurn.requestedModel || page.model : page.model;
-        if (!historyReady || (!older && storedModel !== currentModel)) {
-          storedModel = currentModel;
-          historyReady = true;
-          renderPicker();
         }
-        $('chat-heading').textContent = page.title;
-        if (changed || followReply) renderTurns(older);
-        const latest = working && [...rows.values()].find((row) => row.state === 'working');
-        watchReply(latest?.request);
-      } else {
-        if (changed || !cache.size) renderList();
-        $('chat-status').textContent = '';
+        rows.set(row.seq, row);
       }
+      if (JSON.stringify(queue) !== JSON.stringify(page.queue ?? []) || queueHeld !== Boolean(page.queueHeld)) {
+        renderQueue(page);
+        changed = true;
+      }
+      if (!older) savedBrowserMode = page.browserMode ?? 'model';
+      const latestTurn = incoming.at(-1);
+      const currentModel =
+        queue.at(-1)?.model || (!older && latestTurn?.state === 'working' ? latestTurn.requestedModel : null) || page.model || res.agent?.model;
+      if (!historyReady || (!older && storedModel !== currentModel)) {
+        storedModel = currentModel;
+        historyReady = true;
+        renderPicker();
+      }
+      controls();
+      if (changed || followReply || !rows.size) renderTurns(older);
+      const activeWorking = working && [...rows.values()].find((row) => row.state === 'working');
+      if (activeWorking && activeWorking.source !== 'mac') watchReply(activeWorking.request);
+      else if (!activeWorking) closeStream();
     } catch (err) {
       if (epoch !== generation) return;
-      if (err.status === 404 && selected) {
-        select(null);
+      if (err.status === 404 && selectedAgentId) {
+        agentsMap.delete(selectedAgentId);
+        selectAgent(null);
         return;
       }
       $('chat-status').textContent = err.message;
     } finally {
-      if (generation === epoch) busyRead = false;
+      if (generation === epoch) {
+        busyRead = false;
+        if (refreshPending) void refresh();
+      }
     }
   }
 
-  $('first-chat').onclick = $('new-chat').onclick = () => select('');
-  $('all-chats').onclick = () => select(null, true);
-  $('more-chats').onclick = $('older-turns').onclick = () => refresh(true);
+  // --- Live Agent Sync SSE (real-time Mac <-> Server <-> Phone propagation!) ---
+  function handleSyncEnvelope(ev) {
+    if (ev.seq) lastSyncSeq = Math.max(lastSyncSeq, ev.seq);
+    const { kind, agentId, chatId, request, payload } = ev;
+
+    if (kind === 'agent_upserted' && payload?.agent) {
+      agentsMap.set(payload.agent.id, payload.agent);
+      if (!selectedAgentId) renderList();
+      else if (selectedAgentId === payload.agent.id) {
+        updateHeader();
+        if (agentSheet.open) renderAgentHistoryList(payload.agent);
+      }
+      return;
+    }
+
+    if (kind === 'agent_deleted' && agentId) {
+      agentsMap.delete(agentId);
+      if (selectedAgentId === agentId) {
+        if (agentSheet.open) agentSheet.close();
+        selectAgent(null, null, true);
+      } else if (!selectedAgentId) {
+        renderList();
+      }
+      return;
+    }
+
+    if (kind === 'agent_started_fresh' && payload?.agent) {
+      agentsMap.set(payload.agent.id, payload.agent);
+      if (!selectedAgentId) {
+        renderList();
+      } else if (selectedAgentId === payload.agent.id) {
+        if (!viewingArchived && payload.activeChatId && payload.activeChatId !== selectedChatId) {
+          selectAgent(payload.agent.id, payload.activeChatId, false);
+        } else {
+          updateHeader();
+          if (agentSheet.open) renderAgentHistoryList(payload.agent);
+        }
+      }
+      return;
+    }
+
+    if (kind === 'turn_started' && agentId && chatId) {
+      const existingAgent = agentsMap.get(agentId);
+      if (existingAgent) {
+        existingAgent.updatedAt = payload?.updatedAt || Date.now();
+        existingAgent.activeChat = {
+          ...(existingAgent.activeChat || { id: chatId }),
+          id: chatId,
+          working: true,
+          workingRequest: request,
+          workingSource: payload?.source || 'server',
+          lastPrompt: payload?.prompt ?? existingAgent.activeChat?.lastPrompt ?? null,
+        };
+        if (!selectedAgentId) renderList();
+      } else {
+        requestRefresh();
+      }
+      if (selectedAgentId === agentId && selectedChatId === chatId) {
+        const already = [...rows.values()].find((r) => r.request === request);
+        if (!already) {
+          const seq = payload?.seq || (rows.size ? Math.max(...rows.keys()) + 1 : 1);
+          rows.set(seq, {
+            seq,
+            request,
+            prompt: payload?.prompt || '',
+            reply: payload?.reply || null,
+            state: 'working',
+            pauseRequested: 0,
+            error: null,
+            requestedModel: payload?.requestedModel || payload?.model || null,
+            model: payload?.model || null,
+            source: payload?.source || 'server',
+            actions: [],
+          });
+        }
+        streamRequest = request;
+        preview = payload?.reply || '';
+        followReply = true;
+        renderTurns(false);
+        if (payload?.source !== 'mac') watchReply(request);
+      }
+      return;
+    }
+
+    if (kind === 'turn_delta' && agentId && chatId) {
+      if (selectedAgentId === agentId && selectedChatId === chatId) {
+        streamRequest = request;
+        if (typeof payload?.text === 'string' && payload.text.length >= preview.length) {
+          preview = payload.text;
+        } else if (typeof payload?.delta === 'string') {
+          preview += payload.delta;
+        }
+        if (!$('live-reply')) {
+          renderTurns(false);
+        }
+        paint ??= requestAnimationFrame(showPreview);
+      }
+      return;
+    }
+
+    if (kind === 'turn_settled' && agentId && chatId) {
+      const existingAgent = agentsMap.get(agentId);
+      if (existingAgent) {
+        existingAgent.updatedAt = payload?.updatedAt || Date.now();
+        if (existingAgent.activeChat?.id === chatId) {
+          existingAgent.activeChat.working = false;
+          existingAgent.activeChat.workingRequest = null;
+          existingAgent.activeChat.workingSource = null;
+          if (payload?.reply) existingAgent.activeChat.lastReply = payload.reply;
+          if (payload?.prompt) existingAgent.activeChat.lastPrompt = payload.prompt;
+        }
+        if (!selectedAgentId) renderList();
+      }
+      if (selectedAgentId === agentId && selectedChatId === chatId) {
+        const matchEntry = [...rows.entries()].find(([, r]) => r.request === request);
+        const seq = payload?.seq || matchEntry?.[0] || (rows.size ? Math.max(...rows.keys()) + 1 : 1);
+        if (matchEntry && matchEntry[0] !== seq) rows.delete(matchEntry[0]);
+        rows.set(seq, {
+          ...(matchEntry?.[1] || {}),
+          seq,
+          request,
+          prompt: payload?.prompt ?? matchEntry?.[1]?.prompt ?? '',
+          reply: payload?.reply ?? null,
+          error: payload?.error ?? null,
+          state: payload?.state || 'completed',
+          model: payload?.model ?? null,
+          requestedModel: payload?.requestedModel ?? matchEntry?.[1]?.requestedModel ?? null,
+          source: payload?.source || 'server',
+          actions: matchEntry?.[1]?.actions || [],
+        });
+        if (streamRequest === request) closeStream();
+        followReply = true;
+        renderTurns(false);
+        requestRefresh();
+      }
+      return;
+    }
+
+    if (kind === 'chat_updated') {
+      if (!selectedAgentId || (selectedAgentId === agentId && selectedChatId === chatId)) {
+        requestRefresh();
+      }
+    }
+  }
+
+  function closeAgentSync() {
+    clearTimeout(syncReconnectTimer);
+    syncReconnectTimer = null;
+    syncSource?.close();
+    syncSource = null;
+  }
+
+  function connectAgentSync() {
+    if (document.hidden || syncSource) return;
+    const qs = lastSyncSeq > 0 ? '?since=' + lastSyncSeq : '';
+    const es = new EventSource('/api/agents/events' + qs);
+    syncSource = es;
+    es.addEventListener('ready', (e) => {
+      if (syncSource !== es) return;
+      try {
+        const data = JSON.parse(e.data);
+        if (data.syncSeq) lastSyncSeq = Math.max(lastSyncSeq, data.syncSeq);
+      } catch {}
+    });
+    es.addEventListener('resync', () => {
+      if (syncSource !== es) return;
+      requestRefresh();
+    });
+    es.addEventListener('sync', (e) => {
+      if (syncSource !== es) return;
+      try {
+        handleSyncEnvelope(JSON.parse(e.data));
+      } catch {}
+    });
+    es.onerror = () => {
+      if (syncSource !== es) return;
+      es.close();
+      syncSource = null;
+      if (!document.hidden) {
+        clearTimeout(syncReconnectTimer);
+        syncReconnectTimer = setTimeout(() => {
+          connectAgentSync();
+          requestRefresh();
+        }, 3000);
+      }
+    };
+  }
+
+  $('first-chat').onclick = $('new-chat').onclick = openNewAgentDialog;
+  $('all-chats').onclick = () => selectAgent(null, null, true);
+  $('older-turns').onclick = () => refresh(true);
   input.oninput = () => {
     sizeInput();
     controls();
   };
+
+  sendButton.addEventListener('click', async (event) => {
+    if (sendButton.type !== 'button') return;
+    event.preventDefault();
+    const chat = selectedChatId, request = workingRequest;
+    if (!chat || !request || sendButton.disabled) return;
+    pausePosting = request;
+    controls();
+    try {
+      await api('/' + chat + '/turns/' + request + '/pause', {});
+      if (selectedChatId === chat && workingRequest === request) {
+        pauseRequested = true;
+        $('chat-status').textContent = 'Pausing…';
+        requestRefresh();
+      }
+    } catch (err) {
+      if (selectedChatId === chat && workingRequest === request) $('chat-status').textContent = err.message;
+    } finally {
+      if (pausePosting === request) pausePosting = undefined;
+      controls();
+    }
+  });
+
   $('chat-form').onsubmit = async (event) => {
     event.preventDefault();
     const prompt = $('chat-input').value;
-    if ($('chat-send').disabled) return;
-    if (!retry || retry.prompt !== prompt) retry = { prompt, model: picker.value, request: crypto.randomUUID() };
+    if (sendButton.type !== 'submit' || sendButton.disabled || !prompt.trim() || !selectedAgentId || viewingArchived) return;
+    if (!retry || retry.prompt !== prompt) {
+      retry = {
+        prompt,
+        queue: true,
+        model: picker.value,
+        profile: catalogProfile,
+        browserMode: catalogProfile === 'primary' ? 'model' : browserPicker.value,
+        request: crypto.randomUUID(),
+        source: phone ? 'phone' : 'server',
+      };
+    }
+    const targetAgentId = selectedAgentId;
     generation++;
     busyRead = false;
     sending = true;
     controls();
     $('chat-status').textContent = 'Sending…';
     try {
-      const result = await api(selected ? '/' + selected : '', retry);
-      const same = selected === result.id;
-      drafts.delete(selected);
-      choices.delete(selected);
+      const result = await agentApi('/' + targetAgentId + '/messages', { method: 'POST', data: retry });
+      const prevKey = selectedChatId || targetAgentId;
+      drafts.delete(prevKey);
+      savedBrowserMode = retry.browserMode;
+      browserChoices.delete(prevKey);
+      choices.delete(prevKey);
       storedModel = retry.model;
       followReply = true;
-      selected = result.id;
-      localStorage.setItem(key, selected);
-      if (!same) rows.clear();
+      selectedChatId = result.id;
+      draftProfile = undefined;
+      profilePicker.hidden = true;
+      $('thread-profile').hidden = profilePicker.options.length < 2;
       retry = undefined;
       input.value = '';
       sizeInput();
-      working = true;
-      $('chat-status').textContent = sourceName(storedModel) + ' is replying…';
+      $('chat-status').textContent = 'Message received.';
     } catch (err) {
       if (err.status >= 400 && err.status < 500) retry = undefined;
       $('chat-status').textContent = err.message;
@@ -372,26 +1414,45 @@ export function openChats(account) {
     await refresh();
     schedule();
   };
-  const saved = localStorage.getItem(key);
-  select(saved && /^[0-9a-f-]{36}$/.test(saved) ? saved : null);
+
+  // Boot: restore selected agent (or show Agents list) and open live SSE sync
+  const savedAgent = localStorage.getItem(key) || localStorage.getItem(legacyKey);
+  selectAgent(savedAgent && /^[0-9a-f-]{36}$/.test(savedAgent) ? savedAgent : null);
+  connectAgentSync();
+
   async function poll() {
-    if (!document.hidden && source?.readyState !== EventSource.OPEN) await refresh();
+    void usage?.refresh();
+    if (!document.hidden && (!syncSource || syncSource.readyState !== EventSource.OPEN) && source?.readyState !== EventSource.OPEN) {
+      await refresh();
+    }
     schedule();
   }
   function schedule() {
     clearTimeout(timer);
-    timer = window.setTimeout(poll, working ? 1400 : 8000);
+    timer = window.setTimeout(poll, working || (queue.length && !queueHeld) ? 2000 : 12000);
   }
   schedule();
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden) closeStream();
-    else void refresh();
+    if (document.hidden) {
+      closeStream();
+      closeAgentSync();
+    } else {
+      void usage?.refresh();
+      connectAgentSync();
+      void refresh();
+    }
   });
   window.addEventListener('pagehide', () => {
+    closeSignIn();
     clearTimeout(timer);
     closeStream();
+    closeAgentSync();
   });
   window.addEventListener('pageshow', (event) => {
-    if (event.persisted) { void refresh(); schedule(); }
+    if (event.persisted) {
+      connectAgentSync();
+      void refresh();
+      schedule();
+    }
   });
 }

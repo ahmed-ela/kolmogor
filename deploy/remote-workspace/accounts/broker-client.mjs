@@ -14,21 +14,48 @@ export class WorkspaceError extends Error {
 }
 
 export function workspaceBroker(path) {
-  function request(workspace, action, provider, code, turn, onDelta) {
+  function request(workspace, action, provider, code, turn, onDelta, signal, onTool) {
     const socket = connect(path);
-    socket.on('connect', () =>
-      socket.write(JSON.stringify({ workspace, action, provider, code, turn }) + '\n')
-    );
+    // A write-side EOF interrupts this exact invocation. Keep the read side
+    // open for the broker's terminal receipt.
+    const interrupt = () => { if (!socket.connecting) socket.end(); };
+    socket.once('connect', () => {
+      socket.write(JSON.stringify({ workspace, action, provider, code, turn }) + '\n');
+      if (signal?.aborted) socket.end();
+    });
+    signal?.addEventListener('abort',interrupt,{once:true});
     return new Promise((resolve, reject) => {
-      const maxBytes = action === 'chat' ? 640 * 1024 : action === 'chat-models' ? 256 * 1024 : 8192;
+      const maxBytes = action === 'chat' ? 640 * 1024 : ['chat-models','chat-usage','tool'].includes(action) ? 256 * 1024 : 8192;
       let response = Buffer.alloc(0);
+      let handling;
       const fail = () => {
         finish();
         socket.destroy();
-        reject(Error('Workspace service unavailable'));
+        Promise.resolve(handling).then(() => reject(Error('Workspace service unavailable')));
       };
-      const timeout = setTimeout(fail, 150_000);
+      const native = action === 'chat' && turn?.model?.startsWith('claude/') && turn.workspaceTools;
+      const channel = new AbortController();
+      const actionSignal = signal ? AbortSignal.any([signal,channel.signal]) : channel.signal;
+      const seen = new Set();
+      let pending = false;
+      let timeout = setTimeout(fail,150_000);
+      const resetTimeout = ms => { clearTimeout(timeout); timeout = setTimeout(fail,ms); };
+      async function answer(request) {
+        pending = true;
+        resetTimeout(420_000);
+        try {
+          const {stop,toolResult} = await onTool(request,actionSignal);
+          if (actionSignal.aborted) return;
+          if (stop) { finish(); socket.destroy(); resolve(stop); return; }
+          if (!toolResult || toolResult.tool !== request.action.tool) throw Error('Invalid workspace receipt');
+          pending = false;
+          resetTimeout(150_000);
+          socket.write(JSON.stringify({id:request.id,toolResult})+'\n');
+        } catch { if (!channel.signal.aborted) fail(); }
+      }
       const finish = () => {
+        channel.abort();
+        signal?.removeEventListener('abort',interrupt);
         clearTimeout(timeout);
         socket.off('error', fail);
         socket.off('end', fail);
@@ -43,6 +70,16 @@ export function workspaceBroker(path) {
             if (newline > maxBytes) throw Error('Invalid broker response');
             data = JSON.parse(response.subarray(0, newline).toString());
             response = response.subarray(newline + 1);
+            if (native && data.toolRequest) {
+              const request = data.toolRequest;
+              if (!onTool || pending || actionSignal.aborted || seen.has(request.id) || seen.size >= 33 || request.model !== turn.model ||
+                  !/^[a-f0-9-]{36}$/.test(request.id)) throw Error('Unexpected native tool request');
+              seen.add(request.id);
+              handling = answer(request);
+              data = undefined;
+              continue;
+            }
+            if (pending && !(signal?.aborted && data.status === 'paused')) throw Error('Unfinished native tool request');
             if (action !== 'chat' || !Object.hasOwn(data, 'delta')) break;
             if (typeof data.delta !== 'string') throw Error('Invalid chat delta');
             onDelta(data.delta);
@@ -62,12 +99,12 @@ export function workspaceBroker(path) {
             resolve(socket);
           } else {
             socket.end();
-            resolve(data);
+            Promise.resolve(handling).then(() => resolve(data));
           }
         } catch (err) {
           finish();
           socket.destroy();
-          reject(err);
+          Promise.resolve(handling).then(() => reject(err));
         }
       }
       socket.on('error', fail);
@@ -75,5 +112,7 @@ export function workspaceBroker(path) {
       socket.on('data', read);
     });
   }
-  return { call: request, chat: (workspace, turn, onDelta) => request(workspace, 'chat', undefined, undefined, turn, onDelta), display: (workspace) => request(workspace, 'display') };
+  return { call: request, chat: (workspace, turn, onDelta, signal, onTool) => request(workspace, 'chat', undefined, undefined, turn, onDelta, signal, onTool),
+    tool: (workspace, action) => request(workspace, 'tool', undefined, undefined, action),
+    display: (workspace, layout) => request(workspace, 'display', undefined, undefined, layout) };
 }

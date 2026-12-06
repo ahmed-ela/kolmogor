@@ -13,7 +13,9 @@
     "ws": "8.23.1"
   },
   "devDependencies": {
+    "basecoat-css": "1.3.0",
     "esbuild": "0.28.2",
+    "markdown-it": "15.0.3",
     "playwright-core": "1.66.0-alpha-2026-11-18"
   }
 }
