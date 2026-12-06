@@ -54,6 +54,9 @@ final class WorkspaceSignInTests: XCTestCase {
             let web = WorkspaceScreen.makeWebView(for: idiom)
             XCTAssertTrue(web.configuration.allowsInlineMediaPlayback)
             XCTAssertEqual(web.configuration.mediaTypesRequiringUserActionForPlayback, [])
+            if idiom == .phone {
+                XCTAssertFalse(web.allowsBackForwardNavigationGestures)
+            }
             let value = try await web.evaluateJavaScript("navigator.userAgent")
             let tokens = try XCTUnwrap(value as? String).split(separator: " ")
             XCTAssertEqual(tokens.contains("KolmogorPhoneUI/1"), idiom == .phone)
@@ -160,6 +163,34 @@ final class WorkspaceSignInTests: XCTestCase {
             host: "accounts.kolmogor.com",
             port: 8443,
             isMainFrame: true
+        ))
+    }
+
+    func testEdgeSwipeBackPolicyMatchesLeftEdgeGestureThresholds() {
+        XCTAssertTrue(EdgeSwipeBackPolicy.shouldTrigger(
+            translation: CGPoint(x: 92, y: 8),
+            velocity: CGPoint(x: 120, y: 0),
+            viewportWidth: 390
+        ))
+        XCTAssertTrue(EdgeSwipeBackPolicy.shouldTrigger(
+            translation: CGPoint(x: 34, y: 4),
+            velocity: CGPoint(x: 560, y: 20),
+            viewportWidth: 390
+        ))
+        XCTAssertFalse(EdgeSwipeBackPolicy.shouldTrigger(
+            translation: CGPoint(x: 34, y: 4),
+            velocity: CGPoint(x: 120, y: 0),
+            viewportWidth: 390
+        ))
+        XCTAssertFalse(EdgeSwipeBackPolicy.shouldTrigger(
+            translation: CGPoint(x: 60, y: 70),
+            velocity: CGPoint(x: 500, y: 500),
+            viewportWidth: 390
+        ))
+        XCTAssertFalse(EdgeSwipeBackPolicy.shouldTrigger(
+            translation: CGPoint(x: -90, y: 0),
+            velocity: CGPoint(x: -600, y: 0),
+            viewportWidth: 390
         ))
     }
 }

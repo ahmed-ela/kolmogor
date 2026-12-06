@@ -1,0 +1,1 @@
+Swipe right from the left edge of the screen to go back from any conversation or sheet, matching the Back button across both the iPhone app and mobile web.

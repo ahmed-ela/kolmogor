@@ -19,6 +19,7 @@ import {
   normalizeActivityItems,
   shouldShowActivityDisclosure,
 } from './activity.js';
+import { createEdgeSwipeBackController } from './swipe-back.js';
 
 const $ = (id) => document.getElementById(id);
 const sourceName = (model) =>
@@ -2101,6 +2102,40 @@ export function openChats(account) {
   $('first-chat').onclick = $('new-chat').onclick = openNewAgentDialog;
   $('all-chats').onclick = () => selectAgent(null, null, true);
   $('older-turns').onclick = () => refresh(true);
+
+  function openDialogForBack() {
+    for (const id of ['chat-sign-in', 'agent-sheet', 'new-agent-dialog']) {
+      const dialog = $(id);
+      if (dialog?.open) return dialog;
+    }
+    return null;
+  }
+
+  function canEdgeNavigateBack() {
+    if (openDialogForBack()) return true;
+    const chatsSection = $('chats');
+    const backBtn = $('all-chats');
+    return Boolean(chatsSection && !chatsSection.hidden && backBtn && !backBtn.hidden && !backBtn.disabled);
+  }
+
+  const edgeSwipeBack = createEdgeSwipeBackController({
+    root: document,
+    getTarget: () => openDialogForBack() || $('chats'),
+    canGoBack: canEdgeNavigateBack,
+    onBack: () => {
+      const dialog = openDialogForBack();
+      if (dialog) {
+        if (dialog === signInDialog) closeSignIn();
+        else dialog.close();
+        return;
+      }
+      const backBtn = $('all-chats');
+      if (backBtn && !backBtn.hidden && !backBtn.disabled) {
+        backBtn.click();
+      }
+    },
+  });
+  window.__kolmogorEdgeBack = () => edgeSwipeBack.triggerFromNative();
   dictation = createMobileDictationController({
     input,
     micButton: $('chat-mic'),

@@ -20,7 +20,11 @@ struct WorkspaceScreen: View {
         let phoneUI = idiom == .phone ? WorkspaceSignIn.phoneUIUserAgentToken : nil
         config.applicationNameForUserAgent = [config.applicationNameForUserAgent, "KolmogorProviderSheet/1", "KolmogorSavedLogin/1", phoneUI]
             .compactMap { $0 }.joined(separator: " ")
-        if idiom == .phone { return PhoneWorkspaceWebView(frame: .zero, configuration: config) }
+        if idiom == .phone {
+            let web = PhoneWorkspaceWebView(frame: .zero, configuration: config)
+            web.allowsBackForwardNavigationGestures = false
+            return web
+        }
         return WKWebView(frame: .zero, configuration: config)
     }
     @State private var signingIn = false
@@ -95,16 +99,50 @@ private struct WorkspacePage: UIViewRepresentable {
     func makeUIView(context: Context) -> WKWebView {
         web.navigationDelegate = context.coordinator
         web.uiDelegate = context.coordinator
+        context.coordinator.attachEdgeBackGesture(to: web)
         web.load(URLRequest(url: WorkspaceSignIn.origin))
         return web
     }
     func updateUIView(_ view: WKWebView, context: Context) { context.coordinator.page = self }
 
     @MainActor
-    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
+    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, UIGestureRecognizerDelegate {
         var approving = false
         var page: WorkspacePage
+        private weak var webView: WKWebView?
+        private var edgeBackGesture: UIScreenEdgePanGestureRecognizer?
         init(_ page: WorkspacePage) { self.page = page }
+
+        func attachEdgeBackGesture(to webView: WKWebView) {
+            self.webView = webView
+            guard webView is PhoneWorkspaceWebView, edgeBackGesture == nil else { return }
+            let gesture = UIScreenEdgePanGestureRecognizer(target: self, action: #selector(handleLeftEdgeSwipe(_:)))
+            gesture.edges = .left
+            gesture.cancelsTouchesInView = false
+            gesture.delegate = self
+            webView.addGestureRecognizer(gesture)
+            edgeBackGesture = gesture
+        }
+
+        nonisolated func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            true
+        }
+
+        @objc private func handleLeftEdgeSwipe(_ recognizer: UIScreenEdgePanGestureRecognizer) {
+            guard recognizer.state == .ended, let webView,
+                  webView.url?.host == WorkspaceSignIn.origin.host else { return }
+            let translation = recognizer.translation(in: webView)
+            let velocity = recognizer.velocity(in: webView)
+            guard EdgeSwipeBackPolicy.shouldTrigger(
+                translation: translation,
+                velocity: velocity,
+                viewportWidth: webView.bounds.width
+            ) else { return }
+            webView.evaluateJavaScript("window.__kolmogorEdgeBack && window.__kolmogorEdgeBack()", completionHandler: nil)
+        }
 
         func webView(
             _ webView: WKWebView,
@@ -211,5 +249,15 @@ enum ProviderDeviceCode {
 
     static func valid(_ code: String) -> Bool {
         code.range(of: #"\A[A-Z0-9]{4,6}-[A-Z0-9]{4,6}\z"#, options: .regularExpression) != nil
+    }
+}
+
+enum EdgeSwipeBackPolicy {
+    static func shouldTrigger(translation: CGPoint, velocity: CGPoint, viewportWidth: CGFloat) -> Bool {
+        guard translation.x > 0, abs(translation.x) > abs(translation.y) * 1.2 else { return false }
+        let width = viewportWidth > 0 ? viewportWidth : 390
+        let threshold = min(84, max(48, width * 0.24))
+        if translation.x >= threshold { return true }
+        return velocity.x >= 480 && translation.x >= 28
     }
 }
