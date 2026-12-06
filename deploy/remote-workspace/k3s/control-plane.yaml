@@ -131,7 +131,7 @@ spec:
             sizeLimit: 64Mi
       containers:
         - name: broker
-          image: localhost/kolmogor-broker:v2
+          image: localhost/kolmogor-broker:v3
           imagePullPolicy: IfNotPresent
           env:
             - name: STATE_DIRECTORY
@@ -169,7 +169,7 @@ spec:
             capabilities:
               drop: ["ALL"]
         - name: accounts
-          image: localhost/kolmogor-accounts:v15
+          image: localhost/kolmogor-accounts:v16
           imagePullPolicy: IfNotPresent
           ports:
             - name: http

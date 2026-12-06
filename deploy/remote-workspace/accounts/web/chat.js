@@ -2,6 +2,7 @@ import { renderReply } from './reply-markdown.js';
 import { phoneUsage } from './usage.js';
 import { createMobileDictationController } from './voice-dictation.js';
 import { normalizeAvatarFile } from './avatar.js';
+import { MAX_CHAT_IMAGES, isSupportedChatImageFile, normalizeChatImageFile } from './chat-images.js';
 import {
   appendQueueItem,
   editQueueItem,
@@ -126,6 +127,12 @@ export function openChats(account) {
   const activityOpenState = new Map();
   let activityTicker = null;
   const sendButton = $('chat-send');
+  const attachButton = $('chat-attach');
+  const imageInput = $('chat-image-input');
+  const attachmentsStrip = $('chat-attachments');
+  const imageLightbox = $('image-lightbox');
+  let pendingImages = [];
+  let imageUploadOps = 0;
   const browserChoices = new Map();
   const browserPicker = $('chat-browser');
   browserPicker.onchange = () => browserChoices.set(selectedChatId || selectedAgentId, browserPicker.value);
@@ -466,7 +473,12 @@ export function openChats(account) {
     providerPicker.disabled = profilePicker.disabled;
     picker.disabled = !historyReady || !catalog.length || sending || Boolean(retry && retry.prompt === input.value);
     $('retry-models').hidden = !visible || viewingArchived || !catalogError;
-    const canPause = phone && working && workingSource !== 'mac' && Boolean(workingRequest) && !input.value.trim();
+    const hasText = Boolean(input.value.trim());
+    const readyImages = pendingImages.filter((item) => item.id && !item.uploading);
+    const hasImages = readyImages.length > 0;
+    const hasContent = hasText || hasImages;
+    const uploadingImages = imageUploadOps > 0 || pendingImages.some((item) => item.uploading);
+    const canPause = phone && working && workingSource !== 'mac' && Boolean(workingRequest) && !hasContent && !uploadingImages;
     const hasSyncedQueue = syncedQueue.items.length > 0;
     const willQueueToSynced =
       !viewingArchived &&
@@ -478,20 +490,188 @@ export function openChats(account) {
     sendButton.type = canPause ? 'button' : 'submit';
     sendButton.setAttribute('aria-label', label);
     sendButton.title = label;
-    sendButton.lastElementChild.hidden = canPause || !enqueue || !input.value.trim();
+    sendButton.lastElementChild.hidden = canPause || !enqueue || !hasContent;
     sendButton.classList.toggle('enqueue', !sendButton.lastElementChild.hidden);
     sendButton.querySelector('use').setAttribute('href', canPause ? '#i-pause' : '#i-send');
     const dictating = Boolean(dictation?.isActive);
     sendButton.disabled = canPause
       ? pauseRequested || pausePosting === workingRequest
       : willQueueToSynced
-        ? sending || queueBusy || dictating || !input.value.trim() || viewingArchived
-        : sending || queueBusy || dictating || !historyReady || !picker.value || !input.value.trim() || viewingArchived;
+        ? sending || uploadingImages || queueBusy || dictating || !hasContent || viewingArchived
+        : sending || uploadingImages || queueBusy || dictating || !historyReady || !picker.value || !hasContent || viewingArchived;
+    if (attachButton) {
+      attachButton.disabled = sending || viewingArchived || pendingImages.length >= MAX_CHAT_IMAGES;
+    }
     const micBtn = $('chat-mic');
     if (micBtn) micBtn.disabled = sending || viewingArchived || dictation?.state === 'starting' || dictation?.state === 'transcribing';
     input.readOnly = sending;
     $('new-chat').disabled = sending;
     $('all-chats').disabled = sending;
+  }
+
+  function openImageLightbox(url, filename) {
+    if (!imageLightbox || !url) return;
+    $('image-lightbox-title').textContent = filename || 'Image';
+    const imgEl = $('image-lightbox-img');
+    imgEl.src = url;
+    imgEl.alt = filename || 'Attached image';
+    if (!imageLightbox.open) imageLightbox.showModal();
+  }
+
+  if (imageLightbox) {
+    imageLightbox.addEventListener('click', (event) => {
+      if (event.target === imageLightbox) imageLightbox.close();
+    });
+    imageLightbox.addEventListener('close', () => {
+      $('image-lightbox-img').removeAttribute('src');
+    });
+  }
+
+  function renderAttachments() {
+    if (!attachmentsStrip) return;
+    if (!pendingImages.length) {
+      attachmentsStrip.hidden = true;
+      attachmentsStrip.replaceChildren();
+      return;
+    }
+    const chips = pendingImages.map((item) => {
+      const chip = document.createElement('div');
+      chip.className = 'composer-attachment-chip' + (item.uploading ? ' is-uploading' : '');
+      chip.setAttribute('role', 'listitem');
+      const img = document.createElement('img');
+      img.src = item.previewUrl || item.url;
+      img.alt = item.filename || 'Attached image';
+      const rm = document.createElement('button');
+      rm.type = 'button';
+      rm.className = 'composer-attachment-remove';
+      rm.setAttribute('aria-label', 'Remove ' + (item.filename || 'image'));
+      rm.title = 'Remove';
+      rm.append(icon('close'));
+      rm.onclick = () => {
+        pendingImages = pendingImages.filter((entry) => entry.localId !== item.localId);
+        retry = undefined;
+        renderAttachments();
+        controls();
+      };
+      chip.append(img, rm);
+      return chip;
+    });
+    attachmentsStrip.hidden = false;
+    attachmentsStrip.replaceChildren(...chips);
+  }
+
+  async function attachImageFiles(fileList) {
+    if (!selectedAgentId || viewingArchived || sending) return;
+    const files = Array.from(fileList || []).filter(Boolean);
+    if (!files.length) return;
+    const remainingSlots = MAX_CHAT_IMAGES - pendingImages.length;
+    if (remainingSlots <= 0) {
+      $('chat-status').textContent = `You can attach up to ${MAX_CHAT_IMAGES} images per message.`;
+      return;
+    }
+    const chosen = files.slice(0, remainingSlots);
+    if (files.length > remainingSlots) {
+      $('chat-status').textContent = `Only the first ${remainingSlots} image${remainingSlots === 1 ? '' : 's'} were added (max ${MAX_CHAT_IMAGES}).`;
+    }
+    const targetDraftKey = selectedChatId || selectedAgentId;
+    for (const file of chosen) {
+      if (!isSupportedChatImageFile(file)) {
+        $('chat-status').textContent = 'Choose a PNG, JPEG, HEIC, WebP, or GIF image.';
+        continue;
+      }
+      const localId = crypto.randomUUID ? crypto.randomUUID() : String(Date.now() + Math.random());
+      imageUploadOps++;
+      let entry = null;
+      try {
+        $('chat-status').textContent = 'Preparing image…';
+        const normalized = await normalizeChatImageFile(file);
+        if ((selectedChatId || selectedAgentId) !== targetDraftKey) continue;
+        entry = {
+          localId,
+          id: null,
+          url: null,
+          previewUrl: normalized.dataUrl,
+          mimeType: normalized.mimeType,
+          filename: normalized.filename,
+          width: normalized.width,
+          height: normalized.height,
+          uploading: true,
+        };
+        pendingImages = [...pendingImages, entry];
+        retry = undefined;
+        renderAttachments();
+        controls();
+        $('chat-status').textContent = 'Uploading image…';
+        const uploaded = await api('/images', {
+          mimeType: normalized.mimeType,
+          dataBase64: normalized.dataBase64,
+          filename: normalized.filename,
+          width: normalized.width,
+          height: normalized.height,
+        });
+        const match = pendingImages.find((item) => item.localId === localId);
+        if (match) {
+          match.id = uploaded.id;
+          match.url = uploaded.url;
+          match.filename = uploaded.filename;
+          match.uploading = false;
+        }
+        if ((selectedChatId || selectedAgentId) === targetDraftKey) {
+          $('chat-status').textContent = '';
+        }
+      } catch (err) {
+        if (entry) pendingImages = pendingImages.filter((item) => item.localId !== localId);
+        if ((selectedChatId || selectedAgentId) === targetDraftKey) {
+          $('chat-status').textContent = err.message || 'Could not upload image.';
+        }
+      } finally {
+        imageUploadOps = Math.max(0, imageUploadOps - 1);
+        renderAttachments();
+        controls();
+      }
+    }
+  }
+
+  if (attachButton && imageInput) {
+    attachButton.onclick = () => {
+      if (!attachButton.disabled) imageInput.click();
+    };
+    imageInput.onchange = (event) => {
+      const files = event.currentTarget.files;
+      void attachImageFiles(files);
+      event.currentTarget.value = '';
+    };
+  }
+  input.addEventListener('paste', (event) => {
+    const items = Array.from(event.clipboardData?.items || []);
+    const files = items
+      .filter((item) => item.kind === 'file' && item.type.startsWith('image/'))
+      .map((item) => item.getAsFile())
+      .filter(Boolean);
+    if (files.length) {
+      event.preventDefault();
+      void attachImageFiles(files);
+    }
+  });
+  const chatFormEl = $('chat-form');
+  if (chatFormEl) {
+    chatFormEl.addEventListener('dragover', (event) => {
+      if (event.dataTransfer?.types && Array.from(event.dataTransfer.types).includes('Files')) {
+        event.preventDefault();
+        chatFormEl.classList.add('is-dragover');
+      }
+    });
+    chatFormEl.addEventListener('dragleave', (event) => {
+      if (!chatFormEl.contains(event.relatedTarget)) chatFormEl.classList.remove('is-dragover');
+    });
+    chatFormEl.addEventListener('drop', (event) => {
+      chatFormEl.classList.remove('is-dragover');
+      const files = Array.from(event.dataTransfer?.files || []).filter(isSupportedChatImageFile);
+      if (files.length) {
+        event.preventDefault();
+        void attachImageFiles(files);
+      }
+    });
   }
 
   // --- Sign-in dialog (preserved verbatim) ---
@@ -1047,8 +1227,11 @@ export function openChats(account) {
     closeSignIn();
     const prevKey = selectedChatId || selectedAgentId;
     if (prevKey !== null) {
-      if (input.value) drafts.set(prevKey, { value: input.value, retry });
-      else drafts.delete(prevKey);
+      if (input.value || pendingImages.length) {
+        drafts.set(prevKey, { value: input.value, retry, images: pendingImages.filter((item) => !item.uploading) });
+      } else {
+        drafts.delete(prevKey);
+      }
     }
     if (selectedAgentId !== agentId || selectedChatId !== chatId) {
       $('chat-sign-in-result').hidden = true;
@@ -1095,6 +1278,8 @@ export function openChats(account) {
     pauseRequested = false;
     const nextKey = selectedChatId || selectedAgentId;
     retry = nextKey ? drafts.get(nextKey)?.retry : undefined;
+    pendingImages = nextKey && Array.isArray(drafts.get(nextKey)?.images) ? drafts.get(nextKey).images.slice() : [];
+    renderAttachments();
     followReply = true;
     input.value = (nextKey ? drafts.get(nextKey)?.value : '') || '';
     $('chat-status').textContent = '';
@@ -1343,7 +1528,8 @@ export function openChats(account) {
       const isEmptyDraft = isEmptyDraftState();
       const targetProfile = activeModelProfile(modelToUse);
       const payload = {
-        prompt: item.text,
+        prompt: item.text ?? '',
+        ...(Array.isArray(item.imageIds) && item.imageIds.length ? { imageIds: item.imageIds } : {}),
         queue: true,
         model: modelToUse,
         ...(isEmptyDraft && targetProfile ? { profile: targetProfile } : {}),
@@ -1530,11 +1716,25 @@ export function openChats(account) {
       copy.className = 'queue-row-copy';
       const textEl = document.createElement('span');
       textEl.className = 'queue-row-text';
-      textEl.textContent = item.text;
+      const qImages = Array.isArray(item.images) ? item.images : [];
+      textEl.textContent = item.text || (qImages.length === 1 ? '1 image' : `${qImages.length} images`);
       const meta = document.createElement('span');
       meta.className = 'queue-row-status' + (item.status === 'failed' ? ' is-error' : '');
       meta.textContent = queueItemStatusLabel(item);
       copy.append(textEl, meta);
+      if (qImages.length) {
+        const thumbs = document.createElement('div');
+        thumbs.className = 'queue-row-images';
+        for (const imgMeta of qImages) {
+          const thumb = document.createElement('img');
+          thumb.className = 'queue-row-thumb';
+          thumb.src = imgMeta.url;
+          thumb.alt = imgMeta.filename || 'Attached image';
+          thumb.loading = 'lazy';
+          thumbs.append(thumb);
+        }
+        copy.append(thumbs);
+      }
       if (item.error) {
         const errEl = document.createElement('span');
         errEl.className = 'queue-row-error';
@@ -1696,21 +1896,47 @@ export function openChats(account) {
     legacyObserver.disconnect();
     const activeAgent = currentAgent();
     const agentName = activeAgent?.name || '';
-    const line = (role, text, modelLabel) => {
+    const line = (role, text, modelLabel, images = []) => {
       const li = document.createElement('li'),
-        who = document.createElement('strong'),
-        content = document.createElement('div');
+        who = document.createElement('strong');
       li.className = role === 'You' ? 'user-message' : 'agent-message';
       if (role === 'Codex' || role === 'Gemini' || role === 'Claude') who.append(createAgentReplyBadge(activeAgent));
       who.append(modelLabel || role);
-      if (role === 'You' || role === 'Workspace') content.textContent = text;
-      else renderReply(content, text);
-      li.append(who, content);
+      li.append(who);
+      if (role === 'You' && Array.isArray(images) && images.length > 0) {
+        const gallery = document.createElement('ul');
+        gallery.className = 'turn-images';
+        gallery.setAttribute('aria-label', 'Attached images');
+        for (const imgMeta of images) {
+          const itemLi = document.createElement('li');
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'turn-image-btn';
+          btn.setAttribute('aria-label', 'View ' + (imgMeta.filename || 'image'));
+          const img = document.createElement('img');
+          img.className = 'turn-image-thumb';
+          img.src = imgMeta.url;
+          img.alt = imgMeta.filename || 'Attached image';
+          img.loading = 'lazy';
+          btn.onclick = () => openImageLightbox(imgMeta.url, imgMeta.filename);
+          btn.append(img);
+          itemLi.append(btn);
+          gallery.append(itemLi);
+        }
+        li.append(gallery);
+      }
+      if (role !== 'You' || text) {
+        const content = document.createElement('div');
+        if (role === 'You' || role === 'Workspace') content.textContent = text;
+        else renderReply(content, text);
+        li.append(content);
+      }
       messages.push(li);
       return li;
     };
     for (const turn of turns) {
-      if (turn.prompt) line('You', turn.prompt);
+      const turnImages = Array.isArray(turn.images) ? turn.images : [];
+      if (turn.prompt || turnImages.length > 0) line('You', turn.prompt || '', undefined, turnImages);
       if (shouldShowActivityDisclosure(turn)) {
         messages.push(buildActivityDisclosure(turn));
       }
@@ -1734,14 +1960,20 @@ export function openChats(account) {
                     ? 'Send iMessage'
                     : a.tool === 'imessage_status'
                       ? 'Check iMessage connection'
-                      : a.tool.replaceAll('_', ' ');
+                      : a.tool === 'dev_terminal'
+                        ? 'Dev container'
+                        : a.tool === 'deploy_status'
+                          ? 'Deploy status'
+                          : a.tool.replaceAll('_', ' ');
         title.textContent = toolName + ' · ' + (item.state === 'pending' ? 'Approval needed' : item.state);
         details.textContent =
           a.tool === 'browser_choose_method'
             ? 'Use the original sign-in tab'
-            : a.tool === 'terminal'
+            : a.tool === 'terminal' || a.tool === 'dev_terminal'
               ? a.command
-              : a.tool === 'connections'
+              : a.tool === 'deploy_status'
+                ? 'Read live t5810-u01 control-plane deploy status'
+                : a.tool === 'connections'
                 ? 'Read provider connection statuses'
                 : a.tool === 'contacts_list'
                   ? (a.query ? 'Search for ' + a.query : 'List contact names') + (a.offset ? ' (from ' + (a.offset + 1) + ')' : '')
@@ -2079,6 +2311,7 @@ export function openChats(account) {
             seq,
             request,
             prompt: payload?.prompt || '',
+            images: Array.isArray(payload?.images) ? payload.images : [],
             reply: payload?.reply || null,
             state: 'working',
             pauseRequested: 0,
@@ -2154,6 +2387,7 @@ export function openChats(account) {
           seq,
           request,
           prompt: payload?.prompt ?? matchEntry?.[1]?.prompt ?? '',
+          images: Array.isArray(payload?.images) ? payload.images : (matchEntry?.[1]?.images || []),
           reply: payload?.reply ?? null,
           error: payload?.error ?? null,
           state: payload?.state || 'completed',
@@ -2262,7 +2496,7 @@ export function openChats(account) {
   $('older-turns').onclick = () => refresh(true);
 
   function openDialogForBack() {
-    for (const id of ['chat-sign-in', 'agent-sheet', 'new-agent-dialog']) {
+    for (const id of ['image-lightbox', 'chat-sign-in', 'agent-sheet', 'new-agent-dialog']) {
       const dialog = $(id);
       if (dialog?.open) return dialog;
     }
@@ -2341,19 +2575,27 @@ export function openChats(account) {
   $('chat-form').onsubmit = async (event) => {
     event.preventDefault();
     const prompt = $('chat-input').value;
-    if (sendButton.type !== 'submit' || sendButton.disabled || !prompt.trim() || !selectedAgentId || viewingArchived) return;
+    const attached = pendingImages.filter((item) => item.id && !item.uploading);
+    const imageIds = attached.map((item) => item.id);
+    if (sendButton.type !== 'submit' || sendButton.disabled || (!prompt.trim() && !imageIds.length) || !selectedAgentId || viewingArchived) return;
 
     // Whenever a reply is running (Mac or server/phone) or this chat already has queued items,
     // append directly to the single server-synced queue so Mobile and Desktop share one queue.
     const queueToSynced = Boolean(selectedChatId) && (working || syncedQueue.items.length > 0);
     if (queueToSynced) {
       try {
-        const nextItems = appendQueueItem(syncedQueue.items, prompt, { model: picker.value || null });
+        const nextItems = appendQueueItem(syncedQueue.items, prompt, {
+          model: picker.value || null,
+          imageIds,
+          images: attached.map(({ id, url, filename, mimeType }) => ({ id, url, filename, mimeType })),
+        });
         const nextPaused = syncedQueue.items.length > 0 ? syncedQueue.paused : false;
         const ok = await persistSyncedQueue(nextItems, nextPaused);
         if (ok) {
           const prevKey = selectedChatId || selectedAgentId;
           drafts.delete(prevKey);
+          pendingImages = [];
+          renderAttachments();
           input.value = '';
           sizeInput();
           queueExpanded = true;
@@ -2366,11 +2608,14 @@ export function openChats(account) {
       return;
     }
 
-    if (!retry || retry.prompt !== prompt) {
+    const retryKey = JSON.stringify([prompt, imageIds]);
+    if (!retry || retry._key !== retryKey) {
       const isEmptyDraft = isEmptyDraftState();
       const targetProfile = activeModelProfile(picker.value);
       retry = {
+        _key: retryKey,
         prompt,
+        ...(imageIds.length ? { imageIds } : {}),
         queue: true,
         model: picker.value,
         ...(isEmptyDraft && targetProfile ? { profile: targetProfile } : {}),
@@ -2386,7 +2631,8 @@ export function openChats(account) {
     controls();
     $('chat-status').textContent = 'Sending…';
     try {
-      const result = await agentApi('/' + targetAgentId + '/messages', { method: 'POST', data: retry });
+      const { _key, ...wirePayload } = retry;
+      const result = await agentApi('/' + targetAgentId + '/messages', { method: 'POST', data: wirePayload });
       const prevKey = selectedChatId || targetAgentId;
       drafts.delete(prevKey);
       savedBrowserMode = retry.browserMode;
@@ -2399,6 +2645,8 @@ export function openChats(account) {
       profilePicker.hidden = true;
       $('thread-profile').hidden = profilePicker.options.length < 2;
       retry = undefined;
+      pendingImages = [];
+      renderAttachments();
       input.value = '';
       sizeInput();
       $('chat-status').textContent = 'Message received.';

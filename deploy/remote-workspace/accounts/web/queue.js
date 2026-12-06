@@ -14,9 +14,10 @@ export function normalizeQueuePromptText(raw) {
   return trimmed;
 }
 
-export function createQueueItem(rawText, { id, model = null } = {}) {
-  const text = normalizeQueuePromptText(rawText);
-  if (!text) throw new Error('Enter a message to queue.');
+export function createQueueItem(rawText, { id, model = null, imageIds = [], images = [] } = {}) {
+  const validImageIds = Array.isArray(imageIds) ? imageIds.filter((x) => typeof x === 'string' && x.trim()) : [];
+  const text = normalizeQueuePromptText(rawText) ?? (validImageIds.length > 0 ? '' : null);
+  if (text === null) throw new Error('Enter a message to queue.');
   const itemId =
     typeof id === 'string' && id.trim()
       ? id.trim()
@@ -30,6 +31,8 @@ export function createQueueItem(rawText, { id, model = null } = {}) {
     error: null,
     deliveryUncertain: false,
     model: typeof model === 'string' && model.trim() ? model.trim() : null,
+    ...(validImageIds.length ? { imageIds: validImageIds } : {}),
+    ...(Array.isArray(images) && images.length ? { images } : {}),
   };
 }
 
@@ -109,10 +112,11 @@ export function queueBannerMessage({ items = [], paused = false, serverQueue = [
 export function sanitizeSyncedQueueForWire(items) {
   return (Array.isArray(items) ? items : []).map((item) => ({
     id: item.id,
-    text: item.text,
+    text: item.text ?? '',
     status: item.status === 'failed' ? 'failed' : 'queued',
     error: item.error ?? null,
     deliveryUncertain: Boolean(item.deliveryUncertain),
     ...(item.model ? { model: item.model } : {}),
+    ...(Array.isArray(item.imageIds) && item.imageIds.length ? { imageIds: item.imageIds } : {}),
   }));
 }

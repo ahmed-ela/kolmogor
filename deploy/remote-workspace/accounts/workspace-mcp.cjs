@@ -3,7 +3,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 
-function definitions({imessage, contacts}) {
+function definitions({imessage, contacts, devRunner}) {
   const str = {type:'string'};
   const ref = {tab:str, url:str, ref:str};
   const target = {...ref, label:str};
@@ -13,6 +13,10 @@ function definitions({imessage, contacts}) {
   }
   add('connections', {}, 'Workspace provider connection status.');
   add('terminal', {command:str}, 'Bash in the persistent workspace. No external network.');
+  if (devRunner) {
+    add('dev_terminal', {command:str}, 'Bash in the reproducible Linux dev container (/dev-workspace) with Git, GitHub CLI, Node, Python, and public HTTPS access (no cluster/host access).');
+    add('deploy_status', {}, 'Read the latest t5810-u01 automated control-plane deploy status and live running container tags.');
+  }
   add('browser_tabs', {}, 'Tabs in workspace Chrome.');
   add('browser_open', {url:str}, 'Open a website in workspace Chrome.');
   add('browser_read', {tab:str,url:str}, 'Current page, control references and available sign-in actions.');

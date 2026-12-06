@@ -46,7 +46,7 @@ class BrokerTests(unittest.TestCase):
             seen = []
             self.assertEqual(broker.dispatch(ns, "chat", turn=message, on_delta=seen.append), {"status": "interrupted"})
             self.assertEqual(seen, ["first"])
-            self.assertEqual(launch.call_args.args[0], broker.container(ns, "codex", "node", "-e", broker.CHAT_WORKER, interactive=True))
+            self.assertEqual(launch.call_args.args[0], broker.container(ns, "codex", "node", "-e", broker.CHAT_WORKER + "\n" + broker.TURN_INPUT, "workspace-chat", interactive=True))
             self.assertEqual(broker.json.loads(proc.stdin.write.call_args.args[0]), message)
 
     def test_catalog_uses_only_the_authenticated_workspace_codex_worker(self):
@@ -121,3 +121,85 @@ class BrokerTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 broker.dispatch(ns, "code", "chrome", "abcdef012")
             run.assert_not_called()
+
+    def test_chat_images_validation_and_forwarding(self):
+        import base64
+        ns = "kolmogor-ws-u-" + "c" * 40
+        png_b64 = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * 16).decode()
+        jpg_b64 = base64.b64encode(b"\xff\xd8\xff\xe0" + b"\x00" * 16).decode()
+        valid_images = [
+            {"id": "11111111-1111-4111-8111-111111111111", "mimeType": "image/png", "data": png_b64, "filename": "shot.png"},
+            {"id": "22222222-2222-4222-8222-222222222222", "mimeType": "image/jpeg", "data": jpg_b64, "filename": "photo.jpg"},
+        ]
+        cleaned = broker.validate_turn_images(valid_images)
+        self.assertEqual(len(cleaned), 2)
+        self.assertEqual(cleaned[0]["mimeType"], "image/png")
+
+        # Reject mismatched magic bytes, unsupported mime, >4 images, or empty list
+        for bad in (
+            [],
+            [{"id": "11111111-1111-4111-8111-111111111111", "mimeType": "image/jpeg", "data": png_b64, "filename": "fake.jpg"}],
+            [{"id": "11111111-1111-4111-8111-111111111111", "mimeType": "image/svg+xml", "data": png_b64, "filename": "x.svg"}],
+            valid_images * 3,
+        ):
+            with self.assertRaises(ValueError):
+                broker.validate_turn_images(bad)
+
+        with patch.object(broker, "allocation", return_value=True), patch.object(broker, "provider_state", return_value=True), patch.object(broker.subprocess, "Popen") as launch:
+            proc = launch.return_value.__enter__.return_value
+            proc.stdout = io.BytesIO(b'{"status":"completed","thread":"33333333-3333-4333-8333-333333333333","reply":"ok","model":"gemini-4-neon-xhigh"}\n')
+            proc.wait.return_value = 0
+            turn = {"thread": None, "prompt": "Describe", "model": "gemini/gemini-4-neon-xhigh", "images": valid_images}
+            out = broker.dispatch(ns, "chat", turn=turn)
+            self.assertEqual(out["status"], "completed")
+            sent = broker.json.loads(proc.stdin.write.call_args.args[0])
+            self.assertEqual(len(sent["images"]), 2)
+
+    def test_dev_runner_isolation_fails_closed(self):
+        ns = "kolmogor-ws-u-" + "d" * 40
+        good_policy = {
+            "podSelector": {"matchLabels": {"app": "workspace-dev-terminal"}},
+            "policyTypes": ["Ingress", "Egress"],
+            "egress": [
+                {
+                    "to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}}, "podSelector": {"matchLabels": {"k8s-app": "kube-dns"}}}],
+                    "ports": [{"port": 53, "protocol": "UDP"}, {"port": 53, "protocol": "TCP"}],
+                },
+                {
+                    "to": [{"ipBlock": {"cidr": "0.0.0.0/0", "except": sorted(broker.tool_runner.DEV_EGRESS_EXCEPT)}}],
+                    "ports": [{"port": 443, "protocol": "TCP"}],
+                },
+            ],
+        }
+        self.assertTrue(broker.tool_runner._valid_dev_egress_policy(good_policy))
+        # Weakening egress (removing 10.0.0.0/8 block or allowing port 22 or adding ingress) must fail closed
+        weak = broker.json.loads(broker.json.dumps(good_policy))
+        weak["egress"][1]["to"][0]["ipBlock"]["except"].remove("10.0.0.0/8")
+        self.assertFalse(broker.tool_runner._valid_dev_egress_policy(weak))
+        ssh_allowed = broker.json.loads(broker.json.dumps(good_policy))
+        ssh_allowed["egress"][1]["ports"].append({"port": 22, "protocol": "TCP"})
+        self.assertFalse(broker.tool_runner._valid_dev_egress_policy(ssh_allowed))
+        # Unenrolled namespace is refused cleanly
+        with patch.object(broker.tool_runner, "dev_runner_enabled", return_value=False):
+            res = broker.tool_runner.dev_terminal(ns, "git status", broker.kubectl, broker.run)
+            self.assertEqual(res["ok"], False)
+
+    def test_auto_deploy_component_classification(self):
+        auto_path = Path(__file__).resolve().parents[2] / "k3s" / "auto-deploy" / "kolmogor-u01-auto-deploy.py"
+        if not auto_path.is_file():
+            self.skipTest("auto-deploy script outside broker container")
+        spec = importlib.util.spec_from_file_location("auto_deploy", auto_path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        self.assertEqual(mod.affected_components(["README.md", "Mobile/Kolmogor/Info.plist", "Sources/Computa/App.swift"]), [])
+        self.assertEqual(mod.affected_components(["deploy/remote-workspace/accounts/web/chat.js"]), ["accounts"])
+        self.assertEqual(mod.affected_components(["deploy/remote-workspace/accounts/gemini-chat.cjs"]), ["broker"])
+        self.assertEqual(mod.affected_components(["deploy/remote-workspace/Dockerfile.dev"]), ["dev"])
+        self.assertEqual(
+            mod.affected_components([
+                "deploy/remote-workspace/accounts/chats.mjs",
+                "deploy/remote-workspace/accounts/broker.py",
+                "deploy/remote-workspace/Dockerfile.dev",
+            ]),
+            ["accounts", "broker", "dev"],
+        )

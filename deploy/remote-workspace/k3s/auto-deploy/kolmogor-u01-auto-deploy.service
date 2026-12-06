@@ -1,0 +1,14 @@
+[Unit]
+Description=Kolmogor t5810-u01 Control-Plane Auto-Deploy Poller
+After=network-online.target k3s.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+ExecStart=/usr/bin/python3 /usr/local/sbin/kolmogor-u01-auto-deploy.py --state /var/lib/kolmogor-auto-deploy
+Nice=10
+TimeoutStartSec=900
+StandardOutput=journal
+StandardError=journal

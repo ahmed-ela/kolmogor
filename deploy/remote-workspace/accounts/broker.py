@@ -299,11 +299,64 @@ def watch_chat_peer(peer, proc, native=False):
             watcher.join()
 
 
+ALLOWED_IMAGE_MIMES = {"image/jpeg", "image/png", "image/webp", "image/gif"}
+MAX_TURN_IMAGES = 4
+MAX_IMAGE_BINARY_BYTES = 1024 * 1024
+MAX_TURN_IMAGES_TOTAL_BYTES = 4 * 1024 * 1024
+MAX_CHAT_ENVELOPE_BYTES = 8 * 1024 * 1024
+
+
+def _matches_image_magic(mime_type, raw):
+    if mime_type == "image/jpeg":
+        return len(raw) >= 3 and raw[:3] == b"\xff\xd8\xff"
+    if mime_type == "image/png":
+        return len(raw) >= 8 and raw[:8] == b"\x89PNG\r\n\x1a\n"
+    if mime_type == "image/gif":
+        return len(raw) >= 6 and raw[:6] in (b"GIF87a", b"GIF89a")
+    if mime_type == "image/webp":
+        return len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP"
+    return False
+
+
+def validate_turn_images(images):
+    if not isinstance(images, list) or not (1 <= len(images) <= MAX_TURN_IMAGES):
+        raise ValueError("Invalid chat images.")
+    total_bytes = 0
+    cleaned = []
+    for item in images:
+        if not isinstance(item, dict) or not (set(item) <= {"id", "mimeType", "data", "filename"}):
+            raise ValueError("Invalid chat image.")
+        img_id = item.get("id")
+        mime_type = item.get("mimeType")
+        data = item.get("data")
+        filename = item.get("filename", "")
+        if (not isinstance(img_id, str) or not THREAD_ID.fullmatch(img_id)
+                or not isinstance(mime_type, str) or mime_type not in ALLOWED_IMAGE_MIMES
+                or not isinstance(data, str) or not data
+                or len(data) > ((MAX_IMAGE_BINARY_BYTES * 4) // 3) + 4
+                or not isinstance(filename, str) or len(filename.encode()) > 128):
+            raise ValueError("Invalid chat image.")
+        try:
+            raw = base64.b64decode(data, validate=True)
+        except Exception as exc:
+            raise ValueError("Invalid chat image encoding.") from exc
+        if not (1 <= len(raw) <= MAX_IMAGE_BINARY_BYTES) or not _matches_image_magic(mime_type, raw):
+            raise ValueError("Invalid chat image payload.")
+        total_bytes += len(raw)
+        if total_bytes > MAX_TURN_IMAGES_TOTAL_BYTES:
+            raise ValueError("Chat images exceed size limit.")
+        safe_name = re.sub(r"[^A-Za-z0-9._ -]", "_", os.path.basename(filename)).strip()[:80]
+        cleaned.append({"id": img_id, "mimeType": mime_type, "data": data, "filename": safe_name or "image"})
+    return cleaned
+
+
 def chat_reply(ns, turn, on_delta, peer=None):
-    fields = {"thread", "prompt", "model", "context", "previousSignIn", "toolResult",
+    fields = {"thread", "prompt", "images", "model", "context", "previousSignIn", "toolResult",
               "workspaceTools", "expectedEmail", "imessage", "contacts"}
     if (not isinstance(turn, dict) or "thread" not in turn or not set(turn) <= fields
             or ("prompt" in turn) == ("toolResult" in turn)):
+        raise ValueError("Invalid chat turn.")
+    if "images" in turn and "toolResult" in turn:
         raise ValueError("Invalid chat turn.")
     if "model" in turn and (not isinstance(turn["model"], str) or
                             not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,119}", turn["model"])):
@@ -337,6 +390,8 @@ def chat_reply(ns, turn, on_delta, peer=None):
     if not provider_state(ns, provider):
         return {"status": "disconnected"}
     turn = dict(turn)
+    if "images" in turn:
+        turn["images"] = validate_turn_images(turn["images"])
     if gemini or claude:
         turn["model"] = model.split("/",1)[1]
     tools_enabled = turn.pop("workspaceTools", False)
@@ -368,7 +423,8 @@ def chat_reply(ns, turn, on_delta, peer=None):
             metadata["history"] = json.loads(context)
         turn["context"] = json.dumps(metadata, ensure_ascii=False)
     if tools_enabled:
-        turn["tools"] = {"imessage": imessage, "contacts": contacts}
+        dev_runner = tool_runner.dev_runner_enabled(ns, kubectl, run)
+        turn["tools"] = {"imessage": imessage, "contacts": contacts, **({"devRunner": True} if dev_runner else {})}
     # User input is stdin data. Neither the executable nor its arguments come from the HTTP client.
     if peer is not None and select.select([peer], [], [], 0)[0]:
         return {"status": "paused"}
@@ -576,9 +632,9 @@ class Handler(socketserver.StreamRequestHandler):
     def handle(self):
         self.request.settimeout(12)
         try:
-            # The broker's private chat envelope can include bounded history from SQLite.
-            line = self.rfile.readline(262145)
-            if len(line) > 262144 or not line.endswith(b"\n"):
+            # The broker's private chat envelope can include bounded history and up to 4 compressed images.
+            line = self.rfile.readline(MAX_CHAT_ENVELOPE_BYTES + 1)
+            if len(line) > MAX_CHAT_ENVELOPE_BYTES or not line.endswith(b"\n"):
                 return
             msg = json.loads(line)
             if msg.get("action") == "tool" and len(line) > 32768:

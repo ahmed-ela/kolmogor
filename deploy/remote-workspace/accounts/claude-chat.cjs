@@ -25,7 +25,7 @@ function echoesReceipt(content, receipt, session) {
     annotation.startsWith(prefix) && /^mcp-workspace-blob-[a-zA-Z0-9-]{1,96}\.jpg\]$/.test(annotation.slice(prefix.length));
 }
 
-async function reply({operation,thread,prompt,context,tools,model,expectedEmail}, start=launch, publish=()=>{}, signal) {
+async function reply({operation,thread,prompt,context,images,tools,model,expectedEmail}, start=launch, publish=()=>{}, signal) {
   const catalogOnly = operation === 'models' || operation === 'account' || operation === 'usage';
   const session = thread || randomUUID(), request = randomUUID();
   const args = ['-p','--input-format','stream-json','--output-format','stream-json','--verbose',
@@ -106,7 +106,15 @@ async function reply({operation,thread,prompt,context,tools,model,expectedEmail}
           else if (!models.has(model)) result={status:'model_unavailable'};
           else {
             sent=true;
-            send({type:'user',session_id:session,message:{role:'user',content:context ? [{type:'text',text:context},{type:'text',text:prompt}] : prompt},parent_tool_use_id:null});
+            const imageBlocks = Array.isArray(images)
+              ? images
+                  .filter(img => img && typeof img.mimeType === 'string' && typeof img.data === 'string')
+                  .map(img => ({type:'image',source:{type:'base64',media_type:img.mimeType,data:img.data}}))
+              : [];
+            const content = context || imageBlocks.length
+              ? [...(context ? [{type:'text',text:context}] : []), {type:'text',text:prompt}, ...imageBlocks]
+              : prompt;
+            send({type:'user',session_id:session,message:{role:'user',content},parent_tool_use_id:null});
           }
         }
         if (!native || !sent) proc.stdin.end();

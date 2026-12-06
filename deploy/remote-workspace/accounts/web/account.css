@@ -113,8 +113,8 @@ a, .text-button { color: var(--accent); }
 #messages > li > div:not(.reply-markdown) { white-space: pre-wrap; overflow-wrap: anywhere; }
 #messages > li > strong { font-size: .8rem; color: var(--secondary); }
 /* Keep the offscreen speaker label inside its message and the transcript's scroll area. */
-.user-message { position: relative; width: fit-content; max-width: 86%; margin-inline-start: auto; }
-.user-message div { padding: 10px 15px; background: var(--surface); border-radius: 20px 20px 6px 20px; }
+.user-message { position: relative; width: fit-content; max-width: 86%; margin-inline-start: auto; display: flex; flex-direction: column; align-items: flex-end; gap: 6px; }
+.user-message > div { padding: 10px 15px; background: var(--surface); border-radius: 20px 20px 6px 20px; max-width: 100%; }
 .user-message strong { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
 .agent-message > strong { display: flex; align-items: center; gap: 6px; margin-bottom: 6px; }
 .agent-message > strong svg { width: 26px; height: 26px; color: var(--accent); background: var(--tint); border-radius: 8px; }
@@ -143,9 +143,9 @@ a, .text-button { color: var(--accent); }
 #provider-health:empty, #status:empty, #chat-status:empty { display: none; }
 #chat-form { flex: none; padding: 8px var(--pad) max(10px, env(safe-area-inset-bottom)); }
 .composer {
-  max-width: 620px; display: flex; align-items: flex-end; gap: 6px; margin-inline: auto;
+  max-width: 620px; display: flex; align-items: flex-end; gap: 4px; margin-inline: auto;
   border: 1px solid var(--line); border-radius: 26px; background: var(--surface);
-  padding: 3px 4px 3px 15px;
+  padding: 3px 4px;
 }
 .composer:focus-within { border-color: var(--accent); }
 #chat-input { flex: 1; min-width: 0; min-height: 44px; max-height: min(125px, 30vh); padding: 10px 0; resize: none; }
@@ -580,4 +580,78 @@ html[data-ui=iphone] #chats { overscroll-behavior-x: none; }
 .is-edge-swiping {
   will-change: transform;
   box-shadow: -8px 0 28px rgb(0 0 0 / 14%);
+}
+
+/* Composer image attachments, thread thumbnails, and full-size lightbox */
+.attach-button {
+  width: 44px; height: 44px; flex: none; padding: 0; border-radius: 50%;
+  background: transparent; color: var(--secondary);
+}
+.attach-button svg { width: 20px; height: 20px; }
+.composer-attachments {
+  max-width: 620px; margin: 0 auto 8px;
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+}
+.composer-attachment-chip {
+  position: relative; width: 60px; height: 60px; flex: none;
+  border-radius: 12px; overflow: visible;
+  border: 1px solid var(--line); background: var(--surface);
+}
+.composer-attachment-chip img {
+  width: 100%; height: 100%; display: block; object-fit: cover; border-radius: 11px;
+}
+.composer-attachment-chip.is-uploading img { opacity: .55; }
+.composer-attachment-remove {
+  position: absolute; top: -6px; right: -6px;
+  width: 22px; height: 22px; min-width: 22px; min-height: 22px; padding: 0;
+  border-radius: 50%; border: 1px solid var(--line);
+  background: var(--ink); color: var(--page);
+  display: grid; place-items: center; cursor: pointer;
+}
+.composer-attachment-remove svg { width: 12px; height: 12px; }
+.turn-images {
+  margin: 0; padding: 0; list-style: none;
+  display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px;
+  max-width: 100%; overflow: hidden;
+}
+.turn-image-btn {
+  padding: 0; margin: 0; border: 1px solid var(--line); border-radius: 14px;
+  overflow: hidden; background: var(--surface); cursor: pointer;
+  max-width: min(220px, 100%); display: block;
+}
+.turn-image-thumb {
+  display: block; max-width: min(220px, 100%); max-height: 220px;
+  width: auto; height: auto; object-fit: cover;
+}
+.queue-row-images {
+  display: flex; flex-wrap: wrap; gap: 4px; margin-top: 2px;
+}
+.queue-row-thumb {
+  width: 34px; height: 34px; object-fit: cover; border-radius: 6px;
+  border: 1px solid var(--line); display: block;
+}
+.image-lightbox {
+  width: min(calc(100vw - 1.5rem), 48rem); max-height: 90dvh;
+  padding: 14px; border: 1px solid var(--line); border-radius: 18px;
+  background: var(--page); color: var(--ink); box-sizing: border-box;
+}
+.image-lightbox::backdrop { background: rgb(0 0 0 / 68%); }
+.image-lightbox header {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  margin-bottom: 10px;
+}
+.image-lightbox header h2 {
+  font-size: .95rem; font-weight: 600; min-width: 0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.image-lightbox-body {
+  display: grid; place-items: center; max-height: calc(90dvh - 5rem); overflow: auto;
+}
+.image-lightbox-body img {
+  display: block; max-width: 100%; max-height: calc(90dvh - 5.5rem);
+  width: auto; height: auto; object-fit: contain; border-radius: 10px;
+}
+#chat-form.is-dragover .composer {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--tint);
 }

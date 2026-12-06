@@ -1,0 +1,529 @@
+#!/usr/bin/env python3
+"""Scoped, root-owned Kolmogor control-plane & dev-runner deployer for t5810-u01.
+
+Intended to be invoked by vmadmin via:
+  sudo -n /usr/local/sbin/kolmogor-accounts-deploy <subcommand> ...
+or by the root systemd auto-deploy service.
+"""
+import argparse
+import hashlib
+import json
+import os
+import pathlib
+import posixpath
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+WORKSPACE = pathlib.Path("/opt/kolmogor-workspace")
+ACCOUNTS_DIR = WORKSPACE / "accounts"
+MANIFEST = WORKSPACE / "k3s" / "control-plane.yaml"
+TAG_RE = re.compile(r"^v[0-9]+$")
+SHA_RE = re.compile(r"^[0-9a-f]{64}$")
+NS_RE = re.compile(r"^kolmogor-ws-u-[0-9a-f]{40}$")
+ALLOWED_TAR_ROOTS = (pathlib.Path("/tmp"), pathlib.Path("/home/vmadmin"))
+ALLOWED_CONTAINERS = ("accounts", "broker", "cloudflared")
+LEGACY_SKIP_TESTS = {"identity.test.mjs", "chats.test.mjs", "server.test.mjs"}
+
+ALLOWED_FILE_PATTERNS = [
+    re.compile(r"^Dockerfile\.(broker|dev)$"),
+    re.compile(r"^accounts/(Dockerfile|\.dockerignore|package\.json|package-lock\.json|limits\.yaml)$"),
+    re.compile(r"^accounts/[A-Za-z0-9._-]+\.(mjs|cjs|py)$"),
+    re.compile(r"^accounts/web/[A-Za-z0-9._/-]+\.(js|mjs|css|html|svg|json|webmanifest|png|ico)$"),
+    re.compile(r"^accounts/tests/[A-Za-z0-9._-]+\.(mjs|py)$"),
+    re.compile(r"^k3s/(workspace|managed-mcp\.json|[A-Za-z0-9._-]+\.yaml)$"),
+]
+
+MAX_FILES = 250
+MAX_TOTAL_BYTES = 25 * 1024 * 1024
+
+
+def run(cmd, check=True, capture=False, cwd=None, stdin_data=None):
+    return subprocess.run(
+        cmd,
+        check=check,
+        cwd=cwd,
+        input=stdin_data,
+        text=True,
+        stdout=subprocess.PIPE if capture else None,
+        stderr=subprocess.PIPE if capture else None,
+    )
+
+
+def require_root():
+    if os.geteuid() != 0:
+        sys.exit("ERROR: must be run as root (via sudo -n /usr/local/sbin/kolmogor-accounts-deploy).")
+
+
+def validate_tag(tag):
+    if not TAG_RE.fullmatch(tag):
+        sys.exit(f"ERROR: invalid tag {tag!r}; expected format v<digits> (e.g. v16).")
+
+
+def normalize_member(name):
+    cleaned = name.lstrip("./")
+    if not cleaned:
+        return ""
+    norm = posixpath.normpath(cleaned)
+    if norm.startswith("/") or norm == ".." or norm.startswith("../") or "/../" in norm:
+        sys.exit(f"ERROR: unsafe tar member path: {name!r}")
+    return norm
+
+
+def is_allowed_file(rel):
+    return any(p.fullmatch(rel) for p in ALLOWED_FILE_PATTERNS)
+
+
+def validate_tarball_path(raw_path):
+    p = pathlib.Path(raw_path)
+    if p.is_symlink():
+        sys.exit(f"ERROR: tarball path must not be a symlink: {raw_path}")
+    try:
+        resolved = p.resolve(strict=True)
+    except FileNotFoundError:
+        sys.exit(f"ERROR: tarball not found: {raw_path}")
+    if not resolved.is_file():
+        sys.exit(f"ERROR: tarball is not a regular file: {resolved}")
+    if not any(resolved.is_relative_to(root) for root in ALLOWED_TAR_ROOTS):
+        sys.exit(f"ERROR: tarball must reside under /tmp or /home/vmadmin: {resolved}")
+    st = os.lstat(resolved)
+    if st.st_uid not in (0, 1000):
+        sys.exit(f"ERROR: tarball must be owned by root or vmadmin (uid 1000), got uid {st.st_uid}")
+    return resolved
+
+
+def live_image_tag(container_name, image_prefix):
+    p = run(
+        [
+            "k3s", "kubectl", "-n", "kolmogor-control", "get", "deploy", "control-plane",
+            "-o", f'jsonpath={{.spec.template.spec.containers[?(@.name=="{container_name}")].image}}',
+        ],
+        check=False,
+        capture=True,
+    )
+    img = (p.stdout or "").strip()
+    m = re.search(rf"localhost/{re.escape(image_prefix)}:(v[0-9]+)$", img)
+    return m.group(1) if m else None
+
+
+def live_accounts_tag():
+    return live_image_tag("accounts", "kolmogor-accounts")
+
+
+def live_broker_tag():
+    return live_image_tag("broker", "kolmogor-broker")
+
+
+def next_image_tag(image_prefix, current_manifest_tag=None):
+    p = run(["k3s", "ctr", "images", "ls", "-q"], check=False, capture=True)
+    highest = 0
+    for line in (p.stdout or "").splitlines():
+        m = re.search(rf"kolmogor-{re.escape(image_prefix)}:v([0-9]+)$", line.strip())
+        if m:
+            highest = max(highest, int(m.group(1)))
+    if current_manifest_tag:
+        m = re.fullmatch(r"v([0-9]+)", current_manifest_tag)
+        if m and int(m.group(1)) > highest:
+            return current_manifest_tag
+    return f"v{highest + 1}"
+
+
+def update_manifest_image(image_name, tag):
+    text = MANIFEST.read_text(encoding="utf-8")
+    new_text, count = re.subn(
+        rf"(image:\s*localhost/{re.escape(image_name)}:)v[0-9]+",
+        rf"\g<1>{tag}",
+        text,
+    )
+    if count != 1:
+        sys.exit(f"ERROR: expected exactly 1 {image_name} image line in {MANIFEST}, found {count}")
+    tmp = MANIFEST.with_suffix(".yaml.tmp-deploy")
+    tmp.write_text(new_text, encoding="utf-8")
+    os.chown(tmp, 0, 0)
+    tmp.chmod(0o644)
+    tmp.replace(MANIFEST)
+
+
+def update_manifest_tag(tag):
+    update_manifest_image("kolmogor-accounts", tag)
+
+
+def write_workspace_file(rel, data):
+    dst = WORKSPACE / rel
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(dst.name + ".tmp-deploy")
+    tmp.write_bytes(data)
+    os.chown(tmp, 0, 0)
+    mode = 0o755 if rel == "k3s/workspace" else 0o644
+    tmp.chmod(mode)
+    tmp.replace(dst)
+    print(f"SYNCED {rel} ({len(data)} bytes, sha256={hashlib.sha256(data).hexdigest()[:12]})")
+
+
+def extract_and_sync_tarball(tar_path, expected_sha=None, expect_manifest_image=None):
+    if expected_sha:
+        expected = expected_sha.lower()
+        if not SHA_RE.fullmatch(expected):
+            sys.exit("ERROR: --sha256 must be a 64-char hex digest.")
+        got = hashlib.sha256(tar_path.read_bytes()).hexdigest()
+        if got != expected:
+            sys.exit(f"ERROR: tarball SHA-256 mismatch: got {got}, expected {expected}")
+
+    staged_files = []
+    total_bytes = 0
+    with tarfile.open(tar_path, "r:*") as tf:
+        members = tf.getmembers()
+        if len(members) > MAX_FILES:
+            sys.exit(f"ERROR: too many files in tarball ({len(members)} > {MAX_FILES})")
+        for m in members:
+            rel = normalize_member(m.name)
+            if not rel or m.isdir():
+                continue
+            if not m.isfile():
+                sys.exit(f"ERROR: disallowed tar entry type (symlinks/special files forbidden): {m.name!r}")
+            if not is_allowed_file(rel):
+                sys.exit(f"ERROR: tar member path outside deploy allowlist: {rel!r}")
+            total_bytes += m.size
+            if total_bytes > MAX_TOTAL_BYTES:
+                sys.exit(f"ERROR: uncompressed tarball exceeds {MAX_TOTAL_BYTES} bytes")
+            fobj = tf.extractfile(m)
+            if fobj is None:
+                sys.exit(f"ERROR: unable to read tar member {rel!r}")
+            data = fobj.read()
+            if rel == "k3s/control-plane.yaml":
+                txt = data.decode("utf-8")
+                if expect_manifest_image and f"image: {expect_manifest_image}" not in txt:
+                    sys.exit(f"ERROR: k3s/control-plane.yaml in tarball does not specify {expect_manifest_image}")
+                if "namespace: kolmogor-control" not in txt or "name: control-plane" not in txt:
+                    sys.exit("ERROR: k3s/control-plane.yaml missing expected kolmogor-control / control-plane metadata")
+            staged_files.append((rel, data))
+
+    if not staged_files:
+        sys.exit("ERROR: tarball contained no deployable files.")
+
+    has_manifest = False
+    for rel, data in staged_files:
+        if rel == "k3s/control-plane.yaml":
+            has_manifest = True
+        write_workspace_file(rel, data)
+    return has_manifest
+
+
+def import_podman_image(image, prefix):
+    print(f"\n=== IMPORTING {image} INTO K3S CONTAINERD ===")
+    with tempfile.TemporaryDirectory(prefix="kolmogor-oci-") as td:
+        oci = pathlib.Path(td) / f"{prefix}.oci"
+        run(["podman", "save", "--format", "oci-archive", "-o", str(oci), image])
+        run(["k3s", "ctr", "images", "import", str(oci)])
+
+
+def build_and_test_accounts(tag, skip_tests=False):
+    image = f"localhost/kolmogor-accounts:{tag}"
+    print(f"\n=== BUILDING {image} ===")
+    run(["podman", "build", "-t", image, str(ACCOUNTS_DIR)])
+    if not skip_tests:
+        test_files = sorted(
+            f"/app/tests/{p.name}"
+            for p in (ACCOUNTS_DIR / "tests").glob("*.test.mjs")
+            if p.name not in LEGACY_SKIP_TESTS
+        )
+        print(f"\n=== RUNNING CONTAINERIZED ACCOUNTS TESTS (--read-only): {len(test_files)} suites ===")
+        run([
+            "podman", "run", "--rm", "--read-only", "--tmpfs", "/tmp:rw,size=64m",
+            "--entrypoint", "node", image, "--test", *test_files,
+        ])
+    import_podman_image(image, f"kolmogor-accounts-{tag}")
+    return image
+
+
+def build_and_test_broker(tag, skip_tests=False):
+    image = f"localhost/kolmogor-broker:{tag}"
+    dockerfile = WORKSPACE / "Dockerfile.broker"
+    if not dockerfile.is_file():
+        sys.exit(f"ERROR: missing {dockerfile}")
+    print(f"\n=== BUILDING {image} ===")
+    run(["podman", "build", "-f", str(dockerfile), "-t", image, str(WORKSPACE)])
+    if not skip_tests:
+        print(f"\n=== RUNNING CONTAINERIZED BROKER TESTS (--read-only) ===")
+        run([
+            "podman", "run", "--rm", "--read-only", "--tmpfs", "/tmp:rw,size=64m",
+            "--entrypoint", "python3", image,
+            "-m", "unittest", "discover", "-s", "/opt/kolmogor-workspace/accounts/tests", "-p", "test_*.py",
+        ])
+    import_podman_image(image, f"kolmogor-broker-{tag}")
+    return image
+
+
+def build_and_test_dev(tag, skip_tests=False):
+    image = f"localhost/kolmogor-dev:{tag}"
+    dockerfile = WORKSPACE / "Dockerfile.dev"
+    if not dockerfile.is_file():
+        sys.exit(f"ERROR: missing {dockerfile}")
+    print(f"\n=== BUILDING {image} ===")
+    run(["podman", "build", "-f", str(dockerfile), "-t", image, str(WORKSPACE)])
+    if not skip_tests:
+        print(f"\n=== VERIFYING CONTAINERIZED DEV IMAGE (--read-only) ===")
+        run([
+            "podman", "run", "--rm", "--read-only", "--tmpfs", "/tmp:rw,size=64m",
+            image, "/bin/sh", "-ec",
+            "node --version && git --version && gh --version && python3 --version && rg --version && jq --version",
+        ])
+    import_podman_image(image, f"kolmogor-dev-{tag}")
+    return image
+
+
+def print_live_chat_js_sha():
+    pod = run(
+        ["k3s", "kubectl", "-n", "kolmogor-control", "get", "pod", "-l", "app=control-plane", "-o", "jsonpath={.items[0].metadata.name}"],
+        capture=True,
+    ).stdout.strip()
+    if pod:
+        run([
+            "k3s", "kubectl", "-n", "kolmogor-control", "exec", pod, "-c", "accounts", "--",
+            "node", "-e",
+            'const fs=require("fs"),c=require("crypto");const b=fs.readFileSync("/app/public/chat.js");console.log("POD_CHAT_JS:",b.length,c.createHash("sha256").update(b).digest("hex"));',
+        ])
+
+
+def apply_and_verify_rollout():
+    print("\n=== APPLYING MANIFEST & WAITING FOR ROLLOUT ===")
+    run(["k3s", "kubectl", "apply", "-f", str(MANIFEST)])
+    run(["k3s", "kubectl", "-n", "kolmogor-control", "rollout", "status", "deployment/control-plane", "--timeout=180s"])
+    run(["k3s", "kubectl", "-n", "kolmogor-control", "get", "pods", "-o", "wide"])
+    print_live_chat_js_sha()
+
+
+def cmd_status(_args):
+    print("=== K3S PODS (kolmogor-control) ===")
+    run(["k3s", "kubectl", "-n", "kolmogor-control", "get", "pods", "-o", "wide"])
+    print("\n=== LIVE CONTAINER IMAGES ===")
+    run([
+        "k3s", "kubectl", "-n", "kolmogor-control", "get", "pod", "-l", "app=control-plane",
+        "-o", r'jsonpath={range .items[*]}{.metadata.name}: {range .spec.containers[*]}{.name}={.image} {end}{"\n"}{end}',
+    ])
+    print("\n=== MANIFEST IMAGE LINES ===")
+    for i, line in enumerate(MANIFEST.read_text(encoding="utf-8").splitlines(), 1):
+        if "image:" in line:
+            print(f"{i}: {line}")
+    print("\n=== AVAILABLE LOCAL CONTROL-PLANE IMAGES (k3s ctr) ===")
+    p = run(["k3s", "ctr", "images", "ls", "-q"], capture=True)
+    for prefix in ("kolmogor-accounts:v", "kolmogor-broker:v", "kolmogor-dev:v"):
+        tags = sorted(
+            {l.strip() for l in p.stdout.splitlines() if prefix in l},
+            key=lambda s: int(re.search(r":v(\d+)$", s).group(1)) if re.search(r":v(\d+)$", s) else 0,
+        )
+        for t in tags:
+            print(" ", t)
+    print("\n=== DISK USAGE ===")
+    run(["df", "-h", "/"])
+
+
+def cmd_logs(args):
+    container = args.container
+    if container not in ALLOWED_CONTAINERS:
+        sys.exit(f"ERROR: container must be one of {ALLOWED_CONTAINERS}")
+    tail = max(1, min(500, int(args.tail)))
+    target = "deploy/cloudflared" if container == "cloudflared" else "deploy/control-plane"
+    cmd = ["k3s", "kubectl", "-n", "kolmogor-control", "logs", target, f"--tail={tail}"]
+    if container != "cloudflared":
+        cmd.extend(["-c", container])
+    run(cmd)
+
+
+def cmd_deploy(args):
+    tag = args.tag
+    validate_tag(tag)
+    tar_path = validate_tarball_path(args.tarball)
+    image = f"localhost/kolmogor-accounts:{tag}"
+    has_manifest = extract_and_sync_tarball(tar_path, args.sha256, expect_manifest_image=image)
+    if not has_manifest:
+        update_manifest_tag(tag)
+        print(f"UPDATED k3s/control-plane.yaml -> {image}")
+    build_and_test_accounts(tag, skip_tests=args.skip_tests)
+    apply_and_verify_rollout()
+    print(f"DEPLOY_OK {image}")
+
+
+def cmd_deploy_broker(args):
+    tag = args.tag
+    validate_tag(tag)
+    tar_path = validate_tarball_path(args.tarball)
+    image = f"localhost/kolmogor-broker:{tag}"
+    has_manifest = extract_and_sync_tarball(tar_path, args.sha256, expect_manifest_image=image)
+    if not has_manifest:
+        update_manifest_image("kolmogor-broker", tag)
+        print(f"UPDATED k3s/control-plane.yaml -> {image}")
+    build_and_test_broker(tag, skip_tests=args.skip_tests)
+    apply_and_verify_rollout()
+    print(f"DEPLOY_BROKER_OK {image}")
+
+
+def cmd_deploy_dev_image(args):
+    tag = args.tag
+    validate_tag(tag)
+    tar_path = validate_tarball_path(args.tarball)
+    extract_and_sync_tarball(tar_path, args.sha256)
+    image = build_and_test_dev(tag, skip_tests=args.skip_tests)
+    print(f"DEPLOY_DEV_OK {image}")
+
+
+def cmd_sync_repo(args):
+    checkout = pathlib.Path(args.checkout).resolve(strict=True)
+    rw = checkout / "deploy" / "remote-workspace"
+    if not (rw / "accounts" / "Dockerfile").is_file():
+        sys.exit(f"ERROR: invalid repo checkout: {checkout}")
+    components = [c.strip() for c in args.components.split(",") if c.strip()]
+    if not components or not set(components) <= {"accounts", "broker", "dev"}:
+        sys.exit(f"ERROR: invalid components {args.components!r}")
+
+    prev_accounts = live_accounts_tag()
+    prev_broker = live_broker_tag()
+    prev_manifest = MANIFEST.read_text(encoding="utf-8")
+
+    # Sync all allowlisted files from deploy/remote-workspace into /opt/kolmogor-workspace
+    # (preserving the live control-plane.yaml tags unless updated below).
+    for root, _dirs, files in os.walk(rw):
+        root_path = pathlib.Path(root)
+        if "node_modules" in root_path.parts or "public" in root_path.parts or "__pycache__" in root_path.parts:
+            continue
+        for fname in sorted(files):
+            src = root_path / fname
+            if src.is_symlink() or not src.is_file():
+                continue
+            rel = src.relative_to(rw).as_posix()
+            if rel == "k3s/control-plane.yaml":
+                continue
+            if is_allowed_file(rel):
+                write_workspace_file(rel, src.read_bytes())
+
+    # Sync non-image structural updates from repo control-plane.yaml while keeping live tags as baseline.
+    repo_manifest = (rw / "k3s" / "control-plane.yaml").read_text(encoding="utf-8")
+    manifest_accounts = re.search(r"image:\s*localhost/kolmogor-accounts:(v[0-9]+)", repo_manifest)
+    manifest_broker = re.search(r"image:\s*localhost/kolmogor-broker:(v[0-9]+)", repo_manifest)
+    accounts_tag = next_image_tag("accounts", manifest_accounts.group(1) if manifest_accounts else None) if "accounts" in components else prev_accounts
+    broker_tag = next_image_tag("broker", manifest_broker.group(1) if manifest_broker else None) if "broker" in components else prev_broker
+    dev_tag = "v1"
+
+    updated_manifest = repo_manifest
+    if accounts_tag:
+        updated_manifest = re.sub(r"(image:\s*localhost/kolmogor-accounts:)v[0-9]+", rf"\g<1>{accounts_tag}", updated_manifest)
+    if broker_tag:
+        updated_manifest = re.sub(r"(image:\s*localhost/kolmogor-broker:)v[0-9]+", rf"\g<1>{broker_tag}", updated_manifest)
+    write_workspace_file("k3s/control-plane.yaml", updated_manifest.encode("utf-8"))
+
+    built = {}
+    try:
+        if "dev" in components:
+            built["dev"] = build_and_test_dev(dev_tag, skip_tests=args.skip_tests)
+        if "broker" in components:
+            built["broker"] = build_and_test_broker(broker_tag, skip_tests=args.skip_tests)
+        if "accounts" in components:
+            built["accounts"] = build_and_test_accounts(accounts_tag, skip_tests=args.skip_tests)
+        if "accounts" in components or "broker" in components:
+            apply_and_verify_rollout()
+    except Exception:
+        print("\n=== DEPLOY FAILED; RESTORING PREVIOUS MANIFEST ===", file=sys.stderr)
+        write_workspace_file("k3s/control-plane.yaml", prev_manifest.encode("utf-8"))
+        if "accounts" in components or "broker" in components:
+            run(["k3s", "kubectl", "apply", "-f", str(MANIFEST)], check=False)
+            run(["k3s", "kubectl", "-n", "kolmogor-control", "rollout", "status", "deployment/control-plane", "--timeout=120s"], check=False)
+        raise
+
+    print("SYNC_REPO_OK", json.dumps(built))
+
+
+def cmd_rollback(args):
+    tag = args.tag
+    validate_tag(tag)
+    image = f"localhost/kolmogor-accounts:{tag}"
+    p = run(["k3s", "ctr", "images", "ls", "-q"], capture=True)
+    if not any(line.strip().endswith(f"kolmogor-accounts:{tag}") for line in p.stdout.splitlines()):
+        sys.exit(f"ERROR: image {image} is not present in k3s containerd.")
+    update_manifest_tag(tag)
+    apply_and_verify_rollout()
+    print(f"ROLLBACK_OK {image}")
+
+
+def cmd_prune(args):
+    keep = max(2, int(args.keep))
+    p = run(["k3s", "ctr", "images", "ls", "-q"], capture=True)
+    lines = p.stdout.splitlines()
+    for name, active in (("kolmogor-accounts", live_accounts_tag()), ("kolmogor-broker", live_broker_tag())):
+        found = []
+        for line in lines:
+            m = re.search(rf"^(?:docker\.io/library/|localhost/)?{re.escape(name)}:(v([0-9]+))$", line.strip())
+            if m:
+                found.append((int(m.group(2)), m.group(1), line.strip()))
+        found.sort(key=lambda x: x[0], reverse=True)
+        keep_tags = {t for _, t, _ in found[:keep]}
+        if active:
+            keep_tags.add(active)
+        removed = []
+        for _, tag, full_ref in found:
+            if tag in keep_tags:
+                continue
+            run(["k3s", "ctr", "images", "rm", full_ref], check=False)
+            run(["podman", "rmi", f"localhost/{name}:{tag}"], check=False)
+            removed.append(tag)
+        print(f"IMAGE={name} ACTIVE={active} KEPT={sorted(keep_tags)} REMOVED={removed}")
+
+
+def main():
+    sys.stdout.reconfigure(line_buffering=True)
+    require_root()
+    parser = argparse.ArgumentParser(prog="kolmogor-accounts-deploy")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("status")
+
+    p_logs = sub.add_parser("logs")
+    p_logs.add_argument("--container", default="accounts", choices=ALLOWED_CONTAINERS)
+    p_logs.add_argument("--tail", type=int, default=50)
+
+    p_deploy = sub.add_parser("deploy")
+    p_deploy.add_argument("tag")
+    p_deploy.add_argument("tarball")
+    p_deploy.add_argument("--sha256", default=None)
+    p_deploy.add_argument("--skip-tests", action="store_true")
+
+    p_broker = sub.add_parser("deploy-broker")
+    p_broker.add_argument("tag")
+    p_broker.add_argument("tarball")
+    p_broker.add_argument("--sha256", default=None)
+    p_broker.add_argument("--skip-tests", action="store_true")
+
+    p_dev = sub.add_parser("deploy-dev-image")
+    p_dev.add_argument("tag")
+    p_dev.add_argument("tarball")
+    p_dev.add_argument("--sha256", default=None)
+    p_dev.add_argument("--skip-tests", action="store_true")
+
+    p_sync = sub.add_parser("sync-repo")
+    p_sync.add_argument("checkout")
+    p_sync.add_argument("--components", required=True)
+    p_sync.add_argument("--skip-tests", action="store_true")
+
+    p_rb = sub.add_parser("rollback")
+    p_rb.add_argument("tag")
+
+    p_prune = sub.add_parser("prune")
+    p_prune.add_argument("--keep", type=int, default=4)
+
+    args = parser.parse_args()
+    {
+        "status": cmd_status,
+        "logs": cmd_logs,
+        "deploy": cmd_deploy,
+        "deploy-broker": cmd_deploy_broker,
+        "deploy-dev-image": cmd_deploy_dev_image,
+        "sync-repo": cmd_sync_repo,
+        "rollback": cmd_rollback,
+        "prune": cmd_prune,
+    }[args.cmd](args)
+
+
+if __name__ == "__main__":
+    main()

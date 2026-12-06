@@ -1,0 +1,73 @@
+#!/bin/bash
+# Declaratively provision an account-free, reproducible macOS dev template inside
+# a running Tart guest managed by deploy/macos-vm/vm.
+#
+# Usage:
+#   KOLMOGOR_VM_NAME=kolmogor-dev-template ./provision-dev-vm <guest-ssh-user>
+#
+# Keeps Apple Accounts, private SSH keys, and personal credentials strictly out
+# of the template so it can be stopped and cloned cleanly for disposable dev runs.
+set -euo pipefail
+
+if [[ $# -ne 1 || -z "${1:-}" ]]; then
+  echo "Usage: [KOLMOGOR_VM_NAME=...] $0 <guest-ssh-user>" >&2
+  exit 2
+fi
+
+GUEST_USER="$1"
+DIR="$(CDPATH='' cd "$(dirname "$0")" && pwd -P)"
+REPO_URL="${KOLMOGOR_REPO_URL:-https://github.com/ahmed-ela/kolmogor.git}"
+REPO_BRANCH="${KOLMOGOR_REPO_BRANCH:-kolmogor}"
+
+GUEST_IP="$("$DIR/vm" ip)"
+echo "Provisioning reproducible macOS dev template at ${GUEST_USER}@${GUEST_IP}..."
+
+ssh -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new \
+  "${GUEST_USER}@${GUEST_IP}" \
+  REPO_URL="$REPO_URL" REPO_BRANCH="$REPO_BRANCH" \
+  '/bin/bash -seu' <<'REMOTE'
+export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+if ! xcode-select -p >/dev/null 2>&1; then
+  echo "ERROR: Install Xcode Command Line Tools (or Xcode) inside the guest before provisioning." >&2
+  exit 1
+fi
+
+if ! command -v brew >/dev/null 2>&1; then
+  NONINTERACTIVE=1 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+  export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+fi
+
+brew update --quiet
+for pkg in git gh node python@3.12 ripgrep jq oven-sh/bun/bun; do
+  brew list "$pkg" >/dev/null 2>&1 || brew install "$pkg"
+done
+
+mkdir -p "$HOME/dev"
+if [[ ! -d "$HOME/dev/kolmogor/.git" ]]; then
+  git clone --single-branch --branch "$REPO_BRANCH" "$REPO_URL" "$HOME/dev/kolmogor"
+else
+  git -C "$HOME/dev/kolmogor" fetch --quiet origin "$REPO_BRANCH"
+  git -C "$HOME/dev/kolmogor" checkout --quiet "$REPO_BRANCH"
+  git -C "$HOME/dev/kolmogor" reset --hard "origin/$REPO_BRANCH"
+fi
+
+python3 - <<'PY'
+import json, shutil, subprocess
+def ver(cmd):
+    return subprocess.check_output(cmd, text=True).strip().splitlines()[0]
+print(json.dumps({
+    "sw_vers": ver(["sw_vers", "-productVersion"]),
+    "arch": ver(["uname", "-m"]),
+    "git": ver(["git", "--version"]),
+    "gh": ver(["gh", "--version"]),
+    "node": ver(["node", "--version"]),
+    "bun": ver(["bun", "--version"]),
+    "python3": ver(["python3", "--version"]),
+    "rg": ver(["rg", "--version"]),
+    "jq": ver(["jq", "--version"]),
+}, indent=2))
+PY
+REMOTE
+
+echo "Provisioning complete. Stop the template with './vm stop' and clone it before signing into any personal accounts."
