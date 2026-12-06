@@ -117,6 +117,19 @@ class MergeQueueTests(unittest.TestCase):
         self.assertEqual([(call.args[0], call.args[1]) for call in self.report.call_args_list],
                          [(fixed, "pending"), (fixed, "success")])
 
+    def test_trigger_retries_failure_but_never_republishes_completed_release(self):
+        target = self.commit("app change", {"Sources/A.swift": "let a = 1"})
+        (self.state / "fail").touch()
+        with self.assertRaises(subprocess.CalledProcessError):
+            worker.run(self.state)
+        (self.state / "fail").unlink()
+        for stage in ("published", "caught up"):
+            (self.state / "trigger").touch()
+            worker.run(self.state)
+            self.assertEqual(json.loads((self.state / "status.json").read_text())["stage"], stage)
+            self.assertFalse((self.state / "trigger").exists())
+        self.assertEqual(self.attempts(), [target, target])
+
     def test_non_release_path_classification(self):
         for skipped in ("TODO.md", "README.md", "AGENTS.md", "docs/VERSIONING.md",
                         "Design/mock.png", "Benchmarks/run.py", ".github/workflows/ci.yml",

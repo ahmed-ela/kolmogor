@@ -71,11 +71,24 @@ def run(state):
         checkpoint = state / "checkpoint.json"
         record = json.loads(checkpoint.read_text()) if checkpoint.exists() else {"cursor": ANCHOR}
         pending = history[history.index(record["cursor"]) + 1:]
+        trigger = state / "trigger"
+        requested = trigger.exists()
+        if requested:
+            trigger.unlink()
+        status = state / "status.json"
+
+        def stage(commit, name):
+            save(status, {"commit": commit, "stage": name, "updated": time.time()})
+
         if not pending:
+            if requested:
+                stage(record["cursor"], "caught up")
+                print("Already processed", record["cursor"], flush=True)
             return
         target = pending[-1]
         failed_commit = record.get("failedCommit")
-        if (failed_commit == target or (failed_commit is None and len(pending) == 1)) and time.time() < record.get("retryAfter", 0):
+        if (not requested and (failed_commit == target or (failed_commit is None and len(pending) == 1))
+                and time.time() < record.get("retryAfter", 0)):
             return
         changed = [path for path in git("-c", "core.quotepath=false", "diff", "--name-only",
                                         record["cursor"], target).splitlines() if path]
@@ -84,7 +97,9 @@ def run(state):
                 if commit != failed_commit:
                     report(commit, "success", "Skipped macOS release (non-app changes only)")
             save(checkpoint, {"cursor": target})
+            stage(target, "skipped")
             return
+        stage(target, "building")
         git("checkout", "--quiet", "--force", "--detach", target)
         git("clean", "-fdq")
         log = state / f"{target}.log"
@@ -101,10 +116,12 @@ def run(state):
                     report(earlier, "success", f"Superseded by {tag}", url)
         except Exception as error:
             print(f"Release failed for {target}: {error}; see {log}", file=sys.stderr)
+            stage(target, "failed")
             report(target, "failure", "Release failed on signing Mac; see release service log")
             save(checkpoint, {"cursor": record["cursor"], "failedCommit": target, "retryAfter": time.time() + 600})
             raise
         save(checkpoint, {"cursor": target})
+        stage(target, "published")
         for commit in pending:
             shutil.rmtree(state / "jobs" / commit, ignore_errors=True)
 

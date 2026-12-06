@@ -63,6 +63,85 @@ older build is marked failed and the newer one can ship. Successful releases
 are immutable. A retry resumes the same draft from its staged bytes. The previous
 public update stays available during a build or failure.
 
+## iOS TestFlight on merge
+
+The signing user's `wtf.computa.ios-merge-release` LaunchAgent polls
+`origin/kolmogor` every minute. It compares each first-parent commit with
+its parent, reports skips for changes outside `Mobile/`, and builds the latest
+pending Mobile change when several arrive together. An explicit request
+checks the current branch tip. The request accepts no branch, script or
+signing inputs. The signing Mac must be awake with the signing user logged
+in, its login keychain accessible to GUI applications and the state volume mounted.
+
+For each upload, [bump the iOS version](VERSIONING.md#ios-and-testflight) and
+include an optional `Mobile/TestFlight/VERSION-BUILD.txt` with en-US testing
+notes. Without that file the worker uses a short testing prompt, with specific
+notes for 0.7.0 (8). A changed Mobile tree that reuses a submitted build
+number fails. A repeat of the same tree reconciles its recorded upload with
+Apple, including the notes, internal Kolmogor Pilot membership and build state.
+It never overwrites an existing binary. Keep the private `upload-*.json`
+receipts when upgrading. After an ambiguous export failure the worker waits
+30 minutes for an Apple record before attempting another upload.
+
+The worker runs the offline KolmogorTests on a dedicated simulator, makes a
+Release device archive, verifies the source version against the archive, and
+uses Xcode's App Store Connect upload destination. Temporary build products
+are removed on success or failure, with interrupted jobs cleaned on the next
+poll. The **Kolmogor / iOS TestFlight** GitHub status succeeds for a release
+only after Apple returns `VALID`, the en-US notes match, the build is in the
+private internal group and `internalBuildState` is `IN_BETA_TESTING`.
+Failures retry after ten minutes. The next Mobile change can supersede a failure.
+
+### SSH operation for either platform
+
+Sign in as the signing user. These commands queue work and observe state.
+Keep Xcode, codesign and keychain operations in the GUI LaunchAgents.
+
+```sh
+ctl="$HOME/Library/Application Support/ComputaIOSRelease/release-control.py"
+/usr/bin/python3 "$ctl" ios trigger
+/usr/bin/python3 "$ctl" ios watch
+# Ctrl-C stops observation. Use status for a single snapshot.
+/usr/bin/python3 "$ctl" mac trigger
+/usr/bin/python3 "$ctl" mac status
+```
+
+The CLI reads the state path from the relevant LaunchAgent plist. It touches
+`STATE/trigger` and asks launchd to wake the service without killing active work.
+A file alone works even when an SSH session cannot kickstart a GUI job.
+The Mac trigger bypasses failure backoff and reports `caught up` for an already
+published tip. Published alphas are immutable. Both commands report
+`STATE/status.json`, `STATE/checkpoint.json` and the path to `STATE/<SHA>.log`
+for builds. Check the corresponding `worker.log` in
+`~/Library/Application Support/ComputaIOSRelease/` or
+`~/Library/Application Support/ComputaRelease/` for scheduler errors.
+
+### Install the iOS signing worker
+
+Use a dedicated simulator UDID, full Xcode, Bun, GitHub CLI, system Python 3.9+
+and Ruby with OpenSSL. Configure code signing in the GUI session first. Store
+the App Store Connect team key in a private file named `AuthKey_KEYID.p8`.
+Prepare a local JSON file with `key` (absolute path), `issuer` (issuer UUID)
+and `group` (Kolmogor Pilot UUID). Keep both files outside Git. Use an
+UploadOptions plist with `method=app-store-connect`, `destination=upload`,
+`manageAppVersionAndBuildNumber=false`, the Kolmogor team and its valid
+distribution identity and provisioning profile. Refresh these when rotated.
+
+```sh
+/usr/bin/python3 Scripts/ios-merge-release-worker.py install "$IOS_STATE" \
+  --cursor "$LAST_PROCESSED_FIRST_PARENT_SHA" --config "$PRIVATE_CONFIG" \
+  --options "$UPLOAD_OPTIONS" --simulator "$DEDICATED_SIMULATOR_UDID" --trigger
+```
+
+Omit `--trigger` to process just the backlog after the cursor. The installer
+copies the workers, controller and local configuration into the private service
+directory. The original .p8 stays in place. To upgrade, wait until idle,
+boot out `gui/$(id -u)/wtf.computa.ios-merge-release` with `launchctl bootout`
+and rerun the installer with the existing state, omitting `--trigger`.
+Existing checkpoints are preserved. Install the updated Mac worker as described
+above for immediate Mac retries and status snapshots. Merging scripts alone
+does not update the installed workers.
+
 ## Prepare in-app updates
 
 Build 586 and later use the pinned Sparkle framework in the Xcode app. The release publisher verifies the update archive with the public key embedded in that app. The private Ed25519 signing key stays in the release maintainer’s Keychain under the Sparkle account `com.ahmedelamin.LocalCodex.Sparkle`. Keep a secure backup of that key. Use the `sign_update` binary from the pinned Sparkle distribution or Xcode’s resolved `SourcePackages/artifacts/sparkle/Sparkle/bin` directory.
