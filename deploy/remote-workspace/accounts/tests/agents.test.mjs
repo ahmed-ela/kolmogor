@@ -173,7 +173,7 @@ async function fixture(t, { seedLegacy = false, onBrokerChat } = {}) {
     return { req, ready, events, waitFor, close: () => req.destroy() };
   }
 
-  return { request, signIn, api, openSSE, brokerCalls, port: server.address().port };
+  return { accounts, request, signIn, api, openSSE, brokerCalls, port: server.address().port };
 }
 
 test('legacy workspace_chats migrate cleanly into workspace_agents with all turns preserved', async (t) => {
@@ -494,9 +494,9 @@ test('server restart leaves active mac-mirrored turns working and completion cle
   const serverReq = randomUUID();
 
   // Start a Mac-mirrored working turn
-  const macStart = await api(cookie, `/api/agents/${agentId}/chats/${macChatId}/turns`, {
+  const macStart = await api(cookie, `/api/agents/${agentId}/chats/${macChatId}/turns/mirror`, {
     method: 'POST',
-    body: { request: macReq, prompt: 'Keep deploying from Mac', state: 'working', source: 'mac', clientId: 'mac-1' },
+    jsonBody: { request: macReq, prompt: 'Keep deploying from Mac', state: 'working', source: 'mac', clientId: 'mac-1' },
   });
   assert.equal(macStart.status, 200);
 
@@ -526,9 +526,9 @@ test('server restart leaves active mac-mirrored turns working and completion cle
 
   // Even if a prior error existed on a mirrored turn, settling to completed with error omitted clears it
   accounts.db.prepare("UPDATE workspace_turns SET error='Stale prior error' WHERE request=?").run(macReq);
-  const done = await api(cookie, `/api/agents/${agentId}/chats/${macChatId}/turns/${macReq}`, {
+  const done = await api(cookie, `/api/agents/${agentId}/chats/${macChatId}/turns/${macReq}/mirror`, {
     method: 'PATCH',
-    body: { state: 'completed', reply: 'Finished cleanly on Mac', clientId: 'mac-1' },
+    jsonBody: { state: 'completed', reply: 'Finished cleanly on Mac', clientId: 'mac-1' },
   });
   assert.equal(done.status, 200);
   const completedRow = accounts.db.prepare('SELECT state, reply, error FROM workspace_turns WHERE request=?').get(macReq);

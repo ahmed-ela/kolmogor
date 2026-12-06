@@ -1396,7 +1396,7 @@ final class ProviderCLIIntegrationTests: XCTestCase {
         let prefs = try XCTUnwrap(UserDefaults(suiteName: suiteName))
         defer { prefs.removePersistentDomain(forName: suiteName) }
         prefs.set("askEveryTime", forKey: "HeyDash.accessMode")
-        let queue = QueuedPromptStore(fileURL: root.appendingPathComponent("queue.json"))
+        let queue = QueuedPromptStore(fileURL: root.appendingPathComponent("private-queue/queue.json"))
         let resumableID = UUID().uuidString.lowercased()
         let abortedID = UUID().uuidString.lowercased()
 
@@ -1406,10 +1406,10 @@ final class ProviderCLIIntegrationTests: XCTestCase {
             state.startRuntimeIfNeeded()
             return state
         }
-        func wait(_ label: String, _ check: () throws -> Bool) async throws {
+        func wait(_ label: @autoclosure () -> String, _ check: () throws -> Bool) async throws {
             let deadline = ContinuousClock.now.advanced(by: .seconds(20))
             while try !check() {
-                if ContinuousClock.now >= deadline { throw AgentCLIError.protocolError("Timed out waiting for: " + label) }
+                if ContinuousClock.now >= deadline { throw AgentCLIError.protocolError("Timed out waiting for: " + label()) }
                 try await Task.sleep(for: .milliseconds(20))
             }
         }
@@ -1441,6 +1441,9 @@ final class ProviderCLIIntegrationTests: XCTestCase {
                 }
                 let queued = await state.submitOrQueue(prompt: "follow-up after restart", toTaskID: resumableID)
                 XCTAssertTrue(queued)
+                let savedQueue = try XCTUnwrap(queue.load()[resumableID])
+                XCTAssertFalse(savedQueue.paused)
+                XCTAssertEqual(savedQueue.prompts.map(\.text), ["follow-up after restart"])
             } catch { _ = await state.shutdownRuntime(); throw error }
             let report = await state.shutdownRuntime()
             XCTAssertTrue(report.succeeded, report.issues.description)
@@ -1452,7 +1455,11 @@ final class ProviderCLIIntegrationTests: XCTestCase {
         // aborted-command task stays failed and is never auto-resumed.
         let reopened = launch()
         do {
-            try await wait("resumable task finishes continuation + follow-up") {
+            try await wait("resumable status=\(String(describing: reopened.tasks.first(where: { $0.id == resumableID })?.status)), "
+                + "entries=\(String(describing: reopened.tasks.first(where: { $0.id == resumableID })?.entries.map { ($0.kind.rawValue, $0.title, $0.toolEvent?.status.label ?? "", $0.toolEvent?.recordedSettledFailure ?? false) })), "
+                + "queued=\(String(describing: reopened.queuedPrompts[resumableID]?.map(\.text))), "
+                + "paused=\(reopened.pausedQueueTaskIDs.contains(resumableID)), "
+                + "dispatches=\(String(describing: try? dispatches()))") {
                 try dispatches().count >= 4
                     && reopened.tasks.first(where: { $0.id == resumableID })?.status == .completed
                     && reopened.queuedPrompts[resumableID]?.isEmpty == true
