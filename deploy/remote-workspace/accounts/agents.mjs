@@ -1642,7 +1642,12 @@ export class WorkspaceAgents {
     const chatInput = normalizeUUID(rawChatId);
     const request = normalizeUUID(payload?.request);
     if (!agentId || !chatInput || !request) throw new ChatError(400, 'Invalid mirror turn identifiers.');
-    if (typeof payload.prompt !== 'string' || !payload.prompt.trim() || Buffer.byteLength(payload.prompt) > maxMirrorFieldBytes)
+    const rawImageIds = Array.isArray(payload.imageIds)
+      ? payload.imageIds.map((id) => normalizeUUID(id)).filter(Boolean).slice(0, 4)
+      : [];
+    const hasImages = rawImageIds.length > 0;
+    const rawPrompt = typeof payload.prompt === 'string' ? payload.prompt : '';
+    if (typeof payload.prompt !== 'string' || (!rawPrompt.trim() && !hasImages) || Buffer.byteLength(rawPrompt) > maxMirrorFieldBytes)
       throw new ChatError(400, 'Invalid mirrored prompt.');
     const state = payload.state ?? 'working';
     if (!['working', 'completed', 'failed', 'interrupted'].includes(state))
@@ -1767,12 +1772,16 @@ export class WorkspaceAgents {
           )
           .run(reply, errorText, state, model, startedAt, workedForSeconds, activityJson, now, owner, request);
       }
+      if (hasImages) {
+        this.chats.attachUploadedImages(owner, canonicalChatId, request, rawImageIds);
+      }
       this.db.exec('COMMIT');
     } catch (err) {
       this.db.exec('ROLLBACK');
       throw err;
     }
 
+    const turnImages = this.chats.imagesForTurn(owner, request);
     const key = owner + ':' + canonicalChatId;
     if (state === 'working') {
       this.macLiveUpdated.set(key, now);
@@ -1794,6 +1803,7 @@ export class WorkspaceAgents {
           seq,
           request,
           prompt: payload.prompt,
+          ...(turnImages.length ? { images: turnImages } : {}),
           reply,
           model,
           requestedModel: model,
@@ -1823,6 +1833,7 @@ export class WorkspaceAgents {
         seq,
         request,
         prompt: payload.prompt,
+        ...(turnImages.length ? { images: turnImages } : {}),
         reply,
         error: errorText,
         state,
@@ -1967,6 +1978,7 @@ export class WorkspaceAgents {
       }
     }
 
+    const turnImages = this.chats.imagesForTurn(owner, request);
     const syncSeq = this.hub.publish(owner, 'turn_settled', {
       agentId,
       chatId: canonicalChatId,
@@ -1976,6 +1988,7 @@ export class WorkspaceAgents {
         seq: Number(turn.seq),
         request,
         prompt: turn.prompt,
+        ...(turnImages.length ? { images: turnImages } : {}),
         reply: finalReply,
         error: errorText,
         state,
@@ -2015,7 +2028,10 @@ export class WorkspaceAgents {
       const prompt = typeof raw.prompt === 'string' ? truncateUTF8(raw.prompt, maxMirrorFieldBytes) : '';
       const reply = typeof raw.reply === 'string' ? truncateUTF8(raw.reply, maxMirrorFieldBytes) : null;
       const error = typeof raw.error === 'string' ? truncateUTF8(raw.error, maxMirrorErrorBytes) : null;
-      if (!prompt.trim() && !(reply && reply.trim()) && !(error && error.trim())) continue;
+      const imageIds = Array.isArray(raw.imageIds)
+        ? raw.imageIds.map((id) => normalizeUUID(id)).filter(Boolean).slice(0, 4)
+        : [];
+      if (!prompt.trim() && !(reply && reply.trim()) && !(error && error.trim()) && !imageIds.length) continue;
       const state = ['completed', 'failed', 'interrupted'].includes(raw.state)
         ? raw.state
         : reply && reply.trim()
@@ -2030,7 +2046,7 @@ export class WorkspaceAgents {
       const fingerprint = createHash('sha256')
         .update(JSON.stringify(['backfill', agentId, canonicalChatId, request]))
         .digest('hex');
-      cleaned.push({ request, prompt, reply, error, state, model, updatedAt, startedAt, workedForSeconds, activityJson, fingerprint });
+      cleaned.push({ request, prompt, reply, error, state, model, updatedAt, startedAt, workedForSeconds, activityJson, fingerprint, imageIds });
     }
 
     let inserted = 0;
@@ -2088,7 +2104,12 @@ export class WorkspaceAgents {
       );
 
       for (const t of cleaned) {
-        if (existingRequests.has(t.request)) continue;
+        if (existingRequests.has(t.request)) {
+          if (t.imageIds.length) {
+            this.chats.attachUploadedImages(owner, canonicalChatId, t.request, t.imageIds);
+          }
+          continue;
+        }
         const pKey = t.prompt.trim();
         const rKey = (t.reply ?? '').trim();
         if (pKey && existingByPrompt.has(pKey)) {
@@ -2127,6 +2148,9 @@ export class WorkspaceAgents {
           t.activityJson,
         );
         if (Number(res.changes || 0) > 0) {
+          if (t.imageIds.length) {
+            this.chats.attachUploadedImages(owner, canonicalChatId, t.request, t.imageIds);
+          }
           inserted += 1;
           existingRequests.add(t.request);
           if (pKey) {

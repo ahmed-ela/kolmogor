@@ -304,7 +304,8 @@ extension AppState {
                     agentName: sanitizedRemoteAgentName(profile?.name ?? (task.title == "Untitled task" ? "New agent" : task.title)),
                     archived: false,
                     turns: pendingTurns,
-                    transport: transport
+                    transport: transport,
+                    sourceTask: task
                 )
             }
 
@@ -451,7 +452,7 @@ extension AppState {
             case .agentStartedFresh(let agent, let previousChatId, let activeChatId):
                 applyRemoteAgentStartedFresh(agent: agent, previousChatId: previousChatId, activeChatId: activeChatId)
 
-            case .turnStarted(_, let request, let prompt, let reply, let model, _, let startedAt, let activity):
+            case .turnStarted(_, let request, let prompt, let reply, let model, _, let startedAt, let activity, let images):
                 guard let chatId = event.chatId else { return }
                 applyRemoteTurnStarted(
                     agentID: event.agentId,
@@ -461,7 +462,8 @@ extension AppState {
                     reply: reply,
                     model: model,
                     startedAt: startedAt,
-                    activity: activity
+                    activity: activity,
+                    images: images
                 )
 
             case .turnDelta(let request, let delta, let text, _, let startedAt, let activity):
@@ -476,7 +478,7 @@ extension AppState {
                     activity: activity
                 )
 
-            case .turnSettled(_, let request, let prompt, let reply, let error, let state, let model, _, let startedAt, let workedForSeconds, let activity):
+            case .turnSettled(_, let request, let prompt, let reply, let error, let state, let model, _, let startedAt, let workedForSeconds, let activity, let images):
                 guard let chatId = event.chatId else { return }
                 applyRemoteTurnSettled(
                     agentID: event.agentId,
@@ -489,7 +491,8 @@ extension AppState {
                     model: model,
                     startedAt: startedAt,
                     workedForSeconds: workedForSeconds,
-                    activity: activity
+                    activity: activity,
+                    images: images
                 )
 
             case .chatUpdated(let agentId, let chatId):
@@ -683,15 +686,18 @@ extension AppState {
             let errorID = "remote-error-\(turn.request.lowercased())"
             let timestamp = turn.updatedAt.map { Date(timeIntervalSince1970: Double($0) / 1000.0) } ?? Date.now
 
+            let hasRemoteImages = !(turn.images ?? []).isEmpty
+            let cleanPrompt = hasRemoteImages ? stripSyntheticImageMarker(turn.prompt) : turn.prompt
             // Match either our deterministic remote entry ID OR a local Mac entry with the same UUID/prompt.
-            let hasUser = tasks[index].entries.contains {
+            let existingUserIdx = tasks[index].entries.firstIndex {
                 $0.id.lowercased() == userID
                     || $0.id.lowercased() == turn.request.lowercased()
-                    || ($0.kind == .user && $0.body.trimmingCharacters(in: .whitespacesAndNewlines) == turn.prompt.trimmingCharacters(in: .whitespacesAndNewlines))
+                    || ($0.kind == .user && !cleanPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        && stripSyntheticImageMarker($0.body).trimmingCharacters(in: .whitespacesAndNewlines) == cleanPrompt.trimmingCharacters(in: .whitespacesAndNewlines))
             }
-            if !hasUser && !turn.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if existingUserIdx == nil && (!cleanPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || hasRemoteImages) {
                 let userTimestamp = turn.startedAt.map { Date(timeIntervalSince1970: Double($0) / 1000.0) } ?? timestamp
-                var userEntry = TimelineEntry(id: userID, kind: .user, title: "You", body: turn.prompt, timestamp: userTimestamp)
+                var userEntry = TimelineEntry(id: userID, kind: .user, title: "You", body: cleanPrompt, timestamp: userTimestamp)
                 userEntry.activityGroupID = userID
                 if prependOlder {
                     prependedEntries.append(userEntry)
@@ -699,6 +705,10 @@ extension AppState {
                     tasks[index].entries.append(userEntry)
                 }
                 if turn.source != "mac" { addedRemoteNonMacTurn = true }
+            }
+            if let remoteImages = turn.images, !remoteImages.isEmpty {
+                let targetEntryID = existingUserIdx.map { tasks[index].entries[$0].id } ?? userID
+                hydrateRemoteTurnImages(remoteImages, intoTaskID: tasks[index].id, userEntryID: targetEntryID)
             }
 
             if let items = turn.activity, !items.isEmpty {
@@ -964,8 +974,12 @@ extension AppState {
         reply: String?,
         model: String?,
         startedAt: Int64? = nil,
-        activity: [RemoteSyncedActivityItem]? = nil
+        activity: [RemoteSyncedActivityItem]? = nil,
+        images: [RemoteSyncedTurnImage]? = nil
     ) {
+        let hasImages = !(images ?? []).isEmpty
+        let cleanPrompt = hasImages ? stripSyntheticImageMarker(prompt) : prompt
+        let summaryText = cleanPrompt.isEmpty && hasImages ? "Image" : cleanPrompt
         let index: Int
         let startedDate = startedAt.map { Date(timeIntervalSince1970: Double($0) / 1000.0) } ?? Date.now
         if let existing = findLocalTask(agentID: agentID, chatID: chatID) {
@@ -974,8 +988,8 @@ extension AppState {
             let created = AgentTask(
                 id: chatID,
                 runtimeThreadID: nil,
-                title: String(prompt.prefix(80)),
-                summary: prompt,
+                title: String(summaryText.prefix(80)),
+                summary: summaryText,
                 status: .running,
                 updatedAt: .now,
                 workspace: "No workspace selected",
@@ -994,10 +1008,17 @@ extension AppState {
         }
 
         let userID = "remote-user-\(requestID.lowercased())"
-        if !tasks[index].entries.contains(where: { $0.id.lowercased() == userID || $0.id.lowercased() == requestID.lowercased() }) {
-            var userEntry = TimelineEntry(id: userID, kind: .user, title: "You", body: prompt, timestamp: startedDate)
+        let existingUserIdx = tasks[index].entries.firstIndex {
+            $0.id.lowercased() == userID || $0.id.lowercased() == requestID.lowercased()
+        }
+        if existingUserIdx == nil {
+            var userEntry = TimelineEntry(id: userID, kind: .user, title: "You", body: cleanPrompt, timestamp: startedDate)
             userEntry.activityGroupID = userID
             tasks[index].entries.append(userEntry)
+        }
+        if let images, !images.isEmpty {
+            let targetEntryID = existingUserIdx.map { tasks[index].entries[$0].id } ?? userID
+            hydrateRemoteTurnImages(images, intoTaskID: tasks[index].id, userEntryID: targetEntryID)
         }
         if let activity, !activity.isEmpty {
             mergeRemoteActivityItems(
@@ -1131,10 +1152,11 @@ extension AppState {
         model: String?,
         startedAt: Int64? = nil,
         workedForSeconds: Double? = nil,
-        activity: [RemoteSyncedActivityItem]? = nil
+        activity: [RemoteSyncedActivityItem]? = nil,
+        images: [RemoteSyncedTurnImage]? = nil
     ) {
         if findLocalTask(agentID: agentID, chatID: chatID) == nil {
-            applyRemoteTurnStarted(agentID: agentID, chatID: chatID, requestID: requestID, prompt: prompt, reply: nil, model: model, startedAt: startedAt, activity: activity)
+            applyRemoteTurnStarted(agentID: agentID, chatID: chatID, requestID: requestID, prompt: prompt, reply: nil, model: model, startedAt: startedAt, activity: activity, images: images)
         }
         guard let index = findLocalTask(agentID: agentID, chatID: chatID) else { return }
         let taskID = tasks[index].id
@@ -1154,12 +1176,21 @@ extension AppState {
             return nil
         }()
 
-        if !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-           !tasks[index].entries.contains(where: { $0.id.lowercased() == userID || $0.id.lowercased() == requestID.lowercased() }) {
+        let hasImages = !(images ?? []).isEmpty
+        let cleanPrompt = hasImages ? stripSyntheticImageMarker(prompt) : prompt
+        let existingUserIdx = tasks[index].entries.firstIndex {
+            $0.id.lowercased() == userID || $0.id.lowercased() == requestID.lowercased()
+        }
+        if existingUserIdx == nil,
+           (!cleanPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || hasImages) {
             let userTs = startedAt.map { Date(timeIntervalSince1970: Double($0) / 1000.0) } ?? Date.now
-            var userEntry = TimelineEntry(id: userID, kind: .user, title: "You", body: prompt, timestamp: userTs)
+            var userEntry = TimelineEntry(id: userID, kind: .user, title: "You", body: cleanPrompt, timestamp: userTs)
             userEntry.activityGroupID = userID
             tasks[index].entries.append(userEntry)
+        }
+        if let images, !images.isEmpty {
+            let targetEntryID = existingUserIdx.map { tasks[index].entries[$0].id } ?? userID
+            hydrateRemoteTurnImages(images, intoTaskID: taskID, userEntryID: targetEntryID)
         }
 
         if let activity, !activity.isEmpty {
@@ -1395,7 +1426,14 @@ extension AppState {
         }
     }
 
-    func mirrorLocalTurnStarted(taskID: AgentTask.ID, requestID: String, prompt: String, model: String, startedAt explicitStartedAt: Date? = nil) {
+    func mirrorLocalTurnStarted(
+        taskID: AgentTask.ID,
+        requestID: String,
+        prompt: String,
+        model: String,
+        startedAt explicitStartedAt: Date? = nil,
+        images: [TimelineImage]? = nil
+    ) {
         guard !isApplyingRemoteSync, let transport = agentSyncTransport, !isShuttingDown,
               let task = tasks.first(where: { $0.id == taskID }) else { return }
         let profile = workspaceTabs.agent(for: task)
@@ -1419,23 +1457,61 @@ extension AppState {
             syncAgentProfileToServer(taskID: taskID, includeAvatar: true)
         }
 
-        let cleanPrompt = cleanSyncedUserPrompt(prompt)
-        let payload = RemoteMirrorTurnStartPayload(
-            request: normalizedRequest,
-            prompt: cleanPrompt.isEmpty ? prompt : cleanPrompt,
-            reply: nil,
-            error: nil,
-            state: "working",
-            model: syncedModel,
-            source: "mac",
-            title: task.title == "Untitled task" ? String((cleanPrompt.isEmpty ? prompt : cleanPrompt).prefix(80)) : task.title,
-            agentName: profile?.name,
-            instructions: profile?.instructions,
-            updatedAt: Int64(Date.now.timeIntervalSince1970 * 1000),
-            clientId: transport.clientID,
-            startedAt: startedAtMs
-        )
-        enqueueOutboundSync(key: "turn:\(identity.chatID)") {
+        let localImages = images ?? []
+        let cleanPrompt = localImages.isEmpty
+            ? cleanSyncedUserPrompt(prompt)
+            : stripSyntheticImageMarker(cleanSyncedUserPrompt(prompt))
+        let basePrompt = cleanPrompt.isEmpty && localImages.isEmpty ? prompt : cleanPrompt
+        let titleCandidate = task.title == "Untitled task"
+            ? String((basePrompt.isEmpty ? "Image" : basePrompt).prefix(80))
+            : task.title
+        let agentName = profile?.name
+        let instructions = profile?.instructions
+        let updatedAtMs = Int64(Date.now.timeIntervalSince1970 * 1000)
+        let store = chatImageStore
+
+        enqueueOutboundSync(key: "turn:\(identity.chatID)") { [weak self] in
+            var uploadedIDs: [String] = []
+            var remoteIDByLocalID: [String: String] = [:]
+            for img in localImages.prefix(4) {
+                if let existingRemote = img.remoteID, UUID(uuidString: existingRemote) != nil {
+                    uploadedIDs.append(existingRemote.lowercased())
+                    continue
+                }
+                guard let prepared = store.prepareForRemoteUpload(img) else { continue }
+                if let uploaded = try? await transport.uploadChatImage(
+                    data: prepared.data,
+                    mimeType: prepared.mimeType,
+                    filename: prepared.filename,
+                    width: prepared.width,
+                    height: prepared.height
+                ) {
+                    let remoteLower = uploaded.id.lowercased()
+                    uploadedIDs.append(remoteLower)
+                    remoteIDByLocalID[img.id] = remoteLower
+                }
+            }
+            if !remoteIDByLocalID.isEmpty, let self {
+                await MainActor.run {
+                    self.recordUploadedRemoteImageIDs(remoteIDByLocalID, taskID: taskID, entryID: requestID)
+                }
+            }
+            let payload = RemoteMirrorTurnStartPayload(
+                request: normalizedRequest,
+                prompt: basePrompt,
+                reply: nil,
+                error: nil,
+                state: "working",
+                model: syncedModel,
+                source: "mac",
+                title: titleCandidate,
+                agentName: agentName,
+                instructions: instructions,
+                updatedAt: updatedAtMs,
+                clientId: transport.clientID,
+                startedAt: startedAtMs,
+                imageIds: uploadedIDs.isEmpty ? nil : uploadedIDs
+            )
             _ = try? await transport.mirrorTurnStart(agentID: identity.agentID, chatID: identity.chatID, payload: payload)
         }
     }
@@ -1450,6 +1526,7 @@ extension AppState {
         let turns = extractBackfillTurns(from: task, excludingRequests: [], excludingPrompts: [])
         let title = task.title
         let agentName = sanitizedRemoteAgentName(profile?.name ?? (task.title == "Untitled task" ? "New agent" : task.title))
+        let taskSnapshot = task
         persistRemoteSyncCache()
         enqueueOutboundSync(key: "agent:\(identity.agentID)") { [weak self] in
             guard let self else { return }
@@ -1463,7 +1540,8 @@ extension AppState {
                 agentName: agentName,
                 archived: false,
                 turns: turns,
-                transport: transport
+                transport: transport,
+                sourceTask: taskSnapshot
             )
         }
     }
@@ -1690,18 +1768,32 @@ extension AppState {
         let lastAssistantEntry = task?.entries.last(where: { $0.kind == .assistant && !$0.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
         let workedForSeconds: Double = lastAssistantEntry?.workedForSeconds ?? max(0, Date.now.timeIntervalSince(active.startedAt))
         let finalActivity = task.map { currentTurnActivityItems(for: $0) } ?? []
-        let payload = RemoteMirrorTurnUpdatePayload(
-            delta: nil,
-            reply: finalReply,
-            error: finalError,
-            state: wireState,
-            model: task.map { remoteModelID(for: $0.model, thinkingEffort: $0.thinkingEffort) } ?? active.model,
-            clientId: transport.clientID,
-            startedAt: Int64(active.startedAt.timeIntervalSince1970 * 1000),
-            workedForSeconds: workedForSeconds,
-            activity: finalActivity.isEmpty ? nil : finalActivity
-        )
+        let modelForUpdate = task.map { remoteModelID(for: $0.model, thinkingEffort: $0.thinkingEffort) } ?? active.model
+        let startedAtMs = Int64(active.startedAt.timeIntervalSince1970 * 1000)
+        let previewRoots = Self.localMarkdownImageRoots(workspace: task?.workspace, artifactDirectory: task?.artifactDirectory)
+        let clientID = transport.clientID
         enqueueOutboundSync(key: "turn:\(active.chatID)") {
+            let rewrittenReply: String?
+            if let finalReply, !previewRoots.isEmpty {
+                rewrittenReply = await Self.rewriteLocalReplyImagesForRemote(
+                    reply: finalReply,
+                    roots: previewRoots,
+                    transport: transport
+                )
+            } else {
+                rewrittenReply = finalReply
+            }
+            let payload = RemoteMirrorTurnUpdatePayload(
+                delta: nil,
+                reply: rewrittenReply,
+                error: finalError,
+                state: wireState,
+                model: modelForUpdate,
+                clientId: clientID,
+                startedAt: startedAtMs,
+                workedForSeconds: workedForSeconds,
+                activity: finalActivity.isEmpty ? nil : finalActivity
+            )
             _ = try? await transport.mirrorTurnUpdate(
                 agentID: active.agentID,
                 chatID: active.chatID,
@@ -1871,14 +1963,82 @@ extension AppState {
         agentName: String,
         archived: Bool,
         turns: [RemoteBackfillTurnItem],
-        transport: any RemoteAgentSyncTransport
+        transport: any RemoteAgentSyncTransport,
+        sourceTask: AgentTask? = nil
     ) async {
         guard !turns.isEmpty else { return }
+        let store = chatImageStore
+        let localImagesByRequest: [String: [TimelineImage]] = {
+            guard let sourceTask else { return [:] }
+            var map: [String: [TimelineImage]] = [:]
+            for entry in sourceTask.entries where entry.kind == .user {
+                guard let imgs = entry.images, !imgs.isEmpty else { continue }
+                let rawReq = entry.id.hasPrefix("remote-user-")
+                    ? String(entry.id.dropFirst("remote-user-".count))
+                    : entry.id
+                let norm = UUID(uuidString: rawReq)?.uuidString.lowercased()
+                    ?? deterministicUUID(from: "\(sourceTask.id.lowercased()):\(rawReq.lowercased())")
+                map[norm] = imgs
+            }
+            return map
+        }()
+        let previewRoots = Self.localMarkdownImageRoots(
+            workspace: sourceTask?.workspace,
+            artifactDirectory: sourceTask?.artifactDirectory
+        )
+        var preparedTurns: [RemoteBackfillTurnItem] = []
+        preparedTurns.reserveCapacity(turns.count)
+        for var item in turns {
+            guard !Task.isCancelled, !isShuttingDown else { return }
+            if let imgs = localImagesByRequest[item.request.lowercased()], !imgs.isEmpty {
+                var ids: [String] = []
+                for img in imgs.prefix(4) {
+                    if let existing = img.remoteID, UUID(uuidString: existing) != nil {
+                        ids.append(existing.lowercased())
+                    } else if let prepared = store.prepareForRemoteUpload(img),
+                              let uploaded = try? await transport.uploadChatImage(
+                                  data: prepared.data,
+                                  mimeType: prepared.mimeType,
+                                  filename: prepared.filename,
+                                  width: prepared.width,
+                                  height: prepared.height
+                              ) {
+                        ids.append(uploaded.id.lowercased())
+                    }
+                }
+                if !ids.isEmpty {
+                    item.imageIds = ids
+                }
+            }
+            if let reply = item.reply, !previewRoots.isEmpty, reply.contains("![") {
+                let rewritten = await Self.rewriteLocalReplyImagesForRemote(
+                    reply: reply,
+                    roots: previewRoots,
+                    transport: transport
+                )
+                if rewritten != reply {
+                    item = RemoteBackfillTurnItem(
+                        request: item.request,
+                        prompt: item.prompt,
+                        reply: rewritten,
+                        error: item.error,
+                        state: item.state,
+                        model: item.model,
+                        updatedAt: item.updatedAt,
+                        startedAt: item.startedAt,
+                        workedForSeconds: item.workedForSeconds,
+                        activity: item.activity,
+                        imageIds: item.imageIds
+                    )
+                }
+            }
+            preparedTurns.append(item)
+        }
         let chunkSize = 100
         var offset = 0
-        while offset < turns.count, !Task.isCancelled, !isShuttingDown {
-            let end = min(offset + chunkSize, turns.count)
-            let chunk = Array(turns[offset..<end])
+        while offset < preparedTurns.count, !Task.isCancelled, !isShuttingDown {
+            let end = min(offset + chunkSize, preparedTurns.count)
+            let chunk = Array(preparedTurns[offset..<end])
             let backfill = RemoteBackfillPayload(
                 title: title,
                 agentName: agentName,
@@ -1893,6 +2053,192 @@ extension AppState {
             )
             offset = end
         }
+    }
+
+    private func stripSyntheticImageMarker(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed == "[Image]" { return "" }
+        if trimmed.hasSuffix("\n[Image]") {
+            return String(trimmed.dropLast("\n[Image]".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return raw
+    }
+
+    private func recordUploadedRemoteImageIDs(_ map: [String: String], taskID: AgentTask.ID, entryID: String) {
+        guard let tIdx = tasks.firstIndex(where: { $0.id == taskID }),
+              let eIdx = tasks[tIdx].entries.firstIndex(where: { $0.id.lowercased() == entryID.lowercased() }),
+              var imgs = tasks[tIdx].entries[eIdx].images else { return }
+        var changed = false
+        for i in imgs.indices {
+            if let remoteID = map[imgs[i].id], imgs[i].remoteID != remoteID {
+                imgs[i].remoteID = remoteID
+                changed = true
+            }
+        }
+        if changed {
+            tasks[tIdx].entries[eIdx].images = imgs
+        }
+    }
+
+    private func hydrateRemoteTurnImages(
+        _ remoteImages: [RemoteSyncedTurnImage],
+        intoTaskID taskID: AgentTask.ID,
+        userEntryID: String
+    ) {
+        guard let transport = agentSyncTransport, !isShuttingDown, !remoteImages.isEmpty else { return }
+        let store = chatImageStore
+        let existingRemoteIDs: Set<String> = {
+            guard let tIdx = tasks.firstIndex(where: { $0.id == taskID }),
+                  let eIdx = tasks[tIdx].entries.firstIndex(where: { $0.id.lowercased() == userEntryID.lowercased() }) else {
+                return []
+            }
+            return Set((tasks[tIdx].entries[eIdx].images ?? []).compactMap { $0.remoteID?.lowercased() })
+        }()
+        let missing = remoteImages.filter { !existingRemoteIDs.contains($0.id.lowercased()) }
+        guard !missing.isEmpty else { return }
+
+        Task { @MainActor [weak self] in
+            var downloaded: [TimelineImage] = []
+            for img in missing.prefix(4) {
+                guard !Task.isCancelled else { return }
+                guard let fetched = try? await transport.downloadChatImage(imageID: img.id) else { continue }
+                if let saved = try? store.save(
+                    data: fetched.data,
+                    mimeType: fetched.mimeType,
+                    remoteID: img.id,
+                    originalName: img.filename
+                ) {
+                    downloaded.append(saved)
+                }
+            }
+            guard !downloaded.isEmpty, let self, !self.isShuttingDown else { return }
+            guard let tIdx = self.tasks.firstIndex(where: { $0.id == taskID }),
+                  let eIdx = self.tasks[tIdx].entries.firstIndex(where: { $0.id.lowercased() == userEntryID.lowercased() }) else {
+                return
+            }
+            var merged = self.tasks[tIdx].entries[eIdx].images ?? []
+            for item in downloaded {
+                if !merged.contains(where: { $0.remoteID?.lowercased() == item.remoteID?.lowercased() || $0.id == item.id }) {
+                    merged.append(item)
+                }
+            }
+            self.tasks[tIdx].entries[eIdx].images = merged
+            let stripped = self.stripSyntheticImageMarker(self.tasks[tIdx].entries[eIdx].body)
+            if stripped != self.tasks[tIdx].entries[eIdx].body {
+                self.tasks[tIdx].entries[eIdx].body = stripped
+            }
+        }
+    }
+
+    static func localMarkdownImageRoots(workspace: String?, artifactDirectory: String?) -> [String] {
+        var roots: [String] = []
+        for raw in [workspace, artifactDirectory] {
+            guard let raw, raw.hasPrefix("/"), raw != "/" else { continue }
+            let clean = raw.hasSuffix("/") ? String(raw.dropLast()) : raw
+            if !clean.isEmpty, !roots.contains(clean) {
+                roots.append(clean)
+            }
+        }
+        return roots
+    }
+
+    static func rewriteLocalReplyImagesForRemote(
+        reply: String,
+        roots: [String],
+        transport: any RemoteAgentSyncTransport
+    ) async -> String {
+        guard !roots.isEmpty, reply.contains("![") else { return reply }
+        guard let regex = try? NSRegularExpression(pattern: #"!\[([^\]]*)\]\((<?)([^)\r\n>]+)(>?)\)"#) else {
+            return reply
+        }
+        let nsReply = reply as NSString
+        let matches = regex.matches(in: reply, range: NSRange(location: 0, length: nsReply.length))
+        guard !matches.isEmpty else { return reply }
+
+        var replacements: [(NSRange, String)] = []
+        var uploadedByPath: [String: String] = [:]
+        var uploadsRemaining = 4
+
+        for match in matches {
+            let alt = nsReply.substring(with: match.range(at: 1))
+            let rawHref = nsReply.substring(with: match.range(at: 3)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if rawHref.hasPrefix("/api/chats/images/") || rawHref.hasPrefix("http://") || rawHref.hasPrefix("https://") || rawHref.hasPrefix("data:") {
+                continue
+            }
+            guard let resolvedURL = resolveSafeLocalImageURL(rawHref, roots: roots) else { continue }
+            let canonicalKey = resolvedURL.path
+            let remoteURL: String
+            if let cached = uploadedByPath[canonicalKey] {
+                remoteURL = cached
+            } else {
+                guard uploadsRemaining > 0 else { continue }
+                guard let rawBytes = try? Data(contentsOf: resolvedURL),
+                      let mime = ChatImageStore.detectMimeType(for: rawBytes),
+                      let prepared = ChatImageStore.prepareDataForRemoteUpload(
+                          data: rawBytes,
+                          mimeType: mime,
+                          filename: resolvedURL.lastPathComponent
+                      ),
+                      let uploaded = try? await transport.uploadChatImage(
+                          data: prepared.data,
+                          mimeType: prepared.mimeType,
+                          filename: prepared.filename,
+                          width: prepared.width,
+                          height: prepared.height
+                      ) else {
+                    continue
+                }
+                uploadsRemaining -= 1
+                remoteURL = "/api/chats/images/\(uploaded.id.lowercased())"
+                uploadedByPath[canonicalKey] = remoteURL
+            }
+            replacements.append((match.range, "![\(alt)](\(remoteURL))"))
+        }
+
+        guard !replacements.isEmpty else { return reply }
+        let mutable = NSMutableString(string: reply)
+        for (range, replacement) in replacements.reversed() {
+            mutable.replaceCharacters(in: range, with: replacement)
+        }
+        return mutable as String
+    }
+
+    private static func resolveSafeLocalImageURL(_ rawHref: String, roots: [String]) -> URL? {
+        var path = rawHref
+        if path.lowercased().hasPrefix("file:///") {
+            guard let decoded = String(path.dropFirst(7)).removingPercentEncoding else { return nil }
+            path = decoded
+        } else if path.contains("://") || path.hasPrefix("//") {
+            return nil
+        } else if path.hasPrefix("/"), path.contains("%") {
+            guard let decoded = path.removingPercentEncoding else { return nil }
+            path = decoded
+        }
+        let lowerExt = URL(fileURLWithPath: path).pathExtension.lowercased()
+        guard ["png", "jpg", "jpeg", "webp", "gif"].contains(lowerExt) else { return nil }
+        guard !path.contains(".."), !path.contains("\0") else { return nil }
+
+        let candidates: [URL]
+        if path.hasPrefix("/") {
+            candidates = [URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL]
+        } else {
+            let rel = path.hasPrefix("./") ? String(path.dropFirst(2)) : path
+            candidates = roots.map { URL(fileURLWithPath: $0).appendingPathComponent(rel).resolvingSymlinksInPath().standardizedFileURL }
+        }
+        let canonicalRoots = roots.map { URL(fileURLWithPath: $0).resolvingSymlinksInPath().standardizedFileURL.path }
+        for candidate in candidates {
+            let p = candidate.path
+            guard canonicalRoots.contains(where: { p.hasPrefix($0 + "/") }),
+                  FileManager.default.isReadableFile(atPath: p) else {
+                continue
+            }
+            if let attrs = try? FileManager.default.attributesOfItem(atPath: p),
+               let size = attrs[.size] as? NSNumber,
+               size.intValue > 0, size.intValue <= ChatInputImage.maximumBytes {
+                return candidate
+            }
+        }
+        return nil
     }
 
     private func cleanSyncedUserPrompt(_ raw: String) -> String {
@@ -1931,6 +2277,7 @@ extension AppState {
         var result: [RemoteBackfillTurnItem] = []
         var currentPrompt: String?
         var currentRequestID: String?
+        var currentHasImages = false
         var currentReplies: [String] = []
         var currentActivityEntries: [TimelineEntry] = []
         var currentError: String?
@@ -1940,14 +2287,15 @@ extension AppState {
 
         func flush() {
             guard let rawPrompt = currentPrompt, let reqID = currentRequestID else { return }
-            let prompt = cleanSyncedUserPrompt(rawPrompt)
+            let rawClean = cleanSyncedUserPrompt(rawPrompt)
+            let prompt = currentHasImages ? stripSyntheticImageMarker(rawClean) : rawClean
             let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
             let replyText = currentReplies.joined(separator: "\n\n").trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmedPrompt.isEmpty || !replyText.isEmpty else { return }
+            guard !trimmedPrompt.isEmpty || !replyText.isEmpty || currentHasImages else { return }
             let uuidKey = deterministicUUID(from: "\(task.id.lowercased()):\(reqID.lowercased())")
             guard !excludingRequests.contains(uuidKey),
                   !excludingRequests.contains(reqID.lowercased()),
-                  !excludingPrompts.contains(trimmedPrompt) else { return }
+                  (!currentHasImages && !trimmedPrompt.isEmpty ? !excludingPrompts.contains(trimmedPrompt) : true) else { return }
             let boundedPrompt = truncateUTF8(prompt, maxBytes: 240_000)
             let boundedReply = replyText.isEmpty ? nil : truncateUTF8(replyText, maxBytes: 240_000)
             let boundedError = replyText.isEmpty ? currentError.map { truncateUTF8($0, maxBytes: 1_800) } : nil
@@ -1975,6 +2323,7 @@ extension AppState {
                 currentRequestID = entry.id.hasPrefix("remote-user-")
                     ? String(entry.id.dropFirst("remote-user-".count))
                     : entry.id
+                currentHasImages = entry.images?.isEmpty == false
                 currentReplies = []
                 currentActivityEntries = []
                 currentError = nil

@@ -413,6 +413,13 @@ struct WebTaskSnapshot: Codable, Equatable, Sendable {
     }
 }
 
+struct WebEntryImageSnapshot: Codable, Equatable, Sendable {
+    let id: String
+    let url: String
+    let mimeType: String
+    let filename: String?
+}
+
 struct WebEntrySnapshot: Codable, Equatable, Sendable {
     let id: String
     let kind: String
@@ -426,6 +433,7 @@ struct WebEntrySnapshot: Codable, Equatable, Sendable {
     let tool: WebToolSnapshot?
     let fileChanges: [AgentFileChange]?
     let turnID: String?
+    let images: [WebEntryImageSnapshot]?
 
     init(_ entry: TimelineEntry, includeToolPayload: Bool = true) {
         id = entry.id
@@ -440,6 +448,11 @@ struct WebEntrySnapshot: Codable, Equatable, Sendable {
         tool = entry.toolEvent.map { WebToolSnapshot($0, includePayload: includeToolPayload) }
         fileChanges = entry.fileChanges
         turnID = entry.turnID
+        let mappedImages: [WebEntryImageSnapshot] = (entry.images ?? []).compactMap { img in
+            guard let url = ChatImageStore.webURL(forFilename: img.filename) else { return nil }
+            return WebEntryImageSnapshot(id: img.id, url: url, mimeType: img.mimeType, filename: img.originalName)
+        }
+        images = mappedImages.isEmpty ? nil : mappedImages
     }
 }
 

@@ -855,7 +855,9 @@ final class RemoteAgentSyncTests: XCTestCase {
 
         // Start runtime so loadWorkspaceHistory populates both `tasks` and `savedChats`, then reconcile!
         state.startRuntimeIfNeeded()
-        try await Task.sleep(for: .milliseconds(100))
+        for _ in 0..<60 where state.checkingRestartQueues || state.tasks.isEmpty {
+            try await Task.sleep(for: .milliseconds(50))
+        }
         await state.reconcileAgentsWithServer()
 
         // Verify Server -> Desktop paginated older page was prepended in chronological order!

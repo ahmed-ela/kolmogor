@@ -564,6 +564,7 @@ enum AppServerThreadHistoryContract {
                 switch type {
                 case "userMessage":
                     let content = item["content"] as? [[String: Any]] ?? []
+                    var persistedImages: [TimelineImage] = []
                     let text = content.enumerated().compactMap { index, value -> String? in
                         if let text = value["text"] as? String {
                             // Core appends its continuation/evidence guidance
@@ -572,11 +573,26 @@ enum AppServerThreadHistoryContract {
                             if index > 0, text.hasPrefix(AgentMemorySnapshot.header) { return nil }
                             return text
                         }
-                        if ["image", "localImage"].contains(value["type"] as? String ?? "") { return "[Image]" }
+                        let itemType = value["type"] as? String ?? ""
+                        if itemType == "image",
+                           let url = value["url"] as? String,
+                           let inputImg = ChatInputImage(dataURL: url),
+                           let saved = try? ChatImageStore.shared.save(inputImg) {
+                            persistedImages.append(saved)
+                            return nil
+                        }
+                        if itemType == "localImage",
+                           let path = value["path"] as? String,
+                           let saved = try? ChatImageStore.shared.saveFromLocalPath(path) {
+                            persistedImages.append(saved)
+                            return nil
+                        }
+                        if ["image", "localImage"].contains(itemType) { return "[Image]" }
                         return nil
                     }.joined(separator: "\n")
                     entry = TimelineEntry(id: id, kind: .user, title: "You", body: text,
-                        timestamp: timestamp, activityGroupID: userID)
+                        timestamp: timestamp, activityGroupID: userID,
+                        images: persistedImages.isEmpty ? nil : persistedImages)
                 case "agentMessage":
                     guard !excluded.contains(turnID), turn["status"] as? String == "inProgress" || !hasSavedError(turn),
                           !["failed", "interrupted"].contains(turn["status"] as? String ?? ""),

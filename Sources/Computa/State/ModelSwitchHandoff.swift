@@ -123,7 +123,10 @@ enum ModelSwitchHandoff {
         for entry in entries {
             switch entry.kind {
             case .user:
-                let clean = stripHandoffPrefix(entry.body).trimmingCharacters(in: .whitespacesAndNewlines)
+                var clean = stripHandoffPrefix(entry.body).trimmingCharacters(in: .whitespacesAndNewlines)
+                if entry.images?.isEmpty == false, !clean.contains("[Image]") {
+                    clean = clean.isEmpty ? "[Image]" : clean + "\n[Image]"
+                }
                 guard !clean.isEmpty else { continue }
                 segments.append("User: " + truncateUTF8(clean, maxBytes: 4_000))
             case .assistant:
@@ -212,6 +215,7 @@ struct ModelSwitchTranscriptStore: Sendable {
         var supersededThreadIDs: [String]
         var priorEntries: [TimelineEntry]
         var firstUserDisplayBody: String
+        var firstUserImages: [TimelineImage]? = nil
         var firstUserWireDigest: String
         var pendingSourceThreadID: String?
         var previousRecordID: String?

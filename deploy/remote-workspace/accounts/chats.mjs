@@ -309,6 +309,30 @@ export class WorkspaceChats {
       .map((row) => ({ ...row, url: '/api/chats/images/' + row.id }));
   }
 
+  attachUploadedImages(owner, chatId, request, rawIds) {
+    if (!Array.isArray(rawIds) || !rawIds.length) return [];
+    const seen = new Set();
+    const ids = [];
+    for (const raw of rawIds) {
+      if (typeof raw !== 'string') continue;
+      const clean = raw.trim().toLowerCase();
+      if (!chatID.test(clean) || seen.has(clean)) continue;
+      seen.add(clean);
+      ids.push(clean);
+      if (ids.length >= maxImagesPerTurn) break;
+    }
+    if (!ids.length) return [];
+    const bind = this.db.prepare(
+      'UPDATE workspace_images SET chat=?, request=?, position=? WHERE owner=? AND id=? AND (request IS NULL OR request=?)',
+    );
+    let pos = 0;
+    for (const id of ids) {
+      const res = bind.run(chatId, request, pos, owner, id, request);
+      if (Number(res.changes || 0) > 0) pos += 1;
+    }
+    return this.imagesForTurn(owner, request);
+  }
+
   imagesByIds(owner, ids) {
     if (!Array.isArray(ids) || !ids.length) return [];
     const valid = ids.filter((id) => typeof id === 'string' && chatID.test(id));

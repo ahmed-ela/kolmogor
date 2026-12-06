@@ -279,6 +279,7 @@ final class AppState {
     @ObservationIgnored private var reviewNeedsRefresh: Set<String> = []
     let browserSession: EmbeddedBrowserSession
     let agentAvatarStore: AgentAvatarStore
+    let chatImageStore: ChatImageStore
     let agentMemory: AgentMemoryStore
     var memoryNotice: (taskID: String, text: String)?
     let modelSwitchTranscriptStore: ModelSwitchTranscriptStore
@@ -387,6 +388,7 @@ final class AppState {
         voiceDictation: VoiceDictationController? = nil,
         workspaceAccount: WorkspaceAccountController? = nil,
         agentAvatarStore: AgentAvatarStore = .shared,
+        chatImageStore: ChatImageStore = .shared,
         modelSwitchTranscriptStore: ModelSwitchTranscriptStore = .shared,
         workspaceLayout: WorkspaceLayout = .chatListWithSidePane,
         spacesEnabled: Bool = WorkspaceFeatures.spaces,
@@ -401,6 +403,7 @@ final class AppState {
         self.permissionClient = permissionClient
         self.preferences = preferences
         self.agentAvatarStore = agentAvatarStore
+        self.chatImageStore = chatImageStore
         self.agentMemory = AgentMemoryStore(preferences)
         self.modelSwitchTranscriptStore = modelSwitchTranscriptStore
         usesVerticalBrowserTabs = preferences.bool(forKey: Self.verticalBrowserTabsKey)
@@ -2854,11 +2857,12 @@ final class AppState {
 
     private static func matchesRequestDigest(_ body: String, digest: String) -> Bool {
         if AgentRestartStore.digest(body) == digest { return true }
-        // Backward compatibility for update receipts saved by <= 0.77.9, which hashed
-        // image prompts without the persisted "\n[Image]" suffix on the user entry.
+        // Backward compatibility for update receipts saved with or without "\n[Image]" suffix.
         if body.hasSuffix("\n[Image]") {
             let withoutImageMarker = String(body.dropLast("\n[Image]".count))
             if AgentRestartStore.digest(withoutImageMarker) == digest { return true }
+        } else if AgentRestartStore.digest(body + "\n[Image]") == digest {
+            return true
         }
         return false
     }
@@ -3664,13 +3668,15 @@ final class AppState {
         if originalEntryID != nil, isHandoff || task.runtimeThreadID == nil {
             return .notDelivered("Cannot continue the interrupted request in a different thread.")
         }
+        let savedUserImage: TimelineImage? = image.flatMap { try? chatImageStore.save($0) }
+        let persistedImages: [TimelineImage]? = savedUserImage.map { [$0] }
         let submitTaskID: String
         let displayPrompt: String
         let wirePrompt: String
         let newThread: Bool
         if isHandoff {
             let prepared: PreparedCrossProviderHandoff
-            do { prepared = try prepareCrossProviderModelSwitch(taskIndex: index, userText: userText, hasImage: image != nil) }
+            do { prepared = try prepareCrossProviderModelSwitch(taskIndex: index, userText: userText, hasImage: image != nil, firstUserImages: persistedImages) }
             catch { return .notDelivered("Could not save this conversation before switching models. " + error.localizedDescription) }
             submitTaskID = prepared.backendTaskID
             displayPrompt = prepared.displayPrompt
@@ -3694,7 +3700,8 @@ final class AppState {
         var entry = TimelineEntry(
             kind: .user,
             title: "You",
-            body: image == nil ? displayPrompt : displayPrompt + "\n[Image]"
+            body: (image == nil || savedUserImage != nil) ? displayPrompt : displayPrompt + "\n[Image]",
+            images: persistedImages
         )
         entry.activityGroupID = entry.id
         if newThread, !isHandoff, runtime?.firstMessageStore != nil, let id = UUID(uuidString: taskID) {
@@ -3716,7 +3723,14 @@ final class AppState {
         if selectedTaskID == taskID {
             selectedEntryID = originalEntryID ?? entry.id
         }
-        mirrorLocalTurnStarted(taskID: taskID, requestID: originalEntryID ?? entry.id, prompt: userText, model: tasks[index].model, startedAt: entry.timestamp)
+        mirrorLocalTurnStarted(
+            taskID: taskID,
+            requestID: originalEntryID ?? entry.id,
+            prompt: userText,
+            model: tasks[index].model,
+            startedAt: entry.timestamp,
+            images: persistedImages
+        )
 
         if let runtime {
             let modelID = tasks[index].model
@@ -4241,6 +4255,7 @@ final class AppState {
             return false
         }
         do {
+            var steeredImage: TimelineImage?
             if let attachment = item.imageAttachment {
                 guard activeTurnTaskIDs.contains(taskID), activeActivityGroupID(for: taskID) == submission.activityGroupID,
                       tasks.first(where: { $0.id == taskID })?.model == attachment.modelID else {
@@ -4250,6 +4265,7 @@ final class AppState {
                     failQueuedPrompt(taskID: taskID, id: id, message: "The queued image is missing or unreadable. Reattach it in a new message.", deliveryUncertain: false)
                     return false
                 }
+                steeredImage = try? chatImageStore.save(image)
                 try await runtime.steer(prompt: item.text, image: image, toTaskID: backendTaskID(for: taskID), modelID: attachment.modelID)
             } else {
                 try await runtime.steer(prompt: item.text, toTaskID: backendTaskID(for: taskID))
@@ -4257,8 +4273,14 @@ final class AppState {
             queuedPrompts[taskID]?.removeAll { $0.id == id }
             persistQueuedPrompts(for: taskID)
             if let taskIndex = tasks.firstIndex(where: { $0.id == taskID }) {
-                let entry = TimelineEntry(kind: .user, title: "You", body: item.imageAttachment == nil ? item.text : item.text + "\n[Image]",
-                    timestamp: submission.submittedAt, activityGroupID: submission.activityGroupID)
+                let entry = TimelineEntry(
+                    kind: .user,
+                    title: "You",
+                    body: (item.imageAttachment == nil || steeredImage != nil) ? item.text : item.text + "\n[Image]",
+                    timestamp: submission.submittedAt,
+                    activityGroupID: submission.activityGroupID,
+                    images: steeredImage.map { [$0] }
+                )
                 tasks[taskIndex].entries.insert(entry, at: min(submission.transcriptPosition, tasks[taskIndex].entries.count))
                 tasks[taskIndex].updatedAt = .now
                 if selectedTaskID == taskID { selectedEntryID = entry.id }

@@ -527,6 +527,14 @@ export function openChats(account) {
     });
   }
 
+  $('chat-messages')?.addEventListener('click', (event) => {
+    const btn = event.target?.closest?.('.reply-image-btn');
+    if (!btn) return;
+    const url = btn.getAttribute('data-image-url');
+    const alt = btn.getAttribute('data-image-alt') || 'Image';
+    if (url) openImageLightbox(url, alt);
+  });
+
   function renderAttachments() {
     if (!attachmentsStrip) return;
     if (!pendingImages.length) {
@@ -1925,10 +1933,17 @@ export function openChats(account) {
         }
         li.append(gallery);
       }
-      if (role !== 'You' || text) {
+      const cleanedText = role === 'You' && Array.isArray(images) && images.length > 0
+        ? (text.trim() === '[Image]'
+            ? ''
+            : text.trim().endsWith('\n[Image]')
+              ? text.trim().slice(0, -'\n[Image]'.length).trimEnd()
+              : text)
+        : text;
+      if (role !== 'You' || cleanedText) {
         const content = document.createElement('div');
-        if (role === 'You' || role === 'Workspace') content.textContent = text;
-        else renderReply(content, text);
+        if (role === 'You' || role === 'Workspace') content.textContent = cleanedText;
+        else renderReply(content, cleanedText);
         li.append(content);
       }
       messages.push(li);

@@ -20,6 +20,7 @@ import {
   isSupportedChatImageFile,
   normalizeChatImageFile,
 } from '../web/chat-images.js';
+import { renderReply } from '../web/reply-markdown.js';
 
 const require = createRequire(import.meta.url);
 const geminiWorker = require('../gemini-chat.cjs');
@@ -489,4 +490,47 @@ test('HTTP /api/chats/images enforces auth, origin, owner isolation, headers, an
   assert.equal(brokerTurns.length, 1);
   assert.equal(brokerTurns[0].turn.images.length, 1);
   assert.equal(brokerTurns[0].turn.images[0].id, up.json.id);
+
+  // 6. Mirrored Mac turns attach uploaded imageIds cleanly (including image-only prompts)
+  const macUp = await req('POST', '/api/chats/images', {
+    cookie: aliceCookie,
+    jsonBody: { mimeType: 'image/png', dataBase64: VALID_PNG_BUF.toString('base64'), filename: 'desktop-shot.png', width: 1, height: 1 },
+  });
+  assert.equal(macUp.status, 201);
+  const mirrorReq = randomUUID();
+  const chatId = created.json.agent.activeChatId;
+  const mirrored = await req('POST', `/api/agents/${agentId}/chats/${chatId}/turns/mirror`, {
+    cookie: aliceCookie,
+    jsonBody: {
+      request: mirrorReq,
+      prompt: '',
+      imageIds: [macUp.json.id],
+      state: 'completed',
+      reply: `Here is the screenshot:\n\n![Desktop shot](${macUp.json.url})`,
+      source: 'mac',
+      clientId: 'mac-test-client',
+    },
+  });
+  assert.equal(mirrored.status, 200);
+  const conv = await req('GET', `/api/agents/${agentId}/chats/${chatId}`, { cookie: aliceCookie });
+  assert.equal(conv.status, 200);
+  const mirroredTurn = conv.json.chat.turns.find((t) => t.request === mirrorReq);
+  assert.ok(mirroredTurn);
+  assert.equal(mirroredTurn.images.length, 1);
+  assert.equal(mirroredTurn.images[0].id, macUp.json.id);
+  assert.equal(mirroredTurn.images[0].url, macUp.json.url);
+});
+
+test('reply-markdown renders same-origin /api/chats/images/<uuid> inline while blocking external image URLs', () => {
+  const fakeEl = { innerHTML: '', className: '', textContent: '' };
+  const safeId = '12345678-1234-4123-8123-123456789abc';
+  renderReply(
+    fakeEl,
+    `Preview:\n\n![Chart preview](/api/chats/images/${safeId})\n\n![Tracker](https://evil.example/pixel.png)`,
+  );
+  assert.equal(fakeEl.className, 'reply-markdown');
+  assert.match(fakeEl.innerHTML, new RegExp(`<button[^>]*class="reply-image-btn"[^>]*data-image-url="/api/chats/images/${safeId}"`));
+  assert.match(fakeEl.innerHTML, new RegExp(`<img class="reply-image-preview" src="/api/chats/images/${safeId}" alt="Chart preview"`));
+  assert.doesNotMatch(fakeEl.innerHTML, /evil\.example/);
+  assert.match(fakeEl.innerHTML, /Tracker/);
 });

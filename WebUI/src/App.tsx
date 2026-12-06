@@ -58,6 +58,7 @@ import {
 } from './promptQueue';
 import type {
   AppSnapshot,
+  EntryImageSnapshot,
   EntrySnapshot,
   NativeAction,
   QueuedPromptSnapshot,
@@ -235,14 +236,99 @@ function selectEntryFromKeyboard(event: KeyboardEvent, id: string) {
   post({ action: 'selectEntry', id });
 }
 
-function UserMessage({ entry, selected }: { entry: EntrySnapshot; selected: boolean }) {
+function openChatImagePreview(url: string, alt?: string) {
+  if (!url) return;
+  window.dispatchEvent(new CustomEvent('kolmogor-open-image', { detail: { url, alt: alt || 'Image preview' } }));
+}
+
+function ChatImageLightbox() {
+  const [preview, setPreview] = useState<{ url: string; alt: string } | null>(null);
+  useEffect(() => {
+    const onOpen = (event: Event) => {
+      const detail = (event as CustomEvent<{ url?: string; alt?: string }>).detail;
+      if (detail?.url) setPreview({ url: detail.url, alt: detail.alt || 'Image preview' });
+    };
+    const onDocClick = (event: MouseEvent) => {
+      const target = event.target as HTMLElement | null;
+      if (target && target.tagName === 'IMG' && target.classList.contains('chat-image-preview')) {
+        const img = target as HTMLImageElement;
+        if (img.src) {
+          event.stopPropagation();
+          setPreview({ url: img.src, alt: img.alt || 'Image preview' });
+        }
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setPreview(null);
+    };
+    window.addEventListener('kolmogor-open-image', onOpen);
+    document.addEventListener('click', onDocClick);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('kolmogor-open-image', onOpen);
+      document.removeEventListener('click', onDocClick);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, []);
+
+  if (!preview) return null;
+  return (
+    <div
+      className="chat-image-lightbox"
+      role="dialog"
+      aria-modal="true"
+      aria-label={preview.alt}
+      onClick={event => { if (event.target === event.currentTarget) setPreview(null); }}
+    >
+      <div className="chat-image-lightbox-card">
+        <div className="chat-image-lightbox-bar">
+          <span className="chat-image-lightbox-title">{preview.alt}</span>
+          <Button variant="ghost" size="icon-sm" aria-label="Close image preview" onClick={() => setPreview(null)}>
+            <Icon name="x" size={16} />
+          </Button>
+        </div>
+        <img className="chat-image-lightbox-img" src={preview.url} alt={preview.alt} />
+      </div>
+    </div>
+  );
+}
+
+function cleanUserDisplayBody(raw: string, hasImages: boolean): string {
+  if (!hasImages) return raw;
+  const trimmed = raw.trim();
+  if (trimmed === '[Image]') return '';
+  if (trimmed.endsWith('\n[Image]')) return trimmed.slice(0, -'\n[Image]'.length).trimEnd();
+  return raw;
+}
+
+function UserMessage({ entry, images, selected }: { entry: EntrySnapshot; images: EntryImageSnapshot[]; selected: boolean }) {
+  const displayBody = cleanUserDisplayBody(entry.body, images.length > 0);
+  const ariaBody = displayBody || (images.length === 1 ? 'Attached image' : `${images.length} attached images`);
   return (
     <article className={`message-row user-message ${selected ? 'selected' : ''}`}
-      tabIndex={0} aria-label={`You: ${entry.body}`}
+      tabIndex={0} aria-label={`You: ${ariaBody}`}
       onClick={() => post({ action: 'selectEntry', id: entry.id })}
       onKeyDown={event => selectEntryFromKeyboard(event, entry.id)}>
-      <p className="user-bubble">{entry.body}</p>
-      <MessageActions timestamp={entry.timestamp} label="Copy message" copy={() => copyText(entry.body)} />
+      {images.length > 0 ? (
+        <div className={`user-images-grid ${images.length === 1 ? 'single' : 'multi'}`}>
+          {images.map(img => (
+            <button
+              key={img.id}
+              type="button"
+              className="user-image-thumb-btn"
+              aria-label={`Preview ${img.filename || 'attached image'}`}
+              onClick={event => {
+                event.stopPropagation();
+                openChatImagePreview(img.url, img.filename || 'Attached image');
+              }}
+            >
+              <img className="user-image-thumb" src={img.url} alt={img.filename || 'Attached image'} loading="lazy" decoding="async" />
+            </button>
+          ))}
+        </div>
+      ) : null}
+      {displayBody ? <p className="user-bubble">{displayBody}</p> : null}
+      {displayBody ? <MessageActions timestamp={entry.timestamp} label="Copy message" copy={() => copyText(displayBody)} /> : null}
     </article>
   );
 }
@@ -251,6 +337,7 @@ type MessageRowProps = Pick<ConversationEntry, 'id' | 'kind' | 'body' | 'title' 
   taskID: string;
   workspace?: string;
   artifactDirectory?: string;
+  imagesJSON?: string;
   selected: boolean;
   hideAnswerDuration?: boolean;
 };
@@ -260,14 +347,18 @@ type MessageRowProps = Pick<ConversationEntry, 'id' | 'kind' | 'body' | 'title' 
 const TimelineEntry = memo(MessageRow);
 const ActivityMarkdown = memo(ResponseMarkdown);
 
-function MessageRow({ selected, taskID, workspace, artifactDirectory, hideAnswerDuration = false, ...entry }: MessageRowProps) {
+function MessageRow({ selected, taskID, workspace, artifactDirectory, imagesJSON, hideAnswerDuration = false, ...entry }: MessageRowProps) {
   const response = useRef<HTMLDivElement | null>(null);
   const imageContext = useMemo(() => {
     if (typeof location === 'undefined' || location.protocol !== 'localcodex-app:') return undefined;
     return { task: taskID, entry: entry.id, roots: buildImagePreviewRoots(workspace, artifactDirectory) };
   }, [taskID, entry.id, workspace, artifactDirectory]);
+  const userImages = useMemo<EntryImageSnapshot[]>(() => {
+    if (!imagesJSON) return [];
+    try { return JSON.parse(imagesJSON) as EntryImageSnapshot[]; } catch { return []; }
+  }, [imagesJSON]);
   if (entry.kind === 'assistant' && !entry.body.trim()) return null;
-  if (entry.kind === 'user') return <UserMessage entry={entry} selected={selected} />;
+  if (entry.kind === 'user') return <UserMessage entry={entry} images={userImages} selected={selected} />;
 
   if (entry.kind === 'system') {
     return (
@@ -898,6 +989,7 @@ const TranscriptRows = memo(function TranscriptRows({ rows, taskID, workspace, a
     if (row.kind === 'entry') return <TimelineEntry key={row.entry.id} taskID={taskID} workspace={workspace} artifactDirectory={artifactDirectory} id={row.entry.id} kind={row.entry.kind}
       title={row.entry.title} body={row.entry.body} timestamp={row.entry.timestamp} workedForSeconds={row.entry.workedForSeconds}
       isStreaming={row.entry.isStreaming}
+      imagesJSON={row.entry.images?.length ? JSON.stringify(row.entry.images) : undefined}
       selected={selectedID === row.entry.id} hideAnswerDuration={row.hideAnswerMetadata} />;
     const g = row.group, key = taskID + ':' + g.id;
     const open = activityDisclosureOpen(g.isRunning, g.hasFinalAnswer, overrides[key]);
@@ -1748,6 +1840,7 @@ export function App() {
       {task && snapshot.isInspectorPresented && !snapshot.isReviewPresented ? <Inspector snapshot={snapshot} task={task} /> : null}
       </div>
       <SettingsModal snapshot={snapshot} nativeHost={nativeHost} />
+      <ChatImageLightbox />
     </div>
   );
 }
