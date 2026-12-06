@@ -1,5 +1,10 @@
 import { describe, expect, test } from 'bun:test';
 import {
+  applyLiveDictationPartial,
+  beginLiveDictation,
+  cancelLiveDictation,
+  commitLiveDictation,
+  detachLiveDictationIfEdited,
   dictationMeterHeights,
   formatDictationElapsed,
   insertDictationTranscript,
@@ -70,5 +75,58 @@ describe('formatDictationElapsed and dictationMeterHeights', () => {
     expect(loud).toHaveLength(5);
     expect(loud.every((h) => h >= 4 && h <= 16)).toBe(true);
     expect(loud[2]).toBeGreaterThan(loud[0]);
+  });
+});
+
+describe('live dictation anchor span management', () => {
+  test('streams incremental partials into the middle of an existing draft and commits without duplication', () => {
+    let anchor = beginLiveDictation('sess-1', 'task-1', 'Please fix now', 10, 10);
+
+    const step1 = applyLiveDictationPartial(anchor, 'the audio');
+    expect(step1?.result).toEqual({ value: 'Please fix the audio now', caret: 20 });
+    anchor = step1!.anchor;
+
+    const step2 = applyLiveDictationPartial(anchor, 'the audio streaming bug');
+    expect(step2?.result).toEqual({ value: 'Please fix the audio streaming bug now', caret: 34 });
+    anchor = step2!.anchor;
+
+    // Final commit with matching sessionID replaces only the anchored span cleanly (zero duplication).
+    const final = commitLiveDictation(
+      anchor,
+      step2!.result.value,
+      step2!.result.caret,
+      step2!.result.caret,
+      'sess-1',
+      'the audio streaming bug,',
+    );
+    expect(final).toEqual({ value: 'Please fix the audio streaming bug, now', caret: 35 });
+  });
+
+  test('cancelling restores the pre-dictation draft cleanly', () => {
+    let anchor = beginLiveDictation('sess-2', 'task-1', 'Keep this', 9, 9);
+    const step1 = applyLiveDictationPartial(anchor, 'temporary words');
+    expect(step1?.result.value).toBe('Keep this temporary words');
+    anchor = step1!.anchor;
+
+    expect(cancelLiveDictation(anchor)).toEqual({ value: 'Keep this', caret: 9 });
+  });
+
+  test('manual edits detach the live anchor so late partials and cancel never clobber user typing', () => {
+    let anchor = beginLiveDictation('sess-3', 'task-1', '', 0, 0);
+    const step1 = applyLiveDictationPartial(anchor, 'Hello world');
+    anchor = step1!.anchor;
+
+    // Unchanged value keeps anchor attached; user edit detaches it.
+    expect(detachLiveDictationIfEdited(anchor, 'task-1', 'Hello world')?.detached).toBe(false);
+    const detached = detachLiveDictationIfEdited(anchor, 'task-1', 'Hello world! Manual edit');
+    expect(detached?.detached).toBe(true);
+    expect(applyLiveDictationPartial(detached, 'Late partial')).toBeNull();
+    expect(cancelLiveDictation(detached)).toBeNull();
+  });
+
+  test('batch fallback commit without matching sessionID still inserts at caret', () => {
+    const anchor = beginLiveDictation('sess-4', 'task-1', 'Draft', 5, 5);
+    const committed = commitLiveDictation(anchor, 'Draft', 5, 5, undefined, 'appended text.');
+    expect(committed).toEqual({ value: 'Draft appended text.', caret: 20 });
   });
 });

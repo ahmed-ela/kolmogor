@@ -13,6 +13,7 @@ final class VoiceDictationTests: XCTestCase {
         private var _startCount = 0
         private var _cancelCount = 0
         private var _onLevel: (@MainActor (Float) -> Void)?
+        private var _onPCMChunk: (@Sendable (Data) -> Void)?
         private var _onMaxDuration: (@MainActor () -> Void)?
 
         init(
@@ -44,11 +45,13 @@ final class VoiceDictationTests: XCTestCase {
 
         @MainActor func start(
             onLevel: @escaping @MainActor (Float) -> Void,
+            onPCMChunk: (@Sendable (Data) -> Void)?,
             onMaxDuration: @escaping @MainActor () -> Void
         ) throws {
             lock.withLock {
                 _startCount += 1
                 _onLevel = onLevel
+                _onPCMChunk = onPCMChunk
                 _onMaxDuration = onMaxDuration
             }
         }
@@ -56,6 +59,11 @@ final class VoiceDictationTests: XCTestCase {
         @MainActor func emitLevel(_ level: Float) {
             let handler = lock.withLock { _onLevel }
             handler?(level)
+        }
+
+        func emitPCMChunk(_ chunk: Data) {
+            let handler = lock.withLock { _onPCMChunk }
+            handler?(chunk)
         }
 
         @MainActor func triggerMaxDuration() {
@@ -66,6 +74,7 @@ final class VoiceDictationTests: XCTestCase {
         @MainActor func stop() -> VoiceCapturedAudio? {
             lock.withLock {
                 _onLevel = nil
+                _onPCMChunk = nil
                 _onMaxDuration = nil
                 return _captured
             }
@@ -75,8 +84,61 @@ final class VoiceDictationTests: XCTestCase {
             lock.withLock {
                 _cancelCount += 1
                 _onLevel = nil
+                _onPCMChunk = nil
                 _onMaxDuration = nil
             }
+        }
+    }
+
+    private final class MockStreamingSession: VoiceStreamingSession, @unchecked Sendable {
+        private let lock = NSLock()
+        private let onPartial: @Sendable (String) -> Void
+        private let finishHandler: @Sendable ([Data]) async throws -> VoiceTranscriptionResult
+        private var _chunks: [Data] = []
+        private var _cancelled = false
+
+        init(
+            onPartial: @escaping @Sendable (String) -> Void,
+            finishHandler: @escaping @Sendable ([Data]) async throws -> VoiceTranscriptionResult
+        ) {
+            self.onPartial = onPartial
+            self.finishHandler = finishHandler
+        }
+
+        var chunks: [Data] { lock.withLock { _chunks } }
+        var cancelled: Bool { lock.withLock { _cancelled } }
+
+        func sendPCM16(_ data: Data) {
+            lock.withLock { _chunks.append(data) }
+        }
+
+        func emitPartial(_ text: String) {
+            onPartial(text)
+        }
+
+        func finish() async throws -> VoiceTranscriptionResult {
+            let snapshot = lock.withLock { _chunks }
+            return try await finishHandler(snapshot)
+        }
+
+        func cancel() {
+            lock.withLock { _cancelled = true }
+        }
+    }
+
+    private final class MockStreamingTransport: VoiceStreamingTransport, @unchecked Sendable {
+        private let handler: @Sendable (@escaping @Sendable (String) -> Void) async throws -> any VoiceStreamingSession
+
+        init(
+            handler: @escaping @Sendable (@escaping @Sendable (String) -> Void) async throws -> any VoiceStreamingSession
+        ) {
+            self.handler = handler
+        }
+
+        func openSession(
+            onPartial: @escaping @Sendable (String) -> Void
+        ) async throws -> any VoiceStreamingSession {
+            try await handler(onPartial)
         }
     }
 
@@ -159,6 +221,7 @@ final class VoiceDictationTests: XCTestCase {
         let controller = VoiceDictationController(
             recorder: recorder,
             primaryTransport: primary,
+            streamingTransport: nil,
             fallbackTransport: fallback
         )
 
@@ -205,6 +268,7 @@ final class VoiceDictationTests: XCTestCase {
         let controller = VoiceDictationController(
             recorder: recorder,
             primaryTransport: primary,
+            streamingTransport: nil,
             fallbackTransport: fallback
         )
 
@@ -226,6 +290,7 @@ final class VoiceDictationTests: XCTestCase {
         let controller = VoiceDictationController(
             recorder: recorder,
             primaryTransport: primary,
+            streamingTransport: nil,
             fallbackTransport: nil
         )
 
@@ -247,6 +312,7 @@ final class VoiceDictationTests: XCTestCase {
         let controller = VoiceDictationController(
             recorder: recorder,
             primaryTransport: primary,
+            streamingTransport: nil,
             fallbackTransport: nil
         )
 
@@ -274,6 +340,7 @@ final class VoiceDictationTests: XCTestCase {
         let controller = VoiceDictationController(
             recorder: silentRecorder,
             primaryTransport: primary,
+            streamingTransport: nil,
             fallbackTransport: nil
         )
 
@@ -296,6 +363,7 @@ final class VoiceDictationTests: XCTestCase {
         let controller = VoiceDictationController(
             recorder: recorder,
             primaryTransport: primary,
+            streamingTransport: nil,
             fallbackTransport: nil
         )
 
@@ -337,12 +405,24 @@ final class VoiceDictationTests: XCTestCase {
                 ))
             }
             let accumulator = VoiceAudioBuffer(sampleRate: 16_000, maxDurationSeconds: 1.0)
+            let chunkFramer = LiveVoiceAudioRecorder.PCMChunkFramer(chunkBytes: 5_120)
+            final class ChunkLog: @unchecked Sendable {
+                private let lock = NSLock()
+                private var chunks: [Data] = []
+                func append(_ data: Data) { lock.withLock { chunks.append(data) } }
+                func all() -> [Data] { lock.withLock { chunks } }
+            }
+            let chunkLog = ChunkLog()
             var maxDurationCalls = 0
             var deliveredOnMainThread = false
 
             let tapBlock = try LiveVoiceAudioRecorder.makeTapBlock(
                 inputFormat: inputFormat,
                 accumulator: accumulator,
+                chunkFramer: chunkFramer,
+                onPCMChunk: { chunk in
+                    chunkLog.append(chunk)
+                },
                 onMaxDuration: {
                     maxDurationCalls += 1
                     deliveredOnMainThread = Thread.isMainThread
@@ -394,7 +474,165 @@ final class VoiceDictationTests: XCTestCase {
             XCTAssertGreaterThan(snapshot.peakLevel, 0.2, "Expected non-silent signal for \(channelCount)ch")
             let wav = VoiceWAVEncoder.encode(pcm16Data: snapshot.pcm16)
             XCTAssertEqual(wav.count, 44 + 32_000)
+
+            let emittedChunks = chunkLog.all()
+            XCTAssertGreaterThanOrEqual(emittedChunks.count, 6, "Expected 160ms PCM chunks for \(channelCount)ch")
+            XCTAssertTrue(emittedChunks.allSatisfy { $0.count == 5_120 })
+            _ = chunkFramer.drainRemaining()
         }
+    }
+
+    @MainActor
+    func testLiveStreamingBuffersEarlyChunksStreamsPartialsAndCommitsWithMatchingSessionID() async throws {
+        let recorder = MockRecorder()
+        let primary = MockTransport { _ in
+            XCTFail("Batch transport should not run when streaming finishes cleanly")
+            return VoiceTranscriptionResult(text: "", source: .server, durationMs: 0, inferenceMs: 0)
+        }
+
+        final class SessionHolder: @unchecked Sendable {
+            private let lock = NSLock()
+            private var _session: MockStreamingSession?
+            func set(_ s: MockStreamingSession) { lock.withLock { _session = s } }
+            func get() -> MockStreamingSession? { lock.withLock { _session } }
+        }
+        let holder = SessionHolder()
+        let streaming = MockStreamingTransport { onPartial in
+            // Simulate realistic ~60ms WebSocket handshake delay while user already started talking.
+            try await Task.sleep(for: .milliseconds(60))
+            let session = MockStreamingSession(onPartial: onPartial) { chunks in
+                XCTAssertEqual(chunks.count, 2)
+                return VoiceTranscriptionResult(
+                    text: "Ship real time streaming now.",
+                    source: .server,
+                    durationMs: 1_120,
+                    inferenceMs: 180
+                )
+            }
+            holder.set(session)
+            return session
+        }
+
+        let controller = VoiceDictationController(
+            recorder: recorder,
+            primaryTransport: primary,
+            streamingTransport: streaming,
+            fallbackTransport: nil
+        )
+
+        var events: [VoiceDictationLiveEvent] = []
+        let sub = controller.liveEvents.sink { events.append($0) }
+        defer { sub.cancel() }
+
+        controller.toggle(taskID: "task-stream-1")
+        await waitUntil { controller.snapshot.phase == .recording }
+        let sessionID = try XCTUnwrap(controller.snapshot.liveSessionID)
+
+        // Emit early chunk BEFORE WebSocket handshake completes — must be buffered and flushed in order!
+        recorder.emitPCMChunk(Data(repeating: 0x11, count: 5_120))
+        await waitUntil { holder.get() != nil }
+        let session = try XCTUnwrap(holder.get())
+
+        recorder.emitPCMChunk(Data(repeating: 0x22, count: 5_120))
+        session.emitPartial("Ship real")
+        session.emitPartial("Ship real") // duplicate must be suppressed
+        session.emitPartial("Ship real time streaming")
+        await waitUntil { events.filter { $0.kind == .partial }.count == 2 }
+
+        controller.stopAndTranscribe()
+        await waitUntil { controller.snapshot.phase == .idle && controller.snapshot.delivery != nil }
+
+        let delivery = try XCTUnwrap(controller.snapshot.delivery)
+        XCTAssertEqual(delivery.sessionID, sessionID)
+        XCTAssertEqual(delivery.taskID, "task-stream-1")
+        XCTAssertEqual(delivery.text, "Ship real time streaming now.")
+        XCTAssertEqual(primary.callCount, 0)
+        XCTAssertEqual(events.map(\.kind), [.start, .partial, .partial])
+        XCTAssertEqual(events.compactMap(\.text), ["Ship real", "Ship real time streaming"])
+    }
+
+    @MainActor
+    func testLiveStreamingFailureFallsBackToBatchTransportPreservingSessionID() async throws {
+        let recorder = MockRecorder()
+        let primary = MockTransport { _ in
+            VoiceTranscriptionResult(
+                text: "Recovered via batch Parakeet.",
+                source: .server,
+                durationMs: 1_000,
+                inferenceMs: 120
+            )
+        }
+        let streaming = MockStreamingTransport { onPartial in
+            MockStreamingSession(onPartial: onPartial) { _ in
+                throw VoiceTranscriptionError.unavailable("Socket dropped mid-utterance")
+            }
+        }
+        let controller = VoiceDictationController(
+            recorder: recorder,
+            primaryTransport: primary,
+            streamingTransport: streaming,
+            fallbackTransport: nil
+        )
+
+        controller.toggle(taskID: "task-stream-fallback")
+        await waitUntil { controller.snapshot.phase == .recording }
+        let sessionID = try XCTUnwrap(controller.snapshot.liveSessionID)
+        try? await Task.sleep(for: .milliseconds(25))
+
+        controller.stopAndTranscribe()
+        await waitUntil { controller.snapshot.phase == .idle && controller.snapshot.delivery != nil }
+
+        let delivery = try XCTUnwrap(controller.snapshot.delivery)
+        XCTAssertEqual(delivery.sessionID, sessionID)
+        XCTAssertEqual(delivery.text, "Recovered via batch Parakeet.")
+        XCTAssertEqual(primary.callCount, 1)
+    }
+
+    @MainActor
+    func testCancelDuringLiveStreamingCancelsSessionAndEmitsCancelEvent() async throws {
+        let recorder = MockRecorder()
+        let primary = MockTransport { _ in
+            VoiceTranscriptionResult(text: "", source: .server, durationMs: 0, inferenceMs: 0)
+        }
+        final class SessionHolder: @unchecked Sendable {
+            private let lock = NSLock()
+            private var _session: MockStreamingSession?
+            func set(_ s: MockStreamingSession) { lock.withLock { _session = s } }
+            func get() -> MockStreamingSession? { lock.withLock { _session } }
+        }
+        let holder = SessionHolder()
+        let streaming = MockStreamingTransport { onPartial in
+            let session = MockStreamingSession(onPartial: onPartial) { _ in
+                VoiceTranscriptionResult(text: "unused", source: .server, durationMs: 0, inferenceMs: 0)
+            }
+            holder.set(session)
+            return session
+        }
+        let controller = VoiceDictationController(
+            recorder: recorder,
+            primaryTransport: primary,
+            streamingTransport: streaming,
+            fallbackTransport: nil
+        )
+
+        var events: [VoiceDictationLiveEvent] = []
+        let sub = controller.liveEvents.sink { events.append($0) }
+        defer { sub.cancel() }
+
+        controller.toggle(taskID: "task-stream-cancel")
+        await waitUntil { controller.snapshot.phase == .recording && holder.get() != nil }
+        let sessionID = try XCTUnwrap(controller.snapshot.liveSessionID)
+        let session = try XCTUnwrap(holder.get())
+
+        session.emitPartial("Draft words")
+        await waitUntil { events.contains(where: { $0.kind == .partial }) }
+
+        controller.cancel()
+        XCTAssertTrue(session.cancelled)
+        XCTAssertEqual(controller.snapshot.phase, .idle)
+        XCTAssertNil(controller.snapshot.liveSessionID)
+        XCTAssertEqual(events.last?.kind, .cancel)
+        XCTAssertEqual(events.last?.sessionID, sessionID)
     }
 
     @MainActor

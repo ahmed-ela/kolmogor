@@ -18,10 +18,20 @@ protocol VoiceAudioCapturing: Sendable {
     @MainActor func requestAuthorization() async -> Bool
     @MainActor func start(
         onLevel: @escaping @MainActor (Float) -> Void,
+        onPCMChunk: (@Sendable (Data) -> Void)?,
         onMaxDuration: @escaping @MainActor () -> Void
     ) throws
     @MainActor func stop() -> VoiceCapturedAudio?
     @MainActor func cancel()
+}
+
+extension VoiceAudioCapturing {
+    @MainActor func start(
+        onLevel: @escaping @MainActor (Float) -> Void,
+        onMaxDuration: @escaping @MainActor () -> Void
+    ) throws {
+        try start(onLevel: onLevel, onPCMChunk: nil, onMaxDuration: onMaxDuration)
+    }
 }
 
 /// Captures 16 kHz mono 16-bit PCM audio using AVAudioEngine with smoothed live level reporting.
@@ -44,6 +54,8 @@ final class LiveVoiceAudioRecorder: VoiceAudioCapturing {
     private let maxDurationSeconds: Double
     private var engine: AVAudioEngine?
     private var buffer: VoiceAudioBuffer?
+    private var chunkFramer: PCMChunkFramer?
+    private var pcmChunkCallback: (@Sendable (Data) -> Void)?
     private var levelTimer: Timer?
     private var isRecording = false
 
@@ -74,6 +86,7 @@ final class LiveVoiceAudioRecorder: VoiceAudioCapturing {
 
     func start(
         onLevel: @escaping @MainActor (Float) -> Void,
+        onPCMChunk: (@Sendable (Data) -> Void)?,
         onMaxDuration: @escaping @MainActor () -> Void
     ) throws {
         cancel()
@@ -89,9 +102,12 @@ final class LiveVoiceAudioRecorder: VoiceAudioCapturing {
             sampleRate: VoiceWAVEncoder.targetSampleRate,
             maxDurationSeconds: maxDurationSeconds
         )
+        let framer = onPCMChunk != nil ? PCMChunkFramer() : nil
         let tapBlock = try Self.makeTapBlock(
             inputFormat: inputFormat,
             accumulator: audioBuffer,
+            chunkFramer: framer,
+            onPCMChunk: onPCMChunk,
             onMaxDuration: onMaxDuration
         )
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: inputFormat, block: tapBlock)
@@ -107,6 +123,8 @@ final class LiveVoiceAudioRecorder: VoiceAudioCapturing {
 
         self.engine = engine
         self.buffer = audioBuffer
+        self.chunkFramer = framer
+        self.pcmChunkCallback = onPCMChunk
         self.isRecording = true
 
         let timer = Timer(timeInterval: 0.05, repeats: true) { @Sendable [weak audioBuffer] _ in
@@ -123,6 +141,11 @@ final class LiveVoiceAudioRecorder: VoiceAudioCapturing {
     func stop() -> VoiceCapturedAudio? {
         guard isRecording else { return nil }
         teardownEngine()
+        if let tail = chunkFramer?.drainRemaining(), !tail.isEmpty {
+            pcmChunkCallback?(tail)
+        }
+        chunkFramer = nil
+        pcmChunkCallback = nil
         guard let snapshot = buffer?.snapshot() else { return nil }
         buffer = nil
         let wav = VoiceWAVEncoder.encode(
@@ -139,6 +162,9 @@ final class LiveVoiceAudioRecorder: VoiceAudioCapturing {
 
     func cancel() {
         teardownEngine()
+        chunkFramer?.reset()
+        chunkFramer = nil
+        pcmChunkCallback = nil
         buffer?.reset()
         buffer = nil
     }
@@ -310,12 +336,60 @@ final class LiveVoiceAudioRecorder: VoiceAudioCapturing {
         }
     }
 
+    /// Thread-safe PCM16 packetizer that emits fixed-size chunks (~160 ms = 5,120 bytes at 16 kHz)
+    /// for low-jitter WebSocket streaming and drains any final partial chunk on stop.
+    final class PCMChunkFramer: @unchecked Sendable {
+        static let defaultChunkBytes = 5_120 // 160 ms of 16 kHz mono Int16 PCM
+
+        private let lock = NSLock()
+        private let chunkBytes: Int
+        private var pending = Data()
+
+        init(chunkBytes: Int = defaultChunkBytes) {
+            self.chunkBytes = max(320, chunkBytes - (chunkBytes % 2))
+        }
+
+        func append(_ pcm16: Data) -> [Data] {
+            guard !pcm16.isEmpty else { return [] }
+            return lock.withLock {
+                pending.append(pcm16)
+                var ready: [Data] = []
+                while pending.count >= chunkBytes {
+                    ready.append(Data(pending.prefix(chunkBytes)))
+                    pending.removeFirst(chunkBytes)
+                }
+                return ready
+            }
+        }
+
+        func drainRemaining() -> Data? {
+            lock.withLock {
+                let even = pending.count - (pending.count % 2)
+                guard even > 0 else {
+                    pending.removeAll(keepingCapacity: false)
+                    return nil
+                }
+                let tail = Data(pending.prefix(even))
+                pending.removeAll(keepingCapacity: false)
+                return tail
+            }
+        }
+
+        func reset() {
+            lock.withLock {
+                pending.removeAll(keepingCapacity: false)
+            }
+        }
+    }
+
     /// Builds the AVAudioEngine tap closure completely outside `@MainActor` isolation.
     /// AVFAudio invokes `AVAudioNodeTapBlock` on `RealtimeMessenger.mServiceQueue`; any
     /// closure formed inside `@MainActor` for this non-`@Sendable` ObjC block traps with SIGTRAP.
     nonisolated static func makeTapBlock(
         inputFormat: AVAudioFormat,
         accumulator: VoiceAudioBuffer,
+        chunkFramer: PCMChunkFramer? = nil,
+        onPCMChunk: (@Sendable (Data) -> Void)? = nil,
         onMaxDuration: @escaping @MainActor () -> Void
     ) throws -> AVAudioNodeTapBlock {
         guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
@@ -337,6 +411,15 @@ final class LiveVoiceAudioRecorder: VoiceAudioCapturing {
                 pcm16: converted.data,
                 rmsLevel: converted.perceptualLevel
             )
+            if let onPCMChunk {
+                if let chunkFramer {
+                    for chunk in chunkFramer.append(converted.data) {
+                        onPCMChunk(chunk)
+                    }
+                } else if !converted.data.isEmpty {
+                    onPCMChunk(converted.data)
+                }
+            }
             if !withinCap, maxReached.claim() {
                 Task { @MainActor in
                     onMaxDuration()

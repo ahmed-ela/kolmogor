@@ -110,6 +110,7 @@ export interface PromptReceiptSnapshot {
 
 export interface VoiceDictationDeliverySnapshot {
   id: string;
+  sessionID?: string;
   taskID: string;
   text: string;
   source: 'server' | 'onDevice';
@@ -120,11 +121,19 @@ export interface VoiceDictationDeliverySnapshot {
 export interface VoiceDictationSnapshot {
   phase: 'idle' | 'recording' | 'transcribing';
   taskID?: string;
+  liveSessionID?: string;
   startedAt?: number;
   error?: string;
   needsMicrophoneSettings: boolean;
   needsAccountSignIn: boolean;
   delivery?: VoiceDictationDeliverySnapshot;
+}
+
+export interface VoiceDictationStreamEvent {
+  kind: 'start' | 'partial' | 'cancel';
+  sessionID: string;
+  taskID: string;
+  text?: string;
 }
 
 export interface WorkspaceAccountSnapshot {
@@ -378,5 +387,6 @@ declare global {
     __localCodexReceiveState?: (snapshot: AppSnapshot) => void;
     __localCodexAppendReply?: (revision: number, task: string, item: string, offset: number, delta: string) => boolean;
     __localCodexDictationLevel?: (level: number) => void;
+    __localCodexDictationStream?: (event: VoiceDictationStreamEvent) => void;
   }
 }
