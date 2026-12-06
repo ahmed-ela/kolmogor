@@ -46,6 +46,7 @@ final class RemoteAgentSyncTests: XCTestCase {
         private var _fetchAgentsResponse: RemoteAgentListResponse
         private var _conversations: [String: RemoteAgentConversationResponse] = [:]
         private var _upsertedAgentIDs: [String] = []
+        private var _upsertedPayloads: [(agentID: String, name: String?, avatarDataUrl: String?)] = []
         private var _startFreshCalls: [(agentID: String, newChatID: String?)] = []
         private var _deletedAgentIDs: [String] = []
         private var _rebindCalls: [(agentID: String, chatID: String, aliasID: String)] = []
@@ -66,6 +67,7 @@ final class RemoteAgentSyncTests: XCTestCase {
         }
 
         var upsertedAgentIDs: [String] { lock.withLock { _upsertedAgentIDs } }
+        var upsertedPayloads: [(agentID: String, name: String?, avatarDataUrl: String?)] { lock.withLock { _upsertedPayloads } }
         var startFreshCalls: [(agentID: String, newChatID: String?)] { lock.withLock { _startFreshCalls } }
         var deletedAgentIDs: [String] { lock.withLock { _deletedAgentIDs } }
         var rebindCalls: [(agentID: String, chatID: String, aliasID: String)] { lock.withLock { _rebindCalls } }
@@ -93,8 +95,11 @@ final class RemoteAgentSyncTests: XCTestCase {
             throw RemoteAgentSyncError.invalidResponse(404)
         }
 
-        func upsertAgent(agentID: String, payload _: RemoteAgentUpsertPayload) async throws -> RemoteAgentMutationResponse {
-            lock.withLock { _upsertedAgentIDs.append(agentID.lowercased()) }
+        func upsertAgent(agentID: String, payload: RemoteAgentUpsertPayload) async throws -> RemoteAgentMutationResponse {
+            lock.withLock {
+                _upsertedAgentIDs.append(agentID.lowercased())
+                _upsertedPayloads.append((agentID.lowercased(), payload.name, payload.avatarDataUrl))
+            }
             return RemoteAgentMutationResponse(agent: nil, previousChatId: nil, activeChatId: nil, skippedDeleted: false, syncSeq: 11)
         }
 
@@ -473,5 +478,129 @@ final class RemoteAgentSyncTests: XCTestCase {
                 payload: .turnDelta(request: "r1", delta: "hi", text: "hi", source: "phone")
             ))
         )
+    }
+
+    @MainActor
+    func testLateHistoryLoadPushesAllLocalMacAgentsAndAvatarsPastFortyServerAgents() async throws {
+        let nowMs = Int64(Date.now.timeIntervalSince1970 * 1000)
+
+        // Seed 45 remote server agents + 1 pre-existing server agent matching a local Mac agent WITHOUT avatar yet.
+        let existingAgentUUID = UUID()
+        let existingChatID = UUID().uuidString.lowercased()
+        let freshLocalUUID = UUID()
+        let freshLocalChatID = UUID().uuidString.lowercased()
+
+        var remoteAgents: [RemoteSyncedAgent] = (0..<45).map { idx in
+            let id = UUID().uuidString.lowercased()
+            return RemoteSyncedAgent(
+                id: id,
+                name: "Remote Agent \(idx)",
+                instructions: "",
+                avatarDataUrl: nil,
+                activeChatId: id,
+                activeChatAlias: nil,
+                model: "gpt-5.4",
+                deleted: false,
+                createdAt: nowMs - Int64(idx * 1000),
+                updatedAt: nowMs - Int64(idx * 1000),
+                activeChat: nil,
+                history: []
+            )
+        }
+        remoteAgents.append(RemoteSyncedAgent(
+            id: existingAgentUUID.uuidString.lowercased(),
+            name: "kolmogor",
+            instructions: "",
+            avatarDataUrl: nil, // Created via mirrorTurnStart before avatar uploaded
+            activeChatId: existingChatID,
+            activeChatAlias: nil,
+            model: "gpt-5.4",
+            deleted: false,
+            createdAt: nowMs,
+            updatedAt: nowMs + 5000, // Newer server timestamp must NOT wipe local Mac avatar!
+            activeChat: nil,
+            history: []
+        ))
+
+        let avatarDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("RemoteAgentSyncAvatarTests-\(UUID().uuidString)", isDirectory: true)
+        let avatarStore = AgentAvatarStore(directory: avatarDir)
+        let tinyPNG = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        let avatarFile1 = try await avatarStore.saveImage(fromBase64: tinyPNG)
+        let avatarFile2 = try await avatarStore.saveImage(fromBase64: tinyPNG)
+
+        let transport = MockAgentSyncTransport(agents: remoteAgents, syncSeq: 100)
+        let state = AppState(
+            tasks: [],
+            runtime: nil,
+            preferences: makePreferences(),
+            agentSyncTransport: transport,
+            syncedAgentLocalStore: makeTempStore(),
+            workspaceAccount: makeTestAccountController(),
+            agentAvatarStore: avatarStore
+        )
+
+        // 1. Initial launch reconcile happens while local runtime history hasn't loaded yet.
+        await state.reconcileAgentsWithServer()
+        XCTAssertTrue(transport.upsertedAgentIDs.isEmpty)
+
+        // 2. Local runtime history finishes loading 2 real Mac agents with custom PFPs + 1 unopened savedChat.
+        let localExisting = AgentTask(
+            id: existingChatID,
+            runtimeThreadID: existingChatID,
+            title: "kolmogor",
+            summary: "work",
+            status: .completed,
+            updatedAt: Date(timeIntervalSince1970: Double(nowMs) / 1000.0),
+            workspace: "/tmp",
+            model: "gpt-5.4",
+            entries: [
+                TimelineEntry(id: UUID().uuidString, kind: .user, title: "You", body: "Deploy sync"),
+                TimelineEntry(id: UUID().uuidString, kind: .assistant, title: "Kolmogor", body: "Deployed."),
+            ]
+        )
+        let localFresh = AgentTask(
+            id: freshLocalChatID,
+            runtimeThreadID: freshLocalChatID,
+            title: "daywake",
+            summary: "ios app",
+            status: .completed,
+            updatedAt: Date(timeIntervalSince1970: Double(nowMs - 60_000) / 1000.0),
+            workspace: "/tmp",
+            model: "gpt-5.4",
+            entries: [
+                TimelineEntry(id: UUID().uuidString, kind: .user, title: "You", body: "Check daywake"),
+                TimelineEntry(id: UUID().uuidString, kind: .assistant, title: "Kolmogor", body: "Checked."),
+            ]
+        )
+        state.workspaceTabs.setAgent(
+            SavedWorkspace.Agent(id: existingAgentUUID, name: "kolmogor", instructions: "Ship fast.", avatarFile: avatarFile1),
+            for: localExisting
+        )
+        state.workspaceTabs.setAgent(
+            SavedWorkspace.Agent(id: freshLocalUUID, name: "daywake", instructions: "", avatarFile: avatarFile2),
+            for: localFresh
+        )
+        state.replaceTasks(with: [localExisting, localFresh])
+
+        // 3. Reconcile again (as triggered right after loadWorkspaceHistory) -> BOTH local Mac agents + PFPs upload!
+        await state.reconcileAgentsWithServer()
+
+        // Local avatar on `kolmogor` must NOT have been wiped by server's avatarDataUrl == nil!
+        let preservedLocal = try XCTUnwrap(state.tasks.first { $0.id == existingChatID })
+        XCTAssertEqual(state.workspaceTabs.agent(for: preservedLocal)?.avatarFile, avatarFile1)
+
+        // Both local Mac agents pushed up WITH base64 PNG avatars (even with 45 remote agents ahead of them!)
+        let up1 = try XCTUnwrap(transport.upsertedPayloads.first { $0.agentID == existingAgentUUID.uuidString.lowercased() })
+        XCTAssertEqual(up1.name, "kolmogor")
+        XCTAssertTrue(up1.avatarDataUrl?.hasPrefix("data:image/png;base64,") == true)
+
+        let up2 = try XCTUnwrap(transport.upsertedPayloads.first { $0.agentID == freshLocalUUID.uuidString.lowercased() })
+        XCTAssertEqual(up2.name, "daywake")
+        XCTAssertTrue(up2.avatarDataUrl?.hasPrefix("data:image/png;base64,") == true)
+
+        // Turns for both local Mac agents were backfilled to the server!
+        XCTAssertTrue(transport.backfills.contains { $0.chatID == existingChatID && $0.turnCount == 1 })
+        XCTAssertTrue(transport.backfills.contains { $0.chatID == freshLocalChatID && $0.turnCount == 1 })
     }
 }

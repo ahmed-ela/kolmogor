@@ -945,9 +945,9 @@ export class WorkspaceAgents {
       } else {
         const shouldApplyMeta = updatedAt >= Number(existing.updated_at) || payload.force === true;
         const nextName = shouldApplyMeta ? name : existing.name;
-        const nextInstructions = shouldApplyMeta ? instructions : existing.instructions;
-        const nextAvatar = shouldApplyMeta ? avatarDataUrl : existing.avatar_data_url;
-        const nextModel = shouldApplyMeta ? model : existing.model;
+        const nextInstructions = shouldApplyMeta ? instructions : (existing.instructions || instructions);
+        const nextAvatar = shouldApplyMeta ? avatarDataUrl : (existing.avatar_data_url ?? avatarDataUrl);
+        const nextModel = shouldApplyMeta ? model : (existing.model ?? model);
         const nextActive = canonicalChatId || existing.active_chat_id;
         if (
           nextName !== existing.name ||

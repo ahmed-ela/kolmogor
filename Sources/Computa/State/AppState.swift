@@ -52,9 +52,11 @@ final class AppState {
     @ObservationIgnored var isApplyingRemoteSync = false
     @ObservationIgnored var remoteSyncStream: (any RemoteAgentEventConnection)?
     @ObservationIgnored var remoteSyncLifecycleTask: Task<Void, Never>?
+    @ObservationIgnored var remoteReconcileTask: Task<Void, Never>?
     @ObservationIgnored var remoteSyncReconnectTask: Task<Void, Never>?
     @ObservationIgnored var remoteSyncReconnectAttempt = 0
     @ObservationIgnored var remoteSyncOutboundTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored var syncedRemoteProfileAgentIDs: Set<String> = []
     @ObservationIgnored var activeMirroredTurns: [AgentTask.ID: ActiveMirroredTurn] = [:]
     @ObservationIgnored var remoteSyncNeedsContextHandoff: Set<AgentTask.ID> = []
     @ObservationIgnored var remoteSyncedTaskIDs: Set<AgentTask.ID> = []
@@ -1669,6 +1671,7 @@ final class AppState {
                 if !tasks.contains(where: { $0.id == id }) { tasks.append(chat) }
                 savedChats.removeAll { $0.id == id }
                 selectTask(id)
+                syncTaskAndTurnsToServer(taskID: id)
             } catch {
                 guard !isShuttingDown, taskSelectionRevision == revision, savedChatSelection?.id == id else { return }
                 savedChatSelection?.error = error.localizedDescription
@@ -2733,6 +2736,7 @@ final class AppState {
             startupQueueKeys.removeAll()
             restoredUnpausedQueueKeys.removeAll()
             startRemoteQueueSync()
+            triggerRemoteAgentReconcileAfterHistoryLoad()
             for provider in Set([defaultModel, selectedTask?.model].compactMap { $0 }.compactMap(ProviderCLI.init(modelID:))) {
                 Task { await refreshProviderCLI(provider) }
             }

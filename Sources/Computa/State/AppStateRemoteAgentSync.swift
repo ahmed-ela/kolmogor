@@ -82,14 +82,30 @@ extension AppState {
     func stopRemoteAgentSync() {
         remoteSyncLifecycleTask?.cancel()
         remoteSyncLifecycleTask = nil
+        remoteReconcileTask?.cancel()
+        remoteReconcileTask = nil
         remoteSyncReconnectTask?.cancel()
         remoteSyncReconnectTask = nil
         remoteSyncStream?.close()
         remoteSyncStream = nil
+        syncedRemoteProfileAgentIDs.removeAll()
         for task in remoteSyncOutboundTasks.values { task.cancel() }
         remoteSyncOutboundTasks.removeAll()
         for active in activeMirroredTurns.values { active.pendingDeltaTask?.cancel() }
         activeMirroredTurns.removeAll()
+    }
+
+    /// Called once local disk/runtime history finishes loading (after `loadWorkspaceHistory`),
+    /// because `workspaceAccount.refresh()` often finishes earlier while `tasks` is still empty.
+    func triggerRemoteAgentReconcileAfterHistoryLoad() {
+        guard agentSyncTransport != nil, !isShuttingDown, !cookieMaintenanceOnlyLaunch else { return }
+        guard workspaceAccount.snapshot.status == .signedIn || remoteSyncLifecycleTask != nil else { return }
+        let previous = remoteReconcileTask
+        remoteReconcileTask = Task { @MainActor [weak self] in
+            _ = await previous?.value
+            guard let self, !Task.isCancelled, !self.isShuttingDown else { return }
+            await self.reconcileAgentsWithServer()
+        }
     }
 
     private func connectRemoteAgentEventStream() async {
@@ -193,24 +209,54 @@ extension AppState {
         }
         persistRemoteSyncCache()
 
-        // Push local Mac agents and their completed conversation turns that aren't on the server yet.
-        let snapshotTasks = Array(tasks.prefix(40))
-        for task in snapshotTasks {
+        // Push ALL local Mac agents (never crowded out by server-hydrated tasks!) and their
+        // avatars, instructions, histories, and completed turns so Mobile & Desktop stay identical.
+        let localCandidates = tasks
+            .filter { !$0.matchesAnyAgentID(in: workspaceWindows.primary.deletedAgentIDs) }
+            .sorted { lhs, rhs in
+                let lhsLocal = !remoteSyncedTaskIDs.contains(lhs.id)
+                let rhsLocal = !remoteSyncedTaskIDs.contains(rhs.id)
+                if lhsLocal != rhsLocal { return lhsLocal }
+                return lhs.updatedAt > rhs.updatedAt
+            }
+            .prefix(150)
+
+        var syncedChatKeys = Set<String>()
+        for task in localCandidates {
             guard !Task.isCancelled, !isShuttingDown else { break }
-            guard !task.matchesAnyAgentID(in: workspaceWindows.primary.deletedAgentIDs) else { continue }
-            // Skip completely empty unsent default drafts with no custom profile.
             let profile = workspaceTabs.agent(for: task)
+            // Skip completely empty unsent default drafts with no custom profile.
             if task.entries.isEmpty && profile == nil { continue }
 
             let identity = resolveSyncIdentity(for: task)
+            syncedChatKeys.insert(identity.chatID.lowercased())
+            syncedChatKeys.insert(task.id.lowercased())
+            if let rt = task.runtimeThreadID { syncedChatKeys.insert(rt.lowercased()) }
+
             let remoteMatch = response.agents.first { $0.id.lowercased() == identity.agentID.lowercased() }
             if remoteMatch?.deleted == true { continue }
 
+            let localAvatar = profile?.avatarFile.flatMap { encodeAvatarDataURL(filename: $0) }
+            let missingAvatarOnServer = localAvatar != nil && remoteMatch?.avatarDataUrl != localAvatar
+            let missingProfileMeta = profile.map { p in
+                remoteMatch?.name != p.name
+                    || (!p.instructions.isEmpty && remoteMatch?.instructions != p.instructions)
+                    || p.history.contains { hist in
+                        !(remoteMatch?.history.contains { $0.id.lowercased() == hist.id.lowercased() } ?? false)
+                    }
+            } ?? false
             let needsAgentPush = remoteMatch == nil
                 || !serverChatIDs.contains(identity.chatID.lowercased())
+                || missingAvatarOnServer
+                || missingProfileMeta
+
             if needsAgentPush {
                 let payload = makeAgentUpsertPayload(for: task, profile: profile, identity: identity, includeAvatar: true)
-                _ = try? await transport.upsertAgent(agentID: identity.agentID, payload: payload)
+                if (try? await transport.upsertAgent(agentID: identity.agentID, payload: payload)) != nil {
+                    syncedRemoteProfileAgentIDs.insert(identity.agentID)
+                }
+            } else {
+                syncedRemoteProfileAgentIDs.insert(identity.agentID)
             }
 
             // Backfill any completed local turns not yet present on the server.
@@ -231,6 +277,52 @@ extension AppState {
                 )
             }
         }
+
+        // Also ensure unopened local savedChats appear as server-side agents (with their PFPs & names).
+        for saved in savedChats.prefix(100) {
+            guard !Task.isCancelled, !isShuttingDown else { break }
+            let lowerSaved = saved.id.lowercased()
+            guard !workspaceWindows.primary.deletedAgentIDs.contains(lowerSaved),
+                  !syncedChatKeys.contains(lowerSaved),
+                  let chatUUID = UUID(uuidString: saved.id)?.uuidString.lowercased() else { continue }
+            let profile = workspaceTabs.agent(forKey: lowerSaved)
+            let agentID = (profile?.id.uuidString.lowercased())
+                ?? remoteSyncCache.agentIDByChatID[chatUUID]
+                ?? chatUUID
+            guard !workspaceWindows.primary.deletedAgentIDs.contains(agentID) else { continue }
+            let remoteMatch = response.agents.first { $0.id.lowercased() == agentID }
+            if remoteMatch?.deleted == true { continue }
+
+            let localAvatar = profile?.avatarFile.flatMap { encodeAvatarDataURL(filename: $0) }
+            let needsPush = remoteMatch == nil
+                || !serverChatIDs.contains(chatUUID)
+                || (localAvatar != nil && remoteMatch?.avatarDataUrl != localAvatar)
+            if needsPush {
+                let name = profile?.name ?? (saved.title.isEmpty ? "New agent" : saved.title)
+                let historyItems = (profile?.history ?? []).map {
+                    RemoteAgentUpsertPayload.HistoryItem(id: $0.id.lowercased(), title: $0.title)
+                }
+                let payload = RemoteAgentUpsertPayload(
+                    name: name,
+                    instructions: profile?.instructions ?? "",
+                    avatarDataUrl: localAvatar,
+                    includeAvatarField: localAvatar != nil,
+                    activeChatId: chatUUID,
+                    activeChatAlias: nil,
+                    model: nil,
+                    title: saved.title.isEmpty ? name : saved.title,
+                    updatedAt: Int64(saved.updatedAt * 1000),
+                    history: historyItems.isEmpty ? nil : historyItems,
+                    clientId: transport.clientID
+                )
+                if (try? await transport.upsertAgent(agentID: agentID, payload: payload)) != nil {
+                    remoteSyncCache.agentIDByChatID[chatUUID] = agentID
+                    remoteSyncCache.serverChatIDByLocalKey[lowerSaved] = chatUUID
+                    syncedRemoteProfileAgentIDs.insert(agentID)
+                }
+            }
+        }
+        persistRemoteSyncCache()
     }
 
     // MARK: - Inbound Real-Time Frame Handling
@@ -415,6 +507,8 @@ extension AppState {
         workspaceTabs.setAgent(profile, for: tasks[targetIndex])
 
         // Sync avatar image if remote provides one and local doesn't match.
+        // Never wipe a local Mac custom avatar just because a remote snapshot hasn't received it yet
+        // (e.g., created on server via mirrorTurnStart before the avatar PNG uploaded).
         if let avatarDataUrl = remote.avatarDataUrl, !avatarDataUrl.isEmpty {
             let currentDataUrl = profile.avatarFile.flatMap { encodeAvatarDataURL(filename: $0) }
             if currentDataUrl != avatarDataUrl {
@@ -433,8 +527,9 @@ extension AppState {
                     }
                 }
             }
-        } else if remote.avatarDataUrl == nil, let oldAvatar = existingProfile?.avatarFile,
-                  remote.updatedAt > Int64(tasks[targetIndex].updatedAt.timeIntervalSince1970 * 1000) {
+        } else if !includeTurns, remote.avatarDataUrl == nil,
+                  syncedRemoteProfileAgentIDs.contains(lowerAgent),
+                  let oldAvatar = existingProfile?.avatarFile {
             var updated = profile
             updated.avatarFile = nil
             workspaceTabs.setAgent(updated, for: tasks[targetIndex])
@@ -864,6 +959,7 @@ extension AppState {
             guard let self else { return }
             do {
                 let res = try await transport.upsertAgent(agentID: identity.agentID, payload: payload)
+                self.syncedRemoteProfileAgentIDs.insert(identity.agentID)
                 if let seq = res.syncSeq, seq > self.remoteSyncCache.lastSyncSeq {
                     self.remoteSyncCache.lastSyncSeq = seq
                 }
@@ -932,6 +1028,9 @@ extension AppState {
             model: model
         )
         persistRemoteSyncCache()
+        if !syncedRemoteProfileAgentIDs.contains(identity.agentID) {
+            syncAgentProfileToServer(taskID: taskID, includeAvatar: true)
+        }
 
         let payload = RemoteMirrorTurnStartPayload(
             request: normalizedRequest,
@@ -949,6 +1048,39 @@ extension AppState {
         )
         enqueueOutboundSync(key: "turn:\(identity.chatID)") {
             _ = try? await transport.mirrorTurnStart(agentID: identity.agentID, chatID: identity.chatID, payload: payload)
+        }
+    }
+
+    func syncTaskAndTurnsToServer(taskID: AgentTask.ID) {
+        guard !isApplyingRemoteSync, let transport = agentSyncTransport, !isShuttingDown,
+              let task = resolveAgentTask(id: taskID),
+              !task.matchesAnyAgentID(in: workspaceWindows.primary.deletedAgentIDs) else { return }
+        let profile = workspaceTabs.agent(for: task)
+        let identity = resolveSyncIdentity(for: task)
+        let payload = makeAgentUpsertPayload(for: task, profile: profile, identity: identity, includeAvatar: true)
+        let turns = extractBackfillTurns(from: task, excludingRequests: [])
+        let title = task.title
+        let agentName = profile?.name ?? (task.title == "Untitled task" ? "New agent" : task.title)
+        persistRemoteSyncCache()
+        enqueueOutboundSync(key: "agent:\(identity.agentID)") { [weak self] in
+            guard let self else { return }
+            if (try? await transport.upsertAgent(agentID: identity.agentID, payload: payload)) != nil {
+                self.syncedRemoteProfileAgentIDs.insert(identity.agentID)
+            }
+            if !turns.isEmpty {
+                let backfill = RemoteBackfillPayload(
+                    title: title,
+                    agentName: agentName,
+                    archived: false,
+                    turns: turns,
+                    clientId: transport.clientID
+                )
+                _ = try? await transport.backfillTurns(
+                    agentID: identity.agentID,
+                    chatID: identity.chatID,
+                    payload: backfill
+                )
+            }
         }
     }
 
