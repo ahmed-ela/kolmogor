@@ -160,7 +160,7 @@ struct WebWorkspaceView: View {
         }
     }
 
-    private func browserPane(rowHeight: CGFloat, topInset: CGFloat, browserPrimary: Bool, titlebarAddress: Bool, windowAddress: Bool, sidebarWidth: CGFloat) -> some View {
+    private func browserPane(rowHeight: CGFloat, topInset: CGFloat, browserPrimary: Bool, titlebarAddress: Bool, windowAddress: Bool, sidebarWidth: CGFloat, leadingPeekOverflow: CGFloat = 0, pinnedLeadingRailWidth: CGFloat? = nil) -> some View {
         let selectedPageID = state.displayedBrowserTab?.id
         let edit: (() -> Void)? = titlebarAddress && !windowAddress ? { self.openBrowserAddress() } : nil
         return EmbeddedBrowserPane(
@@ -177,6 +177,8 @@ struct WebWorkspaceView: View {
             titlebarLeadingInset: titlebarAddress || windowTabs.isBrowserExpanded ? max(0, trafficLightClearance - sidebarWidth) : 0,
             titlebarTrailingInset: topInset > 0 && state.workspaceLayout.allowsBrowserSidePane
                 ? BrowserTitlebarToggle(state: state, tabs: windowTabs).width : 0,
+            leadingPeekOverflow: leadingPeekOverflow,
+            pinnedLeadingRailWidth: pinnedLeadingRailWidth,
             isInteractionBlocked: state.approvalGateBlocksInteraction || commandPanelPresented,
             canLoadModels: state.canRefreshWebsiteModels,
             modelSetupStatus: state.websiteModelSetupStatus(for:),
@@ -213,6 +215,11 @@ struct WebWorkspaceView: View {
         let selectedPageID = state.displayedBrowserTab?.id
         var snapshot = WebUISnapshot(state: state, titlebarHeight: rowHeight)
         let sidebarWidth = compact ? snapshot.sidebarRail.width : snapshot.sidebarRail.expandedWidth
+        let pinnedSidebarWidth = state.isTaskSidebarCollapsed ? snapshot.sidebarRail.width : snapshot.sidebarRail.expandedWidth
+        let pinnedLeadingRailWidth: CGFloat? = sidebarOnly && state.isTaskSidebarCollapsed ? snapshot.sidebarRail.width : nil
+        let peekOverflow = sidebarOnly && state.isTaskSidebarCollapsed && sidebarPeeked
+            ? snapshot.sidebarRail.expandedWidth - snapshot.sidebarRail.width
+            : 0
         // Keep both panes usable in a narrow tile. The chat always stays in
         // the same split item, so crossing the breakpoint cannot lose a draft.
         let narrow = size.width < Self.wideChatWidth + Self.wideBrowserWidth + 1
@@ -254,7 +261,13 @@ struct WebWorkspaceView: View {
                     // privileged Octane document or its script-message bridge.
                     // Hiding the pane preserves the session and every tab.
                     if state.shouldPresentBrowserPane && !stacked {
-                        browserPane(rowHeight: rowHeight, topInset: topInset, browserPrimary: browserPrimary, titlebarAddress: titlebarAddress, windowAddress: windowAddress, sidebarWidth: sidebarWidth)
+                        AnimatedPeekOverflow(overflow: peekOverflow) { animatedOverflow in
+                            browserPane(rowHeight: rowHeight, topInset: topInset, browserPrimary: browserPrimary, titlebarAddress: titlebarAddress, windowAddress: windowAddress, sidebarWidth: pinnedSidebarWidth, leadingPeekOverflow: animatedOverflow, pinnedLeadingRailWidth: pinnedLeadingRailWidth)
+                        }
+                        .animation(
+                            sidebarOnly && !reduceMotion ? .timingCurve(SidebarRail.transitionCurve, duration: SidebarRail.transitionDuration) : nil,
+                            value: peekOverflow
+                        )
                         .frame(minWidth: narrow ? 0 : Self.wideBrowserWidth, idealWidth: 640, maxWidth: .infinity, maxHeight: .infinity)
                         .background {
                             if !sidebarOnly, let request = windowTabs.requestedBalancedSplit {
@@ -431,6 +444,20 @@ private nonisolated struct WorkspaceShellWidth: AnimatableModifier {
                    maxWidth: browserPrimary ? sidebarWidth : .infinity,
                    maxHeight: .infinity, alignment: .leading)
             .transaction { if browserPrimary { $0.animation = nil } }
+    }
+}
+
+private struct AnimatedPeekOverflow<Content: View>: View, Animatable {
+    var overflow: CGFloat
+    let content: (CGFloat) -> Content
+
+    nonisolated var animatableData: CGFloat {
+        get { overflow }
+        set { overflow = newValue }
+    }
+
+    var body: some View {
+        content(overflow)
     }
 }
 

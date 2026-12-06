@@ -297,3 +297,11 @@ test('hover reveals the open tabs and their close buttons without changing the p
   expect(render(true)).toContain('id="task-search"');
   expect(render(false)).toContain('agent-rail');
 });
+
+test('hover-expanded sidebar overlays without resizing the workspace in styles.css', async () => {
+  const css = await Bun.file(new URL('../src/styles.css', import.meta.url)).text();
+  expect(css).toContain('.app-shell[data-sidebar-peeked]:not([data-browser-primary="native"]) .sidebar');
+  expect(css).toContain('margin-inline-end: calc(var(--rail-width, 44px) - var(--sidebar-width));');
+  expect(css).toContain('transition: flex-basis 140ms cubic-bezier(0.65, 0, 0.35, 1), margin-inline-end 140ms cubic-bezier(0.65, 0, 0.35, 1);');
+  expect(css).toContain(':is([data-sidebar-collapsed], [data-sidebar-peeked]) .task-toolbar { --toolbar-min-start: 132px; }');
+});

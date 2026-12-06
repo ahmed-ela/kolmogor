@@ -58,11 +58,14 @@ pre, code, .mono { font-family: ui-monospace, "SFMono-Regular", Menlo, monospace
 .sidebar {
   --sidebar-icon-track: 36px; --sidebar-inset: calc(var(--rail-center, 22px) - var(--sidebar-icon-track) / 2); --sidebar-end-inset: 4px;
   --sidebar-width: 230px;
+  position: relative; z-index: 30;
   display: flex; width: var(--sidebar-width); flex: 0 0 var(--sidebar-width); flex-direction: column; overflow: hidden;
   box-shadow: inset -1px 0 var(--border); background: var(--sidebar); user-select: none;
 }
 /* For a native browser page, SidebarRail applies the same curve to the split itself. */
-:root[data-page-visible] .app-shell:not([data-browser-primary="native"]) .sidebar { transition: flex-basis 140ms cubic-bezier(0.65, 0, 0.35, 1); }
+:root[data-page-visible] .app-shell:not([data-browser-primary="native"]) .sidebar {
+  transition: flex-basis 140ms cubic-bezier(0.65, 0, 0.35, 1), margin-inline-end 140ms cubic-bezier(0.65, 0, 0.35, 1);
+}
 /* The native Settings controls overlay this space. The sidebar owns its width. */
 .app-shell[data-native-host] .sidebar::after {
   content: ""; flex: 0 0 34px; box-sizing: border-box; border-top: 1px solid var(--border);
@@ -153,11 +156,18 @@ pre, code, .mono { font-family: ui-monospace, "SFMono-Regular", Menlo, monospace
 
 /* The compact rail leaves its title bar to the traffic lights and native sidebar controls. */
 .app-shell[data-sidebar-peeked] .sidebar { --sidebar-width: 230px; }
+/* Hover-expanding a collapsed rail overlays the chat without resizing or shifting it. */
+.app-shell[data-sidebar-peeked]:not([data-browser-primary="native"]) .sidebar {
+  margin-inline-end: calc(var(--rail-width, 44px) - var(--sidebar-width));
+}
+.app-shell[data-sidebar-peeked]:not([data-browser-primary="native"]) .window-drag-strip {
+  box-shadow: inset -1px 0 var(--rail-divider, var(--border));
+}
 .app-shell[data-sidebar-collapsed] .sidebar {
   --sidebar-width: var(--rail-width, 44px);
   --sidebar-end-inset: calc(var(--rail-width, 44px) - var(--rail-center, 22px) - var(--sidebar-icon-track) / 2);
 }
-.app-shell[data-allows-side-pane][data-native-sidebar-controls][data-sidebar-collapsed] .task-toolbar { --toolbar-min-start: 132px; }
+.app-shell[data-allows-side-pane][data-native-sidebar-controls]:is([data-sidebar-collapsed], [data-sidebar-peeked]) .task-toolbar { --toolbar-min-start: 132px; }
 .agent-rail-button { position: relative; color: var(--text-secondary); grid-template-columns: var(--sidebar-icon-track); justify-items: center; padding: 0; }
 .agent-rail-button > .task-row-unread { position: absolute; top: 3px; right: 5px; box-shadow: 0 0 0 1.5px var(--sidebar); }
 .agent-rail-button > .task-row-spinner { position: absolute; right: 3px; bottom: 2px; width: 11px; height: 11px; }

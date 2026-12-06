@@ -5915,6 +5915,250 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
         XCTAssertNotNil(state.workspaceTabs.newAgentDraft)
     }
 
+    @MainActor
+    func testAgentRailHoverExpandsAsOverlayWithoutResizingChat() async throws {
+        let prefs = isolatedTestPreferences()
+        let session = EmbeddedBrowserSession(persistent: false, defaults: prefs)
+        defer { session.shutdown() }
+        let task = AgentTask(title: "Hover overlay verification", summary: "", status: .completed, workspace: "", model: "fixture",
+            entries: [.init(kind: .assistant, title: "Kolmogor", body: String(repeating: "Chat content should stay stationary during hover peek. ", count: 40))])
+        let state = AppState(tasks: [task], preferences: prefs, browserSession: session)
+        state.selectTask(task.id)
+        state.usesVerticalBrowserTabs = true
+        state.isBrowserPresented = true
+        let pageID = try session.createTab()
+        let browser = try XCTUnwrap(session.webView(for: pageID))
+        state.isTaskSidebarCollapsed = true
+        let host = NSHostingView(rootView: WebWorkspaceView(state: state))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1280, height: 700),
+                              styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+                              backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer { window.close() }
+        await settleLayout(host)
+        let chat = try XCTUnwrap(nativeViews(in: host).compactMap { $0 as? WKWebView }.first {
+            $0.configuration.urlSchemeHandler(forURLScheme: WebUIResourceLocator.scheme) != nil
+        })
+        let ready = await waitForScriptBool(on: chat, script: """
+            !!document.querySelector('.app-shell[data-sidebar-collapsed]')
+              && !!document.querySelector('.assistant-copy p')
+              && Math.abs(document.querySelector('.sidebar').getBoundingClientRect().width - \(SidebarRailGeometry.agents.width)) < 1
+            """)
+        XCTAssertTrue(ready)
+
+        let measureScript = """
+            (() => {
+              const sidebar = document.querySelector('.sidebar').getBoundingClientRect();
+              const workspace = document.querySelector('.workspace').getBoundingClientRect();
+              const title = document.querySelector('.toolbar-title-block strong').getBoundingClientRect();
+              const avatar = document.querySelector('.task-row.selected .agent-avatar').getBoundingClientRect();
+              const range = document.createRange();
+              range.selectNodeContents(document.querySelector('.assistant-copy p'));
+              const lines = range.getClientRects();
+              const topHit = document.elementFromPoint(Math.min(sidebar.right - 8, 140), 120);
+              return {
+                sidebarWidth: sidebar.width,
+                workspaceLeft: workspace.left,
+                workspaceWidth: workspace.width,
+                titleLeft: title.left,
+                replyLeft: lines[0].left,
+                replyWidth: lines[0].width,
+                replyLines: lines.length,
+                avatarX: avatar.x,
+                avatarY: avatar.y,
+                hitInSidebar: !!topHit?.closest('.sidebar') ? 1 : 0,
+              };
+            })()
+            """
+        let baselineRaw = try await chat.evaluateJavaScript(measureScript)
+        let baseline = try XCTUnwrap(baselineRaw as? [String: CGFloat])
+        let baselineBrowserWidth = browser.bounds.width
+
+        // Verify mid-transition frames as well as settled state keep .workspace fixed.
+        let rail = try XCTUnwrap(chat.trackingAreas.compactMap { $0.owner as? SidebarRail }.first)
+        _ = try await chat.evaluateJavaScript("""
+            (() => {
+              const shell = document.querySelector('.app-shell');
+              const sidebar = document.querySelector('.sidebar');
+              window.peekSamples = [];
+              if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
+                if (document.hidden) document.documentElement.setAttribute('data-page-visible', '');
+                const obs = new MutationObserver(() => {
+                  if (!shell.hasAttribute('data-sidebar-peeked')) return;
+                  obs.disconnect();
+                  const anims = sidebar.getAnimations().filter(a =>
+                    a.transitionProperty === 'flex-basis'
+                    || a.transitionProperty === 'margin-inline-end'
+                    || a.transitionProperty === 'margin-right');
+                  for (const a of anims) a.pause();
+                  const duration = anims[0]?.effect?.getTiming()?.duration ?? 0;
+                  for (const f of [0.25, 0.5, 0.75]) {
+                    for (const a of anims) a.currentTime = duration * f;
+                    const ws = document.querySelector('.workspace').getBoundingClientRect();
+                    window.peekSamples.push([sidebar.getBoundingClientRect().width, ws.left, ws.width, anims.length]);
+                  }
+                  for (const a of anims) a.finish();
+                  if (document.hidden) document.documentElement.removeAttribute('data-page-visible');
+                });
+                obs.observe(shell, { attributes: true, attributeFilter: ['data-sidebar-peeked'] });
+              }
+              return true;
+            })()
+            """)
+        rail.onHover(true)
+        let peeked = await waitForScriptBool(on: chat, script: """
+            !!document.querySelector('.app-shell[data-sidebar-peeked]')
+              && Math.abs(document.querySelector('.sidebar').getBoundingClientRect().width - \(SidebarRailGeometry.agents.expandedWidth)) < 1
+            """)
+        XCTAssertTrue(peeked)
+        let duringPeekRaw = try await chat.evaluateJavaScript(measureScript)
+        let duringPeek = try XCTUnwrap(duringPeekRaw as? [String: CGFloat])
+        XCTAssertEqual(duringPeek["sidebarWidth"]!, SidebarRailGeometry.agents.expandedWidth, accuracy: 1)
+        XCTAssertEqual(duringPeek["workspaceLeft"]!, baseline["workspaceLeft"]!, accuracy: 0.5, "Chat pane must not shift when hovering left rail")
+        XCTAssertEqual(duringPeek["workspaceWidth"]!, baseline["workspaceWidth"]!, accuracy: 0.5, "Chat pane must not resize when hovering left rail")
+        XCTAssertEqual(duringPeek["titleLeft"]!, baseline["titleLeft"]!, accuracy: 0.5, "Toolbar title must not shift when hovering left rail")
+        XCTAssertEqual(duringPeek["replyLeft"]!, baseline["replyLeft"]!, accuracy: 0.5, "Reply text must not shift when hovering left rail")
+        XCTAssertEqual(duringPeek["replyWidth"]!, baseline["replyWidth"]!, accuracy: 0.5, "Reply width must not reflow when hovering left rail")
+        XCTAssertEqual(duringPeek["replyLines"]!, baseline["replyLines"]!, accuracy: 0.1, "Reply line count must not change when hovering left rail")
+        XCTAssertEqual(duringPeek["avatarX"]!, baseline["avatarX"]!, accuracy: 0.5, "Agent avatar X must stay stationary")
+        XCTAssertEqual(duringPeek["avatarY"]!, baseline["avatarY"]!, accuracy: 0.5, "Agent avatar Y must stay stationary")
+        XCTAssertEqual(duringPeek["hitInSidebar"]!, 1, "Hover-expanded agent rail must overlay and receive hits above the chat pane")
+        XCTAssertEqual(browser.bounds.width, baselineBrowserWidth, accuracy: 1, "Side browser must not resize on agent rail hover")
+
+        if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            let samplesRaw = try await chat.evaluateJavaScript("window.peekSamples")
+            let samples = try XCTUnwrap(samplesRaw as? [[CGFloat]])
+            XCTAssertEqual(samples.count, 3)
+            for sample in samples {
+                XCTAssertEqual(sample[3], 2, "Both flex-basis and margin-inline-end transitions should animate together: \(samples)")
+                XCTAssertGreaterThan(sample[0], SidebarRailGeometry.agents.width + 1)
+                XCTAssertLessThan(sample[0], SidebarRailGeometry.agents.expandedWidth - 1)
+                XCTAssertEqual(sample[1], baseline["workspaceLeft"]!, accuracy: 0.5, "Chat pane shifted mid-transition: \(samples)")
+                XCTAssertEqual(sample[2], baseline["workspaceWidth"]!, accuracy: 0.5, "Chat pane resized mid-transition: \(samples)")
+            }
+        }
+
+        // Unhovering collapses back to the compact rail without moving the chat pane.
+        rail.onHover(false)
+        let collapsedAgain = await waitForScriptBool(on: chat, script: """
+            !!document.querySelector('.app-shell[data-sidebar-collapsed]')
+              && Math.abs(document.querySelector('.sidebar').getBoundingClientRect().width - \(SidebarRailGeometry.agents.width)) < 1
+            """)
+        XCTAssertTrue(collapsedAgain)
+        let afterLeaveRaw = try await chat.evaluateJavaScript(measureScript)
+        let afterLeave = try XCTUnwrap(afterLeaveRaw as? [String: CGFloat])
+        XCTAssertEqual(afterLeave["workspaceLeft"]!, baseline["workspaceLeft"]!, accuracy: 0.5)
+        XCTAssertEqual(afterLeave["workspaceWidth"]!, baseline["workspaceWidth"]!, accuracy: 0.5)
+
+        // Pinning expanded DOES resize the chat pane to reserve the pinned rail width.
+        state.isTaskSidebarCollapsed = false
+        let pinned = await waitForScriptBool(on: chat, script: """
+            !document.querySelector('.app-shell[data-sidebar-collapsed]')
+              && !document.querySelector('.app-shell[data-sidebar-peeked]')
+              && Math.abs(document.querySelector('.sidebar').getBoundingClientRect().width - \(SidebarRailGeometry.agents.expandedWidth)) < 1
+            """)
+        XCTAssertTrue(pinned)
+        let afterPinRaw = try await chat.evaluateJavaScript(measureScript)
+        let afterPin = try XCTUnwrap(afterPinRaw as? [String: CGFloat])
+        let delta = SidebarRailGeometry.agents.expandedWidth - SidebarRailGeometry.agents.width
+        XCTAssertEqual(afterPin["workspaceLeft"]!, baseline["workspaceLeft"]! + delta, accuracy: 1)
+        XCTAssertEqual(afterPin["workspaceWidth"]!, baseline["workspaceWidth"]! - delta, accuracy: 1)
+    }
+
+    @MainActor
+    func testAgentRailHoverExpandsAsOverlayWithoutResizingExpandedBrowser() async throws {
+        let prefs = isolatedTestPreferences()
+        let session = EmbeddedBrowserSession(persistent: false, defaults: prefs)
+        defer { session.shutdown() }
+        let state = AppState(tasks: [AgentTask(title: "Alpha", summary: "", status: .completed, workspace: "", model: "local")],
+                             preferences: prefs, browserSession: session)
+        state.usesVerticalBrowserTabs = true
+        let pageID = try session.createTab()
+        let browser = try XCTUnwrap(session.webView(for: pageID))
+        browser.loadHTMLString("""
+            <!doctype html><meta charset="utf-8">
+            <style>html,body{margin:0;width:100%;height:100%;background:#ff00aa}</style>
+            <script>window.__resizes=0;window.addEventListener('resize',()=>{window.__resizes++;});</script>
+            <div>Expanded page</div>
+            """, baseURL: nil)
+        let host = NSHostingView(rootView: WebWorkspaceView(state: state))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1220, height: 720),
+                              styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+                              backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer { window.close() }
+        await settleLayout(host)
+        let chat = try XCTUnwrap(nativeViews(in: host).compactMap { $0 as? WKWebView }.first {
+            $0.configuration.urlSchemeHandler(forURLScheme: WebUIResourceLocator.scheme) != nil
+        })
+        func waitForChatWidth(_ width: CGFloat, line: UInt = #line) async {
+            for _ in 0..<60 {
+                host.layoutSubtreeIfNeeded()
+                if abs(chat.bounds.width - width) <= 1 { return }
+                try? await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertEqual(chat.bounds.width, width, accuracy: 1, line: line)
+        }
+
+        state.toggleBrowserExpansion()
+        await waitForChatWidth(SidebarRailGeometry.agents.width)
+        let pageReady = await waitForScriptBool(on: browser, script: "document.body?.textContent?.includes('Expanded page')")
+        XCTAssertTrue(pageReady)
+        await settleLayout(host)
+        try await Task.sleep(for: .milliseconds(100))
+
+        let container = try XCTUnwrap(nativeViews(in: host).compactMap { $0 as? EmbeddedBrowserPageContainer }.first)
+        let rightRailAnchor = try XCTUnwrap(nativeViews(in: host).compactMap { $0 as? BrowserTabAnchorView }.first { $0.vertical })
+        let baselineBrowserWidth = browser.bounds.width
+        let baselineInnerWidthRaw = try await browser.evaluateJavaScript("window.__resizes = 0; window.innerWidth")
+        let baselineInnerWidth = try XCTUnwrap(baselineInnerWidthRaw as? CGFloat)
+        let baselineRightRailX = rightRailAnchor.convert(rightRailAnchor.bounds, to: nil).minX
+
+        let rail = try XCTUnwrap(chat.trackingAreas.compactMap { $0.owner as? SidebarRail }.first)
+        rail.onHover(true)
+        await waitForChatWidth(SidebarRailGeometry.agents.expandedWidth)
+        try await Task.sleep(for: .milliseconds(80))
+        host.layoutSubtreeIfNeeded()
+
+        let expectedOverflow = SidebarRailGeometry.agents.expandedWidth - SidebarRailGeometry.agents.width
+        XCTAssertEqual(browser.bounds.width, baselineBrowserWidth, accuracy: 1, "Browser WKWebView must not resize on agent rail hover")
+        XCTAssertEqual(browser.frame.origin.x, -expectedOverflow, accuracy: 1.5, "Browser WKWebView should remain anchored behind the hovered rail")
+        XCTAssertTrue(container.clipsToBounds, "Browser page container must clip overflow behind the hovered rail")
+        XCTAssertGreaterThanOrEqual(container.convert(container.bounds, to: host).minX, chat.convert(chat.bounds, to: host).maxX - 1,
+                                    "Browser page container must not overlap the hovered agent rail")
+        let peekInnerWidthRaw = try await browser.evaluateJavaScript("window.innerWidth")
+        let peekInnerWidth = try XCTUnwrap(peekInnerWidthRaw as? CGFloat)
+        XCTAssertEqual(peekInnerWidth, baselineInnerWidth, accuracy: 1, "Webpage window.innerWidth must not change on agent rail hover")
+        let peekResizeCountRaw = try await browser.evaluateJavaScript("window.__resizes")
+        let peekResizeCount = try XCTUnwrap(peekResizeCountRaw as? Int)
+        XCTAssertEqual(peekResizeCount, 0, "Expanded browser must not fire resize events during left-rail hover enter")
+        XCTAssertEqual(rightRailAnchor.convert(rightRailAnchor.bounds, to: nil).minX, baselineRightRailX, accuracy: 1,
+                       "Right-side browser rail must stay fixed when hovering left agent rail")
+
+        rail.onHover(false)
+        await waitForChatWidth(SidebarRailGeometry.agents.width)
+        try await Task.sleep(for: .milliseconds(80))
+        host.layoutSubtreeIfNeeded()
+        XCTAssertEqual(browser.bounds.width, baselineBrowserWidth, accuracy: 1)
+        XCTAssertEqual(browser.frame.origin.x, 0, accuracy: 1)
+        let afterLeaveInnerWidthRaw = try await browser.evaluateJavaScript("window.innerWidth")
+        let afterLeaveInnerWidth = try XCTUnwrap(afterLeaveInnerWidthRaw as? CGFloat)
+        XCTAssertEqual(afterLeaveInnerWidth, baselineInnerWidth, accuracy: 1)
+        let afterLeaveResizeCountRaw = try await browser.evaluateJavaScript("window.__resizes")
+        let afterLeaveResizeCount = try XCTUnwrap(afterLeaveResizeCountRaw as? Int)
+        XCTAssertEqual(afterLeaveResizeCount, 0, "Expanded browser must not fire resize events during left-rail hover leave")
+
+        // Pinning expanded DOES resize the browser to reserve the pinned left rail width.
+        state.isTaskSidebarCollapsed = false
+        await waitForChatWidth(SidebarRailGeometry.agents.expandedWidth)
+        try await Task.sleep(for: .milliseconds(80))
+        host.layoutSubtreeIfNeeded()
+        XCTAssertEqual(browser.frame.origin.x, 0, accuracy: 1)
+        XCTAssertEqual(browser.bounds.width, baselineBrowserWidth - expectedOverflow, accuracy: 1.5)
+    }
+
     /// Mounts the real shell offscreen, with synthetic chat data and an in-memory
     /// browser document. No runtime, account, external URL, or desktop input.
     @MainActor
