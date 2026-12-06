@@ -19,20 +19,53 @@ struct VoiceDictationSnapshot: Codable, Equatable, Sendable {
 
     struct Delivery: Codable, Equatable, Sendable {
         let id: UUID
+        let sessionID: UUID?
         let taskID: String
         let text: String
         let source: EngineSource
         let durationMs: Int
         let inferenceMs: Int
+
+        init(
+            id: UUID,
+            sessionID: UUID? = nil,
+            taskID: String,
+            text: String,
+            source: EngineSource,
+            durationMs: Int,
+            inferenceMs: Int
+        ) {
+            self.id = id
+            self.sessionID = sessionID
+            self.taskID = taskID
+            self.text = text
+            self.source = source
+            self.durationMs = durationMs
+            self.inferenceMs = inferenceMs
+        }
     }
 
     var phase: Phase = .idle
     var taskID: String? = nil
+    var liveSessionID: UUID? = nil
     var startedAt: Double? = nil
     var error: String? = nil
     var needsMicrophoneSettings: Bool = false
     var needsAccountSignIn: Bool = false
     var delivery: Delivery? = nil
+}
+
+struct VoiceDictationLiveEvent: Equatable, Sendable {
+    enum Kind: String, Equatable, Sendable {
+        case start
+        case partial
+        case cancel
+    }
+
+    let kind: Kind
+    let sessionID: UUID
+    let taskID: String
+    let text: String?
 }
 
 struct VoiceTranscriptionResult: Equatable, Sendable {
@@ -307,21 +340,100 @@ final class VoiceDictationController {
     private static let minimumDurationSeconds: Double = 0.2
     private static let minimumPeakLevel: Float = 0.008
 
+    private final class LiveStreamBridge: @unchecked Sendable {
+        private static let maxEarlyChunks = 64
+        private let lock = NSLock()
+        private var session: (any VoiceStreamingSession)?
+        private var earlyChunks: [Data] = []
+        private var closed = false
+
+        func enqueue(_ chunk: Data) {
+            guard !chunk.isEmpty else { return }
+            let target: (any VoiceStreamingSession)? = lock.withLock {
+                guard !closed else { return nil }
+                if let session {
+                    return session
+                }
+                if earlyChunks.count < Self.maxEarlyChunks {
+                    earlyChunks.append(chunk)
+                }
+                return nil
+            }
+            target?.sendPCM16(chunk)
+        }
+
+        func attach(_ session: any VoiceStreamingSession) {
+            let (shouldCancel, queued) = lock.withLock { () -> (Bool, [Data]) in
+                if closed {
+                    return (true, [])
+                }
+                self.session = session
+                let pending = earlyChunks
+                earlyChunks.removeAll()
+                return (false, pending)
+            }
+            if shouldCancel {
+                session.cancel()
+                return
+            }
+            for chunk in queued {
+                session.sendPCM16(chunk)
+            }
+        }
+
+        func markUnavailable() {
+            lock.withLock {
+                closed = true
+                earlyChunks.removeAll()
+            }
+        }
+
+        func finishIfConnected() async throws -> VoiceTranscriptionResult? {
+            let active: (any VoiceStreamingSession)? = lock.withLock {
+                closed = true
+                earlyChunks.removeAll()
+                let current = session
+                session = nil
+                return current
+            }
+            guard let active else { return nil }
+            return try await active.finish()
+        }
+
+        func cancel() {
+            let active: (any VoiceStreamingSession)? = lock.withLock {
+                closed = true
+                earlyChunks.removeAll()
+                let current = session
+                session = nil
+                return current
+            }
+            active?.cancel()
+        }
+    }
+
     private(set) var snapshot = VoiceDictationSnapshot()
     @ObservationIgnored let levels = PassthroughSubject<Double, Never>()
+    @ObservationIgnored let liveEvents = PassthroughSubject<VoiceDictationLiveEvent, Never>()
     @ObservationIgnored private let recorder: any VoiceAudioCapturing
     @ObservationIgnored private let primaryTransport: any VoiceTranscriptionTransport
+    @ObservationIgnored private let streamingTransport: (any VoiceStreamingTransport)?
     @ObservationIgnored private let fallbackTransport: (any VoiceTranscriptionTransport)?
     @ObservationIgnored private var activeTask: Task<Void, Never>?
+    @ObservationIgnored private var streamConnectTask: Task<Void, Never>?
+    @ObservationIgnored private var activeStreamBridge: LiveStreamBridge?
+    @ObservationIgnored private var lastLiveText: String = ""
     @ObservationIgnored private var activeGeneration = UUID()
 
     init(
         recorder: any VoiceAudioCapturing = LiveVoiceAudioRecorder(),
         primaryTransport: any VoiceTranscriptionTransport = HostedVoiceTranscriptionTransport(),
+        streamingTransport: (any VoiceStreamingTransport)? = HostedVoiceStreamingTransport(),
         fallbackTransport: (any VoiceTranscriptionTransport)? = OnDeviceEnglishSpeechTranscriber()
     ) {
         self.recorder = recorder
         self.primaryTransport = primaryTransport
+        self.streamingTransport = streamingTransport
         self.fallbackTransport = fallbackTransport
     }
 
@@ -339,12 +451,19 @@ final class VoiceDictationController {
     func start(taskID: String) {
         guard snapshot.phase == .idle else { return }
         let generation = UUID()
+        let sessionID = UUID()
         activeGeneration = generation
+        lastLiveText = ""
         snapshot.error = nil
         snapshot.needsMicrophoneSettings = false
         snapshot.needsAccountSignIn = false
 
         activeTask?.cancel()
+        streamConnectTask?.cancel()
+        streamConnectTask = nil
+        activeStreamBridge?.cancel()
+        activeStreamBridge = nil
+
         activeTask = Task { @MainActor [weak self] in
             guard let self, self.activeGeneration == generation else { return }
             let permission = self.recorder.authorizationStatus()
@@ -365,42 +484,122 @@ final class VoiceDictationController {
                 break
             }
 
+            let streamBridge = self.streamingTransport != nil ? LiveStreamBridge() : nil
+            let onPCMChunk: (@Sendable (Data) -> Void)? = streamBridge.map { bridge in
+                { @Sendable chunk in
+                    bridge.enqueue(chunk)
+                }
+            }
+
             do {
                 try self.recorder.start(
                     onLevel: { [weak self] level in
                         guard let self, self.activeGeneration == generation, self.snapshot.phase == .recording else { return }
                         self.levels.send(Double(level))
                     },
+                    onPCMChunk: onPCMChunk,
                     onMaxDuration: { [weak self] in
                         guard let self, self.activeGeneration == generation, self.snapshot.phase == .recording else { return }
                         self.stopAndTranscribe()
                     }
                 )
+                self.activeStreamBridge = streamBridge
                 self.snapshot.phase = .recording
                 self.snapshot.taskID = taskID
+                self.snapshot.liveSessionID = sessionID
                 self.snapshot.startedAt = Date().timeIntervalSince1970
                 self.levels.send(0)
+                self.liveEvents.send(VoiceDictationLiveEvent(
+                    kind: .start,
+                    sessionID: sessionID,
+                    taskID: taskID,
+                    text: nil
+                ))
+
+                if let transport = self.streamingTransport, let bridge = streamBridge {
+                    let onPartial: @Sendable (String) -> Void = { [weak self] partialText in
+                        guard let controller = self else { return }
+                        Task { @MainActor in
+                            controller.receiveStreamingPartial(
+                                partialText,
+                                generation: generation,
+                                sessionID: sessionID,
+                                taskID: taskID
+                            )
+                        }
+                    }
+                    self.streamConnectTask = Task {
+                        do {
+                            let session = try await transport.openSession(onPartial: onPartial)
+                            guard !Task.isCancelled else {
+                                session.cancel()
+                                return
+                            }
+                            bridge.attach(session)
+                        } catch {
+                            bridge.markUnavailable()
+                        }
+                    }
+                }
             } catch {
+                streamBridge?.cancel()
+                self.activeStreamBridge = nil
                 self.snapshot.phase = .idle
                 self.snapshot.taskID = nil
+                self.snapshot.liveSessionID = nil
                 self.snapshot.startedAt = nil
                 self.snapshot.error = error.localizedDescription
             }
         }
     }
 
+    private func receiveStreamingPartial(
+        _ text: String,
+        generation: UUID,
+        sessionID: UUID,
+        taskID: String
+    ) {
+        guard activeGeneration == generation,
+              snapshot.phase == .recording,
+              snapshot.liveSessionID == sessionID,
+              !text.isEmpty,
+              text != lastLiveText else {
+            return
+        }
+        lastLiveText = text
+        liveEvents.send(VoiceDictationLiveEvent(
+            kind: .partial,
+            sessionID: sessionID,
+            taskID: taskID,
+            text: text
+        ))
+    }
+
     func stopAndTranscribe() {
         guard snapshot.phase == .recording, let targetTaskID = snapshot.taskID else { return }
         let generation = UUID()
+        let sessionID = snapshot.liveSessionID
+        let bridge = activeStreamBridge
         activeGeneration = generation
         activeTask?.cancel()
+        streamConnectTask?.cancel()
+        streamConnectTask = nil
+        activeStreamBridge = nil
 
         guard let captured = recorder.stop() else {
+            bridge?.cancel()
+            if let sessionID {
+                liveEvents.send(VoiceDictationLiveEvent(kind: .cancel, sessionID: sessionID, taskID: targetTaskID, text: nil))
+            }
             resetToIdle()
             return
         }
 
         if captured.durationSeconds < Self.minimumDurationSeconds || captured.peakLevel < Self.minimumPeakLevel {
+            bridge?.cancel()
+            if let sessionID {
+                liveEvents.send(VoiceDictationLiveEvent(kind: .cancel, sessionID: sessionID, taskID: targetTaskID, text: nil))
+            }
             resetToIdle(error: "No speech detected.")
             return
         }
@@ -414,15 +613,28 @@ final class VoiceDictationController {
         let primary = primaryTransport
         let fallback = fallbackTransport
         activeTask = Task { @MainActor [weak self] in
-            guard let self, self.activeGeneration == generation else { return }
+            guard let self, self.activeGeneration == generation else {
+                bridge?.cancel()
+                return
+            }
             do {
-                let result = try await Self.transcribeWithFallback(
-                    wavData: captured.wavData,
-                    primary: primary,
-                    fallback: fallback
-                )
+                let result: VoiceTranscriptionResult
+                if let streamResult = try? await bridge?.finishIfConnected(),
+                   !streamResult.text.isEmpty {
+                    result = streamResult
+                } else {
+                    guard !Task.isCancelled, self.activeGeneration == generation else { return }
+                    result = try await Self.transcribeWithFallback(
+                        wavData: captured.wavData,
+                        primary: primary,
+                        fallback: fallback
+                    )
+                }
                 guard !Task.isCancelled, self.activeGeneration == generation else { return }
                 if result.text.isEmpty {
+                    if let sessionID {
+                        self.liveEvents.send(VoiceDictationLiveEvent(kind: .cancel, sessionID: sessionID, taskID: targetTaskID, text: nil))
+                    }
                     self.resetToIdle(error: "No speech detected.")
                     return
                 }
@@ -431,12 +643,15 @@ final class VoiceDictationController {
                 )
                 self.snapshot.phase = .idle
                 self.snapshot.taskID = nil
+                self.snapshot.liveSessionID = nil
                 self.snapshot.startedAt = nil
                 self.snapshot.error = nil
                 self.snapshot.needsMicrophoneSettings = false
                 self.snapshot.needsAccountSignIn = false
+                self.lastLiveText = ""
                 self.snapshot.delivery = VoiceDictationSnapshot.Delivery(
                     id: UUID(),
+                    sessionID: sessionID,
                     taskID: targetTaskID,
                     text: result.text,
                     source: result.source,
@@ -447,22 +662,43 @@ final class VoiceDictationController {
                 return
             } catch let error as VoiceTranscriptionError {
                 guard self.activeGeneration == generation else { return }
+                if let sessionID {
+                    self.liveEvents.send(VoiceDictationLiveEvent(kind: .cancel, sessionID: sessionID, taskID: targetTaskID, text: nil))
+                }
                 self.resetToIdle(
                     error: error.localizedDescription,
                     needsAccountSignIn: error == .signedOut
                 )
             } catch {
                 guard self.activeGeneration == generation else { return }
+                if let sessionID {
+                    self.liveEvents.send(VoiceDictationLiveEvent(kind: .cancel, sessionID: sessionID, taskID: targetTaskID, text: nil))
+                }
                 self.resetToIdle(error: error.localizedDescription)
             }
         }
     }
 
     func cancel() {
+        let cancelledSession = snapshot.liveSessionID
+        let cancelledTask = snapshot.taskID
         activeGeneration = UUID()
         activeTask?.cancel()
         activeTask = nil
+        streamConnectTask?.cancel()
+        streamConnectTask = nil
+        activeStreamBridge?.cancel()
+        activeStreamBridge = nil
+        lastLiveText = ""
         recorder.cancel()
+        if let cancelledSession, let cancelledTask {
+            liveEvents.send(VoiceDictationLiveEvent(
+                kind: .cancel,
+                sessionID: cancelledSession,
+                taskID: cancelledTask,
+                text: nil
+            ))
+        }
         resetToIdle()
     }
 
@@ -481,10 +717,12 @@ final class VoiceDictationController {
     private func resetToIdle(error: String? = nil, needsAccountSignIn: Bool = false) {
         snapshot.phase = .idle
         snapshot.taskID = nil
+        snapshot.liveSessionID = nil
         snapshot.startedAt = nil
         snapshot.error = error
         snapshot.needsMicrophoneSettings = false
         snapshot.needsAccountSignIn = needsAccountSignIn
+        lastLiveText = ""
         levels.send(0)
     }
 

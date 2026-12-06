@@ -32,6 +32,9 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKScriptMessageHandlerW
     private var replySubscription: AnyCancellable?
     private var dictationLevelSubscription: AnyCancellable?
     private var dictationLevelInFlight = false
+    private var dictationStreamSubscription: AnyCancellable?
+    private var dictationStreamInFlight = false
+    private var pendingDictationStreamEvents: [VoiceDictationLiveEvent] = []
     private var inFlight = false
     private var fullPending = false
     private var pendingAppend: (task: String, item: String, offset: Int, text: String)?
@@ -69,6 +72,9 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKScriptMessageHandlerW
         replySubscription = state.replyAppends.sink { [weak self] append in self?.receive(append) }
         dictationLevelSubscription = state.voiceDictation.levels.sink { [weak self] level in
             self?.receiveDictationLevel(level)
+        }
+        dictationStreamSubscription = state.voiceDictation.liveEvents.sink { [weak self] event in
+            self?.receiveDictationStreamEvent(event)
         }
     }
 
@@ -326,6 +332,7 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKScriptMessageHandlerW
                 Self.diagnostic("client ready frame=\(webView.frame) bounds=\(webView.bounds) safeArea=\(webView.safeAreaInsets)")
             }
             pushLatestSnapshotIfReady()
+            pumpDictationStreamEvents()
             state.refreshWebsiteModelsIfNeeded()
 
         case "webClientFailure":
@@ -855,6 +862,45 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKScriptMessageHandlerW
             in: .page
         ) { [weak self] _ in
             self?.dictationLevelInFlight = false
+        }
+    }
+
+    private func receiveDictationStreamEvent(_ event: VoiceDictationLiveEvent) {
+        if event.kind == .partial,
+           let last = pendingDictationStreamEvents.last,
+           last.kind == .partial,
+           last.sessionID == event.sessionID {
+            pendingDictationStreamEvents[pendingDictationStreamEvents.count - 1] = event
+        } else {
+            if pendingDictationStreamEvents.count >= 32 {
+                pendingDictationStreamEvents.removeFirst()
+            }
+            pendingDictationStreamEvents.append(event)
+        }
+        pumpDictationStreamEvents()
+    }
+
+    private func pumpDictationStreamEvents() {
+        guard pageIsReady, !dictationStreamInFlight, let webView,
+              !pendingDictationStreamEvents.isEmpty else { return }
+        let event = pendingDictationStreamEvents.removeFirst()
+        dictationStreamInFlight = true
+        var payload: [String: Any] = [
+            "kind": event.kind.rawValue,
+            "sessionID": event.sessionID.uuidString,
+            "taskID": event.taskID,
+        ]
+        if let text = event.text {
+            payload["text"] = text
+        }
+        webView.callAsyncJavaScript(
+            "window.__localCodexDictationStream?.(event); return null",
+            arguments: ["event": payload],
+            in: nil,
+            in: .page
+        ) { [weak self] _ in
+            self?.dictationStreamInFlight = false
+            self?.pumpDictationStreamEvents()
         }
     }
 

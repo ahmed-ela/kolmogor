@@ -476,6 +476,7 @@ pre { max-height: 240px; margin: 0; padding: 12px; overflow: auto; border: 1px s
 .composer-action { flex: 0 0 auto; }
 .composer-dictation-trigger { flex: 0 0 auto; color: var(--text-secondary); }
 .composer-dictation-trigger:hover:not(:disabled) { color: var(--text); }
+.composer-shell.is-dictating { border-color: color-mix(in srgb, var(--red) 45%, var(--border-strong)); box-shadow: 0 0 0 2px color-mix(in srgb, var(--red) 12%, transparent); }
 .composer-dictation-pill { display: inline-flex; align-items: center; gap: 7px; height: 32px; padding: 0 5px 0 6px; border: 1px solid var(--border-strong); border-radius: 999px; background: var(--surface-subtle); color: var(--text); font-size: 11px; }
 .composer-dictation-pill.is-recording { border-color: color-mix(in srgb, var(--red) 45%, var(--border-strong)); background: color-mix(in srgb, var(--red) 7%, var(--surface-subtle)); }
 .composer-dictation-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--red); animation: dictation-pulse 1.2s ease-in-out infinite; }

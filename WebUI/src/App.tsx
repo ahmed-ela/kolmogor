@@ -34,11 +34,18 @@ import { formatWorkedFor } from './duration';
 import { displayedConversationID, observeDisplayedCompletion } from './completionAcknowledgment';
 import { previewSnapshot, installPreviewBridge } from './preview';
 import {
+  type LiveDictationAnchor,
+  applyLiveDictationPartial,
+  beginLiveDictation,
+  cancelLiveDictation,
+  commitLiveDictation,
+  detachLiveDictationIfEdited,
   dictationMeterHeights,
   dispatchDictationLevel,
+  dispatchDictationStream,
   formatDictationElapsed,
-  insertDictationTranscript,
   subscribeDictationLevel,
+  subscribeDictationStream,
 } from './voiceDictation';
 import {
   composerKeyAction,
@@ -722,6 +729,7 @@ function Composer({
     : composerPrimaryAction(task.status === 'Running', imageDraft ? 'Image' : value, willQueue);
   const stopsTask = primaryAction === 'stop';
 
+  const isDictatingHere = snapshot.dictation?.phase === 'recording' && snapshot.dictation?.taskID === task.id;
   const submit = () => {
     if (!canSubmit) return;
     onSubmit('submit');
@@ -734,7 +742,7 @@ function Composer({
         if (task.manualRestartTurnID) post({ action: 'continueInterruptedRequest', taskID: task.id, turnID: task.manualRestartTurnID });
       }}><Icon name="resume" size={13} /> Continue current request</Button>}
       {task.queuedPrompts.length > 0 && <PromptQueue key={task.id} task={task} />}
-      <div className="composer-shell">
+      <div className={isDictatingHere ? 'composer-shell is-dictating' : 'composer-shell'}>
         {imageDraft && <div className="composer-image">
           {imageDraft.url && <img src={imageDraft.url} alt="Attached image" />}
           <span>{imageDraft.error ?? (!imageDraft.url ? 'Reading image…' : willQueue ? 'Image attached · Enter to queue on this Mac' : 'Image attached')}</span>
@@ -893,7 +901,19 @@ const TranscriptRows = memo(function TranscriptRows({ rows, taskID, selectedID, 
   })}</>;
 });
 
-function Conversation({ snapshot, task, draftState }: { snapshot: AppSnapshot; task: TaskSnapshot; draftState: ReturnType<typeof useConversationDrafts> }) {
+function Conversation({
+  snapshot,
+  task,
+  draftState,
+  onDraftManualEdit,
+  onSubmitWhileDictating,
+}: {
+  snapshot: AppSnapshot;
+  task: TaskSnapshot;
+  draftState: ReturnType<typeof useConversationDrafts>;
+  onDraftManualEdit: (taskID: string, value: string) => void;
+  onSubmitWhileDictating: (taskID: string) => void;
+}) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const contentRef = useRef<HTMLDivElement | null>(null);
   const followingOutput = useRef(true);
@@ -989,6 +1009,7 @@ function Conversation({ snapshot, task, draftState }: { snapshot: AppSnapshot; t
     };
   }, [task.id]);
   const setDraft = (value: string) => {
+    onDraftManualEdit(task.id, value);
     post({ action: 'setComposerDraft', taskID: task.id, text: value });
     setDrafts((current) => ({ ...current, [task.id]: value }));
     setSubmissionErrors((current) => {
@@ -1007,6 +1028,7 @@ function Conversation({ snapshot, task, draftState }: { snapshot: AppSnapshot; t
     const canSubmit = !!memory || task.modelSelectable && availableForNewPrompt(task.model, snapshot) || task.isBusy || task.queuePaused || task.queuedPrompts.length > 0;
     if (!canSubmit || !isValidPrompt(prompt)) return;
 
+    onSubmitWhileDictating(task.id);
     const requestID = crypto.randomUUID();
     let action: NativeAction;
     if (memory) {
@@ -1233,12 +1255,12 @@ function SettingsModal({ snapshot, nativeHost }: { snapshot: AppSnapshot; native
                   <strong>Voice dictation</strong>
                   <small>
                     {isSignedIn
-                      ? 'English · Hosted Parakeet TDT v2 · Toggle with ⌘⇧D'
-                      : 'English · On-device fallback · Sign in with Google for hosted Parakeet TDT v2 · ⌘⇧D'}
+                      ? 'English · Live streaming (Nemotron 0.6B) + Parakeet fallback · Toggle with ⌘⇧D'
+                      : 'English · On-device fallback · Sign in with Google for live server streaming · ⌘⇧D'}
                   </small>
                 </span>
                 <span className={`setting-state ${isSignedIn ? 'tone-green' : 'tone-neutral'}`}>
-                  <span />{isSignedIn ? 'Parakeet server' : 'On-device'}
+                  <span />{isSignedIn ? 'Live server' : 'On-device'}
                 </span>
               </div>
             </section>;
@@ -1406,7 +1428,94 @@ export function App() {
   const currentDrafts = useRef(draftState.drafts);
   currentDrafts.current = draftState.drafts;
   const appliedDictationID = useRef<string | null>(null);
+  const liveDictationAnchor = useRef<LiveDictationAnchor | null>(null);
   const selectedTask = snapshot?.newAgentDraft ?? snapshot?.tasks.find((candidate) => candidate.id === snapshot.selectedTaskID);
+  const selectedTaskIDRef = useRef<string | undefined>(undefined);
+  selectedTaskIDRef.current = selectedTask?.id;
+
+  const onDraftManualEdit = useCallback((taskID: string, value: string) => {
+    liveDictationAnchor.current = detachLiveDictationIfEdited(liveDictationAnchor.current, taskID, value);
+  }, []);
+
+  const onSubmitWhileDictating = useCallback((taskID: string) => {
+    if (liveDictationAnchor.current?.taskID === taskID) {
+      liveDictationAnchor.current = null;
+    }
+    if (currentSnapshot.current?.dictation?.phase === 'recording' && currentSnapshot.current.dictation.taskID === taskID) {
+      post({ action: 'cancelVoiceDictation' });
+    }
+  }, []);
+
+  useEffect(() => {
+    return subscribeDictationStream((event) => {
+      const isDisplayedTask = event.taskID === selectedTaskIDRef.current;
+      const activeField = isDisplayedTask
+        ? (document.getElementById('task-prompt') as HTMLTextAreaElement | null)
+        : null;
+
+      if (event.kind === 'start') {
+        const existing = currentDrafts.current[event.taskID] ?? '';
+        liveDictationAnchor.current = beginLiveDictation(
+          event.sessionID,
+          event.taskID,
+          existing,
+          activeField ? activeField.selectionStart : null,
+          activeField ? activeField.selectionEnd : null,
+        );
+        return;
+      }
+
+      if (event.kind === 'cancel') {
+        if (liveDictationAnchor.current?.sessionID !== event.sessionID) return;
+        const restored = cancelLiveDictation(liveDictationAnchor.current);
+        liveDictationAnchor.current = null;
+        if (!restored) return;
+        currentDrafts.current = { ...currentDrafts.current, [event.taskID]: restored.value };
+        draftState.setDrafts((current) => ({ ...current, [event.taskID]: restored.value }));
+        post({ action: 'setComposerDraft', taskID: event.taskID, text: restored.value });
+        if (isDisplayedTask) {
+          requestAnimationFrame(() => {
+            const el = document.getElementById('task-prompt') as HTMLTextAreaElement | null;
+            if (!el) return;
+            el.setSelectionRange(restored.caret, restored.caret);
+          });
+        }
+        return;
+      }
+
+      if (event.kind === 'partial') {
+        let anchor = liveDictationAnchor.current;
+        if (!anchor || anchor.sessionID !== event.sessionID) {
+          const existing = currentDrafts.current[event.taskID] ?? '';
+          anchor = beginLiveDictation(
+            event.sessionID,
+            event.taskID,
+            existing,
+            activeField ? activeField.selectionStart : null,
+            activeField ? activeField.selectionEnd : null,
+          );
+          liveDictationAnchor.current = anchor;
+        }
+        const applied = applyLiveDictationPartial(anchor, event.text ?? '');
+        if (!applied) return;
+        liveDictationAnchor.current = applied.anchor;
+        currentDrafts.current = { ...currentDrafts.current, [event.taskID]: applied.result.value };
+        draftState.setDrafts((current) => ({ ...current, [event.taskID]: applied.result.value }));
+        post({ action: 'setComposerDraft', taskID: event.taskID, text: applied.result.value });
+        if (isDisplayedTask) {
+          requestAnimationFrame(() => {
+            const el = document.getElementById('task-prompt') as HTMLTextAreaElement | null;
+            if (!el) return;
+            const active = document.activeElement;
+            if (!active || active === document.body || active === el) {
+              el.setSelectionRange(applied.result.caret, applied.result.caret);
+            }
+            el.scrollTop = el.scrollHeight;
+          });
+        }
+      }
+    });
+  }, []);
 
   useEffect(() => {
     const delivery = snapshot?.dictation?.delivery;
@@ -1417,12 +1526,22 @@ export function App() {
       ? (document.getElementById('task-prompt') as HTMLTextAreaElement | null)
       : null;
     const existing = currentDrafts.current[delivery.taskID] ?? '';
-    const inserted = insertDictationTranscript(
+    const inserted = commitLiveDictation(
+      liveDictationAnchor.current,
       existing,
       activeField ? activeField.selectionStart : null,
       activeField ? activeField.selectionEnd : null,
+      delivery.sessionID,
       delivery.text,
     );
+    if (
+      liveDictationAnchor.current &&
+      (liveDictationAnchor.current.sessionID === delivery.sessionID ||
+        liveDictationAnchor.current.taskID === delivery.taskID)
+    ) {
+      liveDictationAnchor.current = null;
+    }
+    currentDrafts.current = { ...currentDrafts.current, [delivery.taskID]: inserted.value };
     draftState.setDrafts((current) => ({ ...current, [delivery.taskID]: inserted.value }));
     post({ action: 'setComposerDraft', taskID: delivery.taskID, text: inserted.value });
     post({ action: 'acknowledgeDictationDelivery', id: delivery.id });
@@ -1432,6 +1551,7 @@ export function App() {
         if (!el) return;
         el.focus();
         el.setSelectionRange(inserted.caret, inserted.caret);
+        el.scrollTop = el.scrollHeight;
       });
     }
   }, [snapshot?.dictation?.delivery?.id, selectedTask?.id]);
@@ -1468,11 +1588,13 @@ export function App() {
     window.__localCodexReceiveState = receive;
     window.__localCodexAppendReply = liveReply.append.bind(liveReply);
     window.__localCodexDictationLevel = dispatchDictationLevel;
+    window.__localCodexDictationStream = dispatchDictationStream;
     post({ action: 'ready' });
     return () => {
       delete window.__localCodexReceiveState;
       delete window.__localCodexAppendReply;
       delete window.__localCodexDictationLevel;
+      delete window.__localCodexDictationStream;
     };
   }, []);
 
@@ -1567,7 +1689,13 @@ export function App() {
             </> : <p>Loading chat…</p>}
           </div>
         ) : task ? (
-          <Conversation snapshot={snapshot} task={task} draftState={draftState} />
+          <Conversation
+            snapshot={snapshot}
+            task={task}
+            draftState={draftState}
+            onDraftManualEdit={onDraftManualEdit}
+            onSubmitWhileDictating={onSubmitWhileDictating}
+          />
         ) : namedSpace ? (
           <section className="no-task-view space-welcome" aria-label="Space overview">
             <Icon name="spaces" size={24} /><h2>{namedSpace.name}</h2>
