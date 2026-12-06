@@ -78,6 +78,15 @@ function sanitizeTitle(value, fallback = 'New conversation') {
   return clean || fallback;
 }
 
+function truncateUTF8(value, maxBytes, suffix = '\n…[truncated]') {
+  if (typeof value !== 'string') return '';
+  if (Buffer.byteLength(value) <= maxBytes) return value;
+  const budget = Math.max(0, maxBytes - Buffer.byteLength(suffix));
+  let out = Buffer.from(value, 'utf8').subarray(0, budget).toString('utf8');
+  if (out.endsWith('\uFFFD')) out = out.slice(0, -1);
+  return out + suffix;
+}
+
 function normalizeTimestamp(value, fallback = Date.now()) {
   if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
     // Accept either seconds or milliseconds epoch cleanly.
@@ -1561,16 +1570,9 @@ export class WorkspaceAgents {
         throw new ChatError(400, 'Invalid backfill turn.');
       const request = normalizeUUID(raw.request);
       if (!request) throw new ChatError(400, 'Each backfill turn requires a UUID request.');
-      const prompt = typeof raw.prompt === 'string' ? raw.prompt : '';
-      const reply = typeof raw.reply === 'string' ? raw.reply : null;
-      const error = typeof raw.error === 'string' ? raw.error : null;
-      if (
-        Buffer.byteLength(prompt) > maxMirrorFieldBytes ||
-        (reply !== null && Buffer.byteLength(reply) > maxMirrorFieldBytes) ||
-        (error !== null && Buffer.byteLength(error) > maxMirrorErrorBytes)
-      ) {
-        throw new ChatError(400, 'Backfill turn content too large.');
-      }
+      const prompt = typeof raw.prompt === 'string' ? truncateUTF8(raw.prompt, maxMirrorFieldBytes) : '';
+      const reply = typeof raw.reply === 'string' ? truncateUTF8(raw.reply, maxMirrorFieldBytes) : null;
+      const error = typeof raw.error === 'string' ? truncateUTF8(raw.error, maxMirrorErrorBytes) : null;
       if (!prompt.trim() && !(reply && reply.trim()) && !(error && error.trim())) continue;
       const state = ['completed', 'failed', 'interrupted'].includes(raw.state)
         ? raw.state
@@ -1586,6 +1588,8 @@ export class WorkspaceAgents {
     }
 
     let inserted = 0;
+    let updated = 0;
+    let reordered = false;
     this.db.exec('BEGIN IMMEDIATE');
     try {
       if (!chatRow) {
@@ -1597,6 +1601,14 @@ export class WorkspaceAgents {
              VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           )
           .run(canonicalChatId, owner, title, cleaned.at(-1)?.model ?? null, primaryProfile, primaryProfile, agentId, payload.archived ? 1 : 0, now, nextAct);
+      } else if (typeof payload.title === 'string' && payload.title.trim()) {
+        const nextTitle = sanitizeTitle(payload.title, chatRow.title);
+        if (
+          nextTitle !== chatRow.title &&
+          (!chatRow.title || chatRow.title === 'New conversation' || chatRow.title === 'Conversation')
+        ) {
+          this.db.prepare('UPDATE workspace_chats SET title=? WHERE owner=? AND id=?').run(nextTitle, owner, canonicalChatId);
+        }
       }
       if (!existingAgent) {
         const name = sanitizeName(payload.agentName, sanitizeTitle(payload.title || cleaned[0]?.prompt, 'New agent'));
@@ -1607,11 +1619,50 @@ export class WorkspaceAgents {
           )
           .run(owner, agentId, name, canonicalChatId, cleaned.at(-1)?.model ?? null, now, now);
       }
+
+      const existingRows = this.db
+        .prepare('SELECT seq, request, prompt, reply, state, updated_at FROM workspace_turns WHERE owner=? AND chat=? ORDER BY seq ASC')
+        .all(owner, canonicalChatId);
+      const existingRequests = new Set(existingRows.map((r) => r.request));
+      const existingByPrompt = new Map();
+      for (const r of existingRows) {
+        const pKey = typeof r.prompt === 'string' ? r.prompt.trim() : '';
+        if (!pKey) continue;
+        const list = existingByPrompt.get(pKey) ?? [];
+        list.push(r);
+        existingByPrompt.set(pKey, list);
+      }
+
       const insertTurn = this.db.prepare(
         `INSERT OR IGNORE INTO workspace_turns(owner, chat, request, fingerprint, prompt, reply, error, state, requested_model, model, browser_profile, source, updated_at)
          VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'mac', ?)`,
       );
+      const fillMissingReply = this.db.prepare(
+        `UPDATE workspace_turns SET reply=?, state=?, model=coalesce(?, model) WHERE owner=? AND request=?`,
+      );
+
       for (const t of cleaned) {
+        if (existingRequests.has(t.request)) continue;
+        const pKey = t.prompt.trim();
+        const rKey = (t.reply ?? '').trim();
+        if (pKey && existingByPrompt.has(pKey)) {
+          const matches = existingByPrompt.get(pKey);
+          const exactMatch = matches.find(
+            (m) =>
+              (m.reply ?? '').trim() === rKey ||
+              m.state === 'working' ||
+              ((m.reply ?? '').trim() && !rKey),
+          );
+          if (exactMatch) continue;
+          const emptyReplyMatch = rKey ? matches.find((m) => !(m.reply ?? '').trim() && m.state !== 'working') : null;
+          if (emptyReplyMatch) {
+            fillMissingReply.run(t.reply, t.state, t.model, owner, emptyReplyMatch.request);
+            emptyReplyMatch.reply = t.reply;
+            emptyReplyMatch.state = t.state;
+            updated += 1;
+            continue;
+          }
+        }
         const res = insertTurn.run(
           owner,
           canonicalChatId,
@@ -1626,15 +1677,48 @@ export class WorkspaceAgents {
           primaryProfile,
           t.updatedAt,
         );
-        inserted += Number(res.changes || 0);
+        if (Number(res.changes || 0) > 0) {
+          inserted += 1;
+          existingRequests.add(t.request);
+          if (pKey) {
+            const list = existingByPrompt.get(pKey) ?? [];
+            list.push({ request: t.request, prompt: t.prompt, reply: t.reply, state: t.state, updated_at: t.updatedAt });
+            existingByPrompt.set(pKey, list);
+          }
+        }
       }
+
       if (inserted > 0) {
+        // Keep workspace_turns.seq strictly chronological within this chat so older
+        // backfilled history always appears BEFORE newer live-mirrored turns without
+        // breaking workspace_turn_actions FOREIGN KEY(owner, request).
+        const allRows = this.db
+          .prepare('SELECT seq, request, updated_at FROM workspace_turns WHERE owner=? AND chat=? ORDER BY seq ASC')
+          .all(owner, canonicalChatId);
+        const ordered = [...allRows].sort((a, b) => {
+          const ta = Number(a.updated_at || 0) || Number.MAX_SAFE_INTEGER;
+          const tb = Number(b.updated_at || 0) || Number.MAX_SAFE_INTEGER;
+          return ta !== tb ? ta - tb : Number(a.seq) - Number(b.seq);
+        });
+        const needsReorder = ordered.some((row, idx) => row.request !== allRows[idx].request);
+        if (needsReorder) {
+          const slots = allRows.map((row) => Number(row.seq));
+          this.db.prepare('UPDATE workspace_turns SET seq = -seq WHERE owner=? AND chat=?').run(owner, canonicalChatId);
+          const assignSeq = this.db.prepare('UPDATE workspace_turns SET seq = ? WHERE owner=? AND request=?');
+          for (let i = 0; i < ordered.length; i++) {
+            assignSeq.run(slots[i], owner, ordered[i].request);
+          }
+          reordered = true;
+        }
+      }
+
+      if (inserted > 0 || updated > 0) {
         const nextAct = this.nextChatActivity(owner);
         this.db
           .prepare('UPDATE workspace_chats SET provider_thread=NULL, thread_provider=NULL, updated=? WHERE owner=? AND id=?')
           .run(nextAct, owner, canonicalChatId);
         this.db
-          .prepare('UPDATE workspace_agents SET updated_at=? WHERE owner=? AND id=?')
+          .prepare('UPDATE workspace_agents SET updated_at=MAX(updated_at, ?) WHERE owner=? AND id=?')
           .run(now, owner, agentId);
       }
       this.db.exec('COMMIT');
@@ -1647,15 +1731,15 @@ export class WorkspaceAgents {
       .prepare('SELECT COUNT(*) AS n FROM workspace_turns WHERE owner=? AND chat=?')
       .get(owner, canonicalChatId).n;
     const syncSeq =
-      inserted > 0
+      inserted > 0 || updated > 0
         ? this.hub.publish(owner, 'chat_updated', {
             agentId,
             chatId: canonicalChatId,
             originClientId: clientId,
-            payload: { agentId, chatId: canonicalChatId, inserted, total },
+            payload: { agentId, chatId: canonicalChatId, inserted, updated, total, reordered },
           })
         : this.hub.latestSeq(owner);
-    return { inserted, total, syncSeq };
+    return { inserted, updated, total, reordered, syncSeq };
   }
 }
 

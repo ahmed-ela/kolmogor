@@ -32,6 +32,7 @@ struct RemoteSyncedConversationSummary: Codable, Equatable, Sendable {
     let lastPrompt: String?
     let lastReply: String?
     let turns: [RemoteSyncedTurn]?
+    var next: Int? = nil
 }
 
 struct RemoteSyncedAgent: Codable, Equatable, Sendable {
@@ -68,6 +69,7 @@ struct RemoteAgentConversationPage: Codable, Equatable, Sendable {
     let model: String?
     let archived: Bool?
     let turns: [RemoteSyncedTurn]
+    var next: Int? = nil
 }
 
 struct RemoteAgentConversationResponse: Codable, Equatable, Sendable {
@@ -208,7 +210,7 @@ protocol RemoteAgentSyncTransport: Sendable {
     var clientID: String { get }
 
     func fetchAgents(includeDeleted: Bool, includeTurns: Bool) async throws -> RemoteAgentListResponse
-    func fetchConversation(agentID: String, chatID: String) async throws -> RemoteAgentConversationResponse
+    func fetchConversation(agentID: String, chatID: String, before: Int?) async throws -> RemoteAgentConversationResponse
     func upsertAgent(agentID: String, payload: RemoteAgentUpsertPayload) async throws -> RemoteAgentMutationResponse
     func startFresh(agentID: String, newChatID: String?, title: String?, model: String?) async throws -> RemoteAgentMutationResponse
     func deleteAgent(agentID: String) async throws
@@ -222,6 +224,12 @@ protocol RemoteAgentSyncTransport: Sendable {
         onFrame: @escaping @Sendable (RemoteAgentSyncFrame) -> Void,
         onClose: @escaping @Sendable (RemoteAgentSyncError?) -> Void
     ) async throws -> any RemoteAgentEventConnection
+}
+
+extension RemoteAgentSyncTransport {
+    func fetchConversation(agentID: String, chatID: String) async throws -> RemoteAgentConversationResponse {
+        try await fetchConversation(agentID: agentID, chatID: chatID, before: nil)
+    }
 }
 
 // MARK: - Live HTTP + WebSocket Transport
@@ -379,10 +387,15 @@ final class LiveRemoteAgentSyncTransport: RemoteAgentSyncTransport, @unchecked S
         return try await performJSON(method: "GET", path: "api/agents", queryItems: query)
     }
 
-    func fetchConversation(agentID: String, chatID: String) async throws -> RemoteAgentConversationResponse {
-        try await performJSON(
+    func fetchConversation(agentID: String, chatID: String, before: Int? = nil) async throws -> RemoteAgentConversationResponse {
+        var query: [URLQueryItem] = []
+        if let before {
+            query.append(URLQueryItem(name: "before", value: String(before)))
+        }
+        return try await performJSON(
             method: "GET",
-            path: "api/agents/\(agentID.lowercased())/chats/\(chatID.lowercased())"
+            path: "api/agents/\(agentID.lowercased())/chats/\(chatID.lowercased())",
+            queryItems: query
         )
     }
 

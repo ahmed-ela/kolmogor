@@ -1106,9 +1106,17 @@ export function openChats(account) {
       }
       let changed = false;
       for (const row of incoming) {
+        for (const [existingSeq, existingRow] of rows.entries()) {
+          if (existingRow.request === row.request && existingSeq !== row.seq) {
+            rows.delete(existingSeq);
+            changed = true;
+          }
+        }
         const prior = rows.get(row.seq);
         if (
           !prior ||
+          prior.request !== row.request ||
+          prior.prompt !== row.prompt ||
           prior.state !== row.state ||
           prior.reply !== row.reply ||
           prior.error !== row.error ||
@@ -1292,6 +1300,10 @@ export function openChats(account) {
     }
 
     if (kind === 'chat_updated') {
+      if (selectedAgentId === agentId && selectedChatId === chatId && payload?.reordered) {
+        rows.clear();
+        next = undefined;
+      }
       if (!selectedAgentId || (selectedAgentId === agentId && selectedChatId === chatId)) {
         requestRefresh();
       }
