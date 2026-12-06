@@ -7,7 +7,9 @@ Checks:
      - No `Task { ... self ... }` spawned inside `deinit`
      - No `URLSession(..., delegate: self, ...)` (prevents retain cycle + deinit resurrection UAF)
      - No unsynchronized stored `var` on `@unchecked Sendable` classes
-     - No non-`@Sendable` `ASWebAuthenticationSession` completion handlers (prevents Swift 6 @MainActor SIGTRAP)
+     - No non-`@Sendable` background Objective-C callbacks (`ASWebAuthenticationSession`,
+       `AVAudioNode.installTap`, `AVCaptureDevice.requestAccess`, `SFSpeechRecognizer.requestAuthorization`)
+       which trigger Swift 6 `@MainActor` isolation SIGTRAPs when delivered off the main queue
      - No `nonisolated(unsafe)`, `DispatchQueue.main.sync`, `unowned`, `fatalError(`, or `withUnsafe*Continuation`
   2. Formal explicit-state lifecycle model checking (`--model-check`)
   3. Strict compiler warnings gate (`swift build -Xswiftc -warnings-as-errors`)
@@ -66,9 +68,9 @@ def strip_comments_and_strings_line(line: str) -> str:
     return "".join(out)
 
 
-def extract_brace_block(src: str, open_brace_idx: int) -> str:
+def find_matching_delimiter(src: str, open_idx: int, open_ch: str, close_ch: str) -> int:
     depth = 0
-    i = open_brace_idx
+    i = open_idx
     in_str = False
     escape = False
     while i < len(src):
@@ -83,14 +85,77 @@ def extract_brace_block(src: str, open_brace_idx: int) -> str:
         else:
             if ch == "\"":
                 in_str = True
-            elif ch == "{":
+            elif ch == open_ch:
                 depth += 1
-            elif ch == "}":
+            elif ch == close_ch:
                 depth -= 1
                 if depth == 0:
-                    return src[open_brace_idx : i + 1]
+                    return i
         i += 1
-    return src[open_brace_idx:]
+    return len(src) - 1
+
+
+def extract_brace_block(src: str, open_brace_idx: int) -> str:
+    close_idx = find_matching_delimiter(src, open_brace_idx, "{", "}")
+    return src[open_brace_idx : close_idx + 1]
+
+
+def _check_background_objc_callbacks(src: str, rel: str) -> list[str]:
+    """Flag non-@Sendable inline closures passed to Objective-C APIs delivered off the main queue."""
+    violations: list[str] = []
+    specs = [
+        (
+            "ASWebAuthenticationSession completion handler",
+            re.compile(r"\bASWebAuthenticationSession\s*\("),
+            "completionHandler",
+        ),
+        (
+            "AVAudioNode.installTap block",
+            re.compile(r"\.\s*installTap\s*\("),
+            "block",
+        ),
+        (
+            "AVCaptureDevice.requestAccess completion handler",
+            re.compile(r"\bAVCaptureDevice\s*\.\s*requestAccess\s*\("),
+            "completionHandler",
+        ),
+        (
+            "SFSpeechRecognizer.requestAuthorization handler",
+            re.compile(r"\bSFSpeechRecognizer\s*\.\s*requestAuthorization\b"),
+            None,
+        ),
+    ]
+
+    for label, pattern, param_name in specs:
+        for m in pattern.finditer(src):
+            line_no = src[: m.start()].count("\n") + 1
+            tail = src[m.end() :]
+            closure_header: str | None = None
+
+            if src[m.end() - 1] == "(":
+                open_paren = m.end() - 1
+                close_paren = find_matching_delimiter(src, open_paren, "(", ")")
+                arg_text = src[open_paren + 1 : close_paren]
+                after_paren = src[close_paren + 1 :]
+                trailing = re.match(r"\s*\{([^\n]*)", after_paren)
+                if trailing:
+                    closure_header = trailing.group(1)
+                elif param_name:
+                    labeled = re.search(rf"\b{param_name}\s*:\s*\{{([^\n]*)", arg_text)
+                    if labeled:
+                        closure_header = labeled.group(1)
+            else:
+                direct = re.match(r"\s*(?:\(\s*)?\{([^\n]*)", tail)
+                if direct:
+                    closure_header = direct.group(1)
+
+            if closure_header is not None and "@Sendable" not in closure_header:
+                violations.append(
+                    f"{rel}:{line_no}: {label} must be `@Sendable` "
+                    "(background delivery triggers Swift 6 @MainActor isolation SIGTRAP)"
+                )
+
+    return violations
 
 
 def run_static_audit(root: Path = SOURCES) -> list[str]:
@@ -129,16 +194,9 @@ def run_static_audit(root: Path = SOURCES) -> list[str]:
                 "(creates retain cycle and UAF risk on invalidation; use a dedicated delegate helper)"
             )
 
-        # 3. ASWebAuthenticationSession completion handler must be @Sendable
-        #    (AuthenticationServices can deliver callbacks off the main queue; inheriting @MainActor traps in Swift 6)
-        for m in re.finditer(r"\bASWebAuthenticationSession\s*\([^)]*\)\s*\{([^\n]*)", src):
-            header = m.group(1)
-            if "@Sendable" not in header:
-                line_no = src[: m.start()].count("\n") + 1
-                violations.append(
-                    f"{rel}:{line_no}: ASWebAuthenticationSession completion handler must be `@Sendable` "
-                    "(background delivery triggers Swift 6 @MainActor isolation SIGTRAP)"
-                )
+        # 3. Non-@Sendable Objective-C callbacks delivered off the main queue
+        #    (Background delivery traps with Swift 6 @MainActor isolation SIGTRAP)
+        violations.extend(_check_background_objc_callbacks(src, rel))
 
         # 4. @unchecked Sendable class with unsynchronized stored var
         for m in re.finditer(
