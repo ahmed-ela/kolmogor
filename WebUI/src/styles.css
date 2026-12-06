@@ -263,8 +263,19 @@ pre, code, .mono { font-family: ui-monospace, "SFMono-Regular", Menlo, monospace
 .conversation-scroll { min-height: 0; flex: 1; overflow-y: auto; overscroll-behavior: contain; }
 .conversation-content { width: 100%; max-width: var(--conversation-max-width); min-height: 100%; margin: 0 auto; padding: 32px var(--conversation-inline-padding) 22px; }
 .message-row { min-width: 0; margin: 0 0 24px; }
-.user-message { position: relative; display: flex; width: fit-content; max-width: 85%; margin: 0 0 28px auto; }
+.user-message { position: relative; display: flex; flex-direction: column; align-items: flex-end; gap: 6px; width: fit-content; max-width: 85%; margin: 0 0 28px auto; }
 .user-bubble { margin: 0; min-height: 38px; max-width: 100%; padding: 11px 15px; border: 0; border-radius: 10px; background: var(--surface-subtle); color: var(--text); font-size: var(--ui-text-size); font-weight: 400; line-height: 1.65; text-align: left; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
+.user-images-grid { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; max-width: 100%; }
+.user-image-thumb-btn { padding: 0; border: 1px solid var(--border); border-radius: 10px; background: var(--surface-subtle); overflow: hidden; cursor: zoom-in; line-height: 0; transition: border-color .14s ease, transform .14s ease; }
+.user-image-thumb-btn:hover { border-color: var(--border-strong); }
+.user-image-thumb-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.user-images-grid.single .user-image-thumb { display: block; max-width: min(320px, 100%); max-height: 260px; width: auto; height: auto; object-fit: cover; }
+.user-images-grid.multi .user-image-thumb { display: block; width: 136px; height: 136px; object-fit: cover; }
+.chat-image-lightbox { position: fixed; inset: 0; z-index: 1200; display: flex; align-items: center; justify-content: center; padding: 24px; background: rgba(0, 0, 0, 0.72); backdrop-filter: blur(4px); }
+.chat-image-lightbox-card { display: flex; flex-direction: column; max-width: min(92vw, 1120px); max-height: 90vh; border-radius: 12px; border: 1px solid var(--border-strong); background: var(--bg); box-shadow: 0 24px 64px rgba(0, 0, 0, 0.45); overflow: hidden; }
+.chat-image-lightbox-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 12px; border-bottom: 1px solid var(--border); }
+.chat-image-lightbox-title { font-size: 12px; font-weight: 500; color: var(--text-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chat-image-lightbox-img { display: block; max-width: min(90vw, 1100px); max-height: calc(90vh - 48px); width: auto; height: auto; object-fit: contain; background: var(--surface-subtle); }
 .message-actions { position: absolute; top: 100%; display: flex; align-items: center; gap: 6px; height: 26px; opacity: 0; pointer-events: none; }
 .user-message .message-actions { right: 0; }
 .assistant-message .message-actions { left: 0; }
@@ -278,7 +289,7 @@ pre, code, .mono { font-family: ui-monospace, "SFMono-Regular", Menlo, monospace
 .assistant-copy :where(p, ul, ol, blockquote, pre, .response-table, hr) { margin: 0 0 12px; }
 .assistant-copy > :first-child { margin-top: 0; }
 .assistant-copy > :last-child { margin-bottom: 0; }
-.assistant-copy .chat-image-preview { display: block; max-width: 100%; max-height: 520px; width: auto; height: auto; margin: 6px 0; border-radius: 8px; border: 1px solid var(--border); background: var(--surface-subtle); object-fit: contain; }
+.assistant-copy .chat-image-preview { display: block; max-width: 100%; max-height: 520px; width: auto; height: auto; margin: 6px 0; border-radius: 8px; border: 1px solid var(--border); background: var(--surface-subtle); object-fit: contain; cursor: zoom-in; }
 .assistant-copy :where(h1, h2, h3, h4, h5, h6) { margin: 22px 0 8px; color: var(--text); font-weight: 600; line-height: 1.4; letter-spacing: -.2px; }
 .assistant-copy h1 { font-size: 20px; }
 .assistant-copy h2 { font-size: 17px; }

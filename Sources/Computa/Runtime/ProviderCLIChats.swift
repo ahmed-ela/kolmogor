@@ -611,8 +611,15 @@ actor ProviderCLIChats {
         }
         task.status = .running
         task.updatedAt = .now
-        let entryBody = image == nil ? prompt : prompt + "\n[Image]"
-        task.entries.append(.init(kind: .user, title: "You", body: entryBody, turnID: turnID))
+        let savedImage = image.flatMap { try? ChatImageStore.shared.save($0) }
+        let entryBody = (image == nil || savedImage != nil) ? prompt : prompt + "\n[Image]"
+        task.entries.append(.init(
+            kind: .user,
+            title: "You",
+            body: entryBody,
+            turnID: turnID,
+            images: savedImage.map { [$0] }
+        ))
         removeCrashToolsSidecar(for: id)
         try save(Record(task: task, session: session, defaultThinkingEffort: observedDefault, appliedThinkingEffort: thinkingEffort,
             replayPromptDigest: AgentMemorySnapshot.turnContext.map { AgentRestartStore.digest(prompt + $0) }))

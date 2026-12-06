@@ -470,7 +470,7 @@ private struct CodexWebView: NSViewRepresentable {
         configuration.preferences.isElementFullscreenEnabled = false
         configuration.defaultWebpagePreferences.allowsContentJavaScript = true
         configuration.setURLSchemeHandler(
-            WebUIResourceSchemeHandler(avatarStore: state.agentAvatarStore) { [weak state, weak windowTabs] taskID, entryID, path in
+            WebUIResourceSchemeHandler(avatarStore: state.agentAvatarStore, chatImageStore: state.chatImageStore) { [weak state, weak windowTabs] taskID, entryID, path in
                 guard let state, let windowTabs, !windowTabs.isClosed else { return nil }
                 return state.workspaceWindows.withWindow(windowTabs) {
                     guard let task = state.selectedTask, task.id == taskID,
@@ -1256,12 +1256,18 @@ actor WorkspacePNGReader {
 @MainActor
 private final class WebUIResourceSchemeHandler: NSObject, WKURLSchemeHandler {
     private let avatarStore: AgentAvatarStore
+    private let chatImageStore: ChatImageStore
 
     private let previewRoots: (String, String, String) -> [String]?
     private var pending: [ObjectIdentifier: Task<Void, Never>] = [:]
 
-    init(avatarStore: AgentAvatarStore, previewRoots: @escaping (String, String, String) -> [String]?) {
+    init(
+        avatarStore: AgentAvatarStore,
+        chatImageStore: ChatImageStore = .shared,
+        previewRoots: @escaping (String, String, String) -> [String]?
+    ) {
         self.avatarStore = avatarStore
+        self.chatImageStore = chatImageStore
         self.previewRoots = previewRoots
     }
 
@@ -1292,6 +1298,25 @@ private final class WebUIResourceSchemeHandler: NSObject, WKURLSchemeHandler {
                 return
             }
             let relativePath = String(url.path.drop(while: { $0 == "/" }))
+            if relativePath.hasPrefix(ChatImageStore.webPathPrefix) {
+                let filename = String(relativePath.dropFirst(ChatImageStore.webPathPrefix.count))
+                if let loaded = chatImageStore.data(forFilename: filename) {
+                    let response = URLResponse(
+                        url: url,
+                        mimeType: loaded.mimeType,
+                        expectedContentLength: loaded.data.count,
+                        textEncodingName: nil
+                    )
+                    urlSchemeTask.didReceive(response)
+                    urlSchemeTask.didReceive(loaded.data)
+                    urlSchemeTask.didFinish()
+                    return
+                }
+                urlSchemeTask.didFailWithError(
+                    CocoaError(.fileNoSuchFile, userInfo: [NSURLErrorKey: url])
+                )
+                return
+            }
             if relativePath.hasPrefix(AgentAvatarStore.webPathPrefix) {
                 let filename = String(relativePath.dropFirst(AgentAvatarStore.webPathPrefix.count))
                 if let data = avatarStore.data(forFilename: filename) {

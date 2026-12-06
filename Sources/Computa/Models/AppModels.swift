@@ -118,6 +118,7 @@ struct TimelineEntry: Identifiable, Hashable, Codable, Sendable {
     var workedForSeconds: TimeInterval?
     var fileChanges: [AgentFileChange]?
     var turnID: String?
+    var images: [TimelineImage]?
 
     init(
         id: String = UUID().uuidString,
@@ -131,7 +132,8 @@ struct TimelineEntry: Identifiable, Hashable, Codable, Sendable {
         activityGroupID: String? = nil,
         assistantPhase: String? = nil,
         fileChanges: [AgentFileChange]? = nil,
-        turnID: String? = nil
+        turnID: String? = nil,
+        images: [TimelineImage]? = nil
     ) {
         self.id = id
         self.kind = kind
@@ -145,6 +147,7 @@ struct TimelineEntry: Identifiable, Hashable, Codable, Sendable {
         self.assistantPhase = kind == .assistant ? Self.validAssistantPhase(assistantPhase) : nil
         self.fileChanges = fileChanges
         self.turnID = turnID
+        self.images = images?.isEmpty == false ? images : nil
     }
 
     static func validAssistantPhase(_ phase: String?) -> String? {

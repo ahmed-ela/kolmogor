@@ -173,7 +173,8 @@ extension AppState {
     func prepareCrossProviderModelSwitch(
         taskIndex index: Int,
         userText: String,
-        hasImage: Bool = false
+        hasImage: Bool = false,
+        firstUserImages: [TimelineImage]? = nil
     ) throws -> PreparedCrossProviderHandoff {
         let task = tasks[index]
         let taskID = task.id
@@ -237,7 +238,8 @@ extension AppState {
             localID: newBackendID,
             supersededThreadIDs: superseded,
             priorEntries: priorEntries,
-            firstUserDisplayBody: hasImage ? userText + "\n[Image]" : userText,
+            firstUserDisplayBody: (hasImage && firstUserImages?.isEmpty != false) ? userText + "\n[Image]" : userText,
+            firstUserImages: firstUserImages?.isEmpty == false ? firstUserImages : nil,
             firstUserWireDigest: ModelSwitchHandoff.digest(wirePrompt),
             pendingSourceThreadID: existingRecord?.pendingSourceThreadID ?? previousThreadID ?? taskID,
             previousRecordID: existingRecord?.pendingSourceThreadID == nil ? existingRecord?.localID : existingRecord?.previousRecordID,
@@ -295,6 +297,10 @@ extension AppState {
             if body.hasPrefix(ModelSwitchHandoff.startMarker)
                 || ModelSwitchHandoff.digest(body) == record.firstUserWireDigest {
                 task.entries[firstUserIdx].body = record.firstUserDisplayBody
+                if let savedImages = record.firstUserImages, !savedImages.isEmpty,
+                   task.entries[firstUserIdx].images?.isEmpty != false {
+                    task.entries[firstUserIdx].images = savedImages
+                }
             }
         }
 

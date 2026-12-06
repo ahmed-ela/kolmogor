@@ -12,6 +12,16 @@ struct RemoteSyncedActivityItem: Codable, Equatable, Sendable {
     var status: String? = nil
 }
 
+struct RemoteSyncedTurnImage: Codable, Equatable, Sendable {
+    let id: String
+    let mimeType: String
+    let filename: String?
+    let width: Int?
+    let height: Int?
+    let byteSize: Int?
+    let url: String?
+}
+
 struct RemoteSyncedTurn: Codable, Equatable, Sendable {
     let seq: Int?
     let request: String
@@ -27,6 +37,7 @@ struct RemoteSyncedTurn: Codable, Equatable, Sendable {
     var startedAt: Int64? = nil
     var workedForSeconds: Double? = nil
     var activity: [RemoteSyncedActivityItem]? = nil
+    var images: [RemoteSyncedTurnImage]? = nil
 }
 
 struct RemoteSyncedConversationSummary: Codable, Equatable, Sendable {
@@ -160,6 +171,7 @@ struct RemoteMirrorTurnStartPayload: Encodable, Sendable {
     var startedAt: Int64? = nil
     var workedForSeconds: Double? = nil
     var activity: [RemoteSyncedActivityItem]? = nil
+    var imageIds: [String]? = nil
 }
 
 struct RemoteMirrorTurnUpdatePayload: Encodable, Sendable {
@@ -185,6 +197,7 @@ struct RemoteBackfillTurnItem: Encodable, Sendable {
     var startedAt: Int64? = nil
     var workedForSeconds: Double? = nil
     var activity: [RemoteSyncedActivityItem]? = nil
+    var imageIds: [String]? = nil
 }
 
 struct RemoteBackfillPayload: Encodable, Sendable {
@@ -224,7 +237,8 @@ struct RemoteAgentSyncEvent: Equatable, Sendable {
             model: String?,
             source: String?,
             startedAt: Int64? = nil,
-            activity: [RemoteSyncedActivityItem]? = nil
+            activity: [RemoteSyncedActivityItem]? = nil,
+            images: [RemoteSyncedTurnImage]? = nil
         )
         case turnDelta(
             request: String,
@@ -245,7 +259,8 @@ struct RemoteAgentSyncEvent: Equatable, Sendable {
             source: String?,
             startedAt: Int64? = nil,
             workedForSeconds: Double? = nil,
-            activity: [RemoteSyncedActivityItem]? = nil
+            activity: [RemoteSyncedActivityItem]? = nil,
+            images: [RemoteSyncedTurnImage]? = nil
         )
         case chatUpdated(agentId: String?, chatId: String?)
         case queueUpdated(
@@ -284,6 +299,8 @@ protocol RemoteAgentSyncTransport: Sendable {
     func mirrorTurnStart(agentID: String, chatID: String, payload: RemoteMirrorTurnStartPayload) async throws
     func mirrorTurnUpdate(agentID: String, chatID: String, requestID: String, payload: RemoteMirrorTurnUpdatePayload) async throws
     func backfillTurns(agentID: String, chatID: String, payload: RemoteBackfillPayload) async throws
+    func uploadChatImage(data: Data, mimeType: String, filename: String, width: Int?, height: Int?) async throws -> RemoteSyncedTurnImage?
+    func downloadChatImage(imageID: String) async throws -> (data: Data, mimeType: String)?
 
     func openEventStream(
         sinceSeq: Int64,
@@ -295,6 +312,14 @@ protocol RemoteAgentSyncTransport: Sendable {
 extension RemoteAgentSyncTransport {
     func fetchConversation(agentID: String, chatID: String) async throws -> RemoteAgentConversationResponse {
         try await fetchConversation(agentID: agentID, chatID: chatID, before: nil)
+    }
+
+    func uploadChatImage(data: Data, mimeType: String, filename: String, width: Int?, height: Int?) async throws -> RemoteSyncedTurnImage? {
+        nil
+    }
+
+    func downloadChatImage(imageID: String) async throws -> (data: Data, mimeType: String)? {
+        nil
     }
 }
 
@@ -540,6 +565,35 @@ final class LiveRemoteAgentSyncTransport: RemoteAgentSyncTransport, @unchecked S
         )
     }
 
+    func uploadChatImage(data: Data, mimeType: String, filename: String, width: Int?, height: Int?) async throws -> RemoteSyncedTurnImage? {
+        struct Body: Encodable {
+            let mimeType: String
+            let dataBase64: String
+            let filename: String
+            let width: Int?
+            let height: Int?
+        }
+        return try await performJSON(
+            method: "POST",
+            path: "api/chats/images",
+            body: Body(
+                mimeType: mimeType,
+                dataBase64: data.base64EncodedString(),
+                filename: filename,
+                width: width,
+                height: height
+            )
+        )
+    }
+
+    func downloadChatImage(imageID: String) async throws -> (data: Data, mimeType: String)? {
+        let normalized = imageID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard UUID(uuidString: normalized) != nil else { return nil }
+        let data = try await performRaw(method: "GET", path: "api/chats/images/\(normalized)")
+        guard !data.isEmpty, let mime = ChatImageStore.detectMimeType(for: data) else { return nil }
+        return (data, mime)
+    }
+
     func openEventStream(
         sinceSeq: Int64,
         onFrame: @escaping @Sendable (RemoteAgentSyncFrame) -> Void,
@@ -610,6 +664,7 @@ final class LiveRemoteAgentSyncTransport: RemoteAgentSyncTransport, @unchecked S
             let startedAt: Int64?
             let workedForSeconds: Double?
             let activity: [RemoteSyncedActivityItem]?
+            let images: [RemoteSyncedTurnImage]?
             let queueKey: String?
             let paused: Bool?
             let updatedAtMs: Int64?
@@ -655,7 +710,8 @@ final class LiveRemoteAgentSyncTransport: RemoteAgentSyncTransport, @unchecked S
                         model: p?.model ?? p?.requestedModel,
                         source: p?.source,
                         startedAt: p?.startedAt,
-                        activity: p?.activity
+                        activity: p?.activity,
+                        images: p?.images
                     )
                 } else {
                     payload = .unknown
@@ -686,7 +742,8 @@ final class LiveRemoteAgentSyncTransport: RemoteAgentSyncTransport, @unchecked S
                         source: p?.source,
                         startedAt: p?.startedAt,
                         workedForSeconds: p?.workedForSeconds,
-                        activity: p?.activity
+                        activity: p?.activity,
+                        images: p?.images
                     )
                 } else {
                     payload = .unknown

@@ -24,6 +24,13 @@ export interface ToolSnapshot {
   duration?: number;
 }
 
+export interface EntryImageSnapshot {
+  id: string;
+  url: string;
+  mimeType: string;
+  filename?: string;
+}
+
 export interface EntrySnapshot {
   id: string;
   kind: 'user' | 'assistant' | 'reasoning' | 'tool' | 'system';
@@ -37,6 +44,7 @@ export interface EntrySnapshot {
   tool?: ToolSnapshot;
   turnID?: string;
   fileChanges?: AgentFileChange[];
+  images?: EntryImageSnapshot[];
 }
 
 export interface AgentFileChange {
