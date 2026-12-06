@@ -37,7 +37,10 @@ async function reply({ thread, prompt, context, image, tools, model }, publish =
   try {
     const agents = path.join(cwd, '.agents', 'agents');
     fs.mkdirSync(agents, { recursive: true });
-    fs.writeFileSync(path.join(agents, 'kolmogor-chat.md'), tools ? policy.replace('mcpServers: []','mcpServers: [kolmogor]') : policy);
+    // Keep mcpServers: [] in agent frontmatter so agy loads kolmogor-chat cleanly
+    // (blocking built-in tools and static MCP servers); session/new and session/resume
+    // attach the per-turn kolmogor MCP server directly via ACP.
+    fs.writeFileSync(path.join(agents, 'kolmogor-chat.md'), policy);
     proc = start('agy', ['acp', '--agent', 'kolmogor-chat'], {
       cwd,
       detached: true,

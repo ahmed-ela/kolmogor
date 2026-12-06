@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
 import { PassThrough, Writable } from 'node:stream';
 import { randomUUID } from 'node:crypto';
 import wrapper from '../gemini-chat.cjs';
@@ -99,4 +101,30 @@ test('a mismatched model, changed effort, permission request or interrupted comp
   assert.equal(blocked.calls.at(-1).result.outcome.outcome, 'cancelled');
   assert.deepEqual(blocked.events, []);
   assert.equal((await run({ stop: 'cancelled' }).done).status, 'failed');
+});
+
+test('Gemini keeps mcpServers: [] in kolmogor-chat.md when attaching per-turn ACP tools', async () => {
+  const calls = [];
+  let policyText = '';
+  const tools = {
+    names: ['terminal'],
+    spec: { command: process.execPath, args: ['/tmp/mcp-server.cjs', '/tmp/mcp-dir'] },
+    confirm: () => false,
+  };
+  const reply = await wrapper.reply(
+    { model, thread: null, prompt: 'hi', tools },
+    () => {},
+    (_cmd, args, opts) => {
+      assert.deepEqual(args, ['acp', '--agent', 'kolmogor-chat']);
+      policyText = readFileSync(path.join(opts.cwd, '.agents', 'agents', 'kolmogor-chat.md'), 'utf8');
+      return server(calls);
+    },
+  );
+  assert.equal(reply.status, 'completed');
+  assert.match(policyText, /^tools: \[\]$/m);
+  assert.match(policyText, /^mcpServers: \[\]$/m);
+  assert.doesNotMatch(policyText, /mcpServers:\s*\[kolmogor\]/);
+  assert.match(policyText, /^commandExecutionPolicy: off$/m);
+  assert.deepEqual(calls[1].params.mcpServers, [{ name: 'kolmogor', ...tools.spec, env: [] }]);
+  assert.deepEqual(calls[3].params.mcpServers, [{ name: 'kolmogor', ...tools.spec, env: [] }]);
 });
