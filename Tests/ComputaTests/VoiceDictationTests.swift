@@ -1,3 +1,4 @@
+import AVFoundation
 import Combine
 import Foundation
 import XCTest
@@ -308,6 +309,92 @@ final class VoiceDictationTests: XCTestCase {
         try? await Task.sleep(for: .milliseconds(350))
         XCTAssertNil(controller.snapshot.delivery)
         XCTAssertEqual(controller.snapshot.phase, .idle)
+    }
+
+    @MainActor
+    func testLiveTapBlockRunsSafelyOnBackgroundAudioQueueAndTriggersMaxDurationOnMainActor() async throws {
+        // Exercises the exact production AVAudioNodeTapBlock returned to a @MainActor caller
+        // on a non-main serial queue (matching AVFAudio's RealtimeMessenger.mServiceQueue).
+        // Under Swift 6, any @MainActor-isolated tap closure traps immediately with SIGTRAP.
+        for channelCount in [AVAudioChannelCount(1), AVAudioChannelCount(2), AVAudioChannelCount(4)] {
+            let inputFormat: AVAudioFormat
+            if channelCount > 2 {
+                let layout = try XCTUnwrap(AVAudioChannelLayout(
+                    layoutTag: kAudioChannelLayoutTag_DiscreteInOrder | channelCount
+                ))
+                inputFormat = AVAudioFormat(
+                    commonFormat: .pcmFormatFloat32,
+                    sampleRate: 48_000,
+                    interleaved: false,
+                    channelLayout: layout
+                )
+            } else {
+                inputFormat = try XCTUnwrap(AVAudioFormat(
+                    commonFormat: .pcmFormatFloat32,
+                    sampleRate: 48_000,
+                    channels: channelCount,
+                    interleaved: false
+                ))
+            }
+            let accumulator = VoiceAudioBuffer(sampleRate: 16_000, maxDurationSeconds: 1.0)
+            var maxDurationCalls = 0
+            var deliveredOnMainThread = false
+
+            let tapBlock = try LiveVoiceAudioRecorder.makeTapBlock(
+                inputFormat: inputFormat,
+                accumulator: accumulator,
+                onMaxDuration: {
+                    maxDurationCalls += 1
+                    deliveredOnMainThread = Thread.isMainThread
+                }
+            )
+
+            let frameCount: AVAudioFrameCount = 12_000 // 0.25s per callback at 48 kHz
+            let pcmBuffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: inputFormat, frameCapacity: frameCount))
+            pcmBuffer.frameLength = frameCount
+            let floatChannels = try XCTUnwrap(pcmBuffer.floatChannelData)
+            for ch in 0..<Int(channelCount) {
+                for frame in 0..<Int(frameCount) {
+                    let phase = 2.0 * Double.pi * 440.0 * Double(frame) / 48_000.0
+                    floatChannels[ch][frame] = Float(sin(phase) * 0.5)
+                }
+            }
+            let audioTime = AVAudioTime(sampleTime: 0, atRate: 48_000)
+
+            let audioQueue = DispatchQueue(label: "test.avfaudio.realtime-messenger.\(channelCount)")
+            final class Box: @unchecked Sendable {
+                let block: AVAudioNodeTapBlock
+                let buffer: AVAudioPCMBuffer
+                let time: AVAudioTime
+                init(block: @escaping AVAudioNodeTapBlock, buffer: AVAudioPCMBuffer, time: AVAudioTime) {
+                    self.block = block
+                    self.buffer = buffer
+                    self.time = time
+                }
+            }
+            let box = Box(block: tapBlock, buffer: pcmBuffer, time: audioTime)
+
+            await withCheckedContinuation { continuation in
+                audioQueue.async {
+                    XCTAssertFalse(Thread.isMainThread)
+                    // 5 × 0.25s = 1.25s > 1.0s maxDuration cap; must trigger onMaxDuration once.
+                    for _ in 0..<5 {
+                        box.block(box.buffer, box.time)
+                    }
+                    continuation.resume()
+                }
+            }
+
+            await waitUntil { maxDurationCalls == 1 }
+            XCTAssertTrue(deliveredOnMainThread)
+            XCTAssertEqual(maxDurationCalls, 1)
+
+            let snapshot = accumulator.snapshot()
+            XCTAssertEqual(snapshot.pcm16.count, 32_000, "Expected 1.0s cap at 16 kHz mono PCM16 for \(channelCount)ch")
+            XCTAssertGreaterThan(snapshot.peakLevel, 0.2, "Expected non-silent signal for \(channelCount)ch")
+            let wav = VoiceWAVEncoder.encode(pcm16Data: snapshot.pcm16)
+            XCTAssertEqual(wav.count, 44 + 32_000)
+        }
     }
 
     @MainActor

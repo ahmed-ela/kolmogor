@@ -80,6 +80,46 @@ final class BadActorHolder {
 """
         self.assertEqual(self.audit_snippet(src), [])
 
+    def test_catches_non_sendable_audio_and_speech_background_callbacks(self):
+        src = """
+@MainActor final class BadVoice {
+    func start(_ inputNode: AVAudioInputNode) {
+        inputNode.installTap(onBus: 0, bufferSize: 1024, format: inputNode.outputFormat(forBus: 0)) { buf, _ in
+            _ = buf
+        }
+        inputNode.installTap(onBus: 0, bufferSize: 1024, format: nil, block: { buf, _ in
+            _ = buf
+        })
+        AVCaptureDevice.requestAccess(for: .audio) { granted in
+            _ = granted
+        }
+        SFSpeechRecognizer.requestAuthorization { status in
+            _ = status
+        }
+    }
+}
+"""
+        violations = self.audit_snippet(src)
+        joined = "\n".join(violations)
+        self.assertEqual(len(violations), 4, joined)
+        self.assertIn("AVAudioNode.installTap block must be `@Sendable`", joined)
+        self.assertIn("AVCaptureDevice.requestAccess completion handler must be `@Sendable`", joined)
+        self.assertIn("SFSpeechRecognizer.requestAuthorization handler must be `@Sendable`", joined)
+
+    def test_allows_safe_audio_and_speech_callbacks(self):
+        src = """
+@MainActor final class GoodVoice {
+    func start(_ inputNode: AVAudioInputNode, _ tapBlock: @escaping AVAudioNodeTapBlock) async {
+        _ = await AVCaptureDevice.requestAccess(for: .audio)
+        inputNode.installTap(onBus: 0, bufferSize: 1024, format: inputNode.outputFormat(forBus: 0), block: tapBlock)
+        SFSpeechRecognizer.requestAuthorization { @Sendable status in
+            _ = status
+        }
+    }
+}
+"""
+        self.assertEqual(self.audit_snippet(src), [])
+
     def test_catches_banned_runtime_hazards(self):
         src = """
 nonisolated(unsafe) var globalState = 0

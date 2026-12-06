@@ -65,11 +65,11 @@ final class LiveVoiceAudioRecorder: VoiceAudioCapturing {
     }
 
     func requestAuthorization() async -> Bool {
-        await withCheckedContinuation { continuation in
-            AVCaptureDevice.requestAccess(for: .audio) { granted in
-                continuation.resume(returning: granted)
-            }
-        }
+        await Self.requestMicrophoneAccess()
+    }
+
+    nonisolated static func requestMicrophoneAccess() async -> Bool {
+        await AVCaptureDevice.requestAccess(for: .audio)
     }
 
     func start(
@@ -84,31 +84,17 @@ final class LiveVoiceAudioRecorder: VoiceAudioCapturing {
         guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
             throw Failure.invalidInputFormat
         }
-        guard let targetFormat = AVAudioFormat(
-            commonFormat: .pcmFormatInt16,
-            sampleRate: Double(VoiceWAVEncoder.targetSampleRate),
-            channels: AVAudioChannelCount(VoiceWAVEncoder.targetChannels),
-            interleaved: true
-        ), let converter = AVAudioConverter(from: inputFormat, to: targetFormat) else {
-            throw Failure.converterUnavailable
-        }
 
         let audioBuffer = VoiceAudioBuffer(
             sampleRate: VoiceWAVEncoder.targetSampleRate,
             maxDurationSeconds: maxDurationSeconds
         )
-        let maxReached = MaxDurationSignal()
-
-        inputNode.installTap(onBus: 0, bufferSize: 1024, format: inputFormat) { pcmBuffer, _ in
-            Self.processTapBuffer(
-                pcmBuffer,
-                converter: converter,
-                targetFormat: targetFormat,
-                accumulator: audioBuffer,
-                maxReached: maxReached,
-                onMaxDuration: onMaxDuration
-            )
-        }
+        let tapBlock = try Self.makeTapBlock(
+            inputFormat: inputFormat,
+            accumulator: audioBuffer,
+            onMaxDuration: onMaxDuration
+        )
+        inputNode.installTap(onBus: 0, bufferSize: 1024, format: inputFormat, block: tapBlock)
 
         engine.prepare()
         do {
@@ -123,7 +109,7 @@ final class LiveVoiceAudioRecorder: VoiceAudioCapturing {
         self.buffer = audioBuffer
         self.isRecording = true
 
-        let timer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak audioBuffer] _ in
+        let timer = Timer(timeInterval: 0.05, repeats: true) { @Sendable [weak audioBuffer] _ in
             guard let audioBuffer else { return }
             let level = audioBuffer.snapshot().latestLevel
             Task { @MainActor in
@@ -198,52 +184,165 @@ final class LiveVoiceAudioRecorder: VoiceAudioCapturing {
         }
     }
 
-    private nonisolated static func processTapBuffer(
-        _ inputBuffer: AVAudioPCMBuffer,
-        converter: AVAudioConverter,
-        targetFormat: AVAudioFormat,
-        accumulator: VoiceAudioBuffer,
-        maxReached: MaxDurationSignal,
-        onMaxDuration: @escaping @MainActor () -> Void
-    ) {
-        let ratio = targetFormat.sampleRate / inputBuffer.format.sampleRate
-        let outFrames = AVAudioFrameCount(max(1, Int(ceil(Double(inputBuffer.frameLength) * ratio)) + 16))
-        guard let outputBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outFrames) else {
-            return
-        }
+    private final class TapAudioConverter: @unchecked Sendable {
+        private let lock = NSLock()
+        private let converter: AVAudioConverter
+        private let targetFormat: AVAudioFormat
+        private let downmixToMonoFloatFormat: AVAudioFormat?
 
-        let oneShot = OneShotAudioInput(inputBuffer)
-        var conversionError: NSError?
-        let status = converter.convert(to: outputBuffer, error: &conversionError) { _, outStatus in
-            guard let next = oneShot.take() else {
-                outStatus.pointee = .noDataNow
+        init?(inputFormat: AVAudioFormat, targetFormat: AVAudioFormat) {
+            // CoreAudio's default channel matrix for >2-channel discrete layouts (USB audio
+            // interfaces, aggregate devices) outputs silence when converting straight to mono.
+            // Mix >2-channel float streams down to a standard mono float buffer before resampling.
+            if inputFormat.channelCount > 2,
+               inputFormat.commonFormat == .pcmFormatFloat32,
+               let monoFloat = AVAudioFormat(
+                   commonFormat: .pcmFormatFloat32,
+                   sampleRate: inputFormat.sampleRate,
+                   channels: 1,
+                   interleaved: false
+               ),
+               let monoConverter = AVAudioConverter(from: monoFloat, to: targetFormat) {
+                self.converter = monoConverter
+                self.targetFormat = targetFormat
+                self.downmixToMonoFloatFormat = monoFloat
+                return
+            }
+            if let direct = AVAudioConverter(from: inputFormat, to: targetFormat) {
+                self.converter = direct
+                self.targetFormat = targetFormat
+                self.downmixToMonoFloatFormat = nil
+                return
+            }
+            guard inputFormat.commonFormat == .pcmFormatFloat32,
+                  inputFormat.channelCount > 1,
+                  let monoFloat = AVAudioFormat(
+                      commonFormat: .pcmFormatFloat32,
+                      sampleRate: inputFormat.sampleRate,
+                      channels: 1,
+                      interleaved: false
+                  ),
+                  let monoConverter = AVAudioConverter(from: monoFloat, to: targetFormat) else {
                 return nil
             }
-            outStatus.pointee = .haveData
-            return next
-        }
-        guard conversionError == nil, status != .error, outputBuffer.frameLength > 0,
-              let channelData = outputBuffer.int16ChannelData else {
-            return
+            self.converter = monoConverter
+            self.targetFormat = targetFormat
+            self.downmixToMonoFloatFormat = monoFloat
         }
 
-        let frameCount = Int(outputBuffer.frameLength)
-        let samples = channelData[0]
-        var sumSquares: Double = 0
-        for index in 0..<frameCount {
-            let normalized = Double(samples[index]) / 32768.0
-            sumSquares += normalized * normalized
-        }
-        let rms = sqrt(sumSquares / Double(frameCount))
-        let decibels = rms > 1e-6 ? 20.0 * log10(rms) : -80.0
-        let perceptualLevel = Float(min(1.0, max(0.0, (decibels + 50.0) / 42.0)))
+        func convertToPCM16(_ inputBuffer: AVAudioPCMBuffer) -> (data: Data, perceptualLevel: Float)? {
+            lock.withLock {
+                guard inputBuffer.format.sampleRate > 0, inputBuffer.frameLength > 0 else {
+                    return nil
+                }
+                let sourceBuffer: AVAudioPCMBuffer
+                if let monoFormat = downmixToMonoFloatFormat {
+                    guard let channelData = inputBuffer.floatChannelData,
+                          let monoBuffer = AVAudioPCMBuffer(
+                              pcmFormat: monoFormat,
+                              frameCapacity: inputBuffer.frameLength
+                          ),
+                          let monoDst = monoBuffer.floatChannelData?[0] else {
+                        return nil
+                    }
+                    let count = Int(inputBuffer.frameLength)
+                    let channels = Int(inputBuffer.format.channelCount)
+                    let scale = 1.0 / Float(max(1, channels))
+                    if inputBuffer.format.isInterleaved {
+                        let src = channelData[0]
+                        for frame in 0..<count {
+                            var sum: Float = 0
+                            let base = frame * channels
+                            for ch in 0..<channels {
+                                sum += src[base + ch]
+                            }
+                            monoDst[frame] = sum * scale
+                        }
+                    } else {
+                        for frame in 0..<count {
+                            var sum: Float = 0
+                            for ch in 0..<channels {
+                                sum += channelData[ch][frame]
+                            }
+                            monoDst[frame] = sum * scale
+                        }
+                    }
+                    monoBuffer.frameLength = inputBuffer.frameLength
+                    sourceBuffer = monoBuffer
+                } else {
+                    sourceBuffer = inputBuffer
+                }
 
-        let pcmData = Data(bytes: samples, count: frameCount * MemoryLayout<Int16>.size)
-        let withinCap = accumulator.append(pcm16: pcmData, rmsLevel: perceptualLevel)
-        if !withinCap, maxReached.claim() {
-            Task { @MainActor in
-                onMaxDuration()
+                let ratio = targetFormat.sampleRate / sourceBuffer.format.sampleRate
+                let outFrames = AVAudioFrameCount(max(1, Int(ceil(Double(sourceBuffer.frameLength) * ratio)) + 16))
+                guard let outputBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outFrames) else {
+                    return nil
+                }
+
+                let oneShot = OneShotAudioInput(sourceBuffer)
+                var conversionError: NSError?
+                let status = converter.convert(to: outputBuffer, error: &conversionError) { _, outStatus in
+                    guard let next = oneShot.take() else {
+                        outStatus.pointee = .noDataNow
+                        return nil
+                    }
+                    outStatus.pointee = .haveData
+                    return next
+                }
+                guard conversionError == nil, status != .error, outputBuffer.frameLength > 0,
+                      let channelData = outputBuffer.int16ChannelData else {
+                    return nil
+                }
+
+                let frameCount = Int(outputBuffer.frameLength)
+                let samples = channelData[0]
+                var sumSquares: Double = 0
+                for index in 0..<frameCount {
+                    let normalized = Double(samples[index]) / 32768.0
+                    sumSquares += normalized * normalized
+                }
+                let rms = sqrt(sumSquares / Double(frameCount))
+                let decibels = rms > 1e-6 ? 20.0 * log10(rms) : -80.0
+                let perceptualLevel = Float(min(1.0, max(0.0, (decibels + 50.0) / 42.0)))
+                let pcmData = Data(bytes: samples, count: frameCount * MemoryLayout<Int16>.size)
+                return (pcmData, perceptualLevel)
             }
         }
+    }
+
+    /// Builds the AVAudioEngine tap closure completely outside `@MainActor` isolation.
+    /// AVFAudio invokes `AVAudioNodeTapBlock` on `RealtimeMessenger.mServiceQueue`; any
+    /// closure formed inside `@MainActor` for this non-`@Sendable` ObjC block traps with SIGTRAP.
+    nonisolated static func makeTapBlock(
+        inputFormat: AVAudioFormat,
+        accumulator: VoiceAudioBuffer,
+        onMaxDuration: @escaping @MainActor () -> Void
+    ) throws -> AVAudioNodeTapBlock {
+        guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
+            throw Failure.invalidInputFormat
+        }
+        guard let targetFormat = AVAudioFormat(
+            commonFormat: .pcmFormatInt16,
+            sampleRate: Double(VoiceWAVEncoder.targetSampleRate),
+            channels: AVAudioChannelCount(VoiceWAVEncoder.targetChannels),
+            interleaved: true
+        ), let converter = TapAudioConverter(inputFormat: inputFormat, targetFormat: targetFormat) else {
+            throw Failure.converterUnavailable
+        }
+
+        let maxReached = MaxDurationSignal()
+        let sendableTap: @Sendable (AVAudioPCMBuffer, AVAudioTime) -> Void = { pcmBuffer, _ in
+            guard let converted = converter.convertToPCM16(pcmBuffer) else { return }
+            let withinCap = accumulator.append(
+                pcm16: converted.data,
+                rmsLevel: converted.perceptualLevel
+            )
+            if !withinCap, maxReached.claim() {
+                Task { @MainActor in
+                    onMaxDuration()
+                }
+            }
+        }
+        return sendableTap
     }
 }
