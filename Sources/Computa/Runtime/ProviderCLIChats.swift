@@ -552,7 +552,8 @@ actor ProviderCLIChats {
         }
         task.status = .running
         task.updatedAt = .now
-        task.entries.append(.init(kind: .user, title: "You", body: image == nil ? prompt : prompt + "\n[Image]", turnID: turnID))
+        let entryBody = image == nil ? prompt : prompt + "\n[Image]"
+        task.entries.append(.init(kind: .user, title: "You", body: entryBody, turnID: turnID))
         try save(Record(task: task, session: session, defaultThinkingEffort: observedDefault, appliedThinkingEffort: thinkingEffort,
             replayPromptDigest: AgentMemorySnapshot.turnContext.map { AgentRestartStore.digest(prompt + $0) }))
         active[id]?.session = session
@@ -563,7 +564,7 @@ actor ProviderCLIChats {
         active[id]?.acceptingUpdates = true
         if image == nil, active[id]?.canLoadSession == true, restartStore != nil {
             active[id]?.crashReceipt = .init(threadID: id, turnID: turnID, model: modelID, accessMode: accessMode,
-                requestDigest: AgentRestartStore.digest(AgentRestartStore.originalRequest ?? prompt), cliProcessGroup: conn.processIdentifier)
+                requestDigest: AgentRestartStore.digest(AgentRestartStore.originalRequest ?? entryBody), cliProcessGroup: conn.processIdentifier)
             checkpointIfSettled(id)
         }
         publish(.taskThreadBound(taskID: id, threadID: id))
@@ -1185,7 +1186,7 @@ actor ProviderCLIChats {
             // A client that never acknowledges stays paused after its process exits.
             await withTaskGroup(of: Void.self) { group in
                 group.addTask { for await _ in stream { } }
-                group.addTask { try? await Task.sleep(for: .seconds(3)) }
+                group.addTask { try? await Task.sleep(for: .seconds(6)) }
                 await group.next()
                 group.cancelAll()
             }
