@@ -2,6 +2,16 @@ import { renderReply } from './reply-markdown.js';
 import { phoneUsage } from './usage.js';
 import { createMobileDictationController } from './voice-dictation.js';
 import { normalizeAvatarFile } from './avatar.js';
+import {
+  appendQueueItem,
+  editQueueItem,
+  moveQueueItem,
+  normalizeQueuePromptText,
+  queueBannerMessage,
+  queueItemStatusLabel,
+  removeQueueItem,
+  sanitizeSyncedQueueForWire,
+} from './queue.js';
 
 const $ = (id) => document.getElementById(id);
 const sourceName = (model) =>
@@ -99,6 +109,11 @@ export function openChats(account) {
   const phone = document.documentElement.dataset.ui === 'iphone';
   let workingRequest, pausePosting, pauseRequested = false;
   let queue = [], queueHeld = false;
+  let syncedQueue = { key: null, paused: false, updatedAtMs: 0, items: [] };
+  let queueExpanded = true;
+  let queueBusy = false;
+  let editingQueueId = null;
+  let editingQueueDraft = '';
   const sendButton = $('chat-send');
   const browserChoices = new Map();
   const browserPicker = $('chat-browser');
@@ -313,7 +328,12 @@ export function openChats(account) {
     picker.disabled = !historyReady || !catalog.length || sending || Boolean(retry && retry.prompt === input.value);
     $('retry-models').hidden = !visible || viewingArchived || !catalogError;
     const canPause = phone && working && workingSource !== 'mac' && Boolean(workingRequest) && !input.value.trim();
-    const enqueue = working || queue.length > 0;
+    const hasSyncedQueue = syncedQueue.items.length > 0;
+    const willQueueToSynced =
+      !viewingArchived &&
+      Boolean(selectedChatId) &&
+      ((working && workingSource === 'mac') || (!working && hasSyncedQueue && syncedQueue.paused));
+    const enqueue = working || queue.length > 0 || (hasSyncedQueue && syncedQueue.paused);
     const label = canPause ? 'Pause reply' : enqueue ? 'Queue message' : 'Send';
     input.placeholder = enqueue ? 'Queue a message' : 'Message';
     sendButton.type = canPause ? 'button' : 'submit';
@@ -325,7 +345,9 @@ export function openChats(account) {
     const dictating = Boolean(dictation?.isActive);
     sendButton.disabled = canPause
       ? pauseRequested || pausePosting === workingRequest
-      : sending || dictating || !historyReady || !picker.value || !input.value.trim() || viewingArchived;
+      : willQueueToSynced
+        ? sending || queueBusy || dictating || !input.value.trim() || viewingArchived
+        : sending || queueBusy || dictating || !historyReady || !picker.value || !input.value.trim() || viewingArchived;
     const micBtn = $('chat-mic');
     if (micBtn) micBtn.disabled = sending || viewingArchived || dictation?.state === 'starting' || dictation?.state === 'transcribing';
     input.readOnly = sending;
@@ -932,6 +954,11 @@ export function openChats(account) {
     $('chat-status').textContent = '';
     queue = [];
     queueHeld = false;
+    syncedQueue = { key: null, paused: false, updatedAtMs: 0, items: [] };
+    queueExpanded = true;
+    queueBusy = false;
+    editingQueueId = null;
+    editingQueueDraft = '';
     $('chat-queue').hidden = true;
     $('messages').replaceChildren();
     $('more-chats').hidden = true;
@@ -975,6 +1002,12 @@ export function openChats(account) {
           dot.title = agent.activeChat.workingSource === 'mac' ? 'Running on Mac' : 'Replying';
           titleRow.append(dot);
         }
+        if ((agent.activeChat?.queuedCount ?? 0) > 0) {
+          const qBadge = document.createElement('span');
+          qBadge.className = 'queue-pill';
+          qBadge.textContent = agent.activeChat.queuedCount + ' queued';
+          titleRow.append(qBadge);
+        }
 
         const previewEl = document.createElement('span');
         previewEl.className = 'row-preview';
@@ -1001,32 +1034,412 @@ export function openChats(account) {
     $('more-chats').hidden = true;
   }
 
-  function renderQueue(page) {
-    queue = page.queue ?? [];
-    queueHeld = Boolean(page.queueHeld);
-    $('chat-queue').hidden = !queue.length;
-    $('queue-heading').textContent = queueHeld ? 'Queue paused' : 'Queued';
-    $('resume-queue').hidden = !queueHeld;
-    $('queued-prompts').replaceChildren(
-      ...queue.map((item) => {
-        const li = document.createElement('li');
-        li.textContent = item.prompt;
-        return li;
-      }),
-    );
+  function updateAgentQueuedCount(agentId, count) {
+    const agent = agentId ? agentsMap.get(agentId) : null;
+    if (agent?.activeChat) {
+      agent.activeChat.queuedCount = Math.max(0, Number(count) || 0);
+    }
   }
 
-  $('resume-queue').onclick = async () => {
-    const chat = selectedChatId, first = queue[0]?.request, button = $('resume-queue');
-    if (!chat || !queueHeld || !first) return;
-    button.disabled = true;
+  async function persistSyncedQueue(nextItems, nextPaused) {
+    if (!selectedAgentId || !selectedChatId || viewingArchived) return false;
+    const targetAgentId = selectedAgentId;
+    const targetChatId = selectedChatId;
+    queueBusy = true;
+    renderQueue();
+    controls();
     try {
-      await api('/' + chat + '/queue/' + first + '/resume', {});
+      const paused = nextItems.length > 0 && Boolean(nextPaused);
+      const res = await agentApi('/' + targetAgentId + '/chats/' + targetChatId + '/queue', {
+        method: 'POST',
+        data: {
+          paused,
+          items: sanitizeSyncedQueueForWire(nextItems),
+        },
+      });
+      if (res.syncSeq) lastSyncSeq = Math.max(lastSyncSeq, res.syncSeq);
+      if (selectedAgentId === targetAgentId && selectedChatId === targetChatId) {
+        syncedQueue = res.syncedQueue ?? { key: syncedQueue.key, paused, updatedAtMs: Date.now(), items: nextItems };
+        if (editingQueueId && !syncedQueue.items.some((item) => item.id === editingQueueId)) {
+          editingQueueId = null;
+          editingQueueDraft = '';
+        }
+      }
+      updateAgentQueuedCount(targetAgentId, (res.syncedQueue?.items?.length ?? nextItems.length) + queue.length);
+      return true;
     } catch (err) {
-      if (chat === selectedChatId) $('chat-status').textContent = err.message;
+      if (selectedAgentId === targetAgentId && selectedChatId === targetChatId) {
+        $('chat-status').textContent = err.message || 'Could not update queue.';
+      }
+      return false;
     } finally {
-      button.disabled = false;
-      if (chat === selectedChatId) requestRefresh();
+      queueBusy = false;
+      renderQueue();
+      controls();
+    }
+  }
+
+  async function sendQueuedMessageNow(item, { unpauseAfter = false } = {}) {
+    if (!item || !selectedAgentId || !selectedChatId || viewingArchived || queueBusy || sending) return;
+    if (item.deliveryUncertain) {
+      $('chat-status').textContent = 'Review this message before resending — delivery was uncertain.';
+      return;
+    }
+    const targetAgentId = selectedAgentId;
+    const targetChatId = selectedChatId;
+    const modelToUse = item.model || picker.value || undefined;
+    if (!modelToUse) {
+      $('chat-status').textContent = 'Select a model before sending this queued message.';
+      return;
+    }
+    queueBusy = true;
+    sending = true;
+    renderQueue();
+    controls();
+    $('chat-status').textContent = 'Sending queued message…';
+    try {
+      const payload = {
+        prompt: item.text,
+        queue: true,
+        model: modelToUse,
+        profile: catalogProfile,
+        browserMode: catalogProfile === 'primary' ? 'model' : browserPicker.value,
+        request: crypto.randomUUID(),
+        source: phone ? 'phone' : 'server',
+      };
+      const result = await agentApi('/' + targetAgentId + '/messages', { method: 'POST', data: payload });
+      selectedChatId = result.id;
+      followReply = true;
+      const remaining = removeQueueItem(syncedQueue.items, item.id) ?? syncedQueue.items;
+      const nextPaused = unpauseAfter ? false : syncedQueue.paused;
+      const qRes = await agentApi('/' + targetAgentId + '/chats/' + selectedChatId + '/queue', {
+        method: 'POST',
+        data: {
+          paused: remaining.length > 0 && nextPaused,
+          items: sanitizeSyncedQueueForWire(remaining),
+        },
+      });
+      if (qRes.syncSeq) lastSyncSeq = Math.max(lastSyncSeq, qRes.syncSeq);
+      syncedQueue = qRes.syncedQueue ?? { key: syncedQueue.key, paused: remaining.length > 0 && nextPaused, updatedAtMs: Date.now(), items: remaining };
+      updateAgentQueuedCount(targetAgentId, syncedQueue.items.length + queue.length);
+      $('chat-status').textContent = 'Queued message sent.';
+    } catch (err) {
+      if (selectedAgentId === targetAgentId) $('chat-status').textContent = err.message || 'Could not send queued message.';
+    } finally {
+      sending = false;
+      queueBusy = false;
+      renderQueue();
+      controls();
+    }
+    await refresh();
+    schedule();
+  }
+
+  async function removeServerQueuedItem(requestId) {
+    if (!selectedAgentId || !selectedChatId || !requestId || queueBusy) return;
+    const targetAgentId = selectedAgentId;
+    const targetChatId = selectedChatId;
+    queueBusy = true;
+    renderQueue();
+    controls();
+    try {
+      const res = await agentApi('/' + targetAgentId + '/chats/' + targetChatId + '/prompt-queue/' + requestId, {
+        method: 'DELETE',
+      });
+      if (res.syncSeq) lastSyncSeq = Math.max(lastSyncSeq, res.syncSeq);
+      if (selectedAgentId === targetAgentId && selectedChatId === targetChatId) {
+        queue = res.queue ?? [];
+        queueHeld = Boolean(res.queueHeld);
+      }
+      updateAgentQueuedCount(targetAgentId, syncedQueue.items.length + queue.length);
+    } catch (err) {
+      if (selectedAgentId === targetAgentId) $('chat-status').textContent = err.message || 'Could not remove queued message.';
+    } finally {
+      queueBusy = false;
+      renderQueue();
+      controls();
+    }
+  }
+
+  function renderQueue(page) {
+    if (page) {
+      if (page.queue !== undefined) queue = page.queue ?? [];
+      if (page.queueHeld !== undefined) queueHeld = Boolean(page.queueHeld);
+      if (page.syncedQueue !== undefined) {
+        const sq = page.syncedQueue;
+        syncedQueue = {
+          key: sq?.key ?? syncedQueue.key,
+          paused: Boolean(sq?.paused),
+          updatedAtMs: Number(sq?.updatedAtMs ?? 0),
+          items: Array.isArray(sq?.items) ? sq.items : [],
+        };
+      }
+    }
+    const section = $('chat-queue');
+    const total = syncedQueue.items.length + queue.length;
+    const visible = selectedAgentId !== null && !viewingArchived && total > 0;
+    section.hidden = !visible;
+    if (!visible) return;
+
+    section.classList.toggle('is-paused', Boolean(syncedQueue.paused || queueHeld));
+    $('queue-heading').textContent = 'Up next';
+    $('queue-count').textContent = String(total);
+
+    const disclosure = $('queue-disclosure');
+    disclosure.setAttribute('aria-expanded', String(queueExpanded));
+    disclosure.setAttribute('aria-label', queueExpanded ? 'Collapse queue' : 'Expand queue');
+    disclosure.querySelector('use').setAttribute('href', queueExpanded ? '#i-down' : '#i-up');
+
+    const resumeBtn = $('resume-queue');
+    const pauseBtn = $('queue-toggle-pause');
+    if (queueHeld && queue.length > 0) {
+      resumeBtn.hidden = false;
+      resumeBtn.textContent = 'Resume queue';
+      resumeBtn.disabled = queueBusy || sending;
+      pauseBtn.hidden = true;
+    } else if (syncedQueue.items.length > 0 && syncedQueue.paused) {
+      resumeBtn.hidden = false;
+      resumeBtn.textContent = working ? 'Resume' : 'Start queued';
+      resumeBtn.disabled = queueBusy || sending;
+      pauseBtn.hidden = true;
+    } else if (syncedQueue.items.length > 0 && !syncedQueue.paused) {
+      resumeBtn.hidden = true;
+      pauseBtn.hidden = false;
+      pauseBtn.textContent = 'Pause';
+      pauseBtn.disabled = queueBusy || sending;
+    } else {
+      resumeBtn.hidden = true;
+      pauseBtn.hidden = true;
+    }
+
+    const banner = $('queue-banner');
+    const bannerText = queueBannerMessage({
+      items: syncedQueue.items,
+      paused: syncedQueue.paused,
+      serverQueue: queue,
+      queueHeld,
+      working,
+      workingSource,
+    });
+    banner.hidden = !bannerText;
+    banner.textContent = bannerText;
+
+    const listEl = $('queued-prompts');
+    listEl.hidden = !queueExpanded;
+    if (!queueExpanded) return;
+
+    const rowsOut = [];
+    syncedQueue.items.forEach((item, index) => {
+      const li = document.createElement('li');
+      li.className = 'queue-row' + (item.status === 'failed' ? ' is-failed' : '');
+      li.dataset.queueId = item.id;
+
+      if (editingQueueId === item.id) {
+        const editWrap = document.createElement('div');
+        editWrap.className = 'queue-edit';
+        const ta = document.createElement('textarea');
+        ta.className = 'textarea queue-edit-input';
+        ta.rows = 2;
+        ta.value = editingQueueDraft;
+        ta.setAttribute('aria-label', 'Edit queued message');
+        ta.oninput = () => {
+          editingQueueDraft = ta.value;
+          saveBtn.disabled = queueBusy || !normalizeQueuePromptText(editingQueueDraft);
+        };
+        const actions = document.createElement('div');
+        actions.className = 'queue-edit-actions';
+        const cancelBtn = document.createElement('button');
+        cancelBtn.type = 'button';
+        cancelBtn.className = 'btn queue-mini-btn';
+        cancelBtn.dataset.variant = 'ghost';
+        cancelBtn.textContent = 'Cancel';
+        cancelBtn.onclick = () => {
+          editingQueueId = null;
+          editingQueueDraft = '';
+          renderQueue();
+        };
+        const saveBtn = document.createElement('button');
+        saveBtn.type = 'button';
+        saveBtn.className = 'btn queue-mini-btn primary';
+        saveBtn.dataset.variant = 'primary';
+        saveBtn.textContent = 'Save';
+        saveBtn.disabled = queueBusy || !normalizeQueuePromptText(editingQueueDraft);
+        saveBtn.onclick = async () => {
+          try {
+            const nextItems = editQueueItem(syncedQueue.items, item.id, editingQueueDraft);
+            if (!nextItems) return;
+            editingQueueId = null;
+            editingQueueDraft = '';
+            await persistSyncedQueue(nextItems, syncedQueue.paused);
+          } catch (err) {
+            $('chat-status').textContent = err.message;
+          }
+        };
+        actions.append(cancelBtn, saveBtn);
+        editWrap.append(ta, actions);
+        li.append(editWrap);
+        rowsOut.push(li);
+        return;
+      }
+
+      const copy = document.createElement('div');
+      copy.className = 'queue-row-copy';
+      const textEl = document.createElement('span');
+      textEl.className = 'queue-row-text';
+      textEl.textContent = item.text;
+      const meta = document.createElement('span');
+      meta.className = 'queue-row-status' + (item.status === 'failed' ? ' is-error' : '');
+      meta.textContent = queueItemStatusLabel(item);
+      copy.append(textEl, meta);
+      if (item.error) {
+        const errEl = document.createElement('span');
+        errEl.className = 'queue-row-error';
+        errEl.textContent = item.error;
+        copy.append(errEl);
+      }
+
+      const controlsWrap = document.createElement('div');
+      controlsWrap.className = 'queue-row-actions';
+
+      if (!working && !item.deliveryUncertain) {
+        const sendBtn = document.createElement('button');
+        sendBtn.type = 'button';
+        sendBtn.className = 'btn queue-mini-btn';
+        sendBtn.dataset.variant = 'outline';
+        sendBtn.disabled = queueBusy || sending || (!item.model && !picker.value);
+        sendBtn.setAttribute('aria-label', 'Send queued message now');
+        sendBtn.append(icon('play'), document.createTextNode('Send'));
+        sendBtn.onclick = () => void sendQueuedMessageNow(item);
+        controlsWrap.append(sendBtn);
+      }
+
+      const editBtn = document.createElement('button');
+      editBtn.type = 'button';
+      editBtn.className = 'btn icon-button queue-icon-btn';
+      editBtn.dataset.variant = 'ghost';
+      editBtn.disabled = queueBusy || sending;
+      editBtn.setAttribute('aria-label', 'Edit queued message');
+      editBtn.title = 'Edit';
+      editBtn.append(icon('edit'));
+      editBtn.onclick = () => {
+        editingQueueId = item.id;
+        editingQueueDraft = item.text;
+        renderQueue();
+      };
+
+      const upBtn = document.createElement('button');
+      upBtn.type = 'button';
+      upBtn.className = 'btn icon-button queue-icon-btn';
+      upBtn.dataset.variant = 'ghost';
+      upBtn.disabled = queueBusy || sending || index === 0;
+      upBtn.setAttribute('aria-label', 'Move queued message up');
+      upBtn.title = 'Move up';
+      upBtn.append(icon('up'));
+      upBtn.onclick = () => {
+        const nextItems = moveQueueItem(syncedQueue.items, item.id, -1);
+        if (nextItems) void persistSyncedQueue(nextItems, syncedQueue.paused);
+      };
+
+      const downBtn = document.createElement('button');
+      downBtn.type = 'button';
+      downBtn.className = 'btn icon-button queue-icon-btn';
+      downBtn.dataset.variant = 'ghost';
+      downBtn.disabled = queueBusy || sending || index === syncedQueue.items.length - 1;
+      downBtn.setAttribute('aria-label', 'Move queued message down');
+      downBtn.title = 'Move down';
+      downBtn.append(icon('down'));
+      downBtn.onclick = () => {
+        const nextItems = moveQueueItem(syncedQueue.items, item.id, 1);
+        if (nextItems) void persistSyncedQueue(nextItems, syncedQueue.paused);
+      };
+
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'btn icon-button queue-icon-btn queue-del-btn';
+      delBtn.dataset.variant = 'ghost';
+      delBtn.disabled = queueBusy || sending;
+      delBtn.setAttribute('aria-label', 'Remove queued message');
+      delBtn.title = 'Remove';
+      delBtn.append(icon('trash'));
+      delBtn.onclick = () => {
+        const nextItems = removeQueueItem(syncedQueue.items, item.id);
+        if (nextItems) void persistSyncedQueue(nextItems, syncedQueue.paused);
+      };
+
+      controlsWrap.append(editBtn, upBtn, downBtn, delBtn);
+      li.append(copy, controlsWrap);
+      rowsOut.push(li);
+    });
+
+    for (const item of queue) {
+      const li = document.createElement('li');
+      li.className = 'queue-row queue-row-server';
+      const copy = document.createElement('div');
+      copy.className = 'queue-row-copy';
+      const textEl = document.createElement('span');
+      textEl.className = 'queue-row-text';
+      textEl.textContent = item.prompt;
+      const meta = document.createElement('span');
+      meta.className = 'queue-row-status';
+      meta.textContent = 'Queued on server';
+      copy.append(textEl, meta);
+
+      const controlsWrap = document.createElement('div');
+      controlsWrap.className = 'queue-row-actions';
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'btn icon-button queue-icon-btn queue-del-btn';
+      delBtn.dataset.variant = 'ghost';
+      delBtn.disabled = queueBusy || sending;
+      delBtn.setAttribute('aria-label', 'Remove server queued message');
+      delBtn.title = 'Remove';
+      delBtn.append(icon('trash'));
+      delBtn.onclick = () => void removeServerQueuedItem(item.request);
+      controlsWrap.append(delBtn);
+      li.append(copy, controlsWrap);
+      rowsOut.push(li);
+    }
+
+    listEl.replaceChildren(...rowsOut);
+  }
+
+  $('queue-disclosure').onclick = () => {
+    queueExpanded = !queueExpanded;
+    renderQueue();
+  };
+
+  $('queue-toggle-pause').onclick = () => {
+    if (syncedQueue.items.length === 0 || queueBusy || sending) return;
+    void persistSyncedQueue(syncedQueue.items, !syncedQueue.paused);
+  };
+
+  $('resume-queue').onclick = async () => {
+    if (queueBusy || sending) return;
+    if (queueHeld && queue.length > 0) {
+      const chat = selectedChatId, first = queue[0]?.request, button = $('resume-queue');
+      if (!chat || !first) return;
+      button.disabled = true;
+      try {
+        await api('/' + chat + '/queue/' + first + '/resume', {});
+      } catch (err) {
+        if (chat === selectedChatId) $('chat-status').textContent = err.message;
+      } finally {
+        button.disabled = false;
+        if (chat === selectedChatId) requestRefresh();
+      }
+      return;
+    }
+    if (syncedQueue.items.length > 0 && syncedQueue.paused) {
+      if (working) {
+        await persistSyncedQueue(syncedQueue.items, false);
+      } else {
+        const nextSendable = syncedQueue.items.find((item) => !item.deliveryUncertain);
+        if (nextSendable) {
+          await sendQueuedMessageNow(nextSendable, { unpauseAfter: true });
+        } else {
+          $('chat-status').textContent = 'Review uncertain queued messages before sending.';
+        }
+      }
     }
   };
 
@@ -1283,9 +1696,16 @@ export function openChats(account) {
         }
         rows.set(row.seq, row);
       }
-      if (JSON.stringify(queue) !== JSON.stringify(page.queue ?? []) || queueHeld !== Boolean(page.queueHeld)) {
+      const incomingSynced = page.syncedQueue ?? { key: selectedChatId, paused: false, updatedAtMs: 0, items: [] };
+      const queueChanged =
+        JSON.stringify(queue) !== JSON.stringify(page.queue ?? []) ||
+        queueHeld !== Boolean(page.queueHeld) ||
+        JSON.stringify(syncedQueue) !== JSON.stringify(incomingSynced);
+      if (queueChanged) {
         renderQueue(page);
         changed = true;
+      } else {
+        renderQueue();
       }
       if (!older) savedBrowserMode = page.browserMode ?? 'model';
       const latestTurn = incoming.at(-1);
@@ -1462,6 +1882,33 @@ export function openChats(account) {
       return;
     }
 
+    if (kind === 'queue_updated' && payload) {
+      if (agentId && typeof payload.queuedCount === 'number') {
+        updateAgentQueuedCount(agentId, payload.queuedCount);
+        if (!selectedAgentId) renderList();
+      }
+      const matchesSelected =
+        selectedAgentId === agentId &&
+        (selectedChatId === chatId || (payload.queueKey && selectedChatId === payload.queueKey));
+      if (matchesSelected) {
+        syncedQueue = {
+          key: payload.queueKey ?? syncedQueue.key,
+          paused: Boolean(payload.paused),
+          updatedAtMs: Number(payload.updatedAtMs ?? Date.now()),
+          items: Array.isArray(payload.items) ? payload.items : [],
+        };
+        if (Array.isArray(payload.serverQueue)) queue = payload.serverQueue;
+        if (typeof payload.queueHeld === 'boolean') queueHeld = payload.queueHeld;
+        if (editingQueueId && !syncedQueue.items.some((item) => item.id === editingQueueId)) {
+          editingQueueId = null;
+          editingQueueDraft = '';
+        }
+        renderQueue();
+        controls();
+      }
+      return;
+    }
+
     if (kind === 'chat_updated') {
       if (selectedAgentId === agentId && selectedChatId === chatId && payload?.reordered) {
         rows.clear();
@@ -1567,6 +2014,31 @@ export function openChats(account) {
     event.preventDefault();
     const prompt = $('chat-input').value;
     if (sendButton.type !== 'submit' || sendButton.disabled || !prompt.trim() || !selectedAgentId || viewingArchived) return;
+
+    // When Mac is actively replying or the synced queue is paused with pending items,
+    // append directly to the server-synced queue so both Mobile and Mac stay in lockstep.
+    const queueToSynced =
+      Boolean(selectedChatId) &&
+      ((working && workingSource === 'mac') || (!working && syncedQueue.items.length > 0 && syncedQueue.paused));
+    if (queueToSynced) {
+      try {
+        const nextItems = appendQueueItem(syncedQueue.items, prompt, { model: picker.value || null });
+        const ok = await persistSyncedQueue(nextItems, syncedQueue.paused);
+        if (ok) {
+          const prevKey = selectedChatId || selectedAgentId;
+          drafts.delete(prevKey);
+          input.value = '';
+          sizeInput();
+          queueExpanded = true;
+          renderQueue();
+          $('chat-status').textContent = 'Added to queue.';
+        }
+      } catch (err) {
+        $('chat-status').textContent = err.message || 'Could not queue message.';
+      }
+      return;
+    }
+
     if (!retry || retry.prompt !== prompt) {
       retry = {
         prompt,

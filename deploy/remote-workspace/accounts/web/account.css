@@ -221,10 +221,179 @@ a, .text-button { color: var(--accent); }
 #provider-account-form:not([hidden]) { display: grid; gap: .5rem; }
 
 
-#chat-queue { margin-block-start: 1rem; }
-#queue-heading { font-size: .875rem; font-weight: 600; }
-#queued-prompts { padding-inline-start: 1.5rem; list-style: decimal; }
-#queued-prompts li { padding-block: .2rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+#chat-queue {
+  flex: none;
+  width: 100%;
+  max-width: 650px;
+  margin: 0 auto 4px;
+  padding: 8px var(--pad) 0;
+}
+.prompt-queue > .queue-header,
+.prompt-queue > .queue-banner,
+.prompt-queue > .queue-list {
+  background: var(--surface);
+  border-inline: 1px solid var(--line);
+}
+.prompt-queue {
+  display: grid;
+}
+.queue-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px 6px 12px;
+  border: 1px solid var(--line);
+  border-radius: 14px 14px 0 0;
+}
+.prompt-queue:has(.queue-list[hidden]):has(.queue-banner[hidden]) .queue-header {
+  border-radius: 14px;
+}
+.queue-title-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+#queue-heading { font-size: .88rem; font-weight: 650; }
+.queue-count {
+  display: inline-grid;
+  place-items: center;
+  min-width: 22px;
+  height: 22px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--tint);
+  color: var(--accent);
+  font-size: .78rem;
+  font-weight: 700;
+}
+.queue-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.queue-action-btn {
+  min-height: 34px;
+  min-width: auto;
+  padding: 4px 10px;
+  font-size: .82rem;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--page);
+}
+.queue-disclosure {
+  width: 34px;
+  height: 34px;
+  min-width: 34px;
+  min-height: 34px;
+  background: transparent;
+  color: var(--secondary);
+}
+.queue-disclosure svg { width: 17px; height: 17px; }
+.queue-banner {
+  padding: 6px 12px;
+  font-size: .82rem;
+  color: var(--secondary);
+  border-bottom: 1px solid var(--line);
+}
+.prompt-queue:has(.queue-list[hidden]) .queue-banner {
+  border-radius: 0 0 14px 14px;
+}
+.queue-list {
+  display: grid;
+  max-height: min(30vh, 210px);
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+  border-bottom: 1px solid var(--line);
+  border-radius: 0 0 14px 14px;
+}
+.queue-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 8px 8px 12px;
+  border-top: 1px solid var(--line);
+}
+.queue-row:first-child { border-top: 0; }
+.queue-row-copy {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+.queue-row-text {
+  font-size: .9rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.queue-row-status {
+  font-size: .76rem;
+  color: var(--secondary);
+}
+.queue-row-status.is-error { color: #c62828; font-weight: 600; }
+.queue-row-error { font-size: .78rem; color: #c62828; overflow-wrap: anywhere; }
+@media (prefers-color-scheme: dark) {
+  .queue-row-status.is-error, .queue-row-error { color: #ff8a80; }
+}
+.queue-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+.queue-mini-btn {
+  min-height: 32px;
+  min-width: auto;
+  padding: 4px 8px;
+  gap: 4px;
+  font-size: .78rem;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--page);
+}
+.queue-mini-btn svg { width: 12px; height: 12px; }
+.queue-icon-btn {
+  width: 32px;
+  height: 32px;
+  min-width: 32px;
+  min-height: 32px;
+  padding: 0;
+  background: transparent;
+  color: var(--secondary);
+  border-radius: 8px;
+}
+.queue-icon-btn svg { width: 15px; height: 15px; }
+.queue-del-btn { color: #c62828; }
+@media (prefers-color-scheme: dark) {
+  .queue-del-btn { color: #ff8a80; }
+}
+.queue-edit { display: grid; gap: 6px; width: 100%; }
+.queue-edit-input {
+  width: 100%;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 8px 10px;
+  background: var(--page);
+  color: var(--ink);
+  font-size: max(16px, .92rem);
+  resize: vertical;
+}
+.queue-edit-actions { display: flex; justify-content: flex-end; gap: 6px; }
+.queue-pill {
+  flex: none;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--tint);
+  color: var(--accent);
+  font-size: .74rem;
+  font-weight: 650;
+}
 #chat-send.enqueue { width: auto; padding-inline: .85rem; }
 #chat-send.enqueue svg { display: none; }
 

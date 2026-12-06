@@ -14,6 +14,17 @@ import {
   isValidAvatarDataUrl,
   normalizeAvatarFile,
 } from '../web/avatar.js';
+import {
+  MAX_QUEUE_ITEMS,
+  normalizeQueuePromptText,
+  appendQueueItem,
+  editQueueItem,
+  moveQueueItem,
+  removeQueueItem,
+  queueItemStatusLabel,
+  queueBannerMessage,
+  sanitizeSyncedQueueForWire,
+} from '../web/queue.js';
 
 const origin = 'https://accounts.example.invalid';
 const host = new URL(origin).host;
@@ -653,4 +664,172 @@ test('mobile PFP create, update, removal propagate over SSE and mobile UI serves
   assert.match(html.body, /id="agent-avatar-file"/);
   assert.match(html.body, /id="agent-avatar-remove"/);
   assert.match(html.body, /id="draft-agent-avatar"/);
+});
+
+test('mobile queue helpers normalize, append, edit, reorder, remove, and render status/banners', () => {
+  assert.equal(normalizeQueuePromptText('   '), null);
+  assert.equal(normalizeQueuePromptText('  Ship mobile queue  '), 'Ship mobile queue');
+
+  let items = appendQueueItem([], 'First follow-up', { id: 'q1', model: 'gpt-5.4' });
+  items = appendQueueItem(items, 'Second follow-up', { id: 'q2' });
+  assert.equal(items.length, 2);
+  assert.equal(items[0].model, 'gpt-5.4');
+  assert.equal(items[1].status, 'queued');
+
+  // Reorder down/up and bounds checks
+  assert.equal(moveQueueItem(items, 'q1', -1), null);
+  const reordered = moveQueueItem(items, 'q1', 1);
+  assert.deepEqual(
+    reordered.map((x) => x.id),
+    ['q2', 'q1'],
+  );
+
+  // Edit clears non-uncertain failure back to queued
+  const failedItems = [
+    { id: 'q1', text: 'Broken', status: 'failed', error: 'Transient error', deliveryUncertain: false },
+    { id: 'q2', text: 'Uncertain', status: 'failed', error: 'Restarted', deliveryUncertain: true },
+  ];
+  const edited = editQueueItem(failedItems, 'q1', 'Fixed prompt');
+  assert.equal(edited[0].text, 'Fixed prompt');
+  assert.equal(edited[0].status, 'queued');
+  assert.equal(edited[0].error, null);
+  assert.equal(queueItemStatusLabel(edited[0]), 'Queued');
+  assert.equal(queueItemStatusLabel(edited[1]), 'Delivery uncertain');
+
+  // Banners prioritize held > uncertain > failed > paused > mac-working
+  assert.match(queueBannerMessage({ items: edited, paused: true, queueHeld: true }), /Server queue is paused/i);
+  assert.match(queueBannerMessage({ items: edited, paused: true }), /Delivery is uncertain/i);
+  assert.match(queueBannerMessage({ items: [items[0]], paused: false, working: true, workingSource: 'mac' }), /Synced with Mac/i);
+
+  // Remove and wire sanitization
+  const afterRemove = removeQueueItem(reordered, 'q2');
+  assert.deepEqual(
+    sanitizeSyncedQueueForWire(afterRemove),
+    [{ id: 'q1', text: 'First follow-up', status: 'queued', error: null, deliveryUncertain: false, model: 'gpt-5.4' }],
+  );
+
+  // Enforces MAX_QUEUE_ITEMS cap
+  const full = Array.from({ length: MAX_QUEUE_ITEMS }, (_, i) => ({ id: 'id-' + i, text: 'msg ' + i, status: 'queued' }));
+  assert.throws(() => appendQueueItem(full, 'overflow'), /32 queued messages/i);
+});
+
+test('mobile queue endpoints resolve client_alias, broadcast live queue_updated SSE, and delete server queue items', async (t) => {
+  const { accounts, api, request, signIn, openSSE } = await fixture(t);
+  const cookie = await signIn('mobile-queue');
+  const sse = openSSE(cookie);
+  await sse.ready;
+  t.after(() => sse.close());
+
+  // 1. Create an agent and bind a model-switched client_alias (just like Mac does)
+  const created = await api(cookie, '/api/agents', {
+    method: 'POST',
+    jsonBody: { name: 'Queue Agent', clientId: 'mac-client-1' },
+  });
+  assert.equal(created.status, 201);
+  const agentId = created.json.agent.id;
+  const chatId = created.json.agent.activeChatId;
+  const aliasId = randomUUID();
+  const rebind = await api(cookie, `/api/agents/${agentId}/chats/${chatId}/rebind`, {
+    method: 'POST',
+    jsonBody: { aliasId, clientId: 'mac-client-1' },
+  });
+  assert.equal(rebind.status, 200);
+
+  // 2. Mac pushes a synced queue under its active aliasId via /api/chats/:alias/queue with X-Kolmogor-Client-ID
+  const macPush = await api(cookie, `/api/chats/${aliasId}/queue`, {
+    method: 'POST',
+    headers: { 'x-kolmogor-client-id': 'mac-client-1' },
+    jsonBody: {
+      paused: true,
+      updatedAtMs: 1000,
+      items: [
+        { id: 'mac-q1', text: 'Deploy staging', status: 'queued' },
+        { id: 'mac-q2', text: 'Run smoke tests', status: 'queued' },
+      ],
+    },
+  });
+  assert.equal(macPush.status, 200);
+
+  // SSE receives live queue_updated with canonical chatId, alias queueKey, originClientId, and queuedCount
+  const macEv = await sse.waitFor(
+    (e) => e.event === 'sync' && e.data.kind === 'queue_updated' && e.data.chatId === chatId && e.data.payload.items.length === 2,
+  );
+  assert.equal(macEv.data.originClientId, 'mac-client-1');
+  assert.equal(macEv.data.payload.queueKey, aliasId);
+  assert.equal(macEv.data.payload.paused, true);
+  assert.equal(macEv.data.payload.queuedCount, 2);
+
+  // GET /api/agents reports activeChat.queuedCount == 2 and conversation read returns syncedQueue
+  const listed = await api(cookie, '/api/agents');
+  assert.equal(listed.status, 200);
+  const listedAgent = listed.json.agents.find((a) => a.id === agentId);
+  assert.equal(listedAgent.activeChat.queuedCount, 2);
+
+  const convo = await api(cookie, `/api/agents/${agentId}/chats/${chatId}`);
+  assert.equal(convo.status, 200);
+  assert.equal(convo.json.chat.syncedQueue.key, aliasId);
+  assert.equal(convo.json.chat.syncedQueue.items.length, 2);
+
+  // 3. Mobile edits, reorders, and unpauses via POST /api/agents/:agentId/chats/:chatId/queue
+  const mobileEdit = await api(cookie, `/api/agents/${agentId}/chats/${chatId}/queue`, {
+    method: 'POST',
+    jsonBody: {
+      clientId: 'web-phone-1',
+      paused: false,
+      items: [
+        { id: 'mac-q2', text: 'Run smoke tests first', status: 'queued' },
+        { id: 'mob-q3', text: 'Notify team', status: 'queued' },
+      ],
+    },
+  });
+  assert.equal(mobileEdit.status, 200);
+  assert.equal(mobileEdit.json.syncedQueue.key, aliasId);
+  assert.equal(mobileEdit.json.syncedQueue.paused, false);
+  assert.deepEqual(
+    mobileEdit.json.syncedQueue.items.map((x) => x.text),
+    ['Run smoke tests first', 'Notify team'],
+  );
+
+  // Mac's GET /api/chats/queues sees the updated queue immediately under aliasId
+  const queuesForMac = await api(cookie, '/api/chats/queues');
+  assert.equal(queuesForMac.status, 200);
+  assert.equal(queuesForMac.json.queues[aliasId].paused, false);
+  assert.equal(queuesForMac.json.queues[aliasId].items[0].text, 'Run smoke tests first');
+
+  // SSE also broadcasts mobile's edit with originClientId = web-phone-1
+  const mobEv = await sse.waitFor(
+    (e) => e.event === 'sync' && e.data.kind === 'queue_updated' && e.data.originClientId === 'web-phone-1',
+  );
+  assert.equal(mobEv.data.payload.paused, false);
+  assert.equal(mobEv.data.payload.items[1].id, 'mob-q3');
+
+  // 4. Seed a server-side workspace_prompt_queue row and delete it via DELETE /prompt-queue/:request
+  const owner = workspaceFor('mobile-queue');
+  const reqId = randomUUID();
+  accounts.db
+    .prepare('INSERT INTO workspace_prompt_queue(owner, chat, position, request, fingerprint, prompt, model) VALUES(?,?,1,?,?,?,?)')
+    .run(owner, chatId, reqId, 'fp-server-queue-1', 'Server queued prompt', 'gpt-5.4');
+  accounts.db.prepare('UPDATE workspace_chats SET queue_held=1 WHERE owner=? AND id=?').run(owner, chatId);
+
+  const qRead = await api(cookie, `/api/agents/${agentId}/chats/${chatId}/queue`);
+  assert.equal(qRead.status, 200);
+  assert.equal(qRead.json.queue.length, 1);
+  assert.equal(qRead.json.queueHeld, true);
+
+  const qDel = await api(cookie, `/api/agents/${agentId}/chats/${chatId}/prompt-queue/${reqId}`, {
+    method: 'DELETE',
+  });
+  assert.equal(qDel.status, 200);
+  assert.equal(qDel.json.removed, true);
+  assert.equal(qDel.json.queue.length, 0);
+  assert.equal(qDel.json.queueHeld, false);
+
+  // 5. Mobile UI HTML exposes the docked Up next queue panel controls
+  const html = await request('/', { headers: { cookie, 'user-agent': 'KolmogorIOS/1.0' } });
+  assert.equal(html.status, 200);
+  assert.match(html.body, /id="chat-queue"/);
+  assert.match(html.body, /id="queue-count"/);
+  assert.match(html.body, /id="queue-toggle-pause"/);
+  assert.match(html.body, /id="resume-queue"/);
+  assert.match(html.body, /id="queue-disclosure"/);
 });

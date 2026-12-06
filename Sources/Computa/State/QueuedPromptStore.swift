@@ -275,6 +275,13 @@ struct QueuedPromptStore: Sendable {
 protocol WorkspaceQueueSyncTransport: Sendable {
     func fetchQueues() async throws -> [String: QueuedPromptStore.TaskQueue]
     func syncQueue(chatID: String, queue: QueuedPromptStore.TaskQueue) async throws
+    func syncQueue(chatID: String, queue: QueuedPromptStore.TaskQueue, clientID: String?) async throws
+}
+
+extension WorkspaceQueueSyncTransport {
+    func syncQueue(chatID: String, queue: QueuedPromptStore.TaskQueue, clientID: String?) async throws {
+        try await syncQueue(chatID: chatID, queue: queue)
+    }
 }
 
 enum WorkspaceQueueSyncError: Error, Equatable {
@@ -401,6 +408,10 @@ final class RemoteWorkspaceQueueTransport: WorkspaceQueueSyncTransport, @uncheck
     }
 
     func syncQueue(chatID: String, queue: QueuedPromptStore.TaskQueue) async throws {
+        try await syncQueue(chatID: chatID, queue: queue, clientID: nil)
+    }
+
+    func syncQueue(chatID: String, queue: QueuedPromptStore.TaskQueue, clientID: String?) async throws {
         guard let uuid = UUID(uuidString: chatID) else { return }
         let cookie = try await requireCookie()
         var hasUncertain = false
@@ -455,6 +466,9 @@ final class RemoteWorkspaceQueueTransport: WorkspaceQueueSyncTransport, @uncheck
         request.setValue(cookie, forHTTPHeaderField: "Cookie")
         request.setValue(originHeader(), forHTTPHeaderField: "Origin")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if let clientID, !clientID.isEmpty {
+            request.setValue(clientID, forHTTPHeaderField: "X-Kolmogor-Client-ID")
+        }
         request.httpBody = try JSONEncoder().encode(body)
 
         let (_, response): (Data, URLResponse)

@@ -489,6 +489,20 @@ extension AppState {
                     }
                 }
 
+            case .queueUpdated(let chatId, let queueKey, let paused, let updatedAtMs, let items):
+                let matchedTaskID = findLocalTask(
+                    agentID: event.agentId,
+                    chatID: chatId,
+                    aliasID: queueKey
+                ).map { tasks[$0].id }
+                applyRemoteQueueUpdate(
+                    taskID: matchedTaskID,
+                    queueKey: queueKey,
+                    paused: paused,
+                    updatedAtMs: updatedAtMs,
+                    items: items
+                )
+
             case .unknown:
                 break
             }

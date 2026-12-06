@@ -1085,4 +1085,158 @@ final class RemoteAgentSyncTests: XCTestCase {
         )))
         XCTAssertNil(state.workspaceTabs.agent(for: localTask)?.avatarFile, "Live avatar removal from Mobile must clear Mac's local avatar")
     }
+
+    @MainActor
+    func testLiveQueueUpdatedWebSocketFrameSyncsWithMacQueueAndRespectsSafetyInvariants() throws {
+        let agentUUID = UUID()
+        let agentID = agentUUID.uuidString.lowercased()
+        let chatID = UUID().uuidString.lowercased()
+        let aliasID = UUID().uuidString.lowercased()
+
+        let queueDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("MobileQueueSyncTests-\(UUID().uuidString)/private-queue", isDirectory: true)
+        let queueStore = QueuedPromptStore(fileURL: queueDir.appendingPathComponent("queues.json"))
+
+        // Start task as .running (Mac actively replying) with a model-switched runtimeThreadID == aliasID
+        let localTask = AgentTask(
+            id: chatID,
+            runtimeThreadID: aliasID,
+            title: "Queue Agent",
+            summary: "Working",
+            status: .running,
+            updatedAt: .now,
+            workspace: "/tmp",
+            model: "gpt-5.4",
+            entries: [
+                TimelineEntry(id: UUID().uuidString, kind: .user, title: "You", body: "Start build")
+            ]
+        )
+        let transport = MockAgentSyncTransport(agents: [], syncSeq: 20)
+        let state = AppState(
+            tasks: [localTask],
+            runtime: nil,
+            preferences: makePreferences(),
+            queuedPromptStore: queueStore,
+            agentSyncTransport: transport,
+            syncedAgentLocalStore: makeTempStore(),
+            workspaceAccount: makeTestAccountController()
+        )
+        state.workspaceTabs.setAgent(
+            SavedWorkspace.Agent(id: agentUUID, name: "Queue Agent", instructions: ""),
+            for: localTask
+        )
+
+        // 1. Decode a live WebSocket queue_updated frame from Mobile while Mac is busy
+        let mobileFrameJSON = """
+        {
+          "type": "event",
+          "seq": 21,
+          "kind": "queue_updated",
+          "agentId": "\(agentID)",
+          "chatId": "\(chatID)",
+          "originClientId": "web-phone-1",
+          "payload": {
+            "agentId": "\(agentID)",
+            "chatId": "\(chatID)",
+            "queueKey": "\(aliasID)",
+            "paused": false,
+            "updatedAtMs": 5000,
+            "items": [
+              { "id": "mob-1", "text": "Run tests after build", "status": "queued", "error": null, "deliveryUncertain": false, "model": "gpt-5.4" },
+              { "id": "mob-2", "text": "Publish release", "status": "queued", "error": null, "deliveryUncertain": false }
+            ],
+            "queuedCount": 2
+          }
+        }
+        """
+        let decoded = try XCTUnwrap(LiveRemoteAgentSyncTransport.decodeFrame(from: mobileFrameJSON))
+        state.handleRemoteSyncFrame(decoded)
+
+        XCTAssertEqual(state.queuedPrompts[chatID]?.map(\.text), ["Run tests after build", "Publish release"])
+        XCTAssertFalse(
+            state.pausedQueueTaskIDs.contains(chatID),
+            "Unpaused mobile queue update while Mac is busy must remain unpaused so Mac drains automatically when its turn finishes"
+        )
+        let persisted = try queueStore.load()
+        XCTAssertEqual(persisted[aliasID]?.prompts.map(\.id), ["mob-1", "mob-2"])
+        XCTAssertEqual(persisted[aliasID]?.updatedAtMs, 5000)
+
+        // 2. Stale timestamp must be ignored
+        state.handleRemoteSyncFrame(.event(RemoteAgentSyncEvent(
+            seq: 22,
+            kind: "queue_updated",
+            agentId: agentID,
+            chatId: chatID,
+            request: nil,
+            originClientId: "web-phone-1",
+            payload: .queueUpdated(
+                chatId: chatID,
+                queueKey: aliasID,
+                paused: true,
+                updatedAtMs: 4000,
+                items: [RemoteSyncedQueueItem(id: "old", text: "Stale item", status: "queued", error: nil, deliveryUncertain: false, model: nil)]
+            )
+        )))
+        XCTAssertEqual(state.queuedPrompts[chatID]?.map(\.id), ["mob-1", "mob-2"])
+
+        // 3. Self-echo from Mac's own clientID must be ignored
+        state.handleRemoteSyncFrame(.event(RemoteAgentSyncEvent(
+            seq: 23,
+            kind: "queue_updated",
+            agentId: agentID,
+            chatId: chatID,
+            request: nil,
+            originClientId: transport.clientID,
+            payload: .queueUpdated(
+                chatId: chatID,
+                queueKey: aliasID,
+                paused: true,
+                updatedAtMs: 9000,
+                items: []
+            )
+        )))
+        XCTAssertEqual(state.queuedPrompts[chatID]?.map(\.id), ["mob-1", "mob-2"])
+
+        // 4. When Mac task is idle, a newer remote non-empty queue stays safely paused
+        state.tasks[0].status = .completed
+        state.handleRemoteSyncFrame(.event(RemoteAgentSyncEvent(
+            seq: 24,
+            kind: "queue_updated",
+            agentId: agentID,
+            chatId: chatID,
+            request: nil,
+            originClientId: "web-phone-1",
+            payload: .queueUpdated(
+                chatId: chatID,
+                queueKey: aliasID,
+                paused: false,
+                updatedAtMs: 6000,
+                items: [RemoteSyncedQueueItem(id: "mob-2", text: "Publish release edited", status: "queued", error: nil, deliveryUncertain: false, model: nil)]
+            )
+        )))
+        XCTAssertEqual(state.queuedPrompts[chatID]?.map(\.text), ["Publish release edited"])
+        XCTAssertTrue(
+            state.pausedQueueTaskIDs.contains(chatID),
+            "Non-empty remote queue update on an idle Mac task must stay safely paused until explicitly dispatched"
+        )
+
+        // 5. Clearing the queue on Mobile clears Mac's local queue and paused set
+        state.handleRemoteSyncFrame(.event(RemoteAgentSyncEvent(
+            seq: 25,
+            kind: "queue_updated",
+            agentId: agentID,
+            chatId: chatID,
+            request: nil,
+            originClientId: "web-phone-1",
+            payload: .queueUpdated(
+                chatId: chatID,
+                queueKey: aliasID,
+                paused: false,
+                updatedAtMs: 7000,
+                items: []
+            )
+        )))
+        XCTAssertTrue(state.queuedPrompts[chatID, default: []].isEmpty)
+        XCTAssertFalse(state.pausedQueueTaskIDs.contains(chatID))
+    }
 }

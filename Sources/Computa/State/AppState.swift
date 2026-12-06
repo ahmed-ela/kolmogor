@@ -4413,7 +4413,11 @@ final class AppState {
                   let latest = self.persistedQueueRecords[canonicalKey],
                   !latest.prompts.contains(where: { $0.status == .sending }) else { return }
             do {
-                try await transport.syncQueue(chatID: canonicalKey, queue: latest.forWorkspaceSync)
+                try await transport.syncQueue(
+                    chatID: canonicalKey,
+                    queue: latest.forWorkspaceSync,
+                    clientID: self.agentSyncTransport?.clientID
+                )
             } catch is CancellationError {
                 return
             } catch WorkspaceQueueSyncError.signedOut, WorkspaceQueueSyncError.sessionExpired {
@@ -4487,6 +4491,99 @@ final class AppState {
         for key in keysToPush {
             scheduleServerQueueSync(canonicalKey: key)
         }
+    }
+
+    func applyRemoteQueueUpdate(
+        taskID: AgentTask.ID?,
+        queueKey: String,
+        paused remotePaused: Bool,
+        updatedAtMs: Int64,
+        items: [RemoteSyncedQueueItem]
+    ) {
+        guard !isShuttingDown else { return }
+        let canonicalRemoteKey = QueuedPromptStore.canonicalKey(queueKey)
+        let matchedTask = taskID.flatMap { id in tasks.first(where: { $0.id == id }) }
+            ?? canonicalRemoteKey.flatMap { remoteKey in
+                tasks.first(where: { QueuedPromptStore.canonicalKey($0.runtimeThreadID ?? $0.id) == remoteKey })
+            }
+        guard let key = matchedTask.flatMap({ QueuedPromptStore.canonicalKey($0.runtimeThreadID ?? $0.id) })
+            ?? canonicalRemoteKey else { return }
+
+        let localRecord = persistedQueueRecords[key]
+        // Remote clients have a text-only projection; do not clobber a local queue
+        // that owns an image attachment or is awaiting restart turn review.
+        if localRecord?.prompts.contains(where: { $0.imageAttachment != nil }) == true
+            || localRecord?.needsTurnReview == true {
+            return
+        }
+        if let matchedTask,
+           dispatchingQueueTaskIDs.contains(matchedTask.id)
+            || steeringTaskIDs.contains(matchedTask.id)
+            || queueRecoveryPhase(for: matchedTask.id) != nil
+            || queuedPrompts[matchedTask.id]?.contains(where: { $0.status == .sending || $0.status == .editing }) == true {
+            return
+        }
+        let localUpdated = localRecord?.updatedAtMs ?? 0
+        guard updatedAtMs > localUpdated else { return }
+
+        var seenIDs = Set<String>()
+        var prompts: [QueuedPrompt] = []
+        prompts.reserveCapacity(min(items.count, QueuedPromptStore.maximumItemsPerTask))
+        for item in items where prompts.count < QueuedPromptStore.maximumItemsPerTask {
+            let trimmed = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !item.id.isEmpty, item.id.utf8.count <= 128,
+                  seenIDs.insert(item.id).inserted,
+                  !trimmed.isEmpty, trimmed.utf8.count <= QueuedPromptStore.maximumPromptBytes else {
+                continue
+            }
+            var prompt = QueuedPrompt(id: item.id, text: trimmed)
+            prompt.status = item.status == "failed" ? .failed : .queued
+            if let error = item.error, !error.isEmpty {
+                if error.utf8.count <= QueuedPromptStore.maximumErrorBytes {
+                    prompt.error = error
+                } else {
+                    var truncated = ""
+                    var byteCount = 0
+                    for scalar in error.unicodeScalars {
+                        let scalarBytes = scalar.utf8.count
+                        if byteCount + scalarBytes > QueuedPromptStore.maximumErrorBytes { break }
+                        truncated.unicodeScalars.append(scalar)
+                        byteCount += scalarBytes
+                    }
+                    prompt.error = truncated
+                }
+            }
+            prompt.deliveryUncertain = item.deliveryUncertain == true ? true : (prompt.status == .failed ? false : nil)
+            prompts.append(prompt)
+        }
+
+        let hasUncertain = prompts.contains { $0.status == .failed || $0.deliveryUncertain == true }
+        let taskIsBusy = matchedTask.map { isBusy(taskID: $0.id) } ?? false
+        // While Mac is actively running a turn, honor remote unpause so mobile-queued
+        // follow-ups drain automatically once the turn completes. When idle, keep
+        // non-empty remotely updated queues paused until explicitly started.
+        let effectivePaused = !prompts.isEmpty && (remotePaused || hasUncertain || !taskIsBusy)
+
+        persistedQueueRecords[key] = QueuedPromptStore.TaskQueue(
+            prompts: prompts,
+            paused: effectivePaused,
+            updatedAtMs: updatedAtMs
+        )
+        if let matchedTask {
+            if prompts.isEmpty {
+                queuedPrompts.removeValue(forKey: matchedTask.id)
+                pausedQueueTaskIDs.remove(matchedTask.id)
+            } else {
+                queuedPrompts[matchedTask.id] = prompts
+                if effectivePaused {
+                    pausedQueueTaskIDs.insert(matchedTask.id)
+                } else {
+                    pausedQueueTaskIDs.remove(matchedTask.id)
+                }
+            }
+        }
+        persistedQueueRecords = QueuedPromptStore.pruned(persistedQueueRecords)
+        writePersistedQueueStore()
     }
 
     func startRemoteQueueSync() {
