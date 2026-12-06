@@ -3,7 +3,7 @@ import { validRecipient } from './imessage.mjs';
 import { isContactsTool, validContactsAction } from './apple-contacts.mjs';
 
 const names = new Map([
-  ['connections', []], ['terminal', ['command']], ['browser_tabs', []],
+  ['connections', []], ['terminal', ['command']], ['dev_terminal', ['command']], ['deploy_status', []], ['browser_tabs', []],
   ['imessage_send', ['recipient','text']], ['imessage_status', []],
   ['browser_open', ['url']], ['browser_read', ['tab','url']],
   ['browser_enter_identifier', ['tab','url','ref']],
@@ -121,7 +121,7 @@ export class WorkspaceActions {
         update('failed');
         return {receipt:{ok:false,output:'The screenshot expired before dispatch. Get a fresh screenshot.'}};
       }
-      const ownerScoped = ['terminal','imessage_send','imessage_status'].includes(action.tool) || isContactsTool(action.tool);
+      const ownerScoped = ['terminal','dev_terminal','deploy_status','imessage_send','imessage_status'].includes(action.tool) || isContactsTool(action.tool);
       const target = action.tool.startsWith('browser_') ? browser.workspace ?? profileWorkspace : ownerScoped ? owner : profileWorkspace;
       const canChoose = ['browser_read','browser_choose_account'].includes(action.tool) && browser.googleEmail;
       if (action.tool==='browser_resend_sms') {

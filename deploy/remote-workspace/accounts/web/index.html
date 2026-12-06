@@ -27,6 +27,7 @@
       <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v3"/></symbol>
       <symbol id="i-edit" viewBox="0 0 24 24"><path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></symbol>
       <symbol id="i-play" viewBox="0 0 24 24"><polygon points="6 4 20 12 6 20 6 4" fill="currentColor" stroke="none"/></symbol>
+      <symbol id="i-image" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2.5"/><circle cx="8.5" cy="9.5" r="1.5" fill="currentColor" stroke="none"/><path d="m21 15.5-4.8-4.8a1.2 1.2 0 0 0-1.7 0L7 18.2"/></symbol>
       <symbol id="i-brand" viewBox="0 0 1024 1024"><g fill="currentColor" stroke="none"><path d="M512 208C537 319 573 355 684 380C573 405 537 441 512 552C487 441 451 405 340 380C451 355 487 319 512 208ZM684 474C702 554 728 580 808 598C728 616 702 642 684 722C666 642 640 616 560 598C640 580 666 554 684 474ZM348 548C362 611 383 632 446 646C383 660 362 681 348 744C334 681 313 660 250 646C313 632 334 611 348 548Z"/></g></symbol>
     </svg>
     <main>
@@ -172,6 +173,15 @@
             </div>
             <div class="browser-display" role="region" aria-label="Website view" hidden></div>
           </dialog>
+          <dialog id="image-lightbox" class="image-lightbox" aria-labelledby="image-lightbox-title">
+            <header>
+              <h2 id="image-lightbox-title">Image</h2>
+              <form method="dialog"><button class="btn" data-variant="outline">Close</button></form>
+            </header>
+            <div class="image-lightbox-body">
+              <img id="image-lightbox-img" alt="" />
+            </div>
+          </dialog>
           <p id="chat-sign-in-result" role="status" hidden></p>
           <p id="chat-status" role="status"></p>
           <section id="chat-queue" class="prompt-queue" aria-labelledby="queue-heading" hidden>
@@ -198,9 +208,12 @@
               <span id="dictation-label" class="dictation-label"></span>
               <button type="button" id="dictation-cancel" class="btn icon-button dictation-cancel" aria-label="Cancel dictation" title="Cancel dictation" data-variant="ghost"><svg aria-hidden="true"><use href="#i-close"/></svg></button>
             </div>
+            <div id="chat-attachments" class="composer-attachments" hidden role="list" aria-label="Attached images"></div>
+            <input id="chat-image-input" type="file" accept="image/*" multiple hidden />
             <div class="composer">
+              <button type="button" id="chat-attach" aria-label="Attach images" title="Attach images" class="btn icon-button attach-button" data-variant="ghost"><svg aria-hidden="true"><use href="#i-image"/></svg></button>
               <label class="sr-only" for="chat-input">Message</label>
-              <textarea id="chat-input" placeholder="Message" rows="1" required class="textarea"></textarea>
+              <textarea id="chat-input" placeholder="Message" rows="1" class="textarea"></textarea>
               <button type="button" id="chat-mic" aria-label="Dictate message" title="Dictate message" class="btn icon-button mic-button" data-variant="ghost"><svg aria-hidden="true"><use href="#i-mic"/></svg></button>
               <button id="chat-send" aria-label="Send" title="Send" class="btn"><svg aria-hidden="true"><use href="#i-send"/></svg><span hidden>Queue</span></button>
             </div>

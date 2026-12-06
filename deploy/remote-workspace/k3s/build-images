@@ -19,3 +19,6 @@ podman save --format oci-archive -o "$out/accounts.oci" localhost/kolmogor-accou
 
 podman build -f ./Dockerfile.broker -t localhost/kolmogor-broker:v1 .
 podman save --format oci-archive -o "$out/broker.oci" localhost/kolmogor-broker:v1
+
+podman build -f ./Dockerfile.dev -t localhost/kolmogor-dev:v1 .
+podman save --format oci-archive -o "$out/dev.oci" localhost/kolmogor-dev:v1

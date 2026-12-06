@@ -45,7 +45,7 @@ function failureStatus(error) {
   }
 }
 
-async function reply({ thread, prompt, context, image, tools, model, operation, expectedEmail }, start = launch, publish = output, signal) {
+async function reply({ thread, prompt, context, image, images, tools, model, operation, expectedEmail }, start = launch, publish = output, signal) {
   const proc = start(tools);
   const stop = () => {
     if (proc.pid && proc.exitCode === null && proc.signalCode === null) {
@@ -128,6 +128,12 @@ async function reply({ thread, prompt, context, image, tools, model, operation, 
             proc.stdin.end();
           } else {
             const params = {threadId:session, input:[...(context ? [{type:'text',text:context}] : []),{type:'text',text:prompt}]};
+            if (Array.isArray(images)) {
+              for (const img of images) {
+                if (img && typeof img.mimeType === 'string' && typeof img.data === 'string')
+                  params.input.push({type:'image',url:'data:'+img.mimeType+';base64,'+img.data});
+              }
+            }
             if (image) params.input.push({type:'image',url:'data:image/jpeg;base64,'+image});
             if (model) params.model = model;
             send({id:3, method:'turn/start', params});

@@ -38,11 +38,11 @@ export function workspaceBroker(path) {
       const actionSignal = signal ? AbortSignal.any([signal,channel.signal]) : channel.signal;
       const seen = new Set();
       let pending = false;
-      let timeout = setTimeout(fail,150_000);
+      let timeout = setTimeout(fail, action === 'tool' && turn?.tool === 'dev_terminal' ? 630_000 : 150_000);
       const resetTimeout = ms => { clearTimeout(timeout); timeout = setTimeout(fail,ms); };
       async function answer(request) {
         pending = true;
-        resetTimeout(420_000);
+        resetTimeout(request?.action?.tool === 'dev_terminal' ? 660_000 : 420_000);
         try {
           const {stop,toolResult} = await onTool(request,actionSignal);
           if (actionSignal.aborted) return;

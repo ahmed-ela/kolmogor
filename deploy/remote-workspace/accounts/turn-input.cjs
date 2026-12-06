@@ -18,7 +18,40 @@
     pending?.reject(Error('Workspace action interrupted'));
     pending = undefined;
   },{once:true});
+  function stageTurnImages(turn) {
+    if (!turn.tools || !Array.isArray(turn.images) || !turn.images.length) return;
+    const fs = require('node:fs'), path = require('node:path');
+    try {
+      fs.accessSync('/workspace', fs.constants.W_OK);
+    } catch {
+      return;
+    }
+    const extByMime = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'image/gif': 'gif' };
+    const uploadDir = '/workspace/uploads';
+    const saved = [];
+    try {
+      fs.mkdirSync(uploadDir, { recursive: true, mode: 0o700 });
+      for (const img of turn.images) {
+        if (!img || typeof img.id !== 'string' || typeof img.data !== 'string') continue;
+        const ext = extByMime[img.mimeType] || 'jpg';
+        const shortId = img.id.replace(/[^a-f0-9]/gi, '').slice(0, 8) || 'img';
+        const stem = path.basename(typeof img.filename === 'string' ? img.filename : 'image')
+          .replace(/\.[^.]+$/, '')
+          .replace(/[^A-Za-z0-9._-]/g, '_')
+          .slice(0, 48) || 'image';
+        const dest = path.join(uploadDir, `img-${shortId}-${stem}.${ext}`);
+        fs.writeFileSync(dest, Buffer.from(img.data, 'base64'), { mode: 0o600 });
+        saved.push(dest);
+      }
+    } catch {
+      return;
+    }
+    if (saved.length && typeof turn.prompt === 'string') {
+      turn.prompt += `\n\n[User attached ${saved.length === 1 ? 'image is' : 'images are'} also saved in the workspace at: ${saved.join(', ')}]`;
+    }
+  }
   async function execute(turn) {
+    stageTurnImages(turn);
     if (!turn.tools) return runWorkspaceTurn(turn,emit,controller.signal);
     const fs = require('node:fs'), path = require('node:path');
     const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(),'kolmogor-tools-'));

@@ -19,17 +19,74 @@ const maxQueueItemsPerChat = 100;
 const maxQueuedChatsPerOwner = 250;
 const maxQueueItemBytes = 200_000;
 const maxQueueErrorBytes = 1024;
+const maxImageBinaryBytes = 1024 * 1024;
+const maxImageUploadBodyBytes = 2 * 1024 * 1024;
+const maxImagesPerTurn = 4;
+const maxUnattachedImagesPerOwner = 64;
+const unattachedImageTtlMs = 24 * 60 * 60 * 1000;
+const allowedImageMimes = new Map([
+  ['image/jpeg', 'jpg'],
+  ['image/png', 'png'],
+  ['image/webp', 'webp'],
+  ['image/gif', 'gif'],
+]);
+const strictBase64Pattern = /^[A-Za-z0-9+/]+={0,2}$/;
 const modelID = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,119}$/;
 const routableModel = model => typeof model === 'string' && modelID.test(model) && (!model.includes('/') || model.startsWith('gemini/') || model.startsWith('claude/'));
+
+export function matchesImageMagicBytes(mimeType, buf) {
+  if (!Buffer.isBuffer(buf)) return false;
+  switch (mimeType) {
+    case 'image/jpeg':
+      return buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+    case 'image/png':
+      return buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47 &&
+        buf[4] === 0x0d && buf[5] === 0x0a && buf[6] === 0x1a && buf[7] === 0x0a;
+    case 'image/gif':
+      return buf.length >= 6 && (buf.subarray(0, 6).toString('ascii') === 'GIF87a' || buf.subarray(0, 6).toString('ascii') === 'GIF89a');
+    case 'image/webp':
+      return buf.length >= 12 && buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP';
+    default:
+      return false;
+  }
+}
+
+function sanitizeImageFilename(raw, mimeType) {
+  const ext = allowedImageMimes.get(mimeType) || 'jpg';
+  const base = typeof raw === 'string'
+    ? raw.replace(/^.*[/\\]/, '').replace(/[^A-Za-z0-9._ -]/g, '_').trim().slice(0, 80)
+    : '';
+  if (!base || base === '.' || base === '..') return `photo.${ext}`;
+  return base;
+}
+
+function normalizeImageIds(raw) {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw) || raw.length > maxImagesPerTurn)
+    throw new ChatError(400, `Attach up to ${maxImagesPerTurn} images per message.`);
+  const seen = new Set();
+  const out = [];
+  for (const item of raw) {
+    if (typeof item !== 'string' || !chatID.test(item) || seen.has(item))
+      throw new ChatError(400, 'Invalid image attachment identifier.');
+    seen.add(item);
+    out.push(item);
+  }
+  return out;
+}
 
 // Transfer completed exchanges and explicitly marked paused fragments. Keep the account boundary and the
 // original transcript in SQLite even when the receiving CLI starts a new session.
 function transferredHistory(db, owner, chat) {
-  const rows = db.prepare("SELECT prompt,reply,pause_requested FROM workspace_turns WHERE owner=? AND chat=? AND (state='completed' OR pause_requested=1) AND state<>'working' ORDER BY seq DESC LIMIT 65").all(owner,chat);
+  const rows = db.prepare("SELECT request,prompt,reply,pause_requested FROM workspace_turns WHERE owner=? AND chat=? AND (state='completed' OR pause_requested=1) AND state<>'working' ORDER BY seq DESC LIMIT 65").all(owner,chat);
   const turns = [];
   let size = 100, partial = false;
-  for (const {prompt,reply,pause_requested} of rows) {
-    const row = {prompt,reply:reply ?? '',...(pause_requested && {paused:true})};
+  const imgStmt = db.prepare('SELECT filename FROM workspace_images WHERE owner=? AND request=? ORDER BY position ASC');
+  for (const {request,prompt,reply,pause_requested} of rows) {
+    const imgs = imgStmt.all(owner, request);
+    const imgNote = imgs.length ? `[Attached ${imgs.length === 1 ? 'image' : 'images'}: ${imgs.map(i => i.filename).join(', ')}]` : '';
+    const effectivePrompt = prompt && imgNote ? `${prompt}\n${imgNote}` : (prompt || imgNote);
+    const row = {prompt:effectivePrompt,reply:reply ?? '',...(pause_requested && {paused:true})};
     const bytes = Buffer.byteLength(JSON.stringify(row)) + 1;
     if (turns.length === 64 || size + bytes > 32768) {
       partial = true;
@@ -93,7 +150,7 @@ export class WorkspaceChats {
       return dispatch(workspace, action);
     });
     for (const [table, columns] of [
-      ['workspace_prompt_queue', [['browser_profile', 'TEXT'], ['primary_google_email', 'TEXT'], ['effective_profile', 'TEXT']]],
+      ['workspace_prompt_queue', [['browser_profile', 'TEXT'], ['primary_google_email', 'TEXT'], ['effective_profile', 'TEXT'], ['image_ids_json', 'TEXT']]],
       ['workspace_chats', [['model', 'TEXT'], ['thread_provider', 'TEXT'], ['thread_profile', 'TEXT'], ['profile', 'TEXT'], ['browser_profile', 'TEXT'], ['source_owner', 'TEXT'], ['source_thread', 'TEXT'], ['source_updated', 'REAL'], ['native_tool_thread', 'INTEGER NOT NULL DEFAULT 0']]],
       ['workspace_turns', [['requested_model', 'TEXT'], ['model', 'TEXT'], ['provider_email', 'TEXT'], ['browser_profile', 'TEXT'], ['source', "TEXT NOT NULL DEFAULT 'server'"], ['updated_at', 'INTEGER NOT NULL DEFAULT 0'], ['started_at', 'INTEGER'], ['worked_for_seconds', 'REAL'], ['activity_json', 'TEXT']]],
     ]) {
@@ -105,6 +162,22 @@ export class WorkspaceChats {
       CREATE UNIQUE INDEX IF NOT EXISTS chat_import_source
       ON workspace_chats(owner, source_owner, source_thread)
       WHERE source_owner IS NOT NULL AND source_thread IS NOT NULL;
+      CREATE TABLE IF NOT EXISTS workspace_images (
+        id TEXT PRIMARY KEY,
+        owner TEXT NOT NULL,
+        chat TEXT,
+        request TEXT,
+        position INTEGER NOT NULL DEFAULT 0,
+        mime_type TEXT NOT NULL,
+        filename TEXT NOT NULL,
+        width INTEGER,
+        height INTEGER,
+        byte_size INTEGER NOT NULL,
+        data BLOB NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS images_by_turn ON workspace_images(owner, chat, request, position);
+      CREATE INDEX IF NOT EXISTS images_unattached ON workspace_images(owner, created_at) WHERE request IS NULL;
       CREATE TABLE IF NOT EXISTS workspace_queue_state (
         owner TEXT NOT NULL,
         chat TEXT NOT NULL,
@@ -122,10 +195,13 @@ export class WorkspaceChats {
         error TEXT,
         delivery_uncertain INTEGER NOT NULL DEFAULT 0,
         model TEXT,
+        image_ids_json TEXT,
         PRIMARY KEY (owner, chat, id)
       );
       CREATE INDEX IF NOT EXISTS chat_queue_order ON workspace_queued_prompts(owner, chat, position);
     `);
+    if (!db.prepare('PRAGMA table_info(workspace_queued_prompts)').all().some(c => c.name === 'image_ids_json'))
+      db.exec('ALTER TABLE workspace_queued_prompts ADD COLUMN image_ids_json TEXT');
     db.exec(`BEGIN IMMEDIATE;
       UPDATE workspace_chats SET queue_held=1 WHERE id IN (
         SELECT q.chat FROM workspace_prompt_queue q JOIN workspace_turns t
@@ -166,6 +242,119 @@ export class WorkspaceChats {
     return { threads };
   }
 
+  uploadImage(owner, payload) {
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload))
+      throw new ChatError(400, 'Invalid image upload.');
+    const mimeType = typeof payload.mimeType === 'string' ? payload.mimeType.trim().toLowerCase() : '';
+    if (!allowedImageMimes.has(mimeType))
+      throw new ChatError(400, 'Unsupported image type. Use JPEG, PNG, WebP, or GIF.');
+    let rawB64 = typeof payload.dataBase64 === 'string' ? payload.dataBase64.trim() : '';
+    const prefix = `data:${mimeType};base64,`;
+    if (rawB64.startsWith(prefix)) rawB64 = rawB64.slice(prefix.length);
+    if (!rawB64 || rawB64.length > Math.ceil((maxImageBinaryBytes * 4) / 3) + 4 || rawB64.length % 4 !== 0 || !strictBase64Pattern.test(rawB64))
+      throw new ChatError(400, 'Invalid or oversized image data.');
+    const data = Buffer.from(rawB64, 'base64');
+    if (data.length === 0 || data.length > maxImageBinaryBytes)
+      throw new ChatError(413, 'Image exceeds the 1 MB limit after compression.');
+    if (!matchesImageMagicBytes(mimeType, data))
+      throw new ChatError(400, 'Image contents do not match its declared format.');
+    const width = payload.width === undefined || payload.width === null ? null
+      : Number.isSafeInteger(payload.width) && payload.width >= 1 && payload.width <= 16384 ? payload.width : -1;
+    const height = payload.height === undefined || payload.height === null ? null
+      : Number.isSafeInteger(payload.height) && payload.height >= 1 && payload.height <= 16384 ? payload.height : -1;
+    if (width === -1 || height === -1) throw new ChatError(400, 'Invalid image dimensions.');
+    const filename = sanitizeImageFilename(payload.filename, mimeType);
+    const id = randomUUID();
+    const now = Date.now();
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db.prepare('DELETE FROM workspace_images WHERE owner=? AND request IS NULL AND created_at<?')
+        .run(owner, now - unattachedImageTtlMs);
+      const staged = this.db.prepare('SELECT count(*) AS n FROM workspace_images WHERE owner=? AND request IS NULL').get(owner).n;
+      if (staged >= maxUnattachedImagesPerOwner)
+        throw new ChatError(429, 'Too many unattached images pending. Send or clear existing attachments first.');
+      this.db.prepare(
+        `INSERT INTO workspace_images(id, owner, chat, request, position, mime_type, filename, width, height, byte_size, data, created_at)
+         VALUES(?, ?, NULL, NULL, 0, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(id, owner, mimeType, filename, width, height, data.length, data, now);
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+    return { id, mimeType, filename, width, height, byteSize: data.length, url: '/api/chats/images/' + id };
+  }
+
+  readImage(owner, imageId) {
+    if (typeof imageId !== 'string' || !chatID.test(imageId)) throw new ChatError(404, 'Image not found.');
+    const row = this.db
+      .prepare('SELECT id, mime_type AS mimeType, filename, width, height, byte_size AS byteSize, data FROM workspace_images WHERE owner=? AND id=?')
+      .get(owner, imageId);
+    if (!row) throw new ChatError(404, 'Image not found.');
+    return { ...row, data: Buffer.from(row.data) };
+  }
+
+  imagesForTurn(owner, request) {
+    if (typeof request !== 'string' || !chatID.test(request)) return [];
+    return this.db
+      .prepare('SELECT id, mime_type AS mimeType, filename, width, height, byte_size AS byteSize FROM workspace_images WHERE owner=? AND request=? ORDER BY position ASC')
+      .all(owner, request)
+      .map((row) => ({ ...row, url: '/api/chats/images/' + row.id }));
+  }
+
+  imagesByIds(owner, ids) {
+    if (!Array.isArray(ids) || !ids.length) return [];
+    const valid = ids.filter((id) => typeof id === 'string' && chatID.test(id));
+    if (!valid.length) return [];
+    const placeholders = valid.map(() => '?').join(',');
+    const rows = this.db
+      .prepare(`SELECT id, mime_type AS mimeType, filename, width, height, byte_size AS byteSize FROM workspace_images WHERE owner=? AND id IN (${placeholders})`)
+      .all(owner, ...valid);
+    const byId = new Map(rows.map((row) => [row.id, { ...row, url: '/api/chats/images/' + row.id }]));
+    return valid.map((id) => byId.get(id)).filter(Boolean);
+  }
+
+  imagesByRequests(owner, requests) {
+    const map = new Map();
+    if (!Array.isArray(requests) || !requests.length) return map;
+    const valid = [...new Set(requests.filter((req) => typeof req === 'string' && chatID.test(req)))];
+    if (!valid.length) return map;
+    const placeholders = valid.map(() => '?').join(',');
+    const rows = this.db
+      .prepare(`SELECT request, id, mime_type AS mimeType, filename, width, height, byte_size AS byteSize FROM workspace_images WHERE owner=? AND request IN (${placeholders}) ORDER BY position ASC`)
+      .all(owner, ...valid);
+    for (const row of rows) {
+      let list = map.get(row.request);
+      if (!list) {
+        list = [];
+        map.set(row.request, list);
+      }
+      list.push({
+        id: row.id,
+        mimeType: row.mimeType,
+        filename: row.filename,
+        width: row.width,
+        height: row.height,
+        byteSize: row.byteSize,
+        url: '/api/chats/images/' + row.id,
+      });
+    }
+    return map;
+  }
+
+  imagesPayloadForTurn(owner, request) {
+    if (typeof request !== 'string' || !chatID.test(request)) return [];
+    return this.db
+      .prepare('SELECT id, mime_type AS mimeType, filename, data FROM workspace_images WHERE owner=? AND request=? ORDER BY position ASC')
+      .all(owner, request)
+      .map((row) => ({
+        id: row.id,
+        mimeType: row.mimeType,
+        filename: row.filename,
+        data: Buffer.from(row.data).toString('base64'),
+      }));
+  }
+
   readQueue(owner, chat) {
     if (typeof chat !== 'string' || !chatID.test(chat)) throw new ChatError(404, 'Chat not found.');
     const state = this.db
@@ -173,17 +362,28 @@ export class WorkspaceChats {
       .get(owner, chat);
     const items = this.db
       .prepare(
-        'SELECT id, text, status, error, delivery_uncertain AS deliveryUncertain, model FROM workspace_queued_prompts WHERE owner=? AND chat=? ORDER BY position ASC',
+        'SELECT id, text, status, error, delivery_uncertain AS deliveryUncertain, model, image_ids_json AS imageIdsJson FROM workspace_queued_prompts WHERE owner=? AND chat=? ORDER BY position ASC',
       )
       .all(owner, chat)
-      .map((row) => ({
-        id: row.id,
-        text: row.text,
-        status: row.status,
-        error: row.error ?? null,
-        deliveryUncertain: Boolean(row.deliveryUncertain),
-        model: row.model ?? null,
-      }));
+      .map((row) => {
+        let imageIds = [];
+        if (typeof row.imageIdsJson === 'string' && row.imageIdsJson) {
+          try {
+            const parsed = JSON.parse(row.imageIdsJson);
+            if (Array.isArray(parsed)) imageIds = parsed.filter((id) => typeof id === 'string' && chatID.test(id));
+          } catch {}
+        }
+        const images = imageIds.length ? this.imagesByIds(owner, imageIds) : [];
+        return {
+          id: row.id,
+          text: row.text,
+          status: row.status,
+          error: row.error ?? null,
+          deliveryUncertain: Boolean(row.deliveryUncertain),
+          model: row.model ?? null,
+          ...(imageIds.length ? { imageIds, images } : {}),
+        };
+      });
     return {
       paused: Boolean(state?.paused),
       updatedAtMs: Number(state?.updatedAtMs ?? 0),
@@ -197,7 +397,7 @@ export class WorkspaceChats {
       .all(owner);
     const rows = this.db
       .prepare(
-        'SELECT chat, id, text, status, error, delivery_uncertain AS deliveryUncertain, model FROM workspace_queued_prompts WHERE owner=? ORDER BY chat ASC, position ASC',
+        'SELECT chat, id, text, status, error, delivery_uncertain AS deliveryUncertain, model, image_ids_json AS imageIdsJson FROM workspace_queued_prompts WHERE owner=? ORDER BY chat ASC, position ASC',
       )
       .all(owner);
     const queues = {};
@@ -212,6 +412,14 @@ export class WorkspaceChats {
       if (!queues[row.chat]) {
         queues[row.chat] = { paused: false, updatedAtMs: 0, items: [] };
       }
+      let imageIds = [];
+      if (typeof row.imageIdsJson === 'string' && row.imageIdsJson) {
+        try {
+          const parsed = JSON.parse(row.imageIdsJson);
+          if (Array.isArray(parsed)) imageIds = parsed.filter((id) => typeof id === 'string' && chatID.test(id));
+        } catch {}
+      }
+      const images = imageIds.length ? this.imagesByIds(owner, imageIds) : [];
       queues[row.chat].items.push({
         id: row.id,
         text: row.text,
@@ -219,6 +427,7 @@ export class WorkspaceChats {
         error: row.error ?? null,
         deliveryUncertain: Boolean(row.deliveryUncertain),
         model: row.model ?? null,
+        ...(imageIds.length ? { imageIds, images } : {}),
       });
     }
     return { queues };
@@ -265,8 +474,9 @@ export class WorkspaceChats {
         throw new ChatError(400, 'Invalid queued prompt identifier.');
       seen.add(raw.id);
       if (typeof raw.text !== 'string') throw new ChatError(400, 'Invalid queued prompt text.');
+      const imageIds = normalizeImageIds(raw.imageIds);
       const text = raw.text.trim();
-      if (!text || Buffer.byteLength(text) > maxQueueItemBytes)
+      if ((!text && !imageIds.length) || Buffer.byteLength(text) > maxQueueItemBytes)
         throw new ChatError(400, 'Queued prompt text is empty or too large.');
       const status = raw.status ?? 'queued';
       if (status !== 'queued' && status !== 'failed')
@@ -292,6 +502,7 @@ export class WorkspaceChats {
         error,
         deliveryUncertain: raw.deliveryUncertain ? 1 : 0,
         model,
+        imageIds,
       };
     });
 
@@ -317,10 +528,14 @@ export class WorkspaceChats {
         }
       }
       this.db.prepare('DELETE FROM workspace_queued_prompts WHERE owner=? AND chat=?').run(owner, chat);
+      const checkImg = this.db.prepare('SELECT 1 FROM workspace_images WHERE owner=? AND id=?');
       const insert = this.db.prepare(
-        'INSERT INTO workspace_queued_prompts(id,owner,chat,position,text,status,error,delivery_uncertain,model) VALUES(?,?,?,?,?,?,?,?,?)',
+        'INSERT INTO workspace_queued_prompts(id,owner,chat,position,text,status,error,delivery_uncertain,model,image_ids_json) VALUES(?,?,?,?,?,?,?,?,?,?)',
       );
       for (const [position, item] of items.entries()) {
+        for (const imgId of item.imageIds) {
+          if (!checkImg.get(owner, imgId)) throw new ChatError(404, 'Attached image not found. Upload it again.');
+        }
         insert.run(
           item.id,
           owner,
@@ -331,6 +546,7 @@ export class WorkspaceChats {
           item.error,
           item.deliveryUncertain,
           item.model,
+          item.imageIds.length ? JSON.stringify(item.imageIds) : null,
         );
       }
       const paused = items.length > 0 && payload.paused ? 1 : 0;
@@ -510,8 +726,10 @@ export class WorkspaceChats {
       )
       .all(owner, id, before, pageSize + 1);
     const turns = rows.slice(0, pageSize).reverse();
+    const imagesByReq = this.imagesByRequests(owner, turns.map((t) => t.request));
     for (const turn of turns) {
       turn.actions = this.actions.list(owner,id,turn.request);
+      turn.images = imagesByReq.get(turn.request) ?? [];
       turn.startedAt = typeof turn.startedAt === 'number' && Number.isFinite(turn.startedAt) && turn.startedAt > 0 ? turn.startedAt : null;
       turn.workedForSeconds = typeof turn.workedForSeconds === 'number' && Number.isFinite(turn.workedForSeconds) && turn.workedForSeconds >= 0 ? turn.workedForSeconds : null;
       let activity = [];
@@ -531,14 +749,17 @@ export class WorkspaceChats {
 
   send(owner, target, request, prompt, model, profile, browserMode, primaryGoogleEmail, allowQueue = false, meta = {}) {
     if (typeof allowQueue !== 'boolean') throw new ChatError(400, 'Invalid queue option.');
+    const imageIds = normalizeImageIds(meta?.imageIds);
+    const normalizedPrompt = typeof prompt === 'string' ? prompt : (imageIds.length ? '' : null);
     if (
       typeof request !== 'string' ||
       !chatID.test(request) ||
-      typeof prompt !== 'string' ||
-      !prompt.trim() ||
-      Buffer.byteLength(prompt) > 8192
+      typeof normalizedPrompt !== 'string' ||
+      (!normalizedPrompt.trim() && !imageIds.length) ||
+      Buffer.byteLength(normalizedPrompt) > 8192
     )
       throw new ChatError(400, 'Enter a message of up to 8 KB.');
+    prompt = normalizedPrompt;
     if (model !== undefined && (typeof model !== 'string' || !modelID.test(model)))
       throw new ChatError(400, 'Choose a valid model.');
     const old = this.db.prepare(`
@@ -561,6 +782,7 @@ export class WorkspaceChats {
     const payload = model === undefined ? [target, prompt] : [target, prompt, model];
     if (account !== primaryProfile) payload.push({profile:account});
     if (browserProfile !== account) payload.push({browserProfile});
+    if (imageIds.length) payload.push({imageIds});
     const fingerprint = createHash('sha256').update(JSON.stringify(payload)).digest('hex');
     if (old) {
       if (old.fingerprint !== fingerprint)
@@ -590,9 +812,20 @@ export class WorkspaceChats {
         throw new ChatError(429, 'Two replies are already running in this workspace.');
       if (this.db.prepare('SELECT count(*) AS n FROM workspace_prompt_queue WHERE owner=?').get(owner).n >= 32)
         throw new ChatError(429, 'Your workspace queue is full. Wait for a prompt to finish.');
+      if (imageIds.length) {
+        const checkImg = this.db.prepare('SELECT id, request FROM workspace_images WHERE owner=? AND id=?');
+        for (const imgId of imageIds) {
+          const row = checkImg.get(owner, imgId);
+          if (!row) throw new ChatError(404, 'Attached image not found. Upload it again.');
+          if (row.request !== null && row.request !== request)
+            throw new ChatError(409, 'This image is already attached to another message.');
+        }
+      }
       if (!chat) {
         chat = { id: randomUUID(), provider_thread: null, profile: account };
-        const title = Array.from(prompt.trim().replace(/\s+/gu, ' ')).slice(0, 80).join('');
+        const title = prompt.trim()
+          ? Array.from(prompt.trim().replace(/\s+/gu, ' ')).slice(0, 80).join('')
+          : (imageIds.length === 1 ? 'Image' : `${imageIds.length} images`);
         createdChat = true;
         createdTitle = title;
         this.db
@@ -622,9 +855,16 @@ export class WorkspaceChats {
       this.profiles.forProvider(owner, effectiveProfile, provider);
       const binding = this.profiles.binding(owner, effectiveProfile);
       if (binding) expectedEmail = binding.email;
-      this.db.prepare(`INSERT INTO workspace_prompt_queue(owner,chat,request,fingerprint,prompt,model,expected_email,browser_profile,primary_google_email,effective_profile)
-        VALUES(?,?,?,?,?,?,?,?,?,?)`).run(owner,chat.id,request,fingerprint,prompt,model ?? null,expectedEmail ?? null,
-          browserProfile,browserProfile === primaryProfile ? primaryGoogleEmail ?? null : null,effectiveProfile);
+      if (imageIds.length) {
+        const attach = this.db.prepare('UPDATE workspace_images SET chat=?, request=?, position=? WHERE owner=? AND id=? AND (request IS NULL OR request=?)');
+        for (const [position, imgId] of imageIds.entries()) {
+          const info = attach.run(chat.id, request, position, owner, imgId, request);
+          if (info.changes !== 1) throw new ChatError(409, 'Could not attach image. Upload it again.');
+        }
+      }
+      this.db.prepare(`INSERT INTO workspace_prompt_queue(owner,chat,request,fingerprint,prompt,model,expected_email,browser_profile,primary_google_email,effective_profile,image_ids_json)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?)`).run(owner,chat.id,request,fingerprint,prompt,model ?? null,expectedEmail ?? null,
+          browserProfile,browserProfile === primaryProfile ? primaryGoogleEmail ?? null : null,effectiveProfile,imageIds.length ? JSON.stringify(imageIds) : null);
       this.db.prepare(`UPDATE workspace_chats SET updated=(SELECT max(updated)+1 FROM workspace_chats WHERE owner=?),browser_profile=?
         WHERE owner=? AND id=?`).run(owner,browserProfile,owner,chat.id);
       this.db.exec('COMMIT');
@@ -683,7 +923,8 @@ export class WorkspaceChats {
         this.db.exec('COMMIT');
       } catch (error) { this.db.exec('ROLLBACK'); throw error; }
       const meta = this.turnMeta.get(next.request) || {};
-      this.hooks.onTurnStarted?.(owner, next.id, { request: next.request, seq: turnSeq, prompt: next.prompt, model: next.model, source: meta.source || 'server', clientId: meta.clientId || null, startedAt });
+      const turnImages = this.imagesForTurn(owner, next.request);
+      this.hooks.onTurnStarted?.(owner, next.id, { request: next.request, seq: turnSeq, prompt: next.prompt, images: turnImages, model: next.model, source: meta.source || 'server', clientId: meta.clientId || null, startedAt });
       void this.finish(owner,next,next.request,next.prompt,next.model,next.expected_email,browserProfile,next.primary_google_email,startedAt)
         .then(() => this.drain(owner))
         .catch(() => console.error('Workspace chat queue could not advance'));
@@ -836,7 +1077,8 @@ export class WorkspaceChats {
         }
         if (result.action.tool === 'browser_read' && receipt.ok)
           offeredChoice = receipt.accountChoice || receipt.signInChoice;
-        const output = Buffer.from(receipt.output).subarray(0,7000).toString('utf8');
+        const outputLimit = result.action.tool === 'dev_terminal' ? 24000 : 7000;
+        const output = Buffer.from(receipt.output).subarray(0, outputLimit).toString('utf8');
         const freshInventory = otherBrowserUsed && (result.action.tool === 'browser_tabs' ||
           (result.action.tool === 'browser_read' && !receipt.ok && !receipt.signInRequired));
         const previousSignIn = result.action.tool === 'browser_tabs' ? originalLoginReference(!resendRequested) : undefined;
@@ -862,8 +1104,14 @@ export class WorkspaceChats {
         }
         return ctx;
       };
+      const turnImagesPayload = this.imagesPayloadForTurn(owner, request);
+      const modelPrompt = prompt.trim()
+        ? prompt
+        : (turnImagesPayload.length === 1 ? 'See the attached image.' : `See the ${turnImagesPayload.length} attached images.`);
       let context = buildTurnContext(switching || rebuild);
-      result = await this.run(profileWorkspace, { ...(turnExpectedEmail && { expectedEmail: turnExpectedEmail }), thread: previousThread, prompt, ...(model && {model,...tools}),
+      result = await this.run(profileWorkspace, { ...(turnExpectedEmail && { expectedEmail: turnExpectedEmail }), thread: previousThread, prompt: modelPrompt,
+        ...(turnImagesPayload.length && { images: turnImagesPayload }),
+        ...(model && {model,...tools}),
         ...(previousSignIn && {previousSignIn}),
         ...(context && {context}) }, append,signal,handleAction);
       if (!binding && !signal.aborted && result?.status === 'identity_mismatch' && previousThread) {
@@ -871,7 +1119,9 @@ export class WorkspaceChats {
         transferred = true;
         turnExpectedEmail = undefined;
         context = buildTurnContext(true);
-        result = await this.run(profileWorkspace, { thread: null, prompt, ...(model && {model,...tools}),
+        result = await this.run(profileWorkspace, { thread: null, prompt: modelPrompt,
+          ...(turnImagesPayload.length && { images: turnImagesPayload }),
+          ...(model && {model,...tools}),
           ...(previousSignIn && {previousSignIn}),
           ...(context && {context}) }, append,signal,handleAction);
       }
@@ -899,7 +1149,7 @@ export class WorkspaceChats {
         this.db.exec('COMMIT');
       } catch (err) { this.db.exec('ROLLBACK'); throw err; }
       finally { this.live.delete(chat.id); live.finish(); }
-      this.hooks.onTurnSettled?.(owner, chat.id, { request, prompt, reply: live.text || null, error: ['paused','completed','action'].includes(result?.status) ? null : 'Pause requested. The worker did not confirm it stopped.', state: ['paused','completed','action'].includes(result?.status) ? 'paused' : 'interrupted', model: null, requestedModel: model ?? null, source: meta.source || 'server', clientId: meta.clientId || null, startedAt, workedForSeconds: Math.max(0, (Date.now() - startedAt) / 1000) });
+      this.hooks.onTurnSettled?.(owner, chat.id, { request, prompt, images: this.imagesForTurn(owner, request), reply: live.text || null, error: ['paused','completed','action'].includes(result?.status) ? null : 'Pause requested. The worker did not confirm it stopped.', state: ['paused','completed','action'].includes(result?.status) ? 'paused' : 'interrupted', model: null, requestedModel: model ?? null, source: meta.source || 'server', clientId: meta.clientId || null, startedAt, workedForSeconds: Math.max(0, (Date.now() - startedAt) / 1000) });
       this.turnMeta.delete(request);
       return;
     }
@@ -966,7 +1216,7 @@ export class WorkspaceChats {
       this.live.delete(chat.id);
       live.finish();
     }
-    this.hooks.onTurnSettled?.(owner, chat.id, { request, prompt, reply: valid ? result.reply : null, error, state, model: valid ? result.model ?? null : null, requestedModel: model ?? null, source: meta.source || 'server', clientId: meta.clientId || null, startedAt, workedForSeconds });
+    this.hooks.onTurnSettled?.(owner, chat.id, { request, prompt, images: this.imagesForTurn(owner, request), reply: valid ? result.reply : null, error, state, model: valid ? result.model ?? null : null, requestedModel: model ?? null, source: meta.source || 'server', clientId: meta.clientId || null, startedAt, workedForSeconds });
     this.turnMeta.delete(request);
   }
 
@@ -995,6 +1245,24 @@ async function readJSON(req, limit, tooLarge, invalid) {
 }
 
 export async function chatRoute({ chats, workspace, req, res, url, json, authorized, primaryGoogleEmail }) {
+  if (url.pathname === '/api/chats/images') {
+    if (req.method !== 'POST') throw new ChatError(405, 'Unsupported chat action.');
+    const data = await readJSON(req, maxImageUploadBodyBytes, 'Image upload too large.', 'Invalid image upload.');
+    return json(201, chats.uploadImage(workspace, data));
+  }
+  const imageMatch = /^\/api\/chats\/images\/([a-f0-9-]+)$/.exec(url.pathname);
+  if (imageMatch) {
+    if (req.method !== 'GET') throw new ChatError(405, 'Unsupported chat action.');
+    const image = chats.readImage(workspace, imageMatch[1]);
+    res.writeHead(200, {
+      'Content-Type': image.mimeType,
+      'Content-Length': image.byteSize,
+      'Cache-Control': 'private, max-age=86400, immutable',
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Security-Policy': "default-src 'none'",
+    });
+    return res.end(image.data);
+  }
   if (url.pathname === '/api/chats/queues') {
     if (req.method !== 'GET') throw new ChatError(405, 'Unsupported chat action.');
     return json(200, chats.listQueues(workspace));
@@ -1037,5 +1305,5 @@ export async function chatRoute({ chats, workspace, req, res, url, json, authori
   }
   if (req.method !== 'POST') throw new ChatError(405, 'Unsupported chat action.');
   const data = await readJSON(req, 65536, 'Message too large.', 'Invalid message.');
-  return json(202, chats.send(workspace, id, data?.request, data?.prompt, data?.model, data?.profile, data?.browserMode, primaryGoogleEmail, data?.queue));
+  return json(202, chats.send(workspace, id, data?.request, data?.prompt, data?.model, data?.profile, data?.browserMode, primaryGoogleEmail, data?.queue, { imageIds: data?.imageIds }));
 }

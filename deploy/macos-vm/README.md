@@ -36,3 +36,20 @@ guest_ip=$(./vm ip) && ssh "guest-user@$guest_ip" sw_vers
 `ip` waits up to two minutes for a DHCP address on Tart’s default network. The SSH command verifies guest login separately. An agent supervisor can own the foreground `start` process and call `stop` for shutdown.
 
 For reusable images, prepare an account-free template, shut it down and record the image digest. Keep Apple Accounts, private keys and personal data out of the template. For testing Apple services, use a fresh supported IPSW and sign into the individual VM. Moving a VM to a different Mac changes its iCloud identity and requires reauthentication. [Apple’s VM identity documentation](https://developer.apple.com/documentation/virtualization/using-icloud-with-macos-virtual-machines)
+
+## Reproducible macOS dev VM template
+
+To keep bare-metal hosts (such as the signing Mac mini) clean while running reproducible macOS/iOS development tasks, provision a clean account-free template with `./provision-dev-vm` and clone it per dev run:
+
+```sh
+KOLMOGOR_VM_NAME=kolmogor-dev-template KOLMOGOR_VM_CPUS=4 KOLMOGOR_VM_MEMORY_MIB=8192 \
+  ./vm clone 'ghcr.io/cirruslabs/macos-tahoe-base@sha256:65c3133a633fda8753cf1f71f2d55727792d534a2125b0032466563dcc8e58fd'
+KOLMOGOR_VM_NAME=kolmogor-dev-template ./vm start &
+KOLMOGOR_VM_NAME=kolmogor-dev-template ./provision-dev-vm admin
+KOLMOGOR_VM_NAME=kolmogor-dev-template ./vm stop
+
+# Clone a fresh disposable dev VM from the stopped template whenever needed:
+KOLMOGOR_VM_NAME=kolmogor-dev-run ./vm clone kolmogor-dev-template
+```
+
+For Linux/web/control-plane work (`deploy/remote-workspace/**`), prefer the declarative Linux dev container (`deploy/remote-workspace/Dockerfile.dev`) on `t5810-u01` plus the automated merge deployer (`deploy/remote-workspace/k3s/auto-deploy/`), which require no macOS VM at all.

@@ -586,6 +586,7 @@ export class WorkspaceAgents {
             seq: info.seq ?? null,
             request: info.request,
             prompt: info.prompt,
+            images: Array.isArray(info.images) ? info.images : this.chats.imagesForTurn(owner, info.request),
             model: info.model ?? null,
             requestedModel: info.model ?? null,
             state: 'working',
@@ -658,6 +659,7 @@ export class WorkspaceAgents {
             seq: turnRow?.seq ?? info.seq ?? null,
             request: info.request,
             prompt: turnRow?.prompt ?? info.prompt ?? '',
+            images: Array.isArray(info.images) ? info.images : this.chats.imagesForTurn(owner, info.request),
             reply: turnRow?.reply ?? info.reply ?? null,
             error: turnRow?.error ?? info.error ?? null,
             state: finalState,
@@ -793,7 +795,7 @@ export class WorkspaceAgents {
           browserMode,
           undefined,
           true,
-          { source: 'phone', clientId: 'server-queue-drain' },
+          { source: 'phone', clientId: 'server-queue-drain', imageIds: first.imageIds },
         );
       } catch (err) {
         const failedFirst = {
@@ -853,8 +855,10 @@ export class WorkspaceAgents {
       )
       .all(owner, chatId, before, limit + 1);
     const turns = rows.slice(0, limit).reverse();
+    const imagesByReq = this.chats.imagesByRequests(owner, turns.map((t) => t.request));
     for (const turn of turns) {
       turn.actions = this.chats.actions.list(owner, chatId, turn.request);
+      turn.images = imagesByReq.get(turn.request) ?? [];
       turn.startedAt = typeof turn.startedAt === 'number' && turn.startedAt > 0 ? turn.startedAt : null;
       turn.workedForSeconds = normalizeWorkedForSeconds(turn.workedForSeconds);
       turn.activity = parseActivityJSON(turn.activityJson);
@@ -1528,9 +1532,15 @@ export class WorkspaceAgents {
     const turnCount = this.db
       .prepare('SELECT COUNT(*) AS n FROM workspace_turns WHERE owner=? AND chat=?')
       .get(owner, chatId).n;
-    if (turnCount === 0 && typeof payload?.prompt === 'string' && payload.prompt.trim()) {
-      const chatTitle = sanitizeTitle(payload.prompt, existing.name);
-      this.db.prepare('UPDATE workspace_chats SET title=? WHERE owner=? AND id=?').run(chatTitle, owner, chatId);
+    if (turnCount === 0) {
+      const promptText = typeof payload?.prompt === 'string' ? payload.prompt.trim() : '';
+      const imgCount = Array.isArray(payload?.imageIds) ? payload.imageIds.length : 0;
+      if (promptText || imgCount > 0) {
+        const chatTitle = promptText
+          ? sanitizeTitle(promptText, existing.name)
+          : (imgCount === 1 ? 'Image' : `${imgCount} images`);
+        this.db.prepare('UPDATE workspace_chats SET title=? WHERE owner=? AND id=?').run(chatTitle, owner, chatId);
+      }
     }
     // If a stale Mac-mirrored working turn was abandoned > 3 minutes ago, retire it before queuing/sending.
     this.retireStaleMacMirror(owner, chatId);
@@ -1544,7 +1554,7 @@ export class WorkspaceAgents {
       payload?.browserMode,
       primaryGoogleEmail,
       payload?.queue ?? true,
-      { source: payload?.source === 'phone' ? 'phone' : 'server', clientId },
+      { source: payload?.source === 'phone' ? 'phone' : 'server', clientId, imageIds: payload?.imageIds },
     );
     return { ...result, agentId };
   }
