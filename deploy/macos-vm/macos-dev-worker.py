@@ -7,6 +7,8 @@ executes each command in $KOLMOGOR_MACOS_WORKSPACE (default ~/dev) with a
 process-group timeout and periodic heartbeats, and posts bounded output back
 to /api/devices/macos-runner/receipt.
 """
+from __future__ import annotations
+
 import json
 import os
 import platform
