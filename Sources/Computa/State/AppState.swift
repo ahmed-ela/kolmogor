@@ -66,8 +66,8 @@ final class AppState {
     // Independent of the paused preference: a recovered turn owns execution
     // until its terminal event. Neither a stale bridge action nor Send Now may
     // dispatch (or steer) a follow-up while this fence is held.
-    private var continuingTaskIDs: Set<String> = []
-    private var checkingRestartQueues = false
+    private(set) var continuingTaskIDs: Set<String> = []
+    private(set) var checkingRestartQueues = false
     // The launch snapshot is independent of edits while history loads. An edit
     // may revoke automatic queue rearming, but cannot release the review fence.
     @ObservationIgnored private var startupQueueKeys: [String: Bool] = [:]

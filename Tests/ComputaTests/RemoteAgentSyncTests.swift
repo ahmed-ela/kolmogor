@@ -872,4 +872,105 @@ final class RemoteAgentSyncTests: XCTestCase {
         XCTAssertEqual(savedBF.turnCount, 1)
         XCTAssertEqual(savedBF.payloads.first?.prompt, "Saved question")
     }
+
+    @MainActor
+    func testRemoteSyncDoesNotAppendStaleMacRestartErrorsOrOverwriteRunningStatus() async throws {
+        let agentID = UUID().uuidString.lowercased()
+        let chatID = UUID().uuidString.lowercased()
+        let completedReq = UUID().uuidString.lowercased()
+        let interruptedReq = UUID().uuidString.lowercased()
+
+        let localTask = AgentTask(
+            id: chatID,
+            runtimeThreadID: chatID,
+            title: "Kolmogor",
+            summary: "Completed turn",
+            status: .completed,
+            updatedAt: .now,
+            workspace: "/tmp",
+            model: "cli/antigravity/model/gemini-4-neon",
+            entries: [
+                TimelineEntry(id: completedReq, kind: .user, title: "You", body: "Completed turn"),
+                TimelineEntry(id: UUID().uuidString, kind: .assistant, title: "Kolmogor", body: "Done"),
+            ]
+        )
+
+        let remoteAgent = RemoteSyncedAgent(
+            id: agentID,
+            name: "Kolmogor",
+            instructions: "",
+            avatarDataUrl: nil,
+            activeChatId: chatID,
+            activeChatAlias: nil,
+            model: "cli/antigravity/model/gemini-4-neon",
+            deleted: false,
+            createdAt: 1000,
+            updatedAt: 2000,
+            activeChat: RemoteSyncedConversationSummary(
+                id: chatID,
+                aliasId: nil,
+                title: "Kolmogor",
+                model: "cli/antigravity/model/gemini-4-neon",
+                updated: 2,
+                createdAt: 1000,
+                turnCount: 2,
+                working: false,
+                workingRequest: nil,
+                workingSource: nil,
+                lastPrompt: "Current turn",
+                lastReply: nil,
+                turns: [
+                    RemoteSyncedTurn(
+                        seq: 1,
+                        request: completedReq,
+                        prompt: "Completed turn",
+                        reply: "Done",
+                        error: "The chat service restarted before it could confirm the reply. Your message was saved.",
+                        state: "completed",
+                        model: "cli/antigravity/model/gemini-4-neon",
+                        requestedModel: nil,
+                        source: "mac",
+                        updatedAt: 1500,
+                        liveReply: nil
+                    ),
+                    RemoteSyncedTurn(
+                        seq: 2,
+                        request: interruptedReq,
+                        prompt: "Current turn",
+                        reply: nil,
+                        error: "The chat service restarted before it could confirm the reply. Your message was saved.",
+                        state: "interrupted",
+                        model: "cli/antigravity/model/gemini-4-neon",
+                        requestedModel: nil,
+                        source: "mac",
+                        updatedAt: 2000,
+                        liveReply: nil
+                    ),
+                ],
+                next: nil
+            ),
+            history: []
+        )
+
+        let runtime = SwitchRecordingRuntime()
+        let transport = MockAgentSyncTransport(agents: [remoteAgent], syncSeq: 50)
+        let state = AppState(
+            tasks: [localTask],
+            runtime: runtime,
+            preferences: makePreferences(),
+            agentSyncTransport: transport,
+            syncedAgentLocalStore: makeTempStore(),
+            workspaceAccount: makeTestAccountController()
+        )
+        // Simulate an active turn running locally on Mac when server reconcile arrives
+        let delivered = await state.submit(prompt: "Current turn", toTaskID: chatID)
+        XCTAssertTrue(delivered)
+        state.apply(.taskStatusChanged(taskID: chatID, status: .running))
+        await state.reconcileAgentsWithServer()
+
+        let updated = try XCTUnwrap(state.tasks.first { $0.id == chatID })
+        let workspaceErrors = updated.entries.filter { $0.kind == .system && $0.title == "Workspace" }
+        XCTAssertTrue(workspaceErrors.isEmpty, "Must not stack stale Mac server-restart Workspace error cards onto local Mac chat")
+        XCTAssertEqual(updated.status, .running, "Reconcile must not overwrite an actively running local Mac task with stale interrupted state")
+    }
 }

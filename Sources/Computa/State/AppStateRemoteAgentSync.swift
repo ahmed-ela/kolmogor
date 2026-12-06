@@ -68,7 +68,7 @@ extension AppState {
     }
 
     func startRemoteAgentSync() {
-        guard agentSyncTransport != nil, !isShuttingDown, !cookieMaintenanceOnlyLaunch else { return }
+        guard agentSyncTransport != nil, !isShuttingDown, !cookieMaintenanceOnlyLaunch, !checkingRestartQueues else { return }
         guard remoteSyncLifecycleTask == nil else { return }
         remoteSyncReconnectAttempt = 0
         remoteSyncLifecycleTask = Task { @MainActor [weak self] in
@@ -96,10 +96,15 @@ extension AppState {
     }
 
     /// Called once local disk/runtime history finishes loading (after `loadWorkspaceHistory`),
-    /// because `workspaceAccount.refresh()` often finishes earlier while `tasks` is still empty.
+    /// because `workspaceAccount.refresh()` often finishes earlier while `tasks` is still empty
+    /// or while startup restart-recovery (`checkingRestartQueues`) is in progress.
     func triggerRemoteAgentReconcileAfterHistoryLoad() {
-        guard agentSyncTransport != nil, !isShuttingDown, !cookieMaintenanceOnlyLaunch else { return }
+        guard agentSyncTransport != nil, !isShuttingDown, !cookieMaintenanceOnlyLaunch, !checkingRestartQueues else { return }
         guard workspaceAccount.snapshot.status == .signedIn || remoteSyncLifecycleTask != nil else { return }
+        if remoteSyncLifecycleTask == nil {
+            startRemoteAgentSync()
+            return
+        }
         let previous = remoteReconcileTask
         remoteReconcileTask = Task { @MainActor [weak self] in
             _ = await previous?.value
@@ -167,7 +172,7 @@ extension AppState {
     // MARK: - Reconciliation (Mac <-> Server)
 
     func reconcileAgentsWithServer() async {
-        guard let transport = agentSyncTransport, !isShuttingDown else { return }
+        guard let transport = agentSyncTransport, !isShuttingDown, !checkingRestartQueues else { return }
         let response: RemoteAgentListResponse
         do {
             response = try await transport.fetchAgents(includeDeleted: true, includeTurns: true)
@@ -179,7 +184,7 @@ extension AppState {
             Self.remoteSyncLog.debug("remote agent fetch skipped due to network error")
             return
         }
-        guard !Task.isCancelled, !isShuttingDown else { return }
+        guard !Task.isCancelled, !isShuttingDown, !checkingRestartQueues else { return }
 
         if response.syncSeq > remoteSyncCache.lastSyncSeq {
             remoteSyncCache.lastSyncSeq = response.syncSeq
@@ -677,7 +682,10 @@ extension AppState {
                 }
             }
 
+            let skipStaleMacServerError = turn.source == "mac" && tasks[index].runtimeThreadID != nil
             if let err = turn.error, !err.isEmpty,
+               turn.state != "completed",
+               !skipStaleMacServerError,
                !tasks[index].entries.contains(where: { $0.id.lowercased() == errorID }) {
                 let errEntry = TimelineEntry(
                     id: errorID,
@@ -699,12 +707,18 @@ extension AppState {
             tasks[index].entries.insert(contentsOf: prependedEntries, at: 0)
         }
 
+        let taskID = tasks[index].id
+        let preserveLocalLifecycle = activeTurnTaskIDs.contains(taskID)
+            || continuingTaskIDs.contains(taskID)
+            || tasks[index].restartInterruptedTurnID != nil
         if !prependOlder, let last = turns.last {
-            switch last.state {
-            case "working": tasks[index].status = .running
-            case "failed": tasks[index].status = .failed
-            case "completed": tasks[index].status = .completed
-            default: tasks[index].status = .waiting
+            if !preserveLocalLifecycle {
+                switch last.state {
+                case "working": tasks[index].status = .running
+                case "failed": tasks[index].status = .failed
+                case "completed": tasks[index].status = .completed
+                default: tasks[index].status = .waiting
+                }
             }
             if let ts = last.updatedAt {
                 tasks[index].updatedAt = max(tasks[index].updatedAt, Date(timeIntervalSince1970: Double(ts) / 1000.0))
@@ -955,6 +969,7 @@ extension AppState {
         }
 
         if let error, !error.isEmpty,
+           state != "completed",
            !tasks[index].entries.contains(where: { $0.id.lowercased() == errorID }) {
             tasks[index].entries.append(TimelineEntry(
                 id: errorID,
@@ -966,10 +981,12 @@ extension AppState {
             ))
         }
 
-        switch state {
-        case "completed": tasks[index].status = .completed
-        case "failed": tasks[index].status = .failed
-        default: tasks[index].status = .waiting
+        if !activeTurnTaskIDs.contains(taskID) && !continuingTaskIDs.contains(taskID) {
+            switch state {
+            case "completed": tasks[index].status = .completed
+            case "failed": tasks[index].status = .failed
+            default: tasks[index].status = .waiting
+            }
         }
         tasks[index].updatedAt = .now
         remoteSyncNeedsContextHandoff.insert(taskID)

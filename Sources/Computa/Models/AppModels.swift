@@ -64,6 +64,9 @@ struct ToolEvent: Hashable, Codable, Sendable {
     var duration: TimeInterval?
     /// Set by the native command-history decoder, never inferred from tool prose.
     var recordedNonzeroExit: Int? = nil
+    /// Set by ProviderCLIChats when an external ACP CLI explicitly reported a settled
+    /// tool failure before shutdown/restart cancellation (never for aborted in-flight calls).
+    var recordedSettledFailure: Bool? = nil
 }
 
 /// Authoritative App Server patch content, separate from the model's prose.

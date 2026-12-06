@@ -1450,7 +1450,9 @@ export class WorkspaceAgents {
           : typeof payload.error === 'string' && Buffer.byteLength(payload.error) <= maxMirrorErrorBytes
             ? payload.error
             : (() => { throw new ChatError(400, 'Invalid mirrored error.'); })()
-        : turn.error;
+        : state === 'completed' || state === 'working'
+          ? null
+          : turn.error;
     const model = payload.model !== undefined ? sanitizeModel(payload.model) : turn.model;
     const now = Date.now();
     const key = owner + ':' + canonicalChatId;
@@ -1480,7 +1482,7 @@ export class WorkspaceAgents {
         try { live.append(delta); } catch { /* preview cap */ }
       }
       this.db
-        .prepare('UPDATE workspace_turns SET updated_at=? WHERE owner=? AND request=?')
+        .prepare('UPDATE workspace_turns SET error=NULL, updated_at=? WHERE owner=? AND request=?')
         .run(now, owner, request);
       const syncSeq = this.hub.publish(owner, 'turn_delta', {
         agentId,

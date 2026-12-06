@@ -204,8 +204,19 @@ final class ProviderCLIIntegrationTests: XCTestCase {
     func testACPReplayRefusesUncertainOrDifferentTurn() {
         var replay = ProviderCLIChats.RecoveryReplay()
         replay.observe(["sessionUpdate": "user_message_chunk", "content": ["type": "text", "text": "test"]])
+        replay.observe(["sessionUpdate": "usage_update", "used": 1024, "size": 1048576])
         XCTAssertTrue(replay.confirms(prompt: "test", tools: [:]))
         XCTAssertFalse(replay.confirms(prompt: "other", tools: [:]))
+        var settledFailReplay = replay
+        settledFailReplay.observe(["sessionUpdate": "tool_call", "toolCallId": "f1", "status": "failed"])
+        let settledFailEntry = TimelineEntry(id: "e1", kind: .tool, title: "Run manage_task", body: "Run manage_task",
+            toolEvent: .init(name: "providerTool", summary: "Run manage_task", status: .failed, input: "",
+                output: nil, duration: nil, recordedSettledFailure: true))
+        XCTAssertTrue(settledFailReplay.confirms(prompt: "test", tools: ["f1": settledFailEntry]))
+        let unsettledFailEntry = TimelineEntry(id: "e2", kind: .tool, title: "Run manage_task", body: "Run manage_task",
+            toolEvent: .init(name: "providerTool", summary: "Run manage_task", status: .failed, input: "",
+                output: nil, duration: nil, recordedSettledFailure: nil))
+        XCTAssertFalse(settledFailReplay.confirms(prompt: "test", tools: ["f1": unsettledFailEntry]))
         var tool = replay
         tool.observe(["sessionUpdate": "tool_call", "toolCallId": "unknown", "status": "in_progress"])
         XCTAssertFalse(tool.confirms(prompt: "test", tools: [:]))
@@ -1317,6 +1328,152 @@ final class ProviderCLIIntegrationTests: XCTestCase {
         XCTAssertEqual(state.tasks.first(where: { $0.id == taskID })?.entries.last?.body, "bundled-claude-ok")
         XCTAssertTrue(state.queuedPrompts[taskID, default: []].isEmpty)
         _ = await runtime.shutdown()
+    }
+
+    @MainActor
+    func testQuitDuringSettledFailureAndCancellableTimerResumesWhileAbortedCommandStaysStopped() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let executable = root.appendingPathComponent("agy")
+        let log = root.appendingPathComponent("dispatch.jsonl")
+        let source = #"""
+        #!/usr/bin/python3
+        import json, sys
+        from pathlib import Path
+        root = Path(__file__).parent
+        session = None
+        pending = None
+        mode = None
+        def emit(v): print(json.dumps(dict(jsonrpc="2.0", **v)), flush=True)
+        def update(u): emit({"method": "session/update", "params": {"sessionId": session, "update": u}})
+        for line in sys.stdin:
+            m = json.loads(line); method = m["method"]; p = m["params"]
+            if method == "initialize":
+                result = {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}
+            elif method == "session/new":
+                session = "sess-" + str(abs(hash(str(p))) % 100000)
+                result = {"sessionId": session}
+            elif method == "session/load":
+                session = p["sessionId"]
+                result = {}
+            elif method == "session/prompt":
+                text = p["prompt"][0]["text"]
+                with (root / "dispatch.jsonl").open("a") as f:
+                    f.write(json.dumps([session, text]) + "\n")
+                if text in ("timer-after-failed-tool", "aborted-command"):
+                    mode = text
+                    pending = m["id"]
+                    update({"sessionUpdate": "usage_update", "used": 100, "size": 1048576})
+                    update({"sessionUpdate": "tool_call", "toolCallId": "prior-fail", "title": "Run manage_task", "status": "in_progress"})
+                    update({"sessionUpdate": "tool_call_update", "toolCallId": "prior-fail", "title": "Run manage_task", "status": "failed"})
+                    if mode == "timer-after-failed-tool":
+                        update({"sessionUpdate": "tool_call", "toolCallId": "timer", "title": "Run schedule", "status": "in_progress"})
+                    else:
+                        update({"sessionUpdate": "tool_call", "toolCallId": "cmd", "title": "sleep 30", "status": "in_progress"})
+                    update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "waiting"}})
+                    continue
+                update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "finished:" + text[:24]}})
+                result = {"stopReason": "end_turn"}
+            elif method == "session/cancel":
+                if mode == "timer-after-failed-tool":
+                    update({"sessionUpdate": "tool_call_update", "toolCallId": "timer", "title": "Run schedule", "status": "completed"})
+                elif mode == "aborted-command":
+                    update({"sessionUpdate": "tool_call_update", "toolCallId": "cmd", "title": "sleep 30", "status": "failed"})
+                emit({"id": pending, "result": {"stopReason": "cancelled"}})
+                continue
+            else:
+                result = {}
+            emit({"id": m["id"], "result": result})
+        """#
+        try Data(source.utf8).write(to: executable)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+
+        var config = CodexAppServerRuntime.Configuration.localQwen
+        config.codexHomePath = root.appendingPathComponent("home").path
+        config.workspacePath = root.path
+        let suiteName = "ComputaTests.ProviderRestartTimer." + UUID().uuidString
+        let prefs = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { prefs.removePersistentDomain(forName: suiteName) }
+        prefs.set("askEveryTime", forKey: "HeyDash.accessMode")
+        let queue = QueuedPromptStore(fileURL: root.appendingPathComponent("private-queue/queue.json"))
+        let resumableID = UUID().uuidString.lowercased()
+        let abortedID = UUID().uuidString.lowercased()
+
+        func launch() -> AppState {
+            let runtime = SelectableCodexRuntime(configuration: config, providerCLISearchDirectories: [root.path, "/usr/bin"])
+            let state = AppState(tasks: [], runtime: runtime, preferences: prefs, queuedPromptStore: queue)
+            state.startRuntimeIfNeeded()
+            return state
+        }
+        func wait(_ label: @autoclosure () -> String, _ check: () throws -> Bool) async throws {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(20))
+            while try !check() {
+                if ContinuousClock.now >= deadline { throw AgentCLIError.protocolError("Timed out waiting for: " + label()) }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+        }
+        func dispatches() throws -> [[String]] {
+            guard FileManager.default.fileExists(atPath: log.path) else { return [] }
+            return try Data(contentsOf: log).split(separator: 10).map { try JSONDecoder().decode([String].self, from: Data($0)) }
+        }
+
+        // First process: start both tasks, queue a follow-up on the timer task, then quit cleanly.
+        do {
+            let state = launch()
+            do {
+                try await wait("initial connect") {
+                    if case .connected = state.connectionState { return true }; return false
+                }
+                state.tasks.append(.init(id: resumableID, title: "Timer", summary: "", status: .draft,
+                    workspace: root.path, model: ProviderCLI.antigravity.modelID, entries: []))
+                state.tasks.append(.init(id: abortedID, title: "Aborted", summary: "", status: .draft,
+                    workspace: root.path, model: ProviderCLI.antigravity.modelID, entries: []))
+                let ok1 = await state.submit(prompt: "timer-after-failed-tool", toTaskID: resumableID)
+                let ok2 = await state.submit(prompt: "aborted-command", toTaskID: abortedID)
+                XCTAssertTrue(ok1)
+                XCTAssertTrue(ok2)
+                try await wait("both turns reached in-flight tools") {
+                    let t1 = state.tasks.first { $0.id == resumableID }
+                    let t2 = state.tasks.first { $0.id == abortedID }
+                    return t1?.entries.contains(where: { $0.title == "Run schedule" }) == true
+                        && t2?.entries.contains(where: { $0.title == "sleep 30" }) == true
+                }
+                let queued = await state.submitOrQueue(prompt: "follow-up after restart", toTaskID: resumableID)
+                XCTAssertTrue(queued)
+                let savedQueue = try XCTUnwrap(queue.load()[resumableID])
+                XCTAssertFalse(savedQueue.paused)
+                XCTAssertEqual(savedQueue.prompts.map(\.text), ["follow-up after restart"])
+            } catch { _ = await state.shutdownRuntime(); throw error }
+            let report = await state.shutdownRuntime()
+            XCTAssertTrue(report.succeeded, report.issues.description)
+            XCTAssertEqual(report.interruptedTurns.map(\.threadID), [resumableID],
+                "Only the turn whose timer settled cleanly on session/cancel should save a restart receipt")
+        }
+
+        // Second process: timer task auto-continues (carrying the earlier failed tool receipt) and drains its queued follow-up;
+        // aborted-command task stays failed and is never auto-resumed.
+        let reopened = launch()
+        do {
+            try await wait("resumable status=\(String(describing: reopened.tasks.first(where: { $0.id == resumableID })?.status)), "
+                + "entries=\(String(describing: reopened.tasks.first(where: { $0.id == resumableID })?.entries.map { ($0.kind.rawValue, $0.title, $0.toolEvent?.status.label ?? "", $0.toolEvent?.recordedSettledFailure ?? false) })), "
+                + "queued=\(String(describing: reopened.queuedPrompts[resumableID]?.map(\.text))), "
+                + "paused=\(reopened.pausedQueueTaskIDs.contains(resumableID)), "
+                + "dispatches=\(String(describing: try? dispatches()))") {
+                try dispatches().count >= 4
+                    && reopened.tasks.first(where: { $0.id == resumableID })?.status == .completed
+                    && reopened.queuedPrompts[resumableID]?.isEmpty == true
+            }
+            let calls = try dispatches()
+            XCTAssertEqual(calls.count, 4, "Expected initial x2 + continuation + queued follow-up (never aborted-command)")
+            XCTAssertTrue(calls[2][1].hasPrefix(AgentRestartStore.continuation))
+            XCTAssertTrue(calls[2][1].contains(#""failed":true"#))
+            XCTAssertTrue(calls[2][1].contains("A failed tool call is not success"))
+            XCTAssertTrue(calls[2][1].contains("Run schedule"))
+            XCTAssertEqual(calls[3][1], "follow-up after restart")
+            XCTAssertEqual(reopened.tasks.first(where: { $0.id == abortedID })?.status, .failed)
+        } catch { _ = await reopened.shutdownRuntime(); throw error }
+        _ = await reopened.shutdownRuntime()
     }
 
     private static func answer(_ events: AsyncStream<AgentRuntimeEvent>, id: String,
