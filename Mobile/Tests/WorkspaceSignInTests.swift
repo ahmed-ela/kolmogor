@@ -46,4 +46,37 @@ final class WorkspaceSignInTests: XCTestCase {
             XCTAssertThrowsError(try attempt.redeem(XCTUnwrap(URL(string: raw))))
         }
     }
+
+    func testMicrophoneCapturePolicyAllowsOnlyMainFrameAccountsOrigin() {
+        XCTAssertTrue(WorkspaceSignIn.allowsMicrophoneCapture(
+            protocol: "https",
+            host: "accounts.kolmogor.com",
+            port: 0,
+            isMainFrame: true
+        ))
+        XCTAssertFalse(WorkspaceSignIn.allowsMicrophoneCapture(
+            protocol: "https",
+            host: "accounts.kolmogor.com",
+            port: 0,
+            isMainFrame: false
+        ))
+        XCTAssertFalse(WorkspaceSignIn.allowsMicrophoneCapture(
+            protocol: "http",
+            host: "accounts.kolmogor.com",
+            port: 0,
+            isMainFrame: true
+        ))
+        XCTAssertFalse(WorkspaceSignIn.allowsMicrophoneCapture(
+            protocol: "https",
+            host: "evil.example",
+            port: 0,
+            isMainFrame: true
+        ))
+        XCTAssertFalse(WorkspaceSignIn.allowsMicrophoneCapture(
+            protocol: "https",
+            host: "accounts.kolmogor.com",
+            port: 8443,
+            isMainFrame: true
+        ))
+    }
 }

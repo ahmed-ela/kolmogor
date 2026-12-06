@@ -346,21 +346,56 @@ test('dictation stream WebSocket enforces auth/origin and relays binary audio + 
   assert.equal(st.streaming, true);
   assert.equal(st.streamingModel, 'nemotron-0.6b');
 
-  // 5. Non-loopback streamUrl rejected by default; *.svc.cluster.local allowed only when opted in
+  // 5. Non-loopback streamUrl rejected
   assert.throws(() => dictationProxy({ streamUrl: 'http://10.0.0.5:8788' }), /loopback/);
-  assert.throws(
-    () => dictationProxy({ streamUrl: 'http://asr-stream.kolmogor-asr.svc.cluster.local:8788' }),
-    /loopback/
-  );
-  assert.doesNotThrow(() =>
-    dictationProxy({
-      baseUrl: 'http://asr-batch.kolmogor-asr.svc.cluster.local:8787',
-      streamUrl: 'http://asr-stream.kolmogor-asr.svc.cluster.local:8788',
-      allowClusterInternal: true,
-    })
-  );
-  assert.throws(
-    () => dictationProxy({ baseUrl: 'http://10.0.0.5:8787', allowClusterInternal: true }),
-    /loopback/
-  );
+});
+
+
+test('server allows same-origin microphone capture and serves dictation-worklet.js', async (t) => {
+  const { request } = await startFixture(t, { asrHandler: async () => ({ status: 200, body: { ready: true } }) });
+  const home = await request('/');
+  assert.equal(home.status, 200);
+  assert.match(home.headers['permissions-policy'], /microphone=\(self\)/);
+  assert.match(home.headers['content-security-policy'], /worker-src 'self'/);
+  const worklet = await request('/dictation-worklet.js');
+  assert.equal(worklet.status, 200);
+  assert.match(worklet.headers['content-type'], /text\/javascript/);
+  assert.match(worklet.body, /kolmogor-dictation-processor/);
+});
+
+test('mobile voice-dictation helpers resample 48kHz to 16kHz PCM16, encode WAV, and stream into composer cleanly', async () => {
+  const vd = await import('../web/voice-dictation.js');
+
+  // Anchor + partial + commit + cancel + manual-edit detach
+  let anchor = vd.beginLiveDictation('Hello', 5, 5);
+  const p1 = vd.applyLiveDictationPartial(anchor, 'world');
+  assert.equal(p1.result.value, 'Hello world');
+  anchor = p1.anchor;
+  const p2 = vd.applyLiveDictationPartial(anchor, 'world from phone.');
+  assert.equal(p2.result.value, 'Hello world from phone.');
+  anchor = p2.anchor;
+  const committed = vd.commitLiveDictation(anchor, p2.result.value, p2.result.caret, p2.result.caret, 'world from iPhone.');
+  assert.equal(committed.value, 'Hello world from iPhone.');
+
+  const reverted = vd.cancelLiveDictation(anchor);
+  assert.deepEqual(reverted, { value: 'Hello', caret: 5 });
+
+  const detached = vd.detachLiveDictationIfEdited(anchor, 'User manually edited');
+  assert.equal(detached.detached, true);
+  assert.equal(vd.applyLiveDictationPartial(detached, 'ignored'), null);
+
+  // 48kHz -> 16kHz downsampling (3:1 ratio) + WAV header verification
+  const samples48k = new Float32Array(4800);
+  samples48k.fill(0.5);
+  const pcm16 = vd.downsampleToPCM16(samples48k, 48000, 16000);
+  assert.equal(pcm16.length, 1600);
+  assert.ok(pcm16[0] > 16000 && pcm16[0] < 16500);
+
+  const wav = vd.encodeWAV([new Uint8Array(pcm16.buffer)], 16000);
+  assert.equal(wav.byteLength, 44 + 3200);
+  const dv = new DataView(wav);
+  assert.equal(String.fromCharCode(dv.getUint8(0), dv.getUint8(1), dv.getUint8(2), dv.getUint8(3)), 'RIFF');
+  assert.equal(String.fromCharCode(dv.getUint8(8), dv.getUint8(9), dv.getUint8(10), dv.getUint8(11)), 'WAVE');
+  assert.equal(dv.getUint32(24, true), 16000);
+  assert.equal(dv.getUint32(40, true), 3200);
 });

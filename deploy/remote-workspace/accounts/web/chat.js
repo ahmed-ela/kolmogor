@@ -1,5 +1,6 @@
 import { renderReply } from './reply-markdown.js';
 import { phoneUsage } from './usage.js';
+import { createMobileDictationController } from './voice-dictation.js';
 
 const $ = (id) => document.getElementById(id);
 const sourceName = (model) =>
@@ -207,6 +208,7 @@ export function openChats(account) {
 
   const input = $('chat-input');
   const scroller = $('conversation');
+  let dictation = null;
   let followReply = true;
   let source, streamRequest, paint, preview = '';
 
@@ -317,9 +319,12 @@ export function openChats(account) {
     sendButton.lastElementChild.hidden = canPause || !enqueue || !input.value.trim();
     sendButton.classList.toggle('enqueue', !sendButton.lastElementChild.hidden);
     sendButton.querySelector('use').setAttribute('href', canPause ? '#i-pause' : '#i-send');
+    const dictating = Boolean(dictation?.isActive);
     sendButton.disabled = canPause
       ? pauseRequested || pausePosting === workingRequest
-      : sending || !historyReady || !picker.value || !input.value.trim() || viewingArchived;
+      : sending || dictating || !historyReady || !picker.value || !input.value.trim() || viewingArchived;
+    const micBtn = $('chat-mic');
+    if (micBtn) micBtn.disabled = sending || viewingArchived || dictation?.state === 'starting' || dictation?.state === 'transcribing';
     input.readOnly = sending;
     $('new-chat').disabled = sending;
     $('all-chats').disabled = sending;
@@ -724,6 +729,7 @@ export function openChats(account) {
   };
 
   function selectAgent(agentId, chatId = null, moveFocus = false) {
+    dictation?.cancel({ revert: false });
     closeSignIn();
     const prevKey = selectedChatId || selectedAgentId;
     if (prevKey !== null) {
@@ -1338,7 +1344,24 @@ export function openChats(account) {
   $('first-chat').onclick = $('new-chat').onclick = openNewAgentDialog;
   $('all-chats').onclick = () => selectAgent(null, null, true);
   $('older-turns').onclick = () => refresh(true);
+  dictation = createMobileDictationController({
+    input,
+    micButton: $('chat-mic'),
+    bar: $('dictation-bar'),
+    meter: $('dictation-meter'),
+    timerEl: $('dictation-timer'),
+    labelEl: $('dictation-label'),
+    cancelButton: $('dictation-cancel'),
+    onInputChanged: () => {
+      sizeInput();
+      controls();
+    },
+    onStateChanged: () => {
+      controls();
+    },
+  });
   input.oninput = () => {
+    dictation?.observeManualInput(input.value);
     sizeInput();
     controls();
   };
@@ -1434,6 +1457,7 @@ export function openChats(account) {
   schedule();
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) {
+      dictation?.cancel({ revert: false });
       closeStream();
       closeAgentSync();
     } else {
@@ -1443,6 +1467,7 @@ export function openChats(account) {
     }
   });
   window.addEventListener('pagehide', () => {
+    dictation?.cancel({ revert: false });
     closeSignIn();
     clearTimeout(timer);
     closeStream();

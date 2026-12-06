@@ -10,7 +10,12 @@ struct KolmogorApp: App {
 struct WorkspaceScreen: View {
     @Environment(\.webAuthenticationSession) private var authentication
     @Environment(\.openURL) private var openURL
-    @State private var web = WKWebView()
+    @State private var web: WKWebView = {
+        let config = WKWebViewConfiguration()
+        config.allowsInlineMediaPlayback = true
+        config.applicationNameForUserAgent = WorkspaceSignIn.phoneUIUserAgentToken
+        return WKWebView(frame: .zero, configuration: config)
+    }()
     @State private var signingIn = false
     @State private var failure: String?
 
@@ -59,15 +64,32 @@ private struct WorkspacePage: UIViewRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator(self) }
     func makeUIView(context: Context) -> WKWebView {
         web.navigationDelegate = context.coordinator
+        web.uiDelegate = context.coordinator
         web.load(URLRequest(url: WorkspaceSignIn.origin))
         return web
     }
     func updateUIView(_ view: WKWebView, context: Context) { context.coordinator.page = self }
 
     @MainActor
-    final class Coordinator: NSObject, WKNavigationDelegate {
+    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
         var page: WorkspacePage
         init(_ page: WorkspacePage) { self.page = page }
+
+        func webView(
+            _ webView: WKWebView,
+            requestMediaCapturePermissionFor origin: WKSecurityOrigin,
+            initiatedByFrame frame: WKFrameInfo,
+            type: WKMediaCaptureType,
+            decisionHandler: @escaping (WKPermissionDecision) -> Void
+        ) {
+            let allowed = type == .microphone && WorkspaceSignIn.allowsMicrophoneCapture(
+                protocol: origin.protocol,
+                host: origin.host,
+                port: origin.port,
+                isMainFrame: frame.isMainFrame
+            )
+            decisionHandler(allowed ? .grant : .deny)
+        }
 
         func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
             guard let url = action.request.url, url.scheme == "https", url.user == nil, url.password == nil,
