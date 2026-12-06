@@ -289,40 +289,73 @@ export function accountServer({ origin, accounts, google, broker, admit = () => 
         const model = url.searchParams.get('model');
         if (!model || !/^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,119}$/.test(model)) return fail(400,'Choose a model.');
         const provider = modelProvider(model), chat = url.searchParams.get('chat');
-        const profile = chat !== null ? chats.profileForChat(workspace,chat) :
-          url.searchParams.get('profile') ?? profiles.list(workspace,provider).selected;
-        if (!profiles.list(workspace,provider).profiles.some(p => p.id === profile)) return fail(404,'Account unavailable for this provider.');
+        const requestedProfile = url.searchParams.get('profile');
+        let profile;
+        if (chat !== null) {
+          const chatProfile = chats.profileForChat(workspace, chat);
+          profile = profiles.profileForProvider(workspace, chatProfile, provider);
+        } else if (requestedProfile !== null) {
+          if (!profiles.list(workspace, provider).profiles.some(p => p.id === requestedProfile))
+            return fail(404,'Account unavailable for this provider.');
+          profile = requestedProfile;
+        } else {
+          profile = profiles.list(workspace, provider).selected;
+        }
         const target = profiles.forProvider(workspace,profile,provider);
-        const expected = profiles.binding(workspace,profile)?.email ?? (chat ? chats.confirmedEmail(workspace,chat,provider) : undefined)
-          ?? (profile === primaryProfile ? profiles.primaryEmail(workspace,provider) : undefined);
+        const expected = profiles.binding(workspace,profile)?.email;
         return json(200,{windows:await readUsage(target,provider,model,expected)});
       }
       if (req.method === 'GET' && path === '/api/chats/models') {
         const provider = url.searchParams.get('provider') ?? undefined;
-        const {profiles: choices, selected} = profiles.list(workspace,provider);
-        const profile = url.searchParams.has('chat') ? chats.profileForChat(workspace,url.searchParams.get('chat'))
-          : url.searchParams.get('profile') ?? selected;
-        const target = profiles.namespace(workspace,profile);
+        const chatId = url.searchParams.has('chat') ? url.searchParams.get('chat') : undefined;
+        const explicitProfile = url.searchParams.get('profile') ?? undefined;
+        const initialList = profiles.list(workspace,provider);
+        const profile = chatId !== undefined ? chats.profileForChat(workspace,chatId)
+          : explicitProfile ?? initialList.selected;
+        profiles.namespace(workspace,profile);
         const binding = profiles.binding(workspace,profile);
-        if (provider) profiles.forProvider(workspace,profile,provider);
-        const sources = provider ? [provider] : binding ? [binding.provider] : chatProviders;
-        const catalogs = await Promise.allSettled(sources.map(p => broker.call(target,'chat-models',p)));
+        if (provider && explicitProfile !== undefined && chatId === undefined)
+          profiles.forProvider(workspace,profile,provider);
+        const sources = provider ? [provider] : chatProviders;
+        const sourceProfiles = sources.map(source =>
+          chatId !== undefined || explicitProfile !== undefined
+            ? profiles.profileForProvider(workspace, profile, source)
+            : profiles.list(workspace, source).selected,
+        );
+        const catalogs = await Promise.allSettled(
+          sources.map((source, i) => broker.call(profiles.namespace(workspace, sourceProfiles[i]), 'chat-models', source)),
+        );
         const models = [], providers = {};
         for (const [i,source] of sources.entries()) {
+          const sourceProfile = sourceProfiles[i];
+          const sourceBinding = profiles.binding(workspace, sourceProfile);
           const catalog = catalogs[i].value;
-          providers[source] = {status:catalog?.status || (catalog?.models?.length ? 'connected' : 'unavailable'), plan:catalog?.plan};
-          const savedEmail = binding?.email ?? (url.searchParams.has('chat') ? chats.confirmedEmail(workspace,url.searchParams.get('chat'),source) : undefined);
-          if (savedEmail && catalog?.models?.length && catalog.account?.toLowerCase() !== savedEmail) {
-            providers[source] = {status:'identity_mismatch'};
+          providers[source] = {
+            status: catalog?.status || (catalog?.models?.length ? 'connected' : 'unavailable'),
+            plan: catalog?.plan,
+            profile: sourceProfile,
+          };
+          const catalogAccount = typeof catalog?.account === 'string' ? catalog.account.trim().toLowerCase() : undefined;
+          if (sourceBinding?.email && catalog?.models?.length && catalogAccount !== sourceBinding.email) {
+            providers[source] = {status:'identity_mismatch', profile: sourceProfile};
             continue;
           }
           if (typeof catalog?.account === 'string') {
-            providers[source].account = catalog.account;
-            if (profile === primaryProfile) profiles.observePrimary(workspace,source,catalog.account);
+            providers[source].account = catalog.account.trim();
+            if (sourceProfile === primaryProfile) profiles.observePrimary(workspace,source,catalog.account);
           }
           for (const row of catalog?.models || []) models.push({...row,provider:source});
         }
-        return json(200,{models,providers,profile,profileLabel:binding?.email ?? choices.find(p=>p.id===profile)?.label,profiles:choices});
+        const choices = profiles.list(workspace,provider).profiles;
+        const profilesByProvider = Object.fromEntries(sources.map(source => [source, profiles.list(workspace, source)]));
+        return json(200,{
+          models,
+          providers,
+          profile,
+          profileLabel:binding?.email ?? choices.find(p=>p.id===profile)?.label,
+          profiles:choices,
+          profilesByProvider,
+        });
       }
       if (path === '/api/agents' || path.startsWith('/api/agents/'))
         return await agentRoute({ agents, workspace, req, res, url, json, primaryGoogleEmail:user.email, authorized: () => Boolean(currentUser(token)), token });
@@ -345,7 +378,7 @@ export function accountServer({ origin, accounts, google, broker, admit = () => 
           let status = state.providers[binding.provider];
           if (status === 'connected') {
             const identity = await broker.call(ns,'identity',binding.provider);
-            if (identity.account?.toLowerCase() !== binding.email) status = 'identity_mismatch';
+            if (identity.account?.trim().toLowerCase() !== binding.email) status = 'identity_mismatch';
           }
           return json(200,{ready:state.ready,providers:{[binding.provider]:status}});
         }
@@ -357,6 +390,8 @@ export function accountServer({ origin, accounts, google, broker, admit = () => 
         const form = await body(req);
         const profile = url.searchParams.get('profile') ?? primaryProfile;
         profiles.forProvider(workspace,profile,route[1] === 'antigravity' ? 'gemini' : route[1]);
+        if (profile === primaryProfile && (route[2] === 'switch' || route[2] === 'start') && ['codex','claude'].includes(route[1]))
+          profiles.clearPrimary(workspace, route[1]);
         return json(
           200,
           await broker.call(connectionWorkspace(), route[2], route[1], route[2] === 'code' ? form.code : undefined)

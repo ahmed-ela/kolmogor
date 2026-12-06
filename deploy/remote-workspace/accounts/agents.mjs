@@ -789,7 +789,7 @@ export class WorkspaceAgents {
           randomUUID(),
           first.text,
           modelToUse,
-          chatRow.profile ?? primaryProfile,
+          undefined,
           browserMode,
           undefined,
           true,
@@ -1285,6 +1285,8 @@ export class WorkspaceAgents {
     const now = Date.now();
     const model = sanitizeModel(payload.model) ?? existing.model ?? null;
     const title = sanitizeTitle(payload.title || existing.name, 'New conversation');
+    const profile = typeof payload.profile === 'string' && payload.profile ? payload.profile : primaryProfile;
+    this.chats.profiles.namespace(owner, profile);
 
     this.db.exec('BEGIN IMMEDIATE');
     try {
@@ -1308,7 +1310,7 @@ export class WorkspaceAgents {
             `INSERT INTO workspace_chats(id, owner, title, model, profile, browser_profile, agent_id, archived, created_at, updated)
              VALUES(?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
           )
-          .run(canonicalNewId, owner, title, model, primaryProfile, primaryProfile, id, now, nextAct);
+          .run(canonicalNewId, owner, title, model, profile, profile, id, now, nextAct);
       } else {
         this.db
           .prepare('UPDATE workspace_chats SET agent_id=?, archived=0, updated=? WHERE owner=? AND id=?')
@@ -1510,12 +1512,14 @@ export class WorkspaceAgents {
       chatId = randomUUID();
       const now = Date.now();
       const nextAct = this.nextChatActivity(owner);
+      const initialProfile = typeof payload?.profile === 'string' && payload.profile ? payload.profile : primaryProfile;
+      this.chats.profiles.namespace(owner, initialProfile);
       this.db
         .prepare(
           `INSERT INTO workspace_chats(id, owner, title, model, profile, browser_profile, agent_id, archived, created_at, updated)
            VALUES(?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
         )
-        .run(chatId, owner, sanitizeTitle(payload?.prompt, existing.name), existing.model ?? null, primaryProfile, primaryProfile, agentId, now, nextAct);
+        .run(chatId, owner, sanitizeTitle(payload?.prompt, existing.name), existing.model ?? null, initialProfile, initialProfile, agentId, now, nextAct);
       this.db
         .prepare('UPDATE workspace_agents SET active_chat_id=?, updated_at=? WHERE owner=? AND id=?')
         .run(chatId, now, owner, agentId);

@@ -68,7 +68,7 @@ export function workspaceUsage(broker) {
       entries.set(key,{result,expires:now + 30_000});
     }
     const report = await entries.get(key).result;
-    if (email && report.account !== email) return [];
+    if (email && report.account?.trim().toLowerCase() !== email.trim().toLowerCase()) return [];
     return usageWindows(provider,model,report.usage);
   };
 }

@@ -7,7 +7,7 @@ import test from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { WorkspaceChats } from '../chats.mjs';
 import { WorkspaceAgents, agentRoute } from '../agents.mjs';
-import { resolveCatalogModelId } from '../web/model-sync.js';
+import { inferModelProvider, resolveCatalogModelId, shouldTreatAsEmptyDraft } from '../web/model-sync.js';
 
 const SAMPLE_CATALOG = [
   { id: 'gpt-6.2-astra', name: 'GPT-6.2 Astra', provider: 'codex', isDefault: true },
@@ -45,6 +45,103 @@ test('resolveCatalogModelId maps Desktop CLI model IDs and remote IDs to live ca
   // Truly unavailable model returns null
   assert.equal(resolveCatalogModelId('cli/antigravity/model/nonexistent-99', SAMPLE_CATALOG), null);
   assert.equal(resolveCatalogModelId('browser/chatgpt', SAMPLE_CATALOG), null);
+});
+
+test('inferModelProvider and shouldTreatAsEmptyDraft prevent existing chats from loading as Codex-only drafts', () => {
+  assert.equal(inferModelProvider('gemini/gemini-4-neon-xhigh'), 'gemini');
+  assert.equal(inferModelProvider('cli/antigravity/model/gemini-4-neon'), 'gemini');
+  assert.equal(inferModelProvider('gemini-4-neon'), 'gemini');
+  assert.equal(inferModelProvider('claude/claude-sonnet-4-6'), 'claude');
+  assert.equal(inferModelProvider('cli/claude/model/sonnet'), 'claude');
+  assert.equal(inferModelProvider('claude-opus-5-5'), 'claude');
+  assert.equal(inferModelProvider('gpt-6.2-astra'), 'codex');
+  assert.equal(inferModelProvider('cli/codex/model/gpt-6.2-astra'), 'codex');
+  assert.equal(inferModelProvider('browser/chatgpt'), null);
+  assert.equal(inferModelProvider(''), null);
+
+  // Opening an existing agent from the list before refresh() completes (rowsSize=0, historyReady=false)
+  assert.equal(
+    shouldTreatAsEmptyDraft({
+      agentId: 'agent-1',
+      chatId: 'chat-1',
+      viewingArchived: false,
+      historyReady: false,
+      rowsSize: 0,
+      agentTurnCount: 12,
+    }),
+    false,
+  );
+  // Opening an existing chat when turnCount is unknown but chatId is already known
+  assert.equal(
+    shouldTreatAsEmptyDraft({
+      agentId: 'agent-1',
+      chatId: 'chat-1',
+      viewingArchived: false,
+      historyReady: false,
+      rowsSize: 0,
+      agentTurnCount: undefined,
+    }),
+    false,
+  );
+  // Cold boot from localStorage before activeChatId resolves -> draft until historyReady settles
+  assert.equal(
+    shouldTreatAsEmptyDraft({
+      agentId: 'agent-1',
+      chatId: null,
+      viewingArchived: false,
+      historyReady: false,
+      rowsSize: 0,
+      agentTurnCount: undefined,
+    }),
+    true,
+  );
+  // Genuinely empty newly-created / start-fresh agent
+  assert.equal(
+    shouldTreatAsEmptyDraft({
+      agentId: 'agent-1',
+      chatId: 'chat-new',
+      viewingArchived: false,
+      historyReady: false,
+      rowsSize: 0,
+      agentTurnCount: 0,
+    }),
+    true,
+  );
+  // Once historyReady is true, rowsSize is authoritative
+  assert.equal(
+    shouldTreatAsEmptyDraft({
+      agentId: 'agent-1',
+      chatId: 'chat-1',
+      viewingArchived: false,
+      historyReady: true,
+      rowsSize: 1,
+      agentTurnCount: 0,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldTreatAsEmptyDraft({
+      agentId: 'agent-1',
+      chatId: 'chat-new',
+      viewingArchived: false,
+      historyReady: true,
+      rowsSize: 0,
+      agentTurnCount: 12,
+    }),
+    true,
+  );
+  // Archived conversations are never drafts
+  assert.equal(
+    shouldTreatAsEmptyDraft({
+      agentId: 'agent-1',
+      chatId: 'chat-old',
+      viewingArchived: true,
+      historyReady: true,
+      rowsSize: 0,
+      agentTurnCount: 0,
+    }),
+    false,
+  );
 });
 
 test('PATCH and PUT /api/agents/:id update both agent and activeChat model and broadcast agent_upserted', async () => {
