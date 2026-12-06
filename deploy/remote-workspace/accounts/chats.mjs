@@ -4,6 +4,7 @@ import { LiveReply, serveReply } from './reply-stream.mjs';
 import { WorkspaceActions } from './workspace-actions.mjs';
 import { isContactsTool } from './apple-contacts.mjs';
 import { MessagesBridge } from './imessage.mjs';
+import { MacOSRunnerBridge } from './macos-runner.mjs';
 import { ConnectionProfiles, primaryProfile, modelProvider as providerOf } from './profiles.mjs';
 
 export const chatID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
@@ -33,9 +34,6 @@ const allowedImageMimes = new Map([
 const strictBase64Pattern = /^[A-Za-z0-9+/]+={0,2}$/;
 const modelID = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,119}$/;
 const routableModel = model => typeof model === 'string' && modelID.test(model) && (!model.includes('/') || model.startsWith('gemini/') || model.startsWith('claude/'));
-export const maxStandardActionsPerTurn = 32;
-export const maxTurnActions = 200;
-const shellActionTools = new Set(['dev_terminal', 'deploy_status', 'terminal']);
 
 export function matchesImageMagicBytes(mimeType, buf) {
   if (!Buffer.isBuffer(buf)) return false;
@@ -146,10 +144,13 @@ export class WorkspaceChats {
     );
     CREATE INDEX IF NOT EXISTS prompt_queue_order ON workspace_prompt_queue(owner,chat,position);`);
     this.messages = new MessagesBridge(db);
-    this.actions = new WorkspaceActions(db, (workspace, action) => {
+    this.macosRunner = new MacOSRunnerBridge(db);
+    this.actions = new WorkspaceActions(db, (workspace, action, signal) => {
       if (isContactsTool(action.tool)) return this.messages.contacts(workspace, action);
       if (action.tool === 'imessage_send') return this.messages.send(workspace, action);
       if (action.tool === 'imessage_status') return this.messages.status(workspace);
+      if (action.tool === 'macos_terminal') return this.macosRunner.run(workspace, action.command, signal);
+      if (action.tool === 'macos_status') return this.macosRunner.status(workspace);
       return dispatch(workspace, action);
     });
     for (const [table, columns] of [
@@ -1026,22 +1027,23 @@ export class WorkspaceChats {
           return {tab:prior.tab,url:prior.url};
       };
       const tools = {workspaceTools:true, ...(this.messages.paired(owner) && {imessage:true}),
-        ...(this.messages.supportsContacts(owner) && {contacts:true})};
+        ...(this.messages.supportsContacts(owner) && {contacts:true}),
+        ...(this.macosRunner.paired(owner) && {macosRunner:true})};
       const sent = new Set();
       const previousSignIn = /sign[ -]?in|log[ -]?in|verif|sms|text message|passkey|code/i.test(prompt)
         ? originalLoginReference(!resendRequested) : undefined;
       const methodSteps = new Set();
       let visualObservation, identifierSubmitted=false;
-      let count = 0, standardCount = 0, offeredChoice, resumedSms = false, resentSms = false;
+      let offeredChoice, resumedSms = false, resentSms = false;
       const handleAction = async (result, actionSignal = signal) => {
         actionSignal.throwIfAborted();
         const actualAccount = typeof result.account === 'string' ? result.account.trim().toLowerCase() : undefined;
         if ((turnExpectedEmail && actualAccount !== turnExpectedEmail) || !model || result.model !== model || !chatID.test(result.thread) || (previousThread && result.thread !== previousThread))
           throw Error('Unverified tool request');
         previousThread = result.thread;
-        const isShellAction = shellActionTools.has(result.action?.tool);
-        if (++count > maxTurnActions || (!isShellAction && ++standardCount > maxStandardActionsPerTurn))
-          return {stop:{status:'action_limit'}};
+        if (['macos_terminal','macos_status'].includes(result.action?.tool) && !tools.macosRunner) {
+          return {stop:{status:'action_stopped',explanation:'This workspace has no paired macOS dev VM.'}};
+        }
         if (isContactsTool(result.action?.tool) && !tools.contacts) {
           return {stop:{status:'action_stopped',explanation:'A connected Contacts-capable Mac worker is required.'}};
         }
@@ -1089,7 +1091,7 @@ export class WorkspaceChats {
         }
         if (result.action.tool === 'browser_read' && receipt.ok)
           offeredChoice = receipt.accountChoice || receipt.signInChoice;
-        const outputLimit = result.action.tool === 'dev_terminal' ? 24000 : 7000;
+        const outputLimit = ['dev_terminal', 'macos_terminal'].includes(result.action.tool) ? 24000 : 7000;
         const output = Buffer.from(receipt.output).subarray(0, outputLimit).toString('utf8');
         const freshInventory = otherBrowserUsed && (result.action.tool === 'browser_tabs' ||
           (result.action.tool === 'browser_read' && !receipt.ok && !receipt.signInRequired));

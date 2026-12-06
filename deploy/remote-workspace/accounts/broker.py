@@ -254,7 +254,7 @@ TURN_INPUT = ("const workspaceMcpSource = " + json.dumps((ROOT / "workspace-mcp.
 
 
 @contextmanager
-def watch_chat_peer(peer, proc, native=False):
+def watch_chat_peer(peer, proc, native=False, on_tool_result=None):
     # Only the account service owns this socket. Closing an iPhone's SSE stream
     # does not touch it. Wake the watcher on normal completion as well.
     if peer is None:
@@ -280,6 +280,8 @@ def watch_chat_peer(peer, proc, native=False):
                     frame = json.loads(line)
                     if not isinstance(frame, dict) or set(frame) != {"id", "toolResult"} or not THREAD_ID.fullmatch(str(frame["id"])):
                         raise ValueError("Unexpected native continuation")
+                    if on_tool_result is not None:
+                        on_tool_result()
                     proc.stdin.write(line + b"\n")
                     proc.stdin.flush()
         except (ValueError, OSError):
@@ -352,7 +354,7 @@ def validate_turn_images(images):
 
 def chat_reply(ns, turn, on_delta, peer=None):
     fields = {"thread", "prompt", "images", "model", "context", "previousSignIn", "toolResult",
-              "workspaceTools", "expectedEmail", "imessage", "contacts"}
+              "workspaceTools", "expectedEmail", "imessage", "contacts", "macosRunner"}
     if (not isinstance(turn, dict) or "thread" not in turn or not set(turn) <= fields
             or ("prompt" in turn) == ("toolResult" in turn)):
         raise ValueError("Invalid chat turn.")
@@ -397,10 +399,13 @@ def chat_reply(ns, turn, on_delta, peer=None):
     tools_enabled = turn.pop("workspaceTools", False)
     imessage = turn.pop("imessage", False)
     contacts = turn.pop("contacts", False)
+    macos_runner = turn.pop("macosRunner", False)
     if type(contacts) is not bool or (contacts and not imessage):
         raise ValueError("Invalid Contacts mode.")
     if type(imessage) is not bool or (imessage and not tools_enabled):
         raise ValueError("Invalid Messages mode.")
+    if type(macos_runner) is not bool or (macos_runner and not tools_enabled):
+        raise ValueError("Invalid macOS runner mode.")
     if type(tools_enabled) is not bool or (tools_enabled and not model):
         raise ValueError("Invalid tool mode.")
     native = claude and tools_enabled
@@ -424,7 +429,12 @@ def chat_reply(ns, turn, on_delta, peer=None):
         turn["context"] = json.dumps(metadata, ensure_ascii=False)
     if tools_enabled:
         dev_runner = tool_runner.dev_runner_enabled(ns, kubectl, run)
-        turn["tools"] = {"imessage": imessage, "contacts": contacts, **({"devRunner": True} if dev_runner else {})}
+        turn["tools"] = {
+            "imessage": imessage,
+            "contacts": contacts,
+            **({"devRunner": True} if dev_runner else {}),
+            **({"macosRunner": True} if macos_runner else {}),
+        }
     # User input is stdin data. Neither the executable nor its arguments come from the HTTP client.
     if peer is not None and select.select([peer], [], [], 0)[0]:
         return {"status": "paused"}
@@ -432,24 +442,48 @@ def chat_reply(ns, turn, on_delta, peer=None):
     cmd = container(ns, provider, "node", "-e", worker + "\n" + TURN_INPUT, "workspace-chat", interactive=True)
     with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL) as proc:
+        # Rolling per-step watchdog for native Claude turns (no total turn wall-clock cap):
+        # resets on each delta, extends while a tool/approval is in flight, and resets when
+        # the tool result arrives. Non-native workers already run one step per invocation.
+        deadline_lock = threading.Lock()
+        deadline_holder = [None]
+
+        def reset_deadline(seconds):
+            with deadline_lock:
+                if deadline_holder[0] is not None:
+                    deadline_holder[0].cancel()
+                t = threading.Timer(seconds, proc.kill)
+                t.daemon = True
+                deadline_holder[0] = t
+                t.start()
+
+        def cancel_deadline():
+            with deadline_lock:
+                if deadline_holder[0] is not None:
+                    deadline_holder[0].cancel()
+                    deadline_holder[0] = None
+
         def forward_tool(request):
             if (not native or peer is None or not isinstance(request, dict) or
                     request.get("model") != turn["model"] or not THREAD_ID.fullmatch(str(request.get("id"))) or
                     not THREAD_ID.fullmatch(str(request.get("thread"))) or (thread and request["thread"] != thread) or
                     (turn.get("expectedEmail") and request.get("account") != turn["expectedEmail"])):
                 raise ValueError("Invalid native request.")
+            reset_deadline(960)
             frame = {"toolRequest": dict(request, model=model)}
             peer.sendall(json.dumps(frame).encode() + b"\n")
 
-        # Restricted approvals can wait for five minutes. The client also enforces
-        # separate deadlines for approval and inference on the open channel.
-        deadline = threading.Timer(3600 if native else 125, proc.kill)
-        deadline.start()
+        def handle_delta(text):
+            if native:
+                reset_deadline(150)
+            on_delta(text)
+
+        reset_deadline(150 if native else 125)
         try:
             proc.stdin.write(json.dumps(turn).encode() + b"\n")
             proc.stdin.flush()
-            with watch_chat_peer(peer, proc, native):
-                result = read_chat_frames(proc, on_delta, forward_tool)
+            with watch_chat_peer(peer, proc, native, on_tool_result=(lambda: reset_deadline(150)) if native else None):
+                result = read_chat_frames(proc, handle_delta, forward_tool)
             if proc.wait() == 0 and isinstance(result, dict) and "status" in result:
                 if native and result.get("status") == "action":
                     return {"status": "interrupted"}
@@ -460,7 +494,7 @@ def chat_reply(ns, turn, on_delta, peer=None):
                 return result
             return {"status": "interrupted"}
         finally:
-            deadline.cancel()
+            cancel_deadline()
             if proc.poll() is None:
                 proc.kill()
 

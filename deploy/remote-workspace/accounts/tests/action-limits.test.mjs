@@ -5,45 +5,48 @@ import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { PassThrough, Writable } from 'node:stream';
 import { setImmediate } from 'node:timers/promises';
-import { WorkspaceChats, maxStandardActionsPerTurn, maxTurnActions } from '../chats.mjs';
+import { WorkspaceChats } from '../chats.mjs';
 import claudeWorker from '../claude-chat.cjs';
 
 const all = Number.MAX_SAFE_INTEGER;
 
-test('allows up to maxTurnActions shell/dev actions per turn while preserving maxStandardActionsPerTurn for browser/other tools', async () => {
+test('turns have no artificial per-turn action count cap for dev or browser tools while duplicate iMessage guard stays enforced', async () => {
   const db = new DatabaseSync(':memory:');
   const worker = randomUUID();
-  let mode = 'shell_pass';
+  let mode = 'dev_many';
   let steps = 0;
   const dispatched = [];
   const store = new WorkspaceChats(
     db,
     async (_owner, turn) => {
       steps += 1;
-      if (mode === 'shell_pass') {
-        if (steps <= 40) {
+      if (mode === 'dev_many') {
+        if (steps <= 220) {
           return {
             status: 'action',
             thread: turn.thread || worker,
             model: turn.model,
-            action: steps === 20 ? { tool: 'deploy_status' } : { tool: 'dev_terminal', command: `echo step-${steps}` },
+            action: steps % 25 === 0 ? { tool: 'deploy_status' } : { tool: 'dev_terminal', command: `echo step-${steps}` },
           };
         }
-        return { status: 'completed', thread: turn.thread || worker, model: turn.model, reply: 'all 40 dev steps done' };
+        return { status: 'completed', thread: turn.thread || worker, model: turn.model, reply: '220 dev steps done' };
       }
-      if (mode === 'shell_overflow') {
-        return {
-          status: 'action',
-          thread: turn.thread || worker,
-          model: turn.model,
-          action: { tool: 'dev_terminal', command: `echo ${steps}` },
-        };
+      if (mode === 'browser_many') {
+        if (steps <= 45) {
+          return {
+            status: 'action',
+            thread: turn.thread || worker,
+            model: turn.model,
+            action: { tool: 'browser_tabs' },
+          };
+        }
+        return { status: 'completed', thread: turn.thread || worker, model: turn.model, reply: '45 browser steps done' };
       }
       return {
         status: 'action',
         thread: turn.thread || worker,
         model: turn.model,
-        action: { tool: 'browser_tabs' },
+        action: { tool: 'imessage_send', recipient: 'self', text: 'duplicate ping' },
       };
     },
     async (_workspace, action) => {
@@ -53,47 +56,47 @@ test('allows up to maxTurnActions shell/dev actions per turn while preserving ma
   );
   store.actions.setMode('alice', 'full');
 
-  // 1. 40 dev_terminal / deploy_status actions complete cleanly (> 32).
-  const chat = store.send('alice', null, randomUUID(), 'run dev task', 'gemini/gemini-4-neon-xhigh');
-  for (let i = 0; i < 60 && store.read('alice', chat.id, all).turns.at(-1).state === 'working'; i++) {
+  // 1. 220 dev_terminal / deploy_status actions complete cleanly (no artificial cap).
+  const chat = store.send('alice', null, randomUUID(), 'run large dev task', 'gemini/gemini-4-neon-xhigh');
+  for (let i = 0; i < 300 && store.read('alice', chat.id, all).turns.at(-1).state === 'working'; i++) {
     await setImmediate();
   }
-  const firstTurn = store.read('alice', chat.id, all).turns.at(-1);
-  assert.equal(firstTurn.state, 'completed');
-  assert.equal(firstTurn.reply, 'all 40 dev steps done');
-  assert.equal(dispatched.length, 40);
+  const devTurn = store.read('alice', chat.id, all).turns.at(-1);
+  assert.equal(devTurn.state, 'completed');
+  assert.equal(devTurn.reply, '220 dev steps done');
+  assert.equal(dispatched.length, 220);
 
-  // 2. Non-shell actions still stop cleanly at maxStandardActionsPerTurn (32).
-  mode = 'standard_overflow';
+  // 2. 45 browser actions also complete cleanly (no artificial phone-only 32 cap).
+  mode = 'browser_many';
   steps = 0;
   dispatched.length = 0;
-  store.send('alice', chat.id, randomUUID(), 'loop browser tabs', 'gemini/gemini-4-neon-xhigh');
-  for (let i = 0; i < 60 && store.read('alice', chat.id, all).turns.at(-1).state === 'working'; i++) {
+  store.send('alice', chat.id, randomUUID(), 'multi-page browser task', 'gemini/gemini-4-neon-xhigh');
+  for (let i = 0; i < 100 && store.read('alice', chat.id, all).turns.at(-1).state === 'working'; i++) {
     await setImmediate();
   }
   const browserTurn = store.read('alice', chat.id, all).turns.at(-1);
-  assert.equal(browserTurn.state, 'failed');
-  assert.match(browserTurn.error, /workspace action limit/i);
-  assert.equal(dispatched.length, maxStandardActionsPerTurn);
+  assert.equal(browserTurn.state, 'completed');
+  assert.equal(browserTurn.reply, '45 browser steps done');
+  assert.equal(dispatched.length, 45);
 
-  // 3. Shell actions still enforce the upper cap at maxTurnActions (200).
-  mode = 'shell_overflow';
+  // 3. Genuine side-effect guards (duplicate iMessage send) remain enforced.
+  store.messages.enroll('alice');
+  store.messages.send = async () => ({ ok: true, output: 'accepted' });
+  mode = 'imessage_dup';
   steps = 0;
-  dispatched.length = 0;
-  store.send('alice', chat.id, randomUUID(), 'loop dev terminal', 'gemini/gemini-4-neon-xhigh');
-  for (let i = 0; i < 250 && store.read('alice', chat.id, all).turns.at(-1).state === 'working'; i++) {
+  store.send('alice', chat.id, randomUUID(), 'send once', 'gemini/gemini-4-neon-xhigh');
+  for (let i = 0; i < 40 && store.read('alice', chat.id, all).turns.at(-1).state === 'working'; i++) {
     await setImmediate();
   }
-  const devOverflowTurn = store.read('alice', chat.id, all).turns.at(-1);
-  assert.equal(devOverflowTurn.state, 'failed');
-  assert.match(devOverflowTurn.error, /workspace action limit/i);
-  assert.equal(dispatched.length, maxTurnActions);
+  const msgTurn = store.read('alice', chat.id, all).turns.at(-1);
+  assert.equal(msgTurn.state, 'failed');
+  assert.match(msgTurn.error, /already requested in this turn/i);
   db.close();
 });
 
-test('Claude native worker accepts >33 dev_terminal tool calls and sets 660s MCP workspace timeout', async () => {
+test('Claude native worker supports >210 dev/macos tool calls without a count cap and sets 660s MCP workspace timeout', async () => {
   const thread = randomUUID();
-  const totalCalls = 40;
+  const totalCalls = 215;
   let initTimeout = null;
   let step = 0;
   const start = () => {
@@ -104,13 +107,14 @@ test('Claude native worker accepts >33 dev_terminal tool calls and sets 660s MCP
     const emitToolStep = () => {
       step += 1;
       const toolId = `toolu_${step}`;
+      const toolName = step % 2 === 0 ? 'macos_terminal' : 'dev_terminal';
       const args = { command: `echo ${step}` };
       emit({
         type: 'assistant',
         session_id: thread,
         message: {
           model: 'claude-opus-4-6',
-          content: [{ type: 'tool_use', id: toolId, name: 'mcp__workspace__dev_terminal', input: args }],
+          content: [{ type: 'tool_use', id: toolId, name: `mcp__workspace__${toolName}`, input: args }],
         },
       });
       emit({
@@ -123,7 +127,7 @@ test('Claude native worker accepts >33 dev_terminal tool calls and sets 660s MCP
             jsonrpc: '2.0',
             id: step,
             method: 'tools/call',
-            params: { name: 'dev_terminal', arguments: args },
+            params: { name: toolName, arguments: args },
           },
         },
       });
@@ -167,14 +171,14 @@ test('Claude native worker accepts >33 dev_terminal tool calls and sets 660s MCP
               emit({
                 type: 'assistant',
                 session_id: thread,
-                message: { model: 'claude-opus-4-6', content: [{ type: 'text', text: 'completed 40 claude dev calls' }] },
+                message: { model: 'claude-opus-4-6', content: [{ type: 'text', text: 'completed 215 claude calls' }] },
               });
               emit({
                 type: 'result',
                 session_id: thread,
                 subtype: 'success',
                 is_error: false,
-                result: 'completed 40 claude dev calls',
+                result: 'completed 215 claude calls',
               });
             }
           }
@@ -194,13 +198,16 @@ test('Claude native worker accepts >33 dev_terminal tool calls and sets 660s MCP
   const result = await claudeWorker.reply(
     {
       thread,
-      prompt: 'run 40 dev steps',
+      prompt: 'run 215 steps',
       model: 'claude-opus-4-6',
       tools: {
-        catalog: [{ name: 'dev_terminal', inputSchema: { type: 'object', properties: { command: { type: 'string' } }, required: ['command'] } }],
-        request: async () => {
+        catalog: [
+          { name: 'dev_terminal', inputSchema: { type: 'object', properties: { command: { type: 'string' } }, required: ['command'] } },
+          { name: 'macos_terminal', inputSchema: { type: 'object', properties: { command: { type: 'string' } }, required: ['command'] } },
+        ],
+        request: async ({ action }) => {
           requested += 1;
-          return { tool: 'dev_terminal', ok: true, output: `out-${requested}` };
+          return { tool: action.tool, ok: true, output: `out-${requested}` };
         },
       },
     },
@@ -209,5 +216,5 @@ test('Claude native worker accepts >33 dev_terminal tool calls and sets 660s MCP
   assert.equal(initTimeout, 660000);
   assert.equal(requested, totalCalls);
   assert.equal(result.status, 'completed');
-  assert.equal(result.reply, 'completed 40 claude dev calls');
+  assert.equal(result.reply, 'completed 215 claude calls');
 });

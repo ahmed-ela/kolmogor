@@ -1,0 +1,90 @@
+#!/bin/bash
+# Enroll a cloned Tart macOS dev VM as an outbound-polling Kolmogor macOS runner.
+# Keeps owner tokens strictly out of the reusable kolmogor-dev-template image.
+#
+# Usage:
+#   KOLMOGOR_VM_NAME=kolmogor-dev-vm ./enroll-dev-worker <guest-ssh-user> <token-file> [accounts-url]
+#   # Or set KOLMOGOR_VM_IP directly if using a custom VM wrapper.
+set -euo pipefail
+
+if [[ $# -lt 2 || $# -gt 3 ]]; then
+  echo "Usage: [KOLMOGOR_VM_NAME=... | KOLMOGOR_VM_IP=...] $0 <guest-ssh-user> <token-file> [accounts-url]" >&2
+  exit 2
+fi
+
+GUEST_USER="$1"
+TOKEN_FILE="$2"
+ACCOUNTS_URL="${3:-https://accounts.kolmogor.com}"
+DIR="$(CDPATH='' cd "$(dirname "$0")" && pwd -P)"
+WORKER_SRC="$DIR/macos-dev-worker.py"
+
+[[ -f "$TOKEN_FILE" ]] || { echo "Token file not found: $TOKEN_FILE" >&2; exit 1; }
+[[ -f "$WORKER_SRC" ]] || { echo "Worker script not found: $WORKER_SRC" >&2; exit 1; }
+TOKEN="$(tr -d '\r\n' < "$TOKEN_FILE")"
+[[ ${#TOKEN} -eq 43 ]] || { echo "Expected 43-character base64url runner token." >&2; exit 1; }
+
+GUEST_IP="${KOLMOGOR_VM_IP:-$("$DIR/vm" ip)}"
+SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new)
+if [[ -n "${KOLMOGOR_VM_SSH_KEY:-}" ]]; then
+  SSH_OPTS+=(-i "$KOLMOGOR_VM_SSH_KEY")
+fi
+
+echo "Enrolling macOS dev worker at ${GUEST_USER}@${GUEST_IP} -> ${ACCOUNTS_URL}..."
+
+ssh "${SSH_OPTS[@]}" "${GUEST_USER}@${GUEST_IP}" 'mkdir -p ~/.local/libexec ~/.config/kolmogor-macos-runner ~/Library/LaunchAgents ~/dev && chmod 700 ~/.config/kolmogor-macos-runner'
+scp "${SSH_OPTS[@]}" "$WORKER_SRC" "${GUEST_USER}@${GUEST_IP}:~/.local/libexec/macos-dev-worker.py"
+printf '%s\n' "$TOKEN" | ssh "${SSH_OPTS[@]}" "${GUEST_USER}@${GUEST_IP}" 'umask 077 && cat > ~/.config/kolmogor-macos-runner/token && chmod 600 ~/.config/kolmogor-macos-runner/token'
+
+ssh "${SSH_OPTS[@]}" "${GUEST_USER}@${GUEST_IP}" ACCOUNTS_URL="$ACCOUNTS_URL" '/bin/bash -seu' <<'REMOTE'
+chmod 755 "$HOME/.local/libexec/macos-dev-worker.py"
+PLIST="$HOME/Library/LaunchAgents/com.kolmogor.macos-dev-worker.plist"
+LOG="$HOME/Library/Logs/kolmogor-macos-dev-worker.log"
+cat > "$PLIST" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.kolmogor.macos-dev-worker</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/python3</string>
+    <string>${HOME}/.local/libexec/macos-dev-worker.py</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>KOLMOGOR_ACCOUNTS_URL</key>
+    <string>${ACCOUNTS_URL}</string>
+    <key>KOLMOGOR_MACOS_RUNNER_TOKEN_FILE</key>
+    <string>${HOME}/.config/kolmogor-macos-runner/token</string>
+    <key>KOLMOGOR_MACOS_WORKSPACE</key>
+    <string>${HOME}/dev</string>
+    <key>PYTHONUNBUFFERED</key>
+    <string>1</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>${LOG}</string>
+  <key>StandardErrorPath</key>
+  <string>${LOG}</string>
+</dict>
+</plist>
+EOF
+
+UID_NUM="$(id -u)"
+launchctl bootout "gui/${UID_NUM}/com.kolmogor.macos-dev-worker" >/dev/null 2>&1 || true
+launchctl bootout "user/${UID_NUM}/com.kolmogor.macos-dev-worker" >/dev/null 2>&1 || true
+if launchctl bootstrap "gui/${UID_NUM}" "$PLIST" >/dev/null 2>&1; then
+  launchctl kickstart -k "gui/${UID_NUM}/com.kolmogor.macos-dev-worker"
+else
+  launchctl bootstrap "user/${UID_NUM}" "$PLIST"
+  launchctl kickstart -k "user/${UID_NUM}/com.kolmogor.macos-dev-worker"
+fi
+sleep 1
+tail -n 10 "$LOG" || true
+REMOTE
+
+echo "Enrollment complete."

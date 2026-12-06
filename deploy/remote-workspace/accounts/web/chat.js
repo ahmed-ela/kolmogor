@@ -1964,15 +1964,21 @@ export function openChats(account) {
                         ? 'Dev container'
                         : a.tool === 'deploy_status'
                           ? 'Deploy status'
-                          : a.tool.replaceAll('_', ' ');
+                          : a.tool === 'macos_terminal'
+                            ? 'macOS dev VM'
+                            : a.tool === 'macos_status'
+                              ? 'macOS dev VM status'
+                              : a.tool.replaceAll('_', ' ');
         title.textContent = toolName + ' · ' + (item.state === 'pending' ? 'Approval needed' : item.state);
         details.textContent =
           a.tool === 'browser_choose_method'
             ? 'Use the original sign-in tab'
-            : a.tool === 'terminal' || a.tool === 'dev_terminal'
+            : a.tool === 'terminal' || a.tool === 'dev_terminal' || a.tool === 'macos_terminal'
               ? a.command
               : a.tool === 'deploy_status'
                 ? 'Read live t5810-u01 control-plane deploy status'
+                : a.tool === 'macos_status'
+                  ? 'Check paired macOS dev VM connection and toolchain status'
                 : a.tool === 'connections'
                 ? 'Read provider connection statuses'
                 : a.tool === 'contacts_list'

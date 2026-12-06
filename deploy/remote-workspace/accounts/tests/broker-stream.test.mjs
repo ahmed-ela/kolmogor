@@ -32,11 +32,11 @@ test('chat socket preserves split UTF-8 frames and a preview cannot complete a d
   await assert.rejects(run('interrupt'), /unavailable/);
 });
 
-test('Claude native tool channel supports >33 dev_terminal tool requests before completing', async t => {
+test('Claude native tool channel supports >210 tool requests without count cap while rejecting duplicate IDs', async t => {
   const dir = mkdtempSync('/tmp/kg-stream-');
   const path = join(dir,'broker.sock');
   const thread = randomUUID();
-  const totalRequests = 40;
+  const totalRequests = 215;
   let sent = 0;
   const server = createServer(socket => {
     let buf = '';
@@ -48,11 +48,11 @@ test('Claude native tool channel supports >33 dev_terminal tool requests before 
             id: randomUUID(),
             model: 'claude/claude-opus-4-6',
             thread,
-            action: { tool: 'dev_terminal', command: `echo ${sent}` },
+            action: { tool: sent % 2 === 0 ? 'macos_terminal' : 'dev_terminal', command: `echo ${sent}` },
           },
         }) + '\n');
       } else {
-        socket.end(JSON.stringify({ status: 'completed', thread, model: 'claude/claude-opus-4-6', reply: 'done 40' }) + '\n');
+        socket.end(JSON.stringify({ status: 'completed', thread, model: 'claude/claude-opus-4-6', reply: 'done 215' }) + '\n');
       }
     };
     socket.on('data', chunk => {
@@ -83,5 +83,5 @@ test('Claude native tool channel supports >33 dev_terminal tool requests before 
   );
   assert.equal(handled, totalRequests);
   assert.equal(result.status, 'completed');
-  assert.equal(result.reply, 'done 40');
+  assert.equal(result.reply, 'done 215');
 });

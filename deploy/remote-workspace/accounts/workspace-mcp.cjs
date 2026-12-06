@@ -3,7 +3,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 
-function definitions({imessage, contacts, devRunner}) {
+function definitions({imessage, contacts, devRunner, macosRunner}) {
   const str = {type:'string'};
   const ref = {tab:str, url:str, ref:str};
   const target = {...ref, label:str};
@@ -16,6 +16,10 @@ function definitions({imessage, contacts, devRunner}) {
   if (devRunner) {
     add('dev_terminal', {command:str}, 'Bash in the reproducible Linux dev container (/dev-workspace) with Git, GitHub CLI, Node, Python, and public HTTPS access (no cluster/host access).');
     add('deploy_status', {}, 'Read the latest t5810-u01 automated control-plane deploy status and live running container tags.');
+  }
+  if (macosRunner) {
+    add('macos_terminal', {command:str}, 'Bash in the paired reproducible macOS Tart dev VM (~/dev) with Apple Silicon macOS, Swift/Xcode, Node, Bun, Python, Git, and GitHub CLI.');
+    add('macos_status', {}, 'Check paired macOS Tart dev VM connection status and installed toolchain versions.');
   }
   add('browser_tabs', {}, 'Tabs in workspace Chrome.');
   add('browser_open', {url:str}, 'Open a website in workspace Chrome.');
