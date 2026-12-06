@@ -25,7 +25,7 @@ export function workspaceBroker(path) {
     });
     signal?.addEventListener('abort',interrupt,{once:true});
     return new Promise((resolve, reject) => {
-      const maxBytes = action === 'chat' ? 640 * 1024 : ['chat-models','chat-usage','tool'].includes(action) ? 256 * 1024 : 8192;
+      const maxBytes = action === 'chat' ? 10 * 1024 * 1024 : ['chat-models','chat-usage','tool'].includes(action) ? 512 * 1024 : 8192;
       let response = Buffer.alloc(0);
       let handling;
       const fail = () => {
@@ -38,25 +38,24 @@ export function workspaceBroker(path) {
       const actionSignal = signal ? AbortSignal.any([signal,channel.signal]) : channel.signal;
       const seen = new Set();
       let pending = false;
-      let timeout = setTimeout(fail, action === 'tool' && ['dev_terminal', 'macos_terminal'].includes(turn?.tool) ? 630_000 : 150_000);
-      const resetTimeout = ms => { clearTimeout(timeout); timeout = setTimeout(fail,ms); };
+      // Match macOS Desktop: interactive chat turns and tool invocations have no artificial wall-clock timeout;
+      // they end on completion, error, EOF, or user cancellation via signal. Control/metadata ops keep a 150s cap.
+      const timeout = (action === 'chat' || action === 'tool') ? null : setTimeout(fail, 150_000);
       async function answer(request) {
         pending = true;
-        resetTimeout(['dev_terminal', 'macos_terminal'].includes(request?.action?.tool) ? 660_000 : 420_000);
         try {
           const {stop,toolResult} = await onTool(request,actionSignal);
           if (actionSignal.aborted) return;
           if (stop) { finish(); socket.destroy(); resolve(stop); return; }
           if (!toolResult || toolResult.tool !== request.action.tool) throw Error('Invalid workspace receipt');
           pending = false;
-          resetTimeout(150_000);
           socket.write(JSON.stringify({id:request.id,toolResult})+'\n');
         } catch { if (!channel.signal.aborted) fail(); }
       }
       const finish = () => {
         channel.abort();
         signal?.removeEventListener('abort',interrupt);
-        clearTimeout(timeout);
+        if (timeout) clearTimeout(timeout);
         socket.off('error', fail);
         socket.off('end', fail);
         socket.off('data', read);
@@ -113,6 +112,6 @@ export function workspaceBroker(path) {
     });
   }
   return { call: request, chat: (workspace, turn, onDelta, signal, onTool) => request(workspace, 'chat', undefined, undefined, turn, onDelta, signal, onTool),
-    tool: (workspace, action) => request(workspace, 'tool', undefined, undefined, action),
+    tool: (workspace, action, signal) => request(workspace, 'tool', undefined, undefined, action, undefined, signal),
     display: (workspace, layout) => request(workspace, 'display', undefined, undefined, layout) };
 }

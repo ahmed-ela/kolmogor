@@ -50,7 +50,7 @@ const child = spawn('/bin/bash', ['--noprofile', '--norc', '-c', process.argv[1]
   stdio: ['ignore', 'pipe', 'pipe'],
 });
 const parts = [];
-const maxBytes = 24000;
+const maxBytes = 64000;
 let bytes = 0;
 let truncated = false;
 function capture(data) {

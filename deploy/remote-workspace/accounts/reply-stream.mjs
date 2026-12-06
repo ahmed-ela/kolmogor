@@ -7,7 +7,7 @@ export class LiveReply {
   append(delta) {
     if (!delta) return;
     this.bytes += Buffer.byteLength(delta);
-    if (this.bytes > 96 * 1024) throw Error('Chat response too large');
+    if (this.bytes > 8 * 1024 * 1024) throw Error('Chat response too large');
     this.text += delta;
     for (const listener of this.listeners) listener('delta', delta);
   }
@@ -40,7 +40,7 @@ export function serveReply(res, live, authorized) {
     if (res.destroyed || res.writableEnded) return;
     if (!authorized()) return res.end();
     // Bound queued writes for slow clients, including a full reconnect snapshot.
-    if (res.writableLength > 256 * 1024) return res.destroy();
+    if (res.writableLength > 10 * 1024 * 1024) return res.destroy();
     res.write('event: ' + event + '\ndata: ' + JSON.stringify(data) + '\n\n');
     if (event === 'settled') res.end();
   }

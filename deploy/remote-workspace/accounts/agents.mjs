@@ -1912,7 +1912,7 @@ export class WorkspaceAgents {
           }
         } else {
           // Full replacement preview if text diverged
-          live.text = reply.slice(0, 96 * 1024);
+          live.text = reply.slice(0, 8 * 1024 * 1024);
           live.bytes = Buffer.byteLength(live.text);
           emittedDelta = delta;
         }
@@ -2310,7 +2310,7 @@ export async function agentRoute({ agents, workspace, req, res, url, json, autho
   const sendMsg = /^\/api\/agents\/([a-f0-9-]+)\/messages$/i.exec(url.pathname);
   if (sendMsg) {
     if (req.method !== 'POST') throw new ChatError(405, 'Unsupported agent action.');
-    const data = await readJSON(req, 65536, 'Message too large.', 'Invalid message.');
+    const data = await readJSON(req, 524_288, 'Message too large.', 'Invalid message.');
     const clientId = normalizeClientID(data.clientId) ?? headerClientId;
     return json(202, agents.sendMessage(workspace, sendMsg[1], data, primaryGoogleEmail, clientId));
   }

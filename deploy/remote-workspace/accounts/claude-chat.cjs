@@ -45,13 +45,13 @@ async function reply({operation,thread,prompt,context,images,tools,model,expecte
   }};
   const closed = new Promise(resolve=>{proc.once('close',resolve);proc.once('error',()=>resolve(-1));});
   signal?.addEventListener('abort',stop,{once:true});
-  let timer = setTimeout(stop,operation === 'usage' ? 15000 : 115000);
-  function deadline(ms) { clearTimeout(timer); timer = setTimeout(stop,ms); }
+  // Match macOS Desktop: only quick catalog/account/usage probes keep a short timeout; chat turns run until completion or cancellation.
+  const timer = catalogOnly ? setTimeout(stop,operation === 'usage' ? 15000 : 40000) : null;
   const send = data => proc.stdin.write(JSON.stringify(data)+'\n');
   const calls = new Map();
   let account, sent=false, assistantText, result;
   try {
-    send({type:'control_request',request_id:request,request:{subtype:'initialize',...(native && {sdkMcpServers:['workspace'],sdkMcpServerConfigs:{workspace:{timeout:660000}}})}});
+    send({type:'control_request',request_id:request,request:{subtype:'initialize',...(native && {sdkMcpServers:['workspace'],sdkMcpServerConfigs:{workspace:{timeout:86400000}}})}});
     for await (const line of createInterface({input:proc.stdout,crlfDelay:Infinity})) {
       const event=JSON.parse(line);
       if (event.type==='control_request' && event.request?.subtype==='mcp_message') {
@@ -70,9 +70,7 @@ async function reply({operation,thread,prompt,context,images,tools,model,expecte
             // Claude session before asking the account service to dispatch it.
             const call = [...calls.values()].find(c=>!c.receipt && c.name===name && isDeepStrictEqual(c.args,args));
             if (!sent || !call || !names.has('mcp__workspace__'+name) || Object.hasOwn(args,'tool')) throw Error('Unverified MCP invocation');
-            deadline(['dev_terminal', 'macos_terminal'].includes(name) ? 660000 : 420000);
             call.receipt = await tools.request({action:{...args,tool:name},account,model,thread:session});
-            deadline(115000);
             const {image,...metadata} = call.receipt;
             const content = [{type:'text',text:JSON.stringify(metadata)}];
             if (image) content.push({type:'image',mimeType:'image/jpeg',data:image});
@@ -140,7 +138,7 @@ async function reply({operation,thread,prompt,context,images,tools,model,expecte
         }
       } else if (sent && event.session_id===session && event.type==='result') {
         if (event.subtype==='success' && !event.is_error && assistantText && event.result===assistantText && [...calls.values()].every(c=>c.confirmed) &&
-            Buffer.byteLength(assistantText)<=96*1024) {
+            Buffer.byteLength(assistantText)<=8*1024*1024) {
           publish({delta:assistantText});
           result={status:'completed',reply:assistantText,thread:session,model,account};
         } else result={status:'failed'};
@@ -148,7 +146,7 @@ async function reply({operation,thread,prompt,context,images,tools,model,expecte
       }
     }
     return await closed===0 && result ? result : {status:'interrupted'};
-  } finally {signal?.removeEventListener('abort',stop);clearTimeout(timer);stop();}
+  } finally {signal?.removeEventListener('abort',stop);if (timer) clearTimeout(timer);stop();}
 }
 const runWorkspaceTurn = (turn,emit,signal) => reply(turn,launch,emit,signal);
 module.exports={reply};

@@ -46,7 +46,7 @@ async function body(req) {
 
 export function accountServer({ origin, accounts, google, broker, admit = () => true, dictation = dictationProxy() }) {
   const chats = new WorkspaceChats(accounts.db, (...args) => broker.chat(...args),
-    (owner, action) => broker.tool(owner, action));
+    (owner, action, signal) => broker.tool(owner, action, signal));
   const agents = new WorkspaceAgents(accounts.db, chats);
   chats.setHooks(agents.chatHooks());
   const readUsage = workspaceUsage(broker);

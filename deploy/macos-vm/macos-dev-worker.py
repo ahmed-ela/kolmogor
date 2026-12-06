@@ -22,7 +22,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-MAX_OUTPUT_BYTES = 24_000
+MAX_OUTPUT_BYTES = 64_000
 HEARTBEAT_INTERVAL_S = 20
 POLL_HTTP_TIMEOUT_S = 30
 MAX_BACKOFF_S = 30
@@ -84,7 +84,7 @@ def post_json(url: str, token: str, payload: dict | None, timeout: int = 20) -> 
     )
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read(65536)
+            raw = resp.read(131072)
             return resp.status, json.loads(raw.decode("utf-8")) if raw else None
     except urllib.error.HTTPError as err:
         return err.code, None
@@ -109,7 +109,7 @@ def kill_process_group(proc: subprocess.Popen) -> None:
 def run_command(
     command: str,
     workspace: Path,
-    timeout_seconds: int,
+    timeout_seconds: int | None,
     base_url: str,
     token: str,
     job_id: str,
@@ -172,7 +172,10 @@ def run_command(
 
     timed_out = False
     try:
-        rc = proc.wait(timeout=max(5, min(int(timeout_seconds), 600)))
+        if timeout_seconds is None:
+            rc = proc.wait()
+        else:
+            rc = proc.wait(timeout=max(5, int(timeout_seconds)))
     except subprocess.TimeoutExpired:
         timed_out = True
         kill_process_group(proc)
@@ -243,7 +246,8 @@ def main() -> int:
             if not isinstance(job, dict) or not job.get("id") or not isinstance(job.get("command"), str):
                 continue
             job_id = str(job["id"])
-            timeout_s = int(job.get("timeoutSeconds") or 600)
+            raw_timeout = job.get("timeoutSeconds")
+            timeout_s = int(raw_timeout) if isinstance(raw_timeout, (int, float)) and raw_timeout > 0 else None
             ok, rc, output = run_command(job["command"], workspace, timeout_s, base_url, token, job_id)
             for attempt in range(3):
                 try:

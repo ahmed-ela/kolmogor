@@ -99,7 +99,7 @@
   let running;
   input.on('line', line => {
     if (running) {
-      if (pending && line.length <= 131072) {
+      if (pending && line.length <= 262144) {
         try {
           const {id,toolResult} = JSON.parse(line);
           if (id === pending.id && toolResult?.tool === pending.tool &&

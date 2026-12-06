@@ -3,7 +3,7 @@ const { spawn } = require('node:child_process');
 const { createInterface } = require('node:readline');
 const { readFileSync } = require('node:fs');
 
-const maxText = 96 * 1024;
+const maxText = 8 * 1024 * 1024;
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
 const cwd = '/opt/kolmogor-chat/workspace';
 const modelID = /^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,119}$/;
@@ -58,7 +58,8 @@ async function reply({ thread, prompt, context, image, images, tools, model, ope
     proc.once('close', resolve);
   });
   proc.stdin.on('error', () => {});
-  const timeout = setTimeout(stop, operation === 'usage' ? 15000 : 115000);
+  // Match macOS Desktop: only quick probe operations keep a short timeout; chat turns run until completion or cancellation.
+  const timeout = operation ? setTimeout(stop, operation === 'usage' ? 15000 : 40000) : null;
   const send = (value) => proc.stdin.write(JSON.stringify(value) + '\n');
   const options = { cwd, sandbox: 'read-only', approvalPolicy: 'never', modelProvider: 'openai' };
   const listOnly = operation === 'models';
@@ -187,7 +188,7 @@ async function reply({ thread, prompt, context, image, images, tools, model, ope
     return {status:failed ? (finalFailure ?? 'failed') : 'interrupted', thread:session};
   } finally {
     signal?.removeEventListener('abort',stop);
-    clearTimeout(timeout);
+    if (timeout) clearTimeout(timeout);
     stop();
   }
 }
