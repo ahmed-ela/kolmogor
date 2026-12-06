@@ -51,7 +51,7 @@ async function reply({operation,thread,prompt,context,images,tools,model,expecte
   const calls = new Map();
   let account, sent=false, assistantText, result;
   try {
-    send({type:'control_request',request_id:request,request:{subtype:'initialize',...(native && {sdkMcpServers:['workspace'],sdkMcpServerConfigs:{workspace:{timeout:420000}}})}});
+    send({type:'control_request',request_id:request,request:{subtype:'initialize',...(native && {sdkMcpServers:['workspace'],sdkMcpServerConfigs:{workspace:{timeout:660000}}})}});
     for await (const line of createInterface({input:proc.stdout,crlfDelay:Infinity})) {
       const event=JSON.parse(line);
       if (event.type==='control_request' && event.request?.subtype==='mcp_message') {
@@ -70,7 +70,7 @@ async function reply({operation,thread,prompt,context,images,tools,model,expecte
             // Claude session before asking the account service to dispatch it.
             const call = [...calls.values()].find(c=>!c.receipt && c.name===name && isDeepStrictEqual(c.args,args));
             if (!sent || !call || !names.has('mcp__workspace__'+name) || Object.hasOwn(args,'tool')) throw Error('Unverified MCP invocation');
-            deadline(420000);
+            deadline(name === 'dev_terminal' ? 660000 : 420000);
             call.receipt = await tools.request({action:{...args,tool:name},account,model,thread:session});
             deadline(115000);
             const {image,...metadata} = call.receipt;
@@ -125,7 +125,7 @@ async function reply({operation,thread,prompt,context,images,tools,model,expecte
         const blocks=event.message.content;
         if (!Array.isArray(blocks) || blocks.some(b=>b.type==='tool_use' && !names.has(b.name))) throw Error('Unexpected native action');
         for (const block of blocks) if (block.type==='tool_use') {
-          if (!block.id || calls.has(block.id) || calls.size >= 33) throw Error('Unexpected tool call ID');
+          if (!block.id || calls.has(block.id) || calls.size >= 201) throw Error('Unexpected tool call ID');
           calls.set(block.id,{name:block.name.slice('mcp__workspace__'.length),args:block.input});
         }
         assistantText=blocks.filter(b=>b.type==='text').map(b=>b.text).join('');
