@@ -127,6 +127,12 @@ export interface VoiceDictationSnapshot {
   delivery?: VoiceDictationDeliverySnapshot;
 }
 
+export interface WorkspaceAccountSnapshot {
+  status: 'signedOut' | 'signingIn' | 'signedIn';
+  email?: string;
+  error?: string;
+}
+
 export interface TaskSnapshot {
   id: string;
   title: string;
@@ -272,6 +278,7 @@ export interface AppSnapshot {
   isReviewPresented?: boolean;
   review?: ReviewState;
   dictation?: VoiceDictationSnapshot;
+  workspaceAccount?: WorkspaceAccountSnapshot;
 }
 
 export type NativeAction =
@@ -329,6 +336,9 @@ export type NativeAction =
   | { action: 'showSpaces'; from: string }
   | { action: 'selectSpace'; from: string; id: string }
   | { action: 'openWorkspaceAccount' }
+  | { action: 'signInWithGoogle' }
+  | { action: 'cancelWorkspaceSignIn' }
+  | { action: 'signOutWorkspaceAccount' }
   | { action: 'importChromeProfile' }
   | { action: 'dismissSettings' }
   | { action: 'setAppearance'; value: 'system' | 'light' | 'dark' }

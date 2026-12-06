@@ -830,7 +830,7 @@ function Composer({
           )}
           {snapshot.dictation.needsAccountSignIn && (
             <button type="button" className="composer-inline-action" onClick={() => post({ action: 'openWorkspaceAccountForDictation' })}>
-              Sign in
+              Sign in with Google
             </button>
           )}
         </span>
@@ -1198,12 +1198,51 @@ function SettingsModal({ snapshot, nativeHost }: { snapshot: AppSnapshot; native
           <Button variant="ghost" size="icon" className="icon-button" aria-label="Close settings" onClick={() => post({ action: 'dismissSettings' })}><Icon name="x" /></Button>
         </header>
         <div className="settings-content">
-          {nativeHost && <section>
-            <h2>Account</h2>
-            <div className="setting-row"><span><strong>Remote workspace</strong><small>Sign in with Google to connect Codex, Claude Code, and Chrome.</small></span>
-              <Button variant="outline" onClick={() => post({ action: 'openWorkspaceAccount' })}>Manage account</Button>
-            </div>
-          </section>}
+          {nativeHost && (() => {
+            const account = snapshot.workspaceAccount ?? { status: 'signedOut' as const };
+            const isSignedIn = account.status === 'signedIn';
+            const isSigningIn = account.status === 'signingIn';
+            return <section>
+              <h2>Account</h2>
+              <div className="setting-row">
+                <span>
+                  <strong>Kolmogor account</strong>
+                  <small>
+                    {isSignedIn
+                      ? `Signed in with Google${account.email ? ` as ${account.email}` : ''}.`
+                      : isSigningIn
+                        ? 'Complete Google sign-in in your browser…'
+                        : 'Sign in with Google for hosted Parakeet voice dictation and your remote workspace.'}
+                  </small>
+                </span>
+                <span className="setting-actions">
+                  {isSignedIn ? <>
+                    <Button variant="outline" onClick={() => post({ action: 'openWorkspaceAccount' })}>Manage workspace</Button>
+                    <Button variant="outline" onClick={() => post({ action: 'signOutWorkspaceAccount' })}>Sign out</Button>
+                  </> : isSigningIn ? <>
+                    <Button variant="outline" disabled>Signing in…</Button>
+                    <Button variant="ghost" onClick={() => post({ action: 'cancelWorkspaceSignIn' })}>Cancel</Button>
+                  </> : (
+                    <Button onClick={() => post({ action: 'signInWithGoogle' })}>Sign in with Google</Button>
+                  )}
+                </span>
+              </div>
+              {account.error && <p className="model-note tone-red" role="status">{account.error}</p>}
+              <div className="setting-row">
+                <span>
+                  <strong>Voice dictation</strong>
+                  <small>
+                    {isSignedIn
+                      ? 'English · Hosted Parakeet TDT v2 · Toggle with ⌘⇧D'
+                      : 'English · On-device fallback · Sign in with Google for hosted Parakeet TDT v2 · ⌘⇧D'}
+                  </small>
+                </span>
+                <span className={`setting-state ${isSignedIn ? 'tone-green' : 'tone-neutral'}`}>
+                  <span />{isSignedIn ? 'Parakeet server' : 'On-device'}
+                </span>
+              </div>
+            </section>;
+          })()}
           <section>
             <h2>Appearance</h2>
             <label className="setting-row">

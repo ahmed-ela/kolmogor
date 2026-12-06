@@ -106,6 +106,7 @@ struct WebUISnapshot: Codable, Equatable, Sendable {
     let isSettingsPresented: Bool
     let promptReceipts: [PromptReceipt]
     let dictation: VoiceDictationSnapshot
+    let workspaceAccount: WorkspaceAccountSnapshot
 
     @MainActor
     init(state: AppState, titlebarHeight: CGFloat? = nil) {
@@ -267,6 +268,7 @@ struct WebUISnapshot: Codable, Equatable, Sendable {
         isSettingsPresented = state.presentedSheet == .settings
         promptReceipts = state.promptReceipts
         dictation = state.voiceDictation.snapshot
+        workspaceAccount = state.workspaceAccount.snapshot
     }
 }
 
