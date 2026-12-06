@@ -61,7 +61,7 @@ a, .text-button { color: var(--accent); }
 .action-card strong { text-transform: capitalize; }
 .action-card pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 .action-card button + button { margin-inline-start: .5rem; }
-.scroll-area { min-height: 0; overflow-y: auto; overscroll-behavior-y: contain; }
+.scroll-area { min-height: 0; overflow-y: auto; overflow-x: hidden; overscroll-behavior-y: contain; }
 .screen-heading { display: flex; flex: none; align-items: center; gap: 8px; padding: 18px var(--pad) 14px; }
 .screen-heading h1 { flex: 1; min-width: 0; }
 .icon-button { height: 44px; width: 44px; flex: none; padding: 0; border-radius: 50%; }
@@ -106,8 +106,9 @@ a, .text-button { color: var(--accent); }
   font: inherit; font-size: max(16px, .95rem); color: var(--ink);
   background-color: var(--surface); border: 0; border-radius: 12px;
 }
-.reading-column { max-width: 650px; margin-inline: auto; padding: 18px var(--pad); }
+.reading-column { width: 100%; max-width: 650px; min-width: 0; margin-inline: auto; padding: 18px var(--pad); }
 #draft-greeting { min-height: min(33vh, 220px); }
+#messages > li { min-width: 0; max-width: 100%; }
 #messages > li + li { margin-top: 24px; }
 #messages > li > div:not(.reply-markdown) { white-space: pre-wrap; overflow-wrap: anywhere; }
 #messages > li > strong { font-size: .8rem; color: var(--secondary); }
@@ -525,10 +526,11 @@ a, .text-button { color: var(--accent); }
 .dictation-cancel svg { width: 17px; height: 17px; }
 
 /* Unified live thinking timer & activity disclosure */
-.turn-activity-row { margin-top: 10px !important; margin-bottom: -10px; }
-.turn-activity { font-size: .86rem; color: var(--secondary); }
+.turn-activity-row { margin-top: 10px !important; margin-bottom: -10px; min-width: 0; max-width: 100%; }
+.turn-activity { font-size: .86rem; color: var(--secondary); min-width: 0; max-width: 100%; }
 .turn-activity > summary {
   list-style: none; display: inline-flex; align-items: center; gap: 5px;
+  min-width: 0; max-width: 100%;
   cursor: pointer; user-select: none; -webkit-user-select: none;
   padding: 2px 0; font-weight: 540; color: var(--secondary);
 }
@@ -550,13 +552,14 @@ a, .text-button { color: var(--accent); }
 .turn-activity-body {
   margin-top: 6px; padding-inline-start: 12px;
   border-inline-start: 2px solid var(--line);
-  display: grid; gap: 8px;
+  display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px;
+  min-width: 0; max-width: 100%; overflow-x: hidden;
 }
 .turn-activity.is-static .turn-activity-body { display: none; }
 .turn-activity-placeholder { font-size: .84rem; color: var(--secondary); font-style: italic; }
-.activity-item { display: grid; gap: 3px; min-width: 0; }
-.activity-item-head { display: flex; align-items: center; gap: 6px; font-size: .82rem; color: var(--ink); }
-.activity-item-head strong { font-weight: 560; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.activity-item { display: grid; grid-template-columns: minmax(0, 1fr); gap: 3px; min-width: 0; max-width: 100%; }
+.activity-item-head { display: flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; font-size: .82rem; color: var(--ink); }
+.activity-item-head strong { flex: 0 1 auto; min-width: 0; font-weight: 560; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .activity-item-status {
   flex: none; font-size: .72rem; padding: 1px 6px; border-radius: 999px;
   background: var(--surface); color: var(--secondary); text-transform: capitalize;
@@ -564,8 +567,10 @@ a, .text-button { color: var(--accent); }
 .activity-item-status.is-running { background: var(--tint); color: var(--accent); }
 .activity-item-status.is-failed { background: rgb(198 40 40 / 12%); color: #c62828; }
 .activity-item-copy {
+  min-width: 0; max-width: 100%;
   font-size: .82rem; line-height: 1.42; color: var(--secondary);
-  white-space: pre-wrap; overflow-wrap: anywhere; max-height: 10em; overflow-y: auto;
+  white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word;
+  max-height: 10em; overflow-y: auto; overflow-x: hidden;
 }
 .activity-item-tool .activity-item-copy { font-family: ui-monospace, monospace; font-size: .78rem; }
 @media (prefers-color-scheme: dark) {
