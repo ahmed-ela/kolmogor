@@ -239,7 +239,7 @@ export class WorkspaceChats {
     for (const row of empty.slice(maxQueuedChatsPerOwner)) del.run(owner, row.chat);
   }
 
-  syncQueue(owner, chat, payload) {
+  syncQueue(owner, chat, payload, meta = {}) {
     if (typeof chat !== 'string' || !chatID.test(chat)) throw new ChatError(404, 'Chat not found.');
     if (!payload || typeof payload !== 'object' || Array.isArray(payload))
       throw new ChatError(400, 'Invalid queue payload.');
@@ -345,7 +345,45 @@ export class WorkspaceChats {
       this.db.exec('ROLLBACK');
       throw err;
     }
-    return { ...this.readQueue(owner, chat), applied: true };
+    const result = { ...this.readQueue(owner, chat), applied: true };
+    this.hooks.onQueueUpdated?.(owner, chat, result, meta);
+    return result;
+  }
+
+  removePromptQueueItem(owner, chat, request) {
+    if (typeof chat !== 'string' || !chatID.test(chat) || typeof request !== 'string' || !chatID.test(request))
+      throw new ChatError(404, 'Queued message not found.');
+    const chatRow = this.db.prepare('SELECT id FROM workspace_chats WHERE owner=? AND id=?').get(owner, chat);
+    if (!chatRow) throw new ChatError(404, 'Chat not found.');
+    let removed = false;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const info = this.db
+        .prepare('DELETE FROM workspace_prompt_queue WHERE owner=? AND chat=? AND request=?')
+        .run(owner, chat, request);
+      removed = info.changes > 0;
+      const remaining = this.db
+        .prepare('SELECT 1 FROM workspace_prompt_queue WHERE owner=? AND chat=? LIMIT 1')
+        .get(owner, chat);
+      if (!remaining) {
+        this.db.prepare('UPDATE workspace_chats SET queue_held=0 WHERE owner=? AND id=?').run(owner, chat);
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+    const queue = this.db
+      .prepare('SELECT request,prompt,model FROM workspace_prompt_queue WHERE owner=? AND chat=? ORDER BY position')
+      .all(owner, chat);
+    const heldRow = this.db
+      .prepare('SELECT queue_held AS queueHeld FROM workspace_chats WHERE owner=? AND id=?')
+      .get(owner, chat);
+    if (removed) {
+      this.live.get(chat)?.changed('queue');
+      this.hooks.onPromptQueueUpdated?.(owner, chat, { queue, queueHeld: Boolean(heldRow?.queueHeld) });
+    }
+    return { removed, queue, queueHeld: Boolean(heldRow?.queueHeld) };
   }
 
   importChat(owner, payload) {
@@ -573,6 +611,7 @@ export class WorkspaceChats {
     this.turnMeta.set(request, { source: meta?.source || 'server', clientId: meta?.clientId || null });
     if (createdChat) this.hooks.onChatCreated?.(owner, chat.id, createdTitle, model ?? null);
     this.live.get(chat.id)?.changed('queue');
+    this.hooks.onPromptQueueUpdated?.(owner, chat.id);
     this.drain(owner);
     return { id: chat.id, request };
   }
@@ -593,6 +632,7 @@ export class WorkspaceChats {
     if (!row) throw new ChatError(404,'Chat not found.');
     if (!row.queue_held || row.request !== first) throw new ChatError(409,'The queue has changed. Refresh this chat.');
     this.db.prepare('UPDATE workspace_chats SET queue_held=0 WHERE owner=? AND id=?').run(owner,chat);
+    this.hooks.onPromptQueueUpdated?.(owner, chat);
     this.drain(owner);
     return {received:true};
   }
@@ -915,7 +955,9 @@ export async function chatRoute({ chats, workspace, req, res, url, json, authori
     if (req.method === 'GET') return json(200, chats.readQueue(workspace, queueMatch[1]));
     if (req.method !== 'POST') throw new ChatError(405, 'Unsupported chat action.');
     const data = await readJSON(req, maxQueuePayloadBytes, 'Queue payload too large.', 'Invalid queue payload.');
-    return json(200, chats.syncQueue(workspace, queueMatch[1], data));
+    const rawClient = typeof req.headers['x-kolmogor-client-id'] === 'string' ? req.headers['x-kolmogor-client-id'].trim() : '';
+    const clientId = rawClient && /^[A-Za-z0-9._:-]{1,96}$/.test(rawClient) ? rawClient : null;
+    return json(200, chats.syncQueue(workspace, queueMatch[1], data, { clientId }));
   }
   const resume = /^\/api\/chats\/([a-f0-9-]+)\/queue\/([a-f0-9-]+)\/resume$/.exec(url.pathname);
   if (req.method === 'POST' && resume && chatID.test(resume[1]) && chatID.test(resume[2]))

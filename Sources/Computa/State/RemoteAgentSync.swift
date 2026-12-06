@@ -33,6 +33,16 @@ struct RemoteSyncedConversationSummary: Codable, Equatable, Sendable {
     let lastReply: String?
     let turns: [RemoteSyncedTurn]?
     var next: Int? = nil
+    var queuedCount: Int? = nil
+}
+
+struct RemoteSyncedQueueItem: Codable, Equatable, Sendable {
+    let id: String
+    let text: String
+    let status: String
+    let error: String?
+    let deliveryUncertain: Bool?
+    let model: String?
 }
 
 struct RemoteSyncedAgent: Codable, Equatable, Sendable {
@@ -189,6 +199,13 @@ struct RemoteAgentSyncEvent: Equatable, Sendable {
         case turnDelta(request: String, delta: String, text: String, source: String?)
         case turnSettled(seq: Int?, request: String, prompt: String, reply: String?, error: String?, state: String, model: String?, source: String?)
         case chatUpdated(agentId: String?, chatId: String?)
+        case queueUpdated(
+            chatId: String?,
+            queueKey: String,
+            paused: Bool,
+            updatedAtMs: Int64,
+            items: [RemoteSyncedQueueItem]
+        )
         case unknown
     }
 }
@@ -541,6 +558,10 @@ final class LiveRemoteAgentSyncTransport: RemoteAgentSyncTransport, @unchecked S
             let source: String?
             let delta: String?
             let text: String?
+            let queueKey: String?
+            let paused: Bool?
+            let updatedAtMs: Int64?
+            let items: [RemoteSyncedQueueItem]?
         }
 
         guard let raw = try? JSONDecoder().decode(RawEnvelope.self, from: data) else { return nil }
@@ -613,6 +634,18 @@ final class LiveRemoteAgentSyncTransport: RemoteAgentSyncTransport, @unchecked S
                 }
             case "chat_updated":
                 payload = .chatUpdated(agentId: p?.agentId ?? raw.agentId, chatId: p?.chatId ?? raw.chatId)
+            case "queue_updated":
+                if let queueKey = p?.queueKey ?? p?.chatId ?? raw.chatId {
+                    payload = .queueUpdated(
+                        chatId: p?.chatId ?? raw.chatId,
+                        queueKey: queueKey,
+                        paused: p?.paused ?? false,
+                        updatedAtMs: p?.updatedAtMs ?? 0,
+                        items: p?.items ?? []
+                    )
+                } else {
+                    payload = .unknown
+                }
             default:
                 payload = .unknown
             }

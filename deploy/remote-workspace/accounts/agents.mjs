@@ -591,7 +591,80 @@ export class WorkspaceAgents {
           },
         });
       },
+      onQueueUpdated: (owner, queueKey, queue, meta = {}) => {
+        if (meta.suppressBroadcast) return;
+        const chatRow = this.resolveChat(owner, meta.canonicalChatId || queueKey);
+        const canonicalChatId = chatRow?.id ?? meta.canonicalChatId ?? queueKey;
+        const agentId = meta.agentId ?? chatRow?.agentId ?? this.agentIdForChat(owner, canonicalChatId);
+        const serverQueueCount = chatRow
+          ? Number(
+              this.db
+                .prepare('SELECT COUNT(*) AS n FROM workspace_prompt_queue WHERE owner=? AND chat=?')
+                .get(owner, canonicalChatId)?.n ?? 0,
+            )
+          : 0;
+        this.hub.publish(owner, 'queue_updated', {
+          agentId,
+          chatId: canonicalChatId,
+          originClientId: meta.clientId ?? null,
+          payload: {
+            agentId,
+            chatId: canonicalChatId,
+            queueKey,
+            paused: Boolean(queue.paused),
+            updatedAtMs: Number(queue.updatedAtMs ?? 0),
+            items: Array.isArray(queue.items) ? queue.items : [],
+            queuedCount: (Array.isArray(queue.items) ? queue.items.length : 0) + serverQueueCount,
+          },
+        });
+      },
+      onPromptQueueUpdated: (owner, chatId, meta = {}) => {
+        const chatRow = this.resolveChat(owner, chatId);
+        const canonicalChatId = chatRow?.id ?? chatId;
+        const agentId = chatRow?.agentId ?? this.agentIdForChat(owner, canonicalChatId);
+        const syncedQueue = chatRow
+          ? this.readSyncedQueueForChat(owner, chatRow)
+          : { key: canonicalChatId, ...this.chats.readQueue(owner, canonicalChatId) };
+        const serverQueue = this.db
+          .prepare('SELECT request, prompt, model FROM workspace_prompt_queue WHERE owner=? AND chat=? ORDER BY position')
+          .all(owner, canonicalChatId);
+        const heldRow = this.db
+          .prepare('SELECT queue_held AS queueHeld FROM workspace_chats WHERE owner=? AND id=?')
+          .get(owner, canonicalChatId);
+        this.hub.publish(owner, 'queue_updated', {
+          agentId,
+          chatId: canonicalChatId,
+          originClientId: meta.clientId ?? null,
+          payload: {
+            agentId,
+            chatId: canonicalChatId,
+            queueKey: syncedQueue.key,
+            paused: Boolean(syncedQueue.paused),
+            updatedAtMs: Number(syncedQueue.updatedAtMs ?? 0),
+            items: syncedQueue.items,
+            serverQueue,
+            queueHeld: Boolean(heldRow?.queueHeld),
+            queuedCount: syncedQueue.items.length + serverQueue.length,
+          },
+        });
+      },
     };
+  }
+
+  readSyncedQueueForChat(owner, chatRow) {
+    const primaryKey = chatRow.id;
+    const aliasKey = chatRow.clientAlias && chatRow.clientAlias !== primaryKey ? chatRow.clientAlias : null;
+    const primary = this.chats.readQueue(owner, primaryKey);
+    if (!aliasKey) {
+      return { key: primaryKey, ...primary };
+    }
+    const alias = this.chats.readQueue(owner, aliasKey);
+    // Prefer whichever key has the fresher queue timestamp; on a tie (e.g. both empty),
+    // prefer the active client alias so writes target the thread Mac currently owns.
+    if (alias.updatedAtMs > primary.updatedAtMs || (alias.updatedAtMs === primary.updatedAtMs && (alias.items.length > 0 || primary.items.length === 0))) {
+      return { key: aliasKey, ...alias };
+    }
+    return { key: primaryKey, ...primary };
   }
 
   agentIdForChat(owner, chatId) {
@@ -686,6 +759,12 @@ export class WorkspaceAgents {
         )
         .get(owner, activeRow.id);
       const turnsPage = includeTurns ? this.loadTurns(owner, activeRow.id, 30) : null;
+      const syncedQueue = this.readSyncedQueueForChat(owner, activeRow);
+      const serverQueueCount = Number(
+        this.db
+          .prepare('SELECT COUNT(*) AS n FROM workspace_prompt_queue WHERE owner=? AND chat=?')
+          .get(owner, activeRow.id)?.n ?? 0,
+      );
       activeChat = {
         id: activeRow.id,
         aliasId: activeRow.clientAlias ?? null,
@@ -694,6 +773,7 @@ export class WorkspaceAgents {
         updated: Number(activeRow.updated ?? 0),
         createdAt: Number(activeRow.createdAt ?? row.createdAt),
         turnCount: Number(activeRow.turnCount ?? 0),
+        queuedCount: syncedQueue.items.length + serverQueueCount,
         working: Boolean(workingTurn),
         workingRequest: workingTurn?.request ?? null,
         workingSource: workingTurn?.source ?? null,
@@ -1152,13 +1232,99 @@ export class WorkspaceAgents {
     const chat = this.resolveChat(owner, rawChatId);
     if (!chat || (chat.agentId && chat.agentId !== agentId)) throw new ChatError(404, 'Conversation not found.');
     const page = this.chats.read(owner, chat.id, before);
+    const syncedQueue = this.readSyncedQueueForChat(owner, chat);
     return {
       agent,
       chat: {
         ...page,
         agentId,
         archived: Boolean(chat.archived),
+        syncedQueue,
       },
+      syncSeq: this.hub.latestSeq(owner),
+    };
+  }
+
+  readAgentQueue(owner, rawAgentId, rawChatId) {
+    const agentId = normalizeUUID(rawAgentId);
+    if (!agentId) throw new ChatError(404, 'Agent not found.');
+    const chat = this.resolveChat(owner, rawChatId);
+    if (!chat || (chat.agentId && chat.agentId !== agentId)) throw new ChatError(404, 'Conversation not found.');
+    const syncedQueue = this.readSyncedQueueForChat(owner, chat);
+    const serverQueue = this.db
+      .prepare('SELECT request, prompt, model FROM workspace_prompt_queue WHERE owner=? AND chat=? ORDER BY position')
+      .all(owner, chat.id);
+    const heldRow = this.db
+      .prepare('SELECT queue_held AS queueHeld FROM workspace_chats WHERE owner=? AND id=?')
+      .get(owner, chat.id);
+    return {
+      agentId,
+      chatId: chat.id,
+      syncedQueue,
+      queue: serverQueue,
+      queueHeld: Boolean(heldRow?.queueHeld),
+      syncSeq: this.hub.latestSeq(owner),
+    };
+  }
+
+  syncAgentQueue(owner, rawAgentId, rawChatId, payload, clientId = null) {
+    const agentId = normalizeUUID(rawAgentId);
+    if (!agentId) throw new ChatError(404, 'Agent not found.');
+    const agent = this.db
+      .prepare('SELECT id, deleted FROM workspace_agents WHERE owner=? AND id=?')
+      .get(owner, agentId);
+    if (!agent || agent.deleted) throw new ChatError(404, 'Agent not found.');
+    const chat = this.resolveChat(owner, rawChatId);
+    if (!chat || (chat.agentId && chat.agentId !== agentId)) throw new ChatError(404, 'Conversation not found.');
+    const current = this.readSyncedQueueForChat(owner, chat);
+    const targetKey = chat.clientAlias || chat.id;
+    const otherKey = targetKey === chat.id ? null : chat.id;
+    const requestedTs =
+      typeof payload?.updatedAtMs === 'number' && Number.isSafeInteger(payload.updatedAtMs) && payload.updatedAtMs >= 0
+        ? payload.updatedAtMs
+        : null;
+    const updatedAtMs = requestedTs ?? Math.max(Date.now(), current.updatedAtMs + 1);
+    const result = this.chats.syncQueue(
+      owner,
+      targetKey,
+      {
+        paused: Boolean(payload?.paused),
+        updatedAtMs,
+        items: Array.isArray(payload?.items) ? payload.items : [],
+      },
+      { clientId, agentId, canonicalChatId: chat.id },
+    );
+    if (result.applied && otherKey) {
+      const other = this.chats.readQueue(owner, otherKey);
+      if (other.items.length > 0 || other.updatedAtMs < updatedAtMs) {
+        this.chats.syncQueue(
+          owner,
+          otherKey,
+          { paused: false, updatedAtMs, items: [] },
+          { clientId, agentId, canonicalChatId: chat.id, suppressBroadcast: true },
+        );
+      }
+    }
+    return {
+      agentId,
+      chatId: chat.id,
+      syncedQueue: { key: targetKey, paused: result.paused, updatedAtMs: result.updatedAtMs, items: result.items },
+      applied: result.applied,
+      syncSeq: this.hub.latestSeq(owner),
+    };
+  }
+
+  removeServerQueuedPrompt(owner, rawAgentId, rawChatId, rawRequest, clientId = null) {
+    const agentId = normalizeUUID(rawAgentId);
+    const request = normalizeUUID(rawRequest);
+    if (!agentId || !request) throw new ChatError(404, 'Queued message not found.');
+    const chat = this.resolveChat(owner, rawChatId);
+    if (!chat || (chat.agentId && chat.agentId !== agentId)) throw new ChatError(404, 'Conversation not found.');
+    const result = this.chats.removePromptQueueItem(owner, chat.id, request);
+    return {
+      agentId,
+      chatId: chat.id,
+      ...result,
       syncSeq: this.hub.latestSeq(owner),
     };
   }
@@ -1798,6 +1964,26 @@ export async function agentRoute({ agents, workspace, req, res, url, json, autho
     if (req.method !== 'POST') throw new ChatError(405, 'Unsupported agent action.');
     const data = await readJSON(req, 4096, 'Rebind payload too large.', 'Invalid rebind payload.');
     return json(200, agents.rebindChat(workspace, rebind[1], rebind[2], data.aliasId));
+  }
+
+  const promptQueueDelete = /^\/api\/agents\/([a-f0-9-]+)\/chats\/([a-f0-9-]+)\/prompt-queue\/([a-f0-9-]+)$/i.exec(url.pathname);
+  if (promptQueueDelete) {
+    if (req.method !== 'DELETE') throw new ChatError(405, 'Unsupported agent action.');
+    const clientId = normalizeClientID(url.searchParams.get('clientId')) ?? headerClientId;
+    return json(200, agents.removeServerQueuedPrompt(workspace, promptQueueDelete[1], promptQueueDelete[2], promptQueueDelete[3], clientId));
+  }
+
+  const chatQueue = /^\/api\/agents\/([a-f0-9-]+)\/chats\/([a-f0-9-]+)\/queue$/i.exec(url.pathname);
+  if (chatQueue) {
+    if (req.method === 'GET') {
+      return json(200, agents.readAgentQueue(workspace, chatQueue[1], chatQueue[2]));
+    }
+    if (req.method === 'POST' || req.method === 'PUT') {
+      const data = await readJSON(req, maxMirrorPayloadBytes, 'Queue payload too large.', 'Invalid queue payload.');
+      const clientId = normalizeClientID(data.clientId) ?? headerClientId;
+      return json(200, agents.syncAgentQueue(workspace, chatQueue[1], chatQueue[2], data, clientId));
+    }
+    throw new ChatError(405, 'Unsupported agent action.');
   }
 
   const readChat = /^\/api\/agents\/([a-f0-9-]+)\/chats\/([a-f0-9-]+)$/i.exec(url.pathname);
