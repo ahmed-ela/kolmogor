@@ -483,3 +483,56 @@ test('backfillTurns orders older history chronologically before newer mirrored t
   assert.ok(read.json.chat.turns[1].reply.endsWith('…[truncated]'));
   assert.ok(Buffer.byteLength(read.json.chat.turns[1].reply) <= 262_144);
 });
+
+test('server restart leaves active mac-mirrored turns working and completion clears stale errors', async (t) => {
+  const { api, signIn, accounts } = await fixture(t);
+  const cookie = await signIn('mac-restart');
+  const agentId = randomUUID();
+  const macChatId = randomUUID();
+  const serverChatId = randomUUID();
+  const macReq = randomUUID();
+  const serverReq = randomUUID();
+
+  // Start a Mac-mirrored working turn
+  const macStart = await api(cookie, `/api/agents/${agentId}/chats/${macChatId}/turns`, {
+    method: 'POST',
+    body: { request: macReq, prompt: 'Keep deploying from Mac', state: 'working', source: 'mac', clientId: 'mac-1' },
+  });
+  assert.equal(macStart.status, 200);
+
+  // Seed a server-owned working turn in another chat
+  const owner = accounts.db.prepare('SELECT owner FROM workspace_turns WHERE request=?').get(macReq).owner;
+  accounts.db
+    .prepare("INSERT INTO workspace_chats(id,owner,title,updated,agent_id) VALUES(?,?,?,100,?)")
+    .run(serverChatId, owner, 'Server Chat', agentId);
+  accounts.db
+    .prepare("INSERT INTO workspace_turns(owner,chat,request,fingerprint,prompt,reply,error,state,source,updated_at) VALUES(?,?,?,?,?,NULL,NULL,'working','server',?)")
+    .run(owner, serverChatId, serverReq, 'fp-server', 'Run on server', Date.now());
+
+  // Simulate accounts pod restart by instantiating a fresh accountServer on the same SQLite DB
+  accountServer({
+    origin,
+    accounts,
+    google: { url: () => '', verify: async () => ({}) },
+    broker: { async call() { return { ready: true }; }, async chat() { return { status: 'completed', reply: 'ok' }; } },
+  });
+
+  const macRow = accounts.db.prepare('SELECT state, error FROM workspace_turns WHERE request=?').get(macReq);
+  const serverRow = accounts.db.prepare('SELECT state, error FROM workspace_turns WHERE request=?').get(serverReq);
+  assert.equal(macRow.state, 'working', 'Mac-owned turn must stay working across server pod restart');
+  assert.equal(macRow.error, null, 'Mac-owned turn must not receive a server-restart Workspace error');
+  assert.equal(serverRow.state, 'interrupted', 'Server-owned working turn must still be marked interrupted on pod restart');
+  assert.match(serverRow.error, /chat service restarted/i);
+
+  // Even if a prior error existed on a mirrored turn, settling to completed with error omitted clears it
+  accounts.db.prepare("UPDATE workspace_turns SET error='Stale prior error' WHERE request=?").run(macReq);
+  const done = await api(cookie, `/api/agents/${agentId}/chats/${macChatId}/turns/${macReq}`, {
+    method: 'PATCH',
+    body: { state: 'completed', reply: 'Finished cleanly on Mac', clientId: 'mac-1' },
+  });
+  assert.equal(done.status, 200);
+  const completedRow = accounts.db.prepare('SELECT state, reply, error FROM workspace_turns WHERE request=?').get(macReq);
+  assert.equal(completedRow.state, 'completed');
+  assert.equal(completedRow.reply, 'Finished cleanly on Mac');
+  assert.equal(completedRow.error, null, 'Completing a mirrored turn must clear any stale error');
+});

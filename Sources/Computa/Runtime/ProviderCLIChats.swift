@@ -20,6 +20,8 @@ actor ProviderCLIChats {
         var acceptingUpdates = false
         var canLoadSession = false
         var restartCancellation: AsyncStream<Void>.Continuation?
+        var inFlightAtRestart: Set<String> = []
+        var failedDuringRestartCancel = false
         var browserCalls = 0
         var ending = false
         var browser: OpenCodeBrowserBridge?
@@ -45,11 +47,11 @@ actor ProviderCLIChats {
             }
             collecting = false
             switch kind {
-            case "agent_thought_chunk", "plan", "current_mode_update", "available_commands_update", "config_option_update", "session_info_update": break
+            case "agent_thought_chunk", "plan", "current_mode_update", "available_commands_update", "config_option_update", "session_info_update", "usage_update": break
             case "agent_message_chunk": possibleAnswer = true
             case "tool_call", "tool_call_update":
                 guard let id = update["toolCallId"] as? String, !id.isEmpty, id.utf8.count <= 512,
-                      statuses[id] != nil || statuses.count < 64 else { uncertain = true; return }
+                      statuses[id] != nil || statuses.count < 512 else { uncertain = true; return }
                 if kind == "tool_call", statuses[id] == nil { possibleAnswer = false }
                 if let status = update["status"] as? String { statuses[id] = status }
                 else if statuses[id] == nil { statuses[id] = "unknown" }
@@ -59,7 +61,14 @@ actor ProviderCLIChats {
         func confirms(prompt: String, tools: [String: TimelineEntry], combinedDigest: String? = nil) -> Bool {
             !uncertain && !possibleAnswer && !user.isEmpty && (user == prompt || AgentRestartStore.digest(user) == combinedDigest)
                 && Set(statuses.keys) == Set(tools.keys)
-                && statuses.values.allSatisfy { $0 == "completed" } && tools.values.allSatisfy { $0.toolEvent?.status == .succeeded }
+                && tools.allSatisfy { id, entry in
+                    guard let event = entry.toolEvent else { return false }
+                    switch event.status {
+                    case .succeeded: return statuses[id] == "completed"
+                    case .failed: return event.recordedSettledFailure == true && statuses[id] == "failed"
+                    default: return false
+                    }
+                }
         }
     }
     struct Permission {
@@ -476,9 +485,14 @@ actor ProviderCLIChats {
             let blocks = [["type": "text", "text": prompt]] + (image.map { [$0.acpInput] } ?? []) + memory
             let response = try await rpc(conn, "session/prompt", ["sessionId": session, "prompt": blocks], timeout: nil)
             guard let owner = active[id], owner.id == turn, !owner.ending else { throw AgentCLIError.cancelled }
-            if response["stopReason"] as? String == "cancelled", owner.restartCancellation != nil, canResume(owner, task: id) {
-                await finish(id, turn: turn, entry: .init(kind: .system, title: "Paused for restart",
-                    body: "Kolmogor closed during this turn.", turnID: turn), status: .waiting, restarting: true)
+            if response["stopReason"] as? String == "cancelled", owner.restartCancellation != nil {
+                if canResume(owner, task: id) {
+                    await finish(id, turn: turn, entry: .init(kind: .system, title: "Paused for restart",
+                        body: "Kolmogor closed during this turn.", turnID: turn), status: .waiting, restarting: true)
+                } else {
+                    await finish(id, turn: turn, entry: .init(kind: .system, title: "CLI interrupted",
+                        body: "The task was stopped."), status: .failed)
+                }
                 await conn.close()
                 return
             }
@@ -684,16 +698,29 @@ actor ProviderCLIChats {
             case "completed": .succeeded
             default: previous?.toolEvent?.status ?? .running
             }
+            let abortedByRestart = status == .failed
+                && current.restartCancellation != nil
+                && (current.inFlightAtRestart.contains(toolID) || previous == nil || previous?.toolEvent?.status == .running)
+            if abortedByRestart {
+                active[id]?.failedDuringRestartCancel = true
+            }
+            let settledFailure: Bool? = switch status {
+            case .failed:
+                abortedByRestart ? nil : (previous?.toolEvent?.status == .failed ? previous?.toolEvent?.recordedSettledFailure : true)
+            default:
+                nil
+            }
             let entry = TimelineEntry(id: previous?.id ?? UUID().uuidString, kind: .tool, title: title,
                 body: title, timestamp: previous?.timestamp ?? .now,
-                toolEvent: .init(name: "providerTool", summary: title, status: status, input: "", output: nil, duration: nil),
+                toolEvent: .init(name: "providerTool", summary: title, status: status, input: "", output: nil, duration: nil,
+                    recordedSettledFailure: settledFailure),
                 turnID: turn)
             active[id]?.tools[toolID] = entry
             if active[id]?.crashReceipt != nil {
                 do {
                     try active[id]?.checkpoint?.retire()
                     active[id]?.checkpoint = nil
-                    if var row = records[id], let tools = active[id]?.tools, tools.count <= 64 {
+                    if var row = records[id], let tools = active[id]?.tools, tools.count <= 512 {
                         row.crashTools = tools
                         try save(row)
                         checkpointIfSettled(id)
@@ -765,16 +792,29 @@ actor ProviderCLIChats {
         try stopCheckpoint(id)
     }
 
-    private func canResume(_ turn: Turn, task: String) -> Bool {
+    private func canAttemptRestartCancel(_ turn: Turn, task: String) -> Bool {
         turn.canLoadSession && turn.acceptingUpdates && !turn.ending && turn.session != nil && turn.browserCalls == 0
-            && turn.tools.values.allSatisfy { $0.toolEvent?.status == .succeeded }
             && !permissions.values.contains { $0.taskID == task }
             && !browserPermissions.values.contains { $0.task == task }
     }
 
+    private func canResume(_ turn: Turn, task: String) -> Bool {
+        canAttemptRestartCancel(turn, task: task)
+            && !turn.failedDuringRestartCancel
+            && turn.tools.values.allSatisfy { entry in
+                guard let event = entry.toolEvent else { return false }
+                return event.status == .succeeded || (event.status == .failed && event.recordedSettledFailure == true)
+            }
+    }
+
     private func cancelForRestart(_ id: String, turnID: String) async {
-        guard let turn = active[id], turn.id == turnID, canResume(turn, task: id),
+        guard let turn = active[id], turn.id == turnID, canAttemptRestartCancel(turn, task: id),
               let session = turn.session, let conn = turn.connection else { return }
+        let inFlight = Set(turn.tools.compactMap { toolID, entry -> String? in
+            guard let status = entry.toolEvent?.status else { return toolID }
+            return status == .succeeded || status == .failed ? nil : toolID
+        })
+        active[id]?.inFlightAtRestart = inFlight
         let (stream, finished) = AsyncStream<Void>.makeStream()
         active[id]?.restartCancellation = finished
         defer { finished.finish() }
@@ -786,7 +826,7 @@ actor ProviderCLIChats {
             // A client that never acknowledges stays paused after its process exits.
             await withTaskGroup(of: Void.self) { group in
                 group.addTask { for await _ in stream { } }
-                group.addTask { try? await Task.sleep(for: .seconds(2)) }
+                group.addTask { try? await Task.sleep(for: .seconds(3)) }
                 await group.next()
                 group.cancelAll()
             }

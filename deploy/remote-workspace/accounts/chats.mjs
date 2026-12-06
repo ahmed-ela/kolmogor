@@ -129,11 +129,11 @@ export class WorkspaceChats {
     db.exec(`BEGIN IMMEDIATE;
       UPDATE workspace_chats SET queue_held=1 WHERE id IN (
         SELECT q.chat FROM workspace_prompt_queue q JOIN workspace_turns t
-        ON t.owner=q.owner AND t.chat=q.chat WHERE t.state='working');
+        ON t.owner=q.owner AND t.chat=q.chat WHERE t.state='working' AND COALESCE(t.source,'server')!='mac');
       UPDATE workspace_chats SET provider_thread=NULL,thread_provider=NULL,
-        model=coalesce((SELECT requested_model FROM workspace_turns WHERE chat=workspace_chats.id AND state='working'),model)
-      WHERE id IN (SELECT chat FROM workspace_turns WHERE state='working' AND pause_requested=1);
-      UPDATE workspace_turns SET state='interrupted',error='The chat service restarted before it could confirm the reply. Your message was saved.' WHERE state='working';
+        model=coalesce((SELECT requested_model FROM workspace_turns WHERE chat=workspace_chats.id AND state='working' AND COALESCE(source,'server')!='mac'),model)
+      WHERE id IN (SELECT chat FROM workspace_turns WHERE state='working' AND pause_requested=1 AND COALESCE(source,'server')!='mac');
+      UPDATE workspace_turns SET state='interrupted',error='The chat service restarted before it could confirm the reply. Your message was saved.' WHERE state='working' AND COALESCE(source,'server')!='mac';
       COMMIT;`);
     for (const {owner} of db.prepare('SELECT DISTINCT owner FROM workspace_prompt_queue').all())
       this.drain(owner);

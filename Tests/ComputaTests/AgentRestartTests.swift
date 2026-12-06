@@ -240,6 +240,12 @@ final class AgentRestartTests: XCTestCase {
         entry.toolEvent?.summary = "Renamed file"
         entry.toolEvent?.status = .running
         XCTAssertNil(AgentRestartStore.continuation(for: [entry][...]))
+        entry.toolEvent?.status = .failed
+        XCTAssertNil(AgentRestartStore.continuation(for: [entry][...]), "Unclassified failed tool must stay rejected")
+        entry.toolEvent?.recordedSettledFailure = true
+        let withSettledFailure = try XCTUnwrap(AgentRestartStore.continuation(for: [entry][...]))
+        XCTAssertTrue(withSettledFailure.contains(#""failed":true"#))
+        XCTAssertTrue(withSettledFailure.contains("A failed tool call is not success"))
     }
 
     func testRestoredFollowUpQueueOnlyRearmsForItsAcknowledgedContinuation() async throws {
