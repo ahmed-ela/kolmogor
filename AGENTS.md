@@ -41,6 +41,6 @@ description. Follow [Kolmogor’s versioning policy](docs/VERSIONING.md#version-
 and include any major, minor, or patch bump in the same PR. Recheck against
 the current `kolmogor` branch before squash merge.
 
-A squash merge to `kolmogor` queues a signed macOS alpha. See the [release guide](docs/RELEASING.md#release-on-merge) for the signing worker, notarization, public download, and Sparkle feed checks.
+A squash merge to `kolmogor` queues a signed macOS alpha (`wtf.computa.merge-release`) and, when `Mobile/` changes, an iOS TestFlight build in Kolmogor Pilot (`wtf.computa.ios-merge-release`). Both GUI LaunchAgents can be triggered and monitored directly over SSH via `kolmogor-release ios|mac trigger|status|watch` (`release-control.py`) without invoking `codesign` in SSH. See the [release guide](docs/RELEASING.md#release-on-merge) and [SSH operation](docs/RELEASING.md#ssh-operation-for-either-platform) for details.
 
 The [pre-reorganization README](https://github.com/ahmed-ela/kolmogor/blob/5541a0fc28801c27eedd7bd7ea8917b961c35d52/README.md) preserves the original build recipes, compatibility identifiers, and dated verification records. Current work is tracked in [TODO.md](TODO.md).
