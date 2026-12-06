@@ -1,9 +1,86 @@
 import CryptoKit
+import WebKit
 import XCTest
 @testable import Kolmogor
 
 final class WorkspaceSignInTests: XCTestCase {
+    func testSavedLoginReviewAcceptsOnlyAnExactWorkspaceAction() throws {
+        let id = UUID().uuidString.lowercased()
+        let path = "/api/chats/\(id)/turns/\(id)/actions/\(id)/sign-in/saved-login/"
+        let url = try XCTUnwrap(URL(string: "https://accounts.kolmogor.com" + path + "review"))
+        XCTAssertEqual(ChromeLoginChallenge.actionPath(url), path)
+        for invalid in [
+            url.absoluteString + "?other=1",
+            url.absoluteString + "#other",
+            url.absoluteString.replacingOccurrences(of: "accounts.kolmogor.com", with: "accounts.kolmogor.com.example.com"),
+            url.absoluteString.replacingOccurrences(of: "/turns/", with: "/history/"),
+        ] {
+            XCTAssertNil(ChromeLoginChallenge.actionPath(try XCTUnwrap(URL(string: invalid))))
+        }
+    }
+
+    func testSavedLoginReviewChecksDestinationAndExpiry() throws {
+        let ticket = String(repeating: "b", count: 64), doc = String(repeating: "A", count: 32)
+        let date = Date(timeIntervalSince1970: 1000)
+        let challenge = ChromeLoginChallenge(
+            purpose: "approve-chrome-saved-login-v1",
+            origin: "https://login.microsoftonline.com",
+            account: "demo@example.invalid",
+            workspace: "workspace",
+            tab: doc,
+            document: doc,
+            ticket: ticket,
+            expires: 1_060_000
+        )
+        XCTAssertNoThrow(try challenge.validate(ticket: ticket, now: date))
+        XCTAssertThrowsError(try challenge.validate(ticket: "other", now: date))
+        XCTAssertThrowsError(try challenge.validate(ticket: ticket, now: date.addingTimeInterval(60)))
+        let other = ChromeLoginChallenge(
+            purpose: challenge.purpose,
+            origin: "https://example.invalid",
+            account: challenge.account,
+            workspace: challenge.workspace,
+            tab: doc,
+            document: doc,
+            ticket: ticket,
+            expires: challenge.expires
+        )
+        XCTAssertThrowsError(try other.validate(ticket: ticket, now: date))
+    }
+
+    @MainActor
+    func testWebViewEnablesInlineMediaAndPhonePresentationOnlyOnIPhone() async throws {
+        for idiom: UIUserInterfaceIdiom in [.phone, .pad] {
+            let web = WorkspaceScreen.makeWebView(for: idiom)
+            XCTAssertTrue(web.configuration.allowsInlineMediaPlayback)
+            XCTAssertEqual(web.configuration.mediaTypesRequiringUserActionForPlayback, [])
+            let value = try await web.evaluateJavaScript("navigator.userAgent")
+            let tokens = try XCTUnwrap(value as? String).split(separator: " ")
+            XCTAssertEqual(tokens.contains("KolmogorPhoneUI/1"), idiom == .phone)
+            XCTAssertTrue(tokens.contains("KolmogorProviderSheet/1"))
+        }
+    }
+
     private let ticket = String(repeating: "A", count: 43)
+
+    func testDeviceCodeHandoffOnlyCopiesForTheOfficialVerificationPage() throws {
+        let url = try XCTUnwrap(URL(string: "https://auth.openai.com/codex/device#kolmogor-copy-code"))
+        XCTAssertEqual(ProviderDeviceCode.destination(url)?.absoluteString, "https://auth.openai.com/codex/device")
+        for url in [
+            "https://another.test/codex/device",
+            "https://auth.openai.com/other",
+            "https://name@auth.openai.com/codex/device",
+            "https://auth.openai.com/codex/device?redirect=/",
+            "http://auth.openai.com/codex/device",
+            "https://auth.openai.com:444/codex/device",
+        ] {
+            XCTAssertNil(ProviderDeviceCode.destination(try XCTUnwrap(URL(string: url + "#kolmogor-copy-code"))))
+        }
+        XCTAssertTrue(ProviderDeviceCode.valid("AB12-CD34"))
+        for code in ["", "AB12-CD3", "AB12-cd34", "AB12-CD34\n", "http://example.test"] {
+            XCTAssertFalse(ProviderDeviceCode.valid(code))
+        }
+    }
 
     func testAttemptBindsSingleUseTicketToItsOwnVerifier() throws {
         let attempt = try WorkspaceSignIn()
@@ -37,12 +114,18 @@ final class WorkspaceSignInTests: XCTestCase {
 
     func testRejectsWrongOrAmbiguousCallbacks() throws {
         let attempt = try WorkspaceSignIn()
-        for raw in ["https://complete?ticket=" + ticket, "kolmogor-account://other?ticket=" + ticket,
-                    "kolmogor-account://complete/unexpected?ticket=" + ticket, "kolmogor-account://complete?ticket=short",
-                    "kolmogor-account://complete?ticket=" + ticket + "&ticket=" + ticket,
-                    "kolmogor-account://complete?ticket=" + ticket + "#fragment",
-                    "kolmogor-account://complete?ticket=" + ticket + "#%00", "kolmogor-account://complete#ticket=" + ticket,
-                    "kolmogor-account://complete?ticket=short#", "kolmogor-account://user@complete?ticket=" + ticket] {
+        for raw in [
+            "https://complete?ticket=" + ticket,
+            "kolmogor-account://other?ticket=" + ticket,
+            "kolmogor-account://complete/unexpected?ticket=" + ticket,
+            "kolmogor-account://complete?ticket=short",
+            "kolmogor-account://complete?ticket=" + ticket + "&ticket=" + ticket,
+            "kolmogor-account://complete?ticket=" + ticket + "#fragment",
+            "kolmogor-account://complete?ticket=" + ticket + "#%00",
+            "kolmogor-account://complete#ticket=" + ticket,
+            "kolmogor-account://complete?ticket=short#",
+            "kolmogor-account://user@complete?ticket=" + ticket,
+        ] {
             XCTAssertThrowsError(try attempt.redeem(XCTUnwrap(URL(string: raw))))
         }
     }
