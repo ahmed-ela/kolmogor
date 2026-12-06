@@ -30,6 +30,8 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKScriptMessageHandlerW
     private var latestSnapshot: WebUISnapshot?
     private var nextRevision: UInt64 = 0
     private var replySubscription: AnyCancellable?
+    private var dictationLevelSubscription: AnyCancellable?
+    private var dictationLevelInFlight = false
     private var inFlight = false
     private var fullPending = false
     private var pendingAppend: (task: String, item: String, offset: Int, text: String)?
@@ -45,6 +47,9 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKScriptMessageHandlerW
     )!
     static let accessibilitySettingsURL = URL(
         string: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Accessibility"
+    )!
+    static let microphoneSettingsURL = URL(
+        string: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Microphone"
     )!
     static let systemSettingsAppURL = URL(fileURLWithPath: "/System/Applications/System Settings.app")
 
@@ -62,6 +67,9 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKScriptMessageHandlerW
         self.openPrivacySettings = openPrivacySettings
         super.init()
         replySubscription = state.replyAppends.sink { [weak self] append in self?.receive(append) }
+        dictationLevelSubscription = state.voiceDictation.levels.sink { [weak self] level in
+            self?.receiveDictationLevel(level)
+        }
     }
 
     private static func workspaceTab(_ value: Any?) -> WorkspaceTabID? {
@@ -742,6 +750,32 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKScriptMessageHandlerW
         case "requestScreenRecordingPermission":
             requestScreenRecordingPermission()
 
+        case "toggleVoiceDictation":
+            guard !state.approvalGateBlocksInteraction, state.presentedSheet == nil,
+                  let taskID = body["taskID"] as? String, !taskID.isEmpty else { return }
+            state.voiceDictation.toggle(taskID: taskID)
+
+        case "stopVoiceDictation":
+            state.voiceDictation.stopAndTranscribe()
+
+        case "cancelVoiceDictation":
+            state.voiceDictation.cancel()
+
+        case "acknowledgeDictationDelivery":
+            guard let raw = body["id"] as? String, let id = UUID(uuidString: raw) else { return }
+            state.voiceDictation.acknowledgeDelivery(id: id)
+
+        case "clearVoiceDictationError":
+            state.voiceDictation.clearError()
+
+        case "openMicrophoneSettings":
+            guard Set(body.keys) == ["action"], !state.approvalGateBlocksInteraction else { return }
+            openPermissionPane(Self.microphoneSettingsURL)
+
+        case "openWorkspaceAccountForDictation":
+            guard Set(body.keys) == ["action"], !state.approvalGateBlocksInteraction else { return }
+            WorkspaceAccountWindow.shared.open()
+
         default:
             return
         }
@@ -795,6 +829,20 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKScriptMessageHandlerW
         fullPending = true
         pendingAppend = nil
         pump()
+    }
+
+    private func receiveDictationLevel(_ level: Double) {
+        guard pageIsReady, !dictationLevelInFlight, let webView else { return }
+        let clamped = min(1.0, max(0.0, level))
+        dictationLevelInFlight = true
+        webView.callAsyncJavaScript(
+            "window.__localCodexDictationLevel?.(level); return null",
+            arguments: ["level": clamped],
+            in: nil,
+            in: .page
+        ) { [weak self] _ in
+            self?.dictationLevelInFlight = false
+        }
     }
 
     private func receive(_ append: AppState.ReplyAppend) {

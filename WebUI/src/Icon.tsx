@@ -11,6 +11,7 @@ import Ellipsis from '@octanejs/lucide/icons/ellipsis';
 import Globe from '@octanejs/lucide/icons/globe';
 import Layers from '@octanejs/lucide/icons/layers';
 import GripVertical from '@octanejs/lucide/icons/grip-vertical';
+import Mic from '@octanejs/lucide/icons/mic';
 import Monitor from '@octanejs/lucide/icons/monitor';
 import PanelLeftClose from '@octanejs/lucide/icons/panel-left-close';
 import PanelLeftOpen from '@octanejs/lucide/icons/panel-left-open';
@@ -26,6 +27,7 @@ import RotateCw from '@octanejs/lucide/icons/rotate-cw';
 import Search from '@octanejs/lucide/icons/search';
 import Settings from '@octanejs/lucide/icons/settings';
 import Sparkles from '@octanejs/lucide/icons/sparkles';
+import Square from '@octanejs/lucide/icons/square';
 import Terminal from '@octanejs/lucide/icons/terminal';
 import Trash2 from '@octanejs/lucide/icons/trash-2';
 import X from '@octanejs/lucide/icons/x';
@@ -48,6 +50,7 @@ const icons = {
   gear: Settings,
   info: CircleAlert,
   inspect: PanelRight,
+  mic: Mic,
   more: Ellipsis,
   pause: Pause,
   pin: Pin,
@@ -61,6 +64,7 @@ const icons = {
   sidebarOpen: PanelLeftOpen,
   sparkles: Sparkles,
   steer: CornerUpLeft,
+  stop: Square,
   terminal: Terminal,
   x: X,
 } as const;

@@ -108,6 +108,25 @@ export interface PromptReceiptSnapshot {
   error?: string;
 }
 
+export interface VoiceDictationDeliverySnapshot {
+  id: string;
+  taskID: string;
+  text: string;
+  source: 'server' | 'onDevice';
+  durationMs: number;
+  inferenceMs: number;
+}
+
+export interface VoiceDictationSnapshot {
+  phase: 'idle' | 'recording' | 'transcribing';
+  taskID?: string;
+  startedAt?: number;
+  error?: string;
+  needsMicrophoneSettings: boolean;
+  needsAccountSignIn: boolean;
+  delivery?: VoiceDictationDeliverySnapshot;
+}
+
 export interface TaskSnapshot {
   id: string;
   title: string;
@@ -252,6 +271,7 @@ export interface AppSnapshot {
   importingChromeProfile?: boolean;
   isReviewPresented?: boolean;
   review?: ReviewState;
+  dictation?: VoiceDictationSnapshot;
 }
 
 export type NativeAction =
@@ -326,7 +346,14 @@ export type NativeAction =
   | { action: 'refreshPermissions' }
   | { action: 'requestAccessibilityPermission' }
   | { action: 'revealRunningApp' }
-  | { action: 'requestScreenRecordingPermission' };
+  | { action: 'requestScreenRecordingPermission' }
+  | { action: 'toggleVoiceDictation'; taskID: string }
+  | { action: 'stopVoiceDictation' }
+  | { action: 'cancelVoiceDictation' }
+  | { action: 'acknowledgeDictationDelivery'; id: string }
+  | { action: 'clearVoiceDictationError' }
+  | { action: 'openMicrophoneSettings' }
+  | { action: 'openWorkspaceAccountForDictation' };
 
 declare global {
   interface Window {
@@ -340,5 +367,6 @@ declare global {
     };
     __localCodexReceiveState?: (snapshot: AppSnapshot) => void;
     __localCodexAppendReply?: (revision: number, task: string, item: string, offset: number, delta: string) => boolean;
+    __localCodexDictationLevel?: (level: number) => void;
   }
 }

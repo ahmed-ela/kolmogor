@@ -88,6 +88,7 @@ final class AppState {
     @ObservationIgnored private var startupQueueSyncTask: Task<Void, Never>?
     private(set) var queuedPromptPersistenceFailed = false
     private static let queueLog = Logger(subsystem: "com.ahmedelamin.LocalCodex", category: "ChatQueueState")
+    let voiceDictation: VoiceDictationController
     @ObservationIgnored private let cookieMaintenanceOnlyLaunch: Bool
     @ObservationIgnored private let cookieMaintenanceRunner: @MainActor (EmbeddedBrowserSession) async -> Void
     @ObservationIgnored private var embeddedModelTransport: EmbeddedWebModelTransport?
@@ -359,6 +360,7 @@ final class AppState {
         queuedPromptStore: QueuedPromptStore? = nil,
         queueSyncTransport: (any WorkspaceQueueSyncTransport)? = nil,
         browserSession: EmbeddedBrowserSession? = nil,
+        voiceDictation: VoiceDictationController? = nil,
         agentAvatarStore: AgentAvatarStore = .shared,
         modelSwitchTranscriptStore: ModelSwitchTranscriptStore = .shared,
         workspaceLayout: WorkspaceLayout = .chatListWithSidePane,
@@ -414,6 +416,7 @@ final class AppState {
         self.websiteModelDiscovery = websiteModelDiscovery
         self.websiteModeDiscovery = websiteModeDiscovery
         self.browserSession = browserSession ?? EmbeddedBrowserSession(defaults: preferences)
+        self.voiceDictation = voiceDictation ?? VoiceDictationController()
         let storedAccessMode = preferences.object(forKey: Self.accessModePreferenceKey) as? String
         accessMode = storedAccessMode.flatMap(AccessMode.init(rawValue:)) ?? .askEveryTime
         let storedAPIProviders = APIProviderCatalog.load(from: preferences)
@@ -2802,6 +2805,7 @@ final class AppState {
         saveWorkspace()
         isShuttingDown = true
         startupQueueSyncTask?.cancel()
+        voiceDictation.cancel()
     }
 
     func shutdownRuntime() async -> RuntimeShutdownReport {

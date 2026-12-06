@@ -45,6 +45,9 @@ test("signs copy inside out, refreshes integrity before sealing, preserves origi
   const signs = f.calls.filter(call => call.includes("--sign"));
   expect(signs.map(call => call.at(-1))).toEqual([join(f.output, f.runtime), f.output]);
   expect(signs.every(call => call.includes("--timestamp") && call.includes("runtime"))).toBe(true);
+  const appSign = signs.at(-1)!;
+  expect(appSign).toContain("--entitlements");
+  expect(appSign[appSign.indexOf("--entitlements") + 1]).toEndWith("Config/Kolmogor.entitlements");
 });
 
 test("refuses a modified runtime before staging or signing", async () => {

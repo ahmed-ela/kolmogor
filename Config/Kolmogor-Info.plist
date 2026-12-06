@@ -36,5 +36,9 @@
 	<false/>
 	<key>NSScreenCaptureUsageDescription</key>
 	<string>Kolmogor captures your display for local computer-use requests after you grant Screen Recording access.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Kolmogor uses your microphone for English voice dictation in the chat composer.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>Kolmogor uses on-device English speech recognition as a fallback when server voice dictation is unavailable.</string>
 </dict>
 </plist>
