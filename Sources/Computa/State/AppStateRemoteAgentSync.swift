@@ -1160,15 +1160,16 @@ extension AppState {
             syncAgentProfileToServer(taskID: taskID, includeAvatar: true)
         }
 
+        let cleanPrompt = cleanSyncedUserPrompt(prompt)
         let payload = RemoteMirrorTurnStartPayload(
             request: normalizedRequest,
-            prompt: prompt,
+            prompt: cleanPrompt.isEmpty ? prompt : cleanPrompt,
             reply: nil,
             error: nil,
             state: "working",
             model: model,
             source: "mac",
-            title: task.title == "Untitled task" ? String(prompt.prefix(80)) : task.title,
+            title: task.title == "Untitled task" ? String((cleanPrompt.isEmpty ? prompt : cleanPrompt).prefix(80)) : task.title,
             agentName: profile?.name,
             instructions: profile?.instructions,
             updatedAt: Int64(Date.now.timeIntervalSince1970 * 1000),
@@ -1498,6 +1499,20 @@ extension AppState {
         }
     }
 
+    private func cleanSyncedUserPrompt(_ raw: String) -> String {
+        var text = ModelSwitchHandoff.stripHandoffPrefix(raw.trimmingCharacters(in: .whitespacesAndNewlines))
+        for marker in [
+            AgentMemorySnapshot.header.trimmingCharacters(in: .whitespacesAndNewlines),
+            "\nAPP_RUNTIME_INTERACTION_POLICY:",
+            "APP_RUNTIME_INTERACTION_POLICY:",
+        ] {
+            if let range = text.range(of: marker) {
+                text = String(text[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        return text
+    }
+
     private func truncateUTF8(_ text: String, maxBytes: Int, suffix: String = "\n…[truncated]") -> String {
         guard text.utf8.count > maxBytes else { return text }
         let budget = max(0, maxBytes - suffix.utf8.count)
@@ -1525,7 +1540,8 @@ extension AppState {
         var currentTimestamp: Date = task.updatedAt
 
         func flush() {
-            guard let prompt = currentPrompt, let reqID = currentRequestID else { return }
+            guard let rawPrompt = currentPrompt, let reqID = currentRequestID else { return }
+            let prompt = cleanSyncedUserPrompt(rawPrompt)
             let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
             let replyText = currentReplies.joined(separator: "\n\n").trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmedPrompt.isEmpty || !replyText.isEmpty else { return }

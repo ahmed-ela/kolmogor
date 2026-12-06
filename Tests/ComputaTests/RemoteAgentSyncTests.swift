@@ -775,7 +775,7 @@ final class RemoteAgentSyncTests: XCTestCase {
             workspace: "/tmp",
             model: "gpt-5.4",
             entries: [
-                TimelineEntry(id: UUID().uuidString, kind: .user, title: "You", body: "Big log turn"),
+                TimelineEntry(id: UUID().uuidString, kind: .user, title: "You", body: "Big log turn\nKOLMOGOR_SAVED_PREFERENCES_V1\n{\"shared\":[\"ignored\"]}"),
                 TimelineEntry(id: UUID().uuidString, kind: .assistant, title: "Kolmogor", body: hugeReply),
             ]
         )
@@ -843,7 +843,7 @@ final class RemoteAgentSyncTests: XCTestCase {
         )
 
         // Start runtime so loadWorkspaceHistory populates both `tasks` and `savedChats`, then reconcile!
-        state.start()
+        state.startRuntimeIfNeeded()
         try await Task.sleep(for: .milliseconds(100))
         await state.reconcileAgentsWithServer()
 
@@ -852,9 +852,10 @@ final class RemoteAgentSyncTests: XCTestCase {
         let userBodies = hydratedRemote.entries.filter { $0.kind == .user }.map(\.body)
         XCTAssertEqual(userBodies, ["First turn (older page)", "Second turn"])
 
-        // Verify active task oversized reply was safely truncated to <= 240 KB during backfill!
+        // Verify active task prompt stripped wire wrappers and oversized reply was safely truncated to <= 240 KB!
         let activeBF = try XCTUnwrap(transport.backfills.first { $0.chatID == activeChatID })
         XCTAssertFalse(activeBF.archived)
+        XCTAssertEqual(activeBF.payloads.first?.prompt, "Big log turn")
         let truncatedReply = try XCTUnwrap(activeBF.payloads.first?.reply)
         XCTAssertLessThanOrEqual(truncatedReply.utf8.count, 240_000)
         XCTAssertTrue(truncatedReply.hasSuffix("…[truncated]"))
