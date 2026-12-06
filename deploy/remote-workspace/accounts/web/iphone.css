@@ -102,6 +102,10 @@
   @media (max-height: 480px) { #workspace:not([data-thread]) .screen-heading { padding-block: 4px; } }
   @media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; } }
   .agent-avatar { background: var(--muted); color: var(--foreground); border: 1px solid var(--border); border-radius: var(--radius); }
+  .agent-avatar-btn { border: 1px solid var(--border); }
+  .agent-avatar-xs { border-radius: 8px; }
+  .agent-avatar-lg { border-radius: calc(var(--radius) + 6px); }
+  #draft-greeting .agent-avatar-lg { margin: 0 0 4px; }
   .row-preview, .empty-copy, .history-meta, .archived-banner { color: var(--muted-foreground); }
   .live-dot { background: var(--primary); }
   .agent-dialog { background: var(--background); color: var(--foreground); border-color: var(--border); }

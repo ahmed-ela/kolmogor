@@ -235,10 +235,20 @@ a, .text-button { color: var(--accent); }
   background: var(--tint); color: var(--accent);
   font-weight: 700; font-size: .95rem; overflow: hidden;
 }
+.agent-avatar-xs { width: 26px; height: 26px; border-radius: 8px; font-size: .72rem; }
 .agent-avatar-sm { width: 30px; height: 30px; border-radius: 9px; font-size: .82rem; }
+.agent-avatar-lg { width: 56px; height: 56px; border-radius: 16px; font-size: 1.35rem; }
+.agent-avatar-btn { padding: 0; border: 0; cursor: pointer; appearance: none; }
+.agent-avatar-btn.agent-avatar-sm { min-width: 30px; min-height: 30px; }
+.agent-avatar-btn.agent-avatar-lg { min-width: 56px; min-height: 56px; }
 .agent-avatar.has-image { background: var(--surface); }
 .agent-avatar img { width: 100%; height: 100%; object-fit: cover; display: block; }
 .agent-avatar svg { width: 20px; height: 20px; }
+.agent-avatar-lg svg { width: 28px; height: 28px; }
+.agent-avatar-editor { display: flex; align-items: center; gap: 14px; padding-bottom: 4px; }
+.agent-avatar-controls { display: grid; gap: 6px; min-width: 0; flex: 1; }
+.agent-avatar-label { font-size: .9rem; font-weight: 550; }
+.agent-avatar-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .agent-row-body { display: grid; gap: 3px; min-width: 0; }
 .agent-row-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .row-preview {

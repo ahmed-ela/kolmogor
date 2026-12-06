@@ -35,7 +35,7 @@
         <section id="chats" aria-labelledby="chat-heading">
           <header class="screen-heading">
             <button class="btn icon-button" id="all-chats" aria-label="All agents" hidden data-variant="ghost"><svg aria-hidden="true"><use href="#i-back"/></svg></button>
-            <span id="agent-header-avatar" class="agent-avatar agent-avatar-sm" hidden aria-hidden="true"></span>
+            <button type="button" id="agent-header-avatar" class="agent-avatar agent-avatar-sm agent-avatar-btn" hidden aria-label="Agent settings and profile photo"></button>
             <h1 id="chat-heading" tabindex="-1">Agents</h1>
             <select id="chat-model" aria-label="Model" hidden class="select"></select>
             <button type="button" id="model-usage" class="btn icon-button" data-variant="ghost" popovertarget="usage-detail" aria-label="Model usage" hidden>
@@ -68,7 +68,7 @@
             <div class="reading-column">
               <button class="btn text-button" id="older-turns" hidden data-variant="ghost">Earlier messages</button>
               <div id="draft-greeting" class="empty" hidden>
-                <svg class="brand" aria-hidden="true"><use href="#i-brand"/></svg>
+                <button type="button" id="draft-agent-avatar" class="agent-avatar agent-avatar-lg agent-avatar-btn" aria-label="Change agent profile photo"><svg aria-hidden="true"><use href="#i-brand"/></svg></button>
                 <h2 id="draft-agent-title">Kolmogor will take care of it.</h2>
                 <p id="agent-instructions-pill" class="agent-instructions-pill" hidden></p>
                 <label for="chat-provider">Provider</label>
@@ -97,6 +97,17 @@
               <form method="dialog"><button class="btn" data-variant="outline">Cancel</button></form>
             </header>
             <form id="new-agent-form" class="agent-form">
+              <div class="agent-avatar-editor">
+                <button type="button" id="new-agent-avatar-preview" class="agent-avatar agent-avatar-lg agent-avatar-btn" aria-label="Choose profile photo"></button>
+                <div class="agent-avatar-controls">
+                  <span class="agent-avatar-label">Profile photo</span>
+                  <div class="agent-avatar-actions">
+                    <button type="button" id="new-agent-avatar-pick" class="btn" data-variant="outline">Choose photo…</button>
+                    <button type="button" id="new-agent-avatar-remove" class="btn" data-variant="ghost" hidden>Remove</button>
+                  </div>
+                </div>
+                <input id="new-agent-avatar-file" type="file" accept="image/*" hidden />
+              </div>
               <label>
                 <span>Name</span>
                 <input id="new-agent-name" type="text" maxlength="256" placeholder="New agent" class="input" autocomplete="off" />
@@ -117,6 +128,17 @@
               <form method="dialog"><button class="btn" data-variant="outline">Done</button></form>
             </header>
             <form id="agent-edit-form" class="agent-form">
+              <div class="agent-avatar-editor">
+                <button type="button" id="agent-avatar-preview" class="agent-avatar agent-avatar-lg agent-avatar-btn" aria-label="Change profile photo"></button>
+                <div class="agent-avatar-controls">
+                  <span class="agent-avatar-label">Profile photo</span>
+                  <div class="agent-avatar-actions">
+                    <button type="button" id="agent-avatar-pick" class="btn" data-variant="outline">Change photo…</button>
+                    <button type="button" id="agent-avatar-remove" class="btn" data-variant="ghost" hidden>Remove</button>
+                  </div>
+                </div>
+                <input id="agent-avatar-file" type="file" accept="image/*" hidden />
+              </div>
               <label>
                 <span>Name</span>
                 <input id="agent-edit-name" type="text" maxlength="256" required class="input" autocomplete="off" />
