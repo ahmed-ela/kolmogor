@@ -100,10 +100,7 @@ export function queueBannerMessage({ items = [], paused = false, serverQueue = [
       ? 'Queue is paused while the current reply finishes.'
       : 'Queue is paused. Tap Start queued or Send on a message to run it.';
   }
-  if (working && workingSource === 'mac' && items.length > 0) {
-    return 'Synced with Mac · follow-ups will run after Mac finishes this reply.';
-  }
-  if (working && serverQueue.length > 0) {
+  if (working && (items.length > 0 || serverQueue.length > 0)) {
     return 'Follow-ups will run automatically when this reply finishes.';
   }
   return '';

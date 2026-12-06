@@ -523,3 +523,51 @@ a, .text-button { color: var(--accent); }
 .dictation-bar[data-state="error"] .dictation-label { color: inherit; white-space: normal; }
 .dictation-cancel { width: 34px; height: 34px; min-width: 34px; min-height: 34px; color: var(--secondary); background: transparent; }
 .dictation-cancel svg { width: 17px; height: 17px; }
+
+/* Unified live thinking timer & activity disclosure */
+.turn-activity-row { margin-top: 10px !important; margin-bottom: -10px; }
+.turn-activity { font-size: .86rem; color: var(--secondary); }
+.turn-activity > summary {
+  list-style: none; display: inline-flex; align-items: center; gap: 5px;
+  cursor: pointer; user-select: none; -webkit-user-select: none;
+  padding: 2px 0; font-weight: 540; color: var(--secondary);
+}
+.turn-activity > summary::-webkit-details-marker { display: none; }
+.turn-activity.is-static > summary { cursor: default; pointer-events: none; }
+.turn-activity.is-streaming .turn-activity-label {
+  color: var(--ink);
+  animation: activity-pulse 1.8s ease-in-out infinite;
+}
+@keyframes activity-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: .55; }
+}
+.turn-activity-chevron {
+  width: 14px; height: 14px; color: var(--secondary);
+  transition: transform 140ms ease;
+}
+.turn-activity[open] .turn-activity-chevron { transform: rotate(90deg); }
+.turn-activity-body {
+  margin-top: 6px; padding-inline-start: 12px;
+  border-inline-start: 2px solid var(--line);
+  display: grid; gap: 8px;
+}
+.turn-activity.is-static .turn-activity-body { display: none; }
+.turn-activity-placeholder { font-size: .84rem; color: var(--secondary); font-style: italic; }
+.activity-item { display: grid; gap: 3px; min-width: 0; }
+.activity-item-head { display: flex; align-items: center; gap: 6px; font-size: .82rem; color: var(--ink); }
+.activity-item-head strong { font-weight: 560; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.activity-item-status {
+  flex: none; font-size: .72rem; padding: 1px 6px; border-radius: 999px;
+  background: var(--surface); color: var(--secondary); text-transform: capitalize;
+}
+.activity-item-status.is-running { background: var(--tint); color: var(--accent); }
+.activity-item-status.is-failed { background: rgb(198 40 40 / 12%); color: #c62828; }
+.activity-item-copy {
+  font-size: .82rem; line-height: 1.42; color: var(--secondary);
+  white-space: pre-wrap; overflow-wrap: anywhere; max-height: 10em; overflow-y: auto;
+}
+.activity-item-tool .activity-item-copy { font-family: ui-monospace, monospace; font-size: .78rem; }
+@media (prefers-color-scheme: dark) {
+  .activity-item-status.is-failed { background: rgb(255 138 128 / 16%); color: #ff8a80; }
+}

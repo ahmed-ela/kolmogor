@@ -12,6 +12,13 @@ import {
   removeQueueItem,
   sanitizeSyncedQueueForWire,
 } from './queue.js';
+import {
+  activityLabel,
+  agentWorkingPreview,
+  formatWorkedFor,
+  normalizeActivityItems,
+  shouldShowActivityDisclosure,
+} from './activity.js';
 
 const $ = (id) => document.getElementById(id);
 const sourceName = (model) =>
@@ -114,6 +121,8 @@ export function openChats(account) {
   let queueBusy = false;
   let editingQueueId = null;
   let editingQueueDraft = '';
+  const activityOpenState = new Map();
+  let activityTicker = null;
   const sendButton = $('chat-send');
   const browserChoices = new Map();
   const browserPicker = $('chat-browser');
@@ -332,8 +341,8 @@ export function openChats(account) {
     const willQueueToSynced =
       !viewingArchived &&
       Boolean(selectedChatId) &&
-      ((working && workingSource === 'mac') || (!working && hasSyncedQueue && syncedQueue.paused));
-    const enqueue = working || queue.length > 0 || (hasSyncedQueue && syncedQueue.paused);
+      (working || hasSyncedQueue);
+    const enqueue = working || hasSyncedQueue || queue.length > 0;
     const label = canPause ? 'Pause reply' : enqueue ? 'Queue message' : 'Send';
     input.placeholder = enqueue ? 'Queue a message' : 'Message';
     sendButton.type = canPause ? 'button' : 'submit';
@@ -999,7 +1008,7 @@ export function openChats(account) {
         if (agent.activeChat?.working) {
           const dot = document.createElement('span');
           dot.className = 'live-dot';
-          dot.title = agent.activeChat.workingSource === 'mac' ? 'Running on Mac' : 'Replying';
+          dot.title = 'Working';
           titleRow.append(dot);
         }
         if ((agent.activeChat?.queuedCount ?? 0) > 0) {
@@ -1012,7 +1021,10 @@ export function openChats(account) {
         const previewEl = document.createElement('span');
         previewEl.className = 'row-preview';
         if (agent.activeChat?.working) {
-          previewEl.textContent = agent.activeChat.workingSource === 'mac' ? 'Replying on Mac…' : 'Replying…';
+          previewEl.textContent = agentWorkingPreview(agent.activeChat);
+          if (typeof agent.activeChat.workingStartedAt === 'number' && agent.activeChat.workingStartedAt > 0) {
+            previewEl.dataset.liveStartedAt = String(agent.activeChat.workingStartedAt);
+          }
         } else if (agent.activeChat?.lastReply) {
           previewEl.textContent = agent.activeChat.lastReply.replace(/\s+/g, ' ').slice(0, 96);
         } else if (agent.activeChat?.lastPrompt) {
@@ -1032,6 +1044,99 @@ export function openChats(account) {
     $('chat-list').replaceChildren(...items);
     $('chat-empty').hidden = items.length !== 0;
     $('more-chats').hidden = true;
+    syncActivityTicker();
+  }
+
+  function updateLiveDurationLabels() {
+    const now = Date.now();
+    const nodes = document.querySelectorAll('[data-live-started-at]');
+    for (const node of nodes) {
+      const started = Number(node.dataset.liveStartedAt);
+      if (Number.isFinite(started) && started > 0) {
+        node.textContent = 'Working for ' + formatWorkedFor((now - started) / 1000);
+      }
+    }
+    if (nodes.length === 0 && activityTicker !== null) {
+      clearInterval(activityTicker);
+      activityTicker = null;
+    }
+  }
+
+  function syncActivityTicker() {
+    const hasLive = !document.hidden && document.querySelector('[data-live-started-at]') !== null;
+    if (hasLive && activityTicker === null) {
+      activityTicker = window.setInterval(updateLiveDurationLabels, 1000);
+    } else if (!hasLive && activityTicker !== null) {
+      clearInterval(activityTicker);
+      activityTicker = null;
+    }
+  }
+
+  function buildActivityDisclosure(turn) {
+    const items = normalizeActivityItems(turn.activity);
+    const isWorking = turn.state === 'working';
+    const li = document.createElement('li');
+    li.className = 'turn-activity-row';
+    li.dataset.turnRequest = turn.request;
+
+    const details = document.createElement('details');
+    details.className = 'turn-activity' + (isWorking ? ' is-streaming' : '');
+    const manual = activityOpenState.get(turn.request);
+    const hasReply = Boolean((turn.reply && turn.reply.trim()) || (streamRequest === turn.request && preview.trim()));
+    details.open = manual !== undefined ? manual : (isWorking && !hasReply);
+    details.addEventListener('toggle', () => {
+      activityOpenState.set(turn.request, details.open);
+    });
+
+    const summary = document.createElement('summary');
+    const labelSpan = document.createElement('span');
+    labelSpan.className = 'turn-activity-label';
+    labelSpan.textContent = activityLabel(turn);
+    if (isWorking && typeof turn.startedAt === 'number' && turn.startedAt > 0) {
+      labelSpan.dataset.liveStartedAt = String(turn.startedAt);
+    }
+    summary.append(labelSpan);
+    if (items.length > 0 || isWorking) {
+      summary.append(icon('next', 'turn-activity-chevron'));
+    } else {
+      details.classList.add('is-static');
+    }
+
+    const body = document.createElement('div');
+    body.className = 'turn-activity-body';
+    if (items.length > 0) {
+      for (const item of items) {
+        const entry = document.createElement('div');
+        entry.className = 'activity-item activity-item-' + item.kind;
+        const head = document.createElement('div');
+        head.className = 'activity-item-head';
+        const title = document.createElement('strong');
+        title.textContent = item.title;
+        head.append(title);
+        if (item.status) {
+          const badge = document.createElement('span');
+          badge.className = 'activity-item-status is-' + item.status;
+          badge.textContent = item.status;
+          head.append(badge);
+        }
+        entry.append(head);
+        if (item.body) {
+          const text = document.createElement('div');
+          text.className = 'activity-item-copy';
+          text.textContent = item.body;
+          entry.append(text);
+        }
+        body.append(entry);
+      }
+    } else if (isWorking) {
+      const placeholder = document.createElement('p');
+      placeholder.className = 'turn-activity-placeholder';
+      placeholder.textContent = 'Preparing response…';
+      body.append(placeholder);
+    }
+    details.append(summary, body);
+    li.append(details);
+    return li;
   }
 
   function updateAgentQueuedCount(agentId, count) {
@@ -1467,6 +1572,9 @@ export function openChats(account) {
     };
     for (const turn of turns) {
       if (turn.prompt) line('You', turn.prompt);
+      if (shouldShowActivityDisclosure(turn)) {
+        messages.push(buildActivityDisclosure(turn));
+      }
       const signIns = new Map();
       for (const item of turn.actions || []) {
         const a = item.action;
@@ -1613,9 +1721,8 @@ export function openChats(account) {
           : 'Pausing…'
         : latest.actions?.at(-1)?.state === 'pending'
           ? 'Waiting for your approval'
-          : workingSource === 'mac'
-            ? 'Replying on Mac…'
-            : sourceName(latest.requestedModel) + ' is replying…';
+          : '';
+    syncActivityTicker();
     controls();
     if (older) scroller.scrollTop = scroller.scrollHeight - anchor;
     else if (jumpToEnd) scroller.scrollTop = scroller.scrollHeight;
@@ -1690,6 +1797,9 @@ export function openChats(account) {
           prior.reply !== row.reply ||
           prior.error !== row.error ||
           prior.pauseRequested !== row.pauseRequested ||
+          prior.startedAt !== row.startedAt ||
+          prior.workedForSeconds !== row.workedForSeconds ||
+          JSON.stringify(prior.activity || []) !== JSON.stringify(row.activity || []) ||
           JSON.stringify(prior.actions) !== JSON.stringify(row.actions)
         ) {
           changed = true;
@@ -1795,6 +1905,7 @@ export function openChats(account) {
           working: true,
           workingRequest: request,
           workingSource: payload?.source || 'server',
+          workingStartedAt: payload?.startedAt || payload?.updatedAt || Date.now(),
           lastPrompt: payload?.prompt ?? existingAgent.activeChat?.lastPrompt ?? null,
         };
         if (!selectedAgentId) renderList();
@@ -1816,6 +1927,9 @@ export function openChats(account) {
             requestedModel: payload?.requestedModel || payload?.model || null,
             model: payload?.model || null,
             source: payload?.source || 'server',
+            startedAt: payload?.startedAt || payload?.updatedAt || Date.now(),
+            workedForSeconds: null,
+            activity: Array.isArray(payload?.activity) ? payload.activity : [],
             actions: [],
           });
         }
@@ -1836,7 +1950,21 @@ export function openChats(account) {
         } else if (typeof payload?.delta === 'string') {
           preview += payload.delta;
         }
-        if (!$('live-reply')) {
+        let activityChanged = false;
+        const match = [...rows.values()].find((r) => r.request === request);
+        if (match) {
+          if (typeof payload?.startedAt === 'number' && payload.startedAt > 0 && !match.startedAt) {
+            match.startedAt = payload.startedAt;
+            activityChanged = true;
+          }
+          if (Array.isArray(payload?.activity)) {
+            if (JSON.stringify(match.activity || []) !== JSON.stringify(payload.activity)) {
+              match.activity = payload.activity;
+              activityChanged = true;
+            }
+          }
+        }
+        if (!$('live-reply') || activityChanged) {
           renderTurns(false);
         }
         paint ??= requestAnimationFrame(showPreview);
@@ -1852,6 +1980,7 @@ export function openChats(account) {
           existingAgent.activeChat.working = false;
           existingAgent.activeChat.workingRequest = null;
           existingAgent.activeChat.workingSource = null;
+          existingAgent.activeChat.workingStartedAt = null;
           if (payload?.reply) existingAgent.activeChat.lastReply = payload.reply;
           if (payload?.prompt) existingAgent.activeChat.lastPrompt = payload.prompt;
         }
@@ -1872,6 +2001,12 @@ export function openChats(account) {
           model: payload?.model ?? null,
           requestedModel: payload?.requestedModel ?? matchEntry?.[1]?.requestedModel ?? null,
           source: payload?.source || 'server',
+          startedAt: payload?.startedAt ?? matchEntry?.[1]?.startedAt ?? null,
+          workedForSeconds:
+            typeof payload?.workedForSeconds === 'number'
+              ? payload.workedForSeconds
+              : matchEntry?.[1]?.workedForSeconds ?? null,
+          activity: Array.isArray(payload?.activity) ? payload.activity : (matchEntry?.[1]?.activity || []),
           actions: matchEntry?.[1]?.actions || [],
         });
         if (streamRequest === request) closeStream();
@@ -2015,15 +2150,14 @@ export function openChats(account) {
     const prompt = $('chat-input').value;
     if (sendButton.type !== 'submit' || sendButton.disabled || !prompt.trim() || !selectedAgentId || viewingArchived) return;
 
-    // When Mac is actively replying or the synced queue is paused with pending items,
-    // append directly to the server-synced queue so both Mobile and Mac stay in lockstep.
-    const queueToSynced =
-      Boolean(selectedChatId) &&
-      ((working && workingSource === 'mac') || (!working && syncedQueue.items.length > 0 && syncedQueue.paused));
+    // Whenever a reply is running (Mac or server/phone) or this chat already has queued items,
+    // append directly to the single server-synced queue so Mobile and Desktop share one queue.
+    const queueToSynced = Boolean(selectedChatId) && (working || syncedQueue.items.length > 0);
     if (queueToSynced) {
       try {
         const nextItems = appendQueueItem(syncedQueue.items, prompt, { model: picker.value || null });
-        const ok = await persistSyncedQueue(nextItems, syncedQueue.paused);
+        const nextPaused = syncedQueue.items.length > 0 ? syncedQueue.paused : false;
+        const ok = await persistSyncedQueue(nextItems, nextPaused);
         if (ok) {
           const prevKey = selectedChatId || selectedAgentId;
           drafts.delete(prevKey);
@@ -2107,10 +2241,12 @@ export function openChats(account) {
       dictation?.cancel({ revert: false });
       closeStream();
       closeAgentSync();
+      syncActivityTicker();
     } else {
       void usage?.refresh();
       connectAgentSync();
       void refresh();
+      syncActivityTicker();
     }
   });
   window.addEventListener('pagehide', () => {
@@ -2119,6 +2255,10 @@ export function openChats(account) {
     clearTimeout(timer);
     closeStream();
     closeAgentSync();
+    if (activityTicker !== null) {
+      clearInterval(activityTicker);
+      activityTicker = null;
+    }
   });
   window.addEventListener('pageshow', (event) => {
     if (event.persisted) {

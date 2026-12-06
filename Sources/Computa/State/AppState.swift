@@ -24,6 +24,11 @@ private struct ActiveTurnTiming {
     let startedAt: Date
 }
 
+struct RemoteActiveTurnTiming: Equatable, Sendable {
+    let userEntryID: TimelineEntry.ID
+    let startedAt: Date
+}
+
 @MainActor
 @Observable
 final class AppState {
@@ -332,6 +337,7 @@ final class AppState {
     }
     var activeTurnTaskIDs: Set<AgentTask.ID> = []
     private var activeTurnTimings: [AgentTask.ID: ActiveTurnTiming] = [:]
+    var remoteActiveTurnTimings: [AgentTask.ID: RemoteActiveTurnTiming] = [:]
     private var provisionalAssistantItemIDs: [AgentTask.ID: Set<TimelineEntry.ID>] = [:]
     private var assistantItemPhases: [AgentTask.ID: [TimelineEntry.ID: String]] = [:]
     // A delayed event must not recreate output discarded by cancellation or
@@ -2269,13 +2275,29 @@ final class AppState {
     }
 
     func activeTurnStartedAt(for taskID: AgentTask.ID) -> TimeInterval? {
-        guard activeTurnTaskIDs.contains(taskID) else { return nil }
-        return activeTurnTimings[taskID]?.startedAt.timeIntervalSince1970
+        if activeTurnTaskIDs.contains(taskID), let timing = activeTurnTimings[taskID] {
+            return timing.startedAt.timeIntervalSince1970
+        }
+        if tasks.contains(where: { $0.id == taskID && $0.status == .running }),
+           let remote = remoteActiveTurnTimings[taskID] {
+            return remote.startedAt.timeIntervalSince1970
+        }
+        return nil
     }
 
     func activeActivityGroupID(for taskID: AgentTask.ID) -> String? {
-        guard activeTurnTaskIDs.contains(taskID) else { return nil }
-        return activeTurnTimings[taskID]?.userEntryID
+        if activeTurnTaskIDs.contains(taskID), let timing = activeTurnTimings[taskID] {
+            return timing.userEntryID
+        }
+        if tasks.contains(where: { $0.id == taskID && $0.status == .running }),
+           let remote = remoteActiveTurnTimings[taskID] {
+            return remote.userEntryID
+        }
+        return nil
+    }
+
+    func currentLocalTurnStartedAt(for taskID: AgentTask.ID) -> Date? {
+        activeTurnTimings[taskID]?.startedAt
     }
 
     func canStartQueuedTurn(taskID: String) -> Bool {
@@ -3261,6 +3283,9 @@ final class AppState {
             if selectedTaskID == taskID {
                 selectedEntryID = entry.id
             }
+            if completedEntry.kind == .reasoning || completedEntry.kind == .tool {
+                mirrorLocalTurnActivity(taskID: taskID)
+            }
             if completedEntry.kind == .tool, completedEntry.toolEvent?.name == "fileChange",
                completedEntry.toolEvent?.status == .succeeded,
                isReviewPresented, selectedTaskID == taskID, review?.scope == .lastTurn {
@@ -3344,6 +3369,7 @@ final class AppState {
             }
             tasks[index].updatedAt = .now
             if selectedTaskID == taskID { selectedEntryID = itemID }
+            mirrorLocalTurnActivity(taskID: taskID)
 
         case .reasoningMessagesDiscarded(let taskID):
             discardReasoningDrafts(taskID: taskID)
@@ -3634,7 +3660,7 @@ final class AppState {
         if selectedTaskID == taskID {
             selectedEntryID = originalEntryID ?? entry.id
         }
-        mirrorLocalTurnStarted(taskID: taskID, requestID: originalEntryID ?? entry.id, prompt: userText, model: tasks[index].model)
+        mirrorLocalTurnStarted(taskID: taskID, requestID: originalEntryID ?? entry.id, prompt: userText, model: tasks[index].model, startedAt: entry.timestamp)
 
         if let runtime {
             let modelID = tasks[index].model
@@ -4446,34 +4472,52 @@ final class AppState {
         var localChanged = false
         var keysToPush: [String] = []
         let recovered = QueuedPromptStore.normalizeForRecovery(remote).records
-        for (key, remoteQueue) in recovered {
+        for (remoteKey, remoteQueue) in recovered {
+            let matchedIdx = findLocalTask(agentID: nil, chatID: remoteKey, aliasID: remoteKey)
+            let matchingTask = matchedIdx.map { tasks[$0] }
+                ?? tasks.first { QueuedPromptStore.canonicalKey($0.runtimeThreadID ?? $0.id) == remoteKey }
+            let key = matchingTask.flatMap { QueuedPromptStore.canonicalKey($0.runtimeThreadID ?? $0.id) } ?? remoteKey
             let localRecord = persistedQueueRecords[key]
-            // Remote clients have only a paused, text-only projection. Do not
+            // Remote clients have only a text-only projection. Do not
             // replace the authoritative local queue while it owns an attachment.
             if localRecord?.prompts.contains(where: { $0.imageAttachment != nil }) == true
                 || localRecord?.needsTurnReview == true { continue }
             let localUpdated = localRecord?.updatedAtMs ?? 0
             if remoteQueue.updatedAtMs > localUpdated {
-                let matchingTask = tasks.first { QueuedPromptStore.canonicalKey($0.runtimeThreadID ?? $0.id) == key }
                 if let matchingTask,
                    dispatchingQueueTaskIDs.contains(matchingTask.id) || steeringTaskIDs.contains(matchingTask.id)
                     || queueRecoveryPhase(for: matchingTask.id) != nil {
                     continue
                 }
-                let pausedRemote = QueuedPromptStore.TaskQueue(
+                let hasUncertain = remoteQueue.prompts.contains { $0.status == .failed || $0.deliveryUncertain == true }
+                let taskIsBusy = matchingTask.map { isBusy(taskID: $0.id) } ?? false
+                let effectivePaused = !remoteQueue.prompts.isEmpty && (remoteQueue.paused || hasUncertain || !taskIsBusy)
+                let syncedRecord = QueuedPromptStore.TaskQueue(
                     prompts: remoteQueue.prompts,
-                    paused: !remoteQueue.prompts.isEmpty,
+                    paused: effectivePaused,
                     updatedAtMs: remoteQueue.updatedAtMs
                 )
-                persistedQueueRecords[key] = pausedRemote
+                persistedQueueRecords[key] = syncedRecord
                 localChanged = true
                 if let matchingTask {
-                    queuedPrompts[matchingTask.id] = pausedRemote.prompts
-                    if pausedRemote.prompts.isEmpty {
+                    if syncedRecord.prompts.isEmpty {
+                        queuedPrompts.removeValue(forKey: matchingTask.id)
                         pausedQueueTaskIDs.remove(matchingTask.id)
                     } else {
-                        pausedQueueTaskIDs.insert(matchingTask.id)
+                        queuedPrompts[matchingTask.id] = syncedRecord.prompts
+                        if effectivePaused {
+                            pausedQueueTaskIDs.insert(matchingTask.id)
+                        } else {
+                            pausedQueueTaskIDs.remove(matchingTask.id)
+                        }
                     }
+                }
+            } else if let matchingTask,
+                      queuedPrompts[matchingTask.id, default: []].isEmpty,
+                      let localRecord, !localRecord.prompts.isEmpty {
+                queuedPrompts[matchingTask.id] = localRecord.prompts
+                if localRecord.paused || !isBusy(taskID: matchingTask.id) {
+                    pausedQueueTaskIDs.insert(matchingTask.id)
                 }
             } else if let localRecord, localRecord.updatedAtMs > remoteQueue.updatedAtMs {
                 keysToPush.append(key)

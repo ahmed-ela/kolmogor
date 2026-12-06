@@ -30,6 +30,7 @@ final class RemoteAgentSyncTests: XCTestCase {
             let request: String
             let prompt: String
             let state: String
+            let startedAt: Int64?
         }
         struct MirrorUpdateCall: Sendable {
             let agentID: String
@@ -39,6 +40,9 @@ final class RemoteAgentSyncTests: XCTestCase {
             let reply: String?
             let error: String?
             let state: String?
+            let startedAt: Int64?
+            let workedForSeconds: Double?
+            let activity: [RemoteSyncedActivityItem]?
         }
 
         let clientID: String
@@ -137,7 +141,8 @@ final class RemoteAgentSyncTests: XCTestCase {
                     chatID: chatID.lowercased(),
                     request: payload.request.lowercased(),
                     prompt: payload.prompt,
-                    state: payload.state
+                    state: payload.state,
+                    startedAt: payload.startedAt
                 ))
             }
         }
@@ -151,7 +156,10 @@ final class RemoteAgentSyncTests: XCTestCase {
                     delta: payload.delta,
                     reply: payload.reply,
                     error: payload.error,
-                    state: payload.state
+                    state: payload.state,
+                    startedAt: payload.startedAt,
+                    workedForSeconds: payload.workedForSeconds,
+                    activity: payload.activity
                 ))
             }
         }
@@ -1238,5 +1246,126 @@ final class RemoteAgentSyncTests: XCTestCase {
         )))
         XCTAssertTrue(state.queuedPrompts[chatID, default: []].isEmpty)
         XCTAssertFalse(state.pausedQueueTaskIDs.contains(chatID))
+    }
+
+    @MainActor
+    func testPhoneTurnTimingAndActivitySyncToDesktopAndMacActivityMirrorsToServer() async throws {
+        let agentUUID = UUID()
+        let agentID = agentUUID.uuidString.lowercased()
+        let chatID = UUID().uuidString.lowercased()
+        let phoneReqID = UUID().uuidString.lowercased()
+        let startedAtMs: Int64 = 1_796_550_000_000
+
+        let transport = MockAgentSyncTransport(agents: [], syncSeq: 30)
+        let state = AppState(
+            tasks: [],
+            runtime: nil,
+            preferences: makePreferences(),
+            agentSyncTransport: transport,
+            syncedAgentLocalStore: makeTempStore(),
+            workspaceAccount: makeTestAccountController()
+        )
+
+        // 1. Live turn_started from Phone with startedAt sets Desktop's activeTurnStartedAt + activity group
+        let startedJSON = """
+        {
+          "type": "event",
+          "seq": 31,
+          "kind": "turn_started",
+          "agentId": "\(agentID)",
+          "chatId": "\(chatID)",
+          "request": "\(phoneReqID)",
+          "originClientId": "web-phone-1",
+          "payload": {
+            "seq": 1,
+            "request": "\(phoneReqID)",
+            "prompt": "Summarize logs",
+            "model": "gpt-5.4",
+            "source": "phone",
+            "startedAt": \(startedAtMs)
+          }
+        }
+        """
+        state.handleRemoteSyncFrame(try XCTUnwrap(LiveRemoteAgentSyncTransport.decodeFrame(from: startedJSON)))
+        XCTAssertEqual(state.tasks.first?.status, .running)
+        XCTAssertEqual(try XCTUnwrap(state.activeTurnStartedAt(for: chatID)), Double(startedAtMs) / 1000.0, accuracy: 0.01)
+        XCTAssertEqual(state.activeActivityGroupID(for: chatID), "remote-user-\(phoneReqID)")
+
+        // 2. Live turn_delta carrying reasoning + tool activity merges into Desktop's timeline entries
+        let deltaJSON = """
+        {
+          "type": "event",
+          "seq": 32,
+          "kind": "turn_delta",
+          "agentId": "\(agentID)",
+          "chatId": "\(chatID)",
+          "request": "\(phoneReqID)",
+          "originClientId": "web-phone-1",
+          "payload": {
+            "request": "\(phoneReqID)",
+            "delta": "All good.",
+            "text": "All good.",
+            "source": "phone",
+            "startedAt": \(startedAtMs),
+            "activity": [
+              { "id": "r1", "kind": "reasoning", "title": "Thinking", "body": "Scanning recent errors" },
+              { "id": "t1", "kind": "tool", "title": "Read logs", "body": "tail -n 50", "status": "succeeded" }
+            ]
+          }
+        }
+        """
+        state.handleRemoteSyncFrame(try XCTUnwrap(LiveRemoteAgentSyncTransport.decodeFrame(from: deltaJSON)))
+        let entriesWhileRunning = try XCTUnwrap(state.tasks.first?.entries)
+        XCTAssertTrue(entriesWhileRunning.contains { $0.kind == .reasoning && $0.body == "Scanning recent errors" })
+        XCTAssertTrue(entriesWhileRunning.contains { $0.kind == .tool && $0.title == "Read logs" && $0.toolEvent?.status == .succeeded })
+
+        // 3. Live turn_settled records workedForSeconds on Desktop's assistant entry and clears live timing
+        let settledJSON = """
+        {
+          "type": "event",
+          "seq": 33,
+          "kind": "turn_settled",
+          "agentId": "\(agentID)",
+          "chatId": "\(chatID)",
+          "request": "\(phoneReqID)",
+          "originClientId": "web-phone-1",
+          "payload": {
+            "seq": 1,
+            "request": "\(phoneReqID)",
+            "prompt": "Summarize logs",
+            "reply": "All good.",
+            "state": "completed",
+            "model": "gpt-5.4",
+            "source": "phone",
+            "startedAt": \(startedAtMs),
+            "workedForSeconds": 14.5,
+            "activity": [
+              { "id": "r1", "kind": "reasoning", "title": "Thinking", "body": "Scanning recent errors" },
+              { "id": "t1", "kind": "tool", "title": "Read logs", "body": "tail -n 50", "status": "succeeded" }
+            ]
+          }
+        }
+        """
+        state.handleRemoteSyncFrame(try XCTUnwrap(LiveRemoteAgentSyncTransport.decodeFrame(from: settledJSON)))
+        XCTAssertNil(state.activeTurnStartedAt(for: chatID))
+        let settledAssistant = try XCTUnwrap(state.tasks.first?.entries.last(where: { $0.kind == .assistant }))
+        XCTAssertEqual(try XCTUnwrap(settledAssistant.workedForSeconds), 14.5, accuracy: 0.001)
+
+        // 4. Outbound Mac mirroring sends startedAt, live reasoning/tool activity, and workedForSeconds
+        let macReq = UUID().uuidString.lowercased()
+        let macStarted = Date(timeIntervalSince1970: 1_796_550_100)
+        state.tasks[0].entries.append(TimelineEntry(id: macReq, kind: .user, title: "You", body: "Run checks", timestamp: macStarted, activityGroupID: macReq))
+        state.mirrorLocalTurnStarted(taskID: chatID, requestID: macReq, prompt: "Run checks", model: "gpt-5.4", startedAt: macStarted)
+        state.tasks[0].entries.append(TimelineEntry(id: "reason-mac-1", kind: .reasoning, title: "Thinking", body: "Checking Swift tests", timestamp: macStarted, activityGroupID: macReq))
+        state.mirrorLocalTurnActivity(taskID: chatID)
+        state.tasks[0].entries.append(TimelineEntry(id: "reply-mac-1", kind: .assistant, title: "Kolmogor", body: "Tests passed.", timestamp: macStarted.addingTimeInterval(22), workedForSeconds: 22.0, activityGroupID: macReq))
+        state.mirrorLocalTurnFinished(taskID: chatID, status: .completed)
+
+        try await Task.sleep(for: .milliseconds(150))
+        XCTAssertEqual(transport.mirrorStarts.last?.startedAt, 1_796_550_100_000)
+        XCTAssertTrue(transport.mirrorUpdates.contains { $0.activity?.first?.body == "Checking Swift tests" })
+        let finalUpdate = try XCTUnwrap(transport.mirrorUpdates.last)
+        XCTAssertEqual(finalUpdate.state, "completed")
+        XCTAssertEqual(try XCTUnwrap(finalUpdate.workedForSeconds), 22.0, accuracy: 0.001)
     }
 }

@@ -9,7 +9,9 @@ extension AppState {
         let requestID: String
         let prompt: String
         var model: String
+        var startedAt: Date = .now
         var latestReply: String = ""
+        var lastActivitySignature: String = ""
         var lastStreamPush: ContinuousClock.Instant?
         var pendingDeltaTask: Task<Void, Never>?
     }
@@ -403,6 +405,7 @@ extension AppState {
             }
         }
         persistRemoteSyncCache()
+        await syncQueuesWithServer()
     }
 
     // MARK: - Inbound Real-Time Frame Handling
@@ -448,7 +451,7 @@ extension AppState {
             case .agentStartedFresh(let agent, let previousChatId, let activeChatId):
                 applyRemoteAgentStartedFresh(agent: agent, previousChatId: previousChatId, activeChatId: activeChatId)
 
-            case .turnStarted(_, let request, let prompt, let reply, let model, _):
+            case .turnStarted(_, let request, let prompt, let reply, let model, _, let startedAt, let activity):
                 guard let chatId = event.chatId else { return }
                 applyRemoteTurnStarted(
                     agentID: event.agentId,
@@ -456,20 +459,24 @@ extension AppState {
                     requestID: request,
                     prompt: prompt,
                     reply: reply,
-                    model: model
+                    model: model,
+                    startedAt: startedAt,
+                    activity: activity
                 )
 
-            case .turnDelta(let request, let delta, let text, _):
+            case .turnDelta(let request, let delta, let text, _, let startedAt, let activity):
                 guard let chatId = event.chatId else { return }
                 applyRemoteTurnDelta(
                     agentID: event.agentId,
                     chatID: chatId,
                     requestID: request,
                     delta: delta,
-                    fullText: text
+                    fullText: text,
+                    startedAt: startedAt,
+                    activity: activity
                 )
 
-            case .turnSettled(_, let request, let prompt, let reply, let error, let state, let model, _):
+            case .turnSettled(_, let request, let prompt, let reply, let error, let state, let model, _, let startedAt, let workedForSeconds, let activity):
                 guard let chatId = event.chatId else { return }
                 applyRemoteTurnSettled(
                     agentID: event.agentId,
@@ -479,7 +486,10 @@ extension AppState {
                     reply: reply,
                     error: error,
                     state: state,
-                    model: model
+                    model: model,
+                    startedAt: startedAt,
+                    workedForSeconds: workedForSeconds,
+                    activity: activity
                 )
 
             case .chatUpdated(let agentId, let chatId):
@@ -516,7 +526,7 @@ extension AppState {
         body()
     }
 
-    private func findLocalTask(agentID: String?, chatID: String?, aliasID: String? = nil) -> Int? {
+    func findLocalTask(agentID: String?, chatID: String?, aliasID: String? = nil) -> Int? {
         var candidates: [String] = []
         if let chatID { candidates.append(chatID.lowercased()) }
         if let aliasID { candidates.append(aliasID.lowercased()) }
@@ -660,7 +670,8 @@ extension AppState {
                     || ($0.kind == .user && $0.body.trimmingCharacters(in: .whitespacesAndNewlines) == turn.prompt.trimmingCharacters(in: .whitespacesAndNewlines))
             }
             if !hasUser && !turn.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                var userEntry = TimelineEntry(id: userID, kind: .user, title: "You", body: turn.prompt, timestamp: timestamp)
+                let userTimestamp = turn.startedAt.map { Date(timeIntervalSince1970: Double($0) / 1000.0) } ?? timestamp
+                var userEntry = TimelineEntry(id: userID, kind: .user, title: "You", body: turn.prompt, timestamp: userTimestamp)
                 userEntry.activityGroupID = userID
                 if prependOlder {
                     prependedEntries.append(userEntry)
@@ -670,11 +681,37 @@ extension AppState {
                 if turn.source != "mac" { addedRemoteNonMacTurn = true }
             }
 
+            if let items = turn.activity, !items.isEmpty {
+                if prependOlder {
+                    for item in items {
+                        prependedEntries.append(makeRemoteActivityEntry(
+                            item: item,
+                            requestID: turn.request,
+                            userID: userID,
+                            timestamp: timestamp,
+                            isStreaming: false
+                        ))
+                    }
+                } else {
+                    mergeRemoteActivityItems(
+                        items,
+                        intoTaskAt: index,
+                        requestID: turn.request,
+                        userID: userID,
+                        timestamp: timestamp,
+                        isStreaming: turn.state == "working"
+                    )
+                }
+            }
+
             let replyBody = turn.state == "working" ? (turn.liveReply ?? turn.reply ?? "") : (turn.reply ?? "")
             if !replyBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 if let existingIdx = tasks[index].entries.firstIndex(where: { $0.id.lowercased() == assistantID }) {
                     tasks[index].entries[existingIdx].body = replyBody
                     tasks[index].entries[existingIdx].isStreaming = (turn.state == "working")
+                    if turn.state != "working", let worked = turn.workedForSeconds {
+                        tasks[index].entries[existingIdx].workedForSeconds = worked
+                    }
                 } else {
                     let alreadyMatchingBody = tasks[index].entries.contains {
                         $0.kind == .assistant && $0.body.trimmingCharacters(in: .whitespacesAndNewlines) == replyBody.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -686,6 +723,7 @@ extension AppState {
                             title: "Kolmogor",
                             body: replyBody,
                             timestamp: timestamp,
+                            workedForSeconds: turn.state == "working" ? nil : turn.workedForSeconds,
                             isStreaming: turn.state == "working",
                             activityGroupID: userID
                         )
@@ -731,10 +769,24 @@ extension AppState {
         if !prependOlder, let last = turns.last {
             if !preserveLocalLifecycle {
                 switch last.state {
-                case "working": tasks[index].status = .running
-                case "failed": tasks[index].status = .failed
-                case "completed": tasks[index].status = .completed
-                default: tasks[index].status = .waiting
+                case "working":
+                    tasks[index].status = .running
+                    let startedDate = last.startedAt.map { Date(timeIntervalSince1970: Double($0) / 1000.0) }
+                        ?? last.updatedAt.map { Date(timeIntervalSince1970: Double($0) / 1000.0) }
+                        ?? Date.now
+                    remoteActiveTurnTimings[taskID] = RemoteActiveTurnTiming(
+                        userEntryID: "remote-user-\(last.request.lowercased())",
+                        startedAt: startedDate
+                    )
+                case "failed":
+                    tasks[index].status = .failed
+                    remoteActiveTurnTimings.removeValue(forKey: taskID)
+                case "completed":
+                    tasks[index].status = .completed
+                    remoteActiveTurnTimings.removeValue(forKey: taskID)
+                default:
+                    tasks[index].status = .waiting
+                    remoteActiveTurnTimings.removeValue(forKey: taskID)
                 }
             }
             if let ts = last.updatedAt {
@@ -809,15 +861,93 @@ extension AppState {
         applyRemoteAgentSnapshot(agent, includeTurns: false)
     }
 
+    private func makeRemoteActivityEntry(
+        item: RemoteSyncedActivityItem,
+        requestID: String,
+        userID: String,
+        timestamp: Date,
+        isStreaming: Bool
+    ) -> TimelineEntry {
+        let entryID = "remote-activity-\(requestID.lowercased())-\(item.id.lowercased())"
+        if item.kind == "tool" {
+            let status: ToolRunStatus
+            switch item.status {
+            case "running": status = .running
+            case "failed": status = .failed
+            case "pending": status = .needsApproval
+            default: status = .succeeded
+            }
+            return TimelineEntry(
+                id: entryID,
+                kind: .tool,
+                title: item.title.isEmpty ? "Tool" : item.title,
+                body: item.body,
+                timestamp: timestamp,
+                toolEvent: ToolEvent(
+                    name: "remoteActivity",
+                    summary: item.title.isEmpty ? "Tool" : item.title,
+                    status: status,
+                    input: item.body,
+                    output: nil
+                ),
+                isStreaming: false,
+                activityGroupID: userID
+            )
+        }
+        return TimelineEntry(
+            id: entryID,
+            kind: .reasoning,
+            title: item.title.isEmpty ? "Thinking" : item.title,
+            body: item.body,
+            timestamp: timestamp,
+            isStreaming: isStreaming,
+            activityGroupID: userID
+        )
+    }
+
+    private func mergeRemoteActivityItems(
+        _ items: [RemoteSyncedActivityItem],
+        intoTaskAt index: Int,
+        requestID: String,
+        userID: String,
+        timestamp: Date,
+        isStreaming: Bool
+    ) {
+        guard tasks.indices.contains(index), !items.isEmpty else { return }
+        let assistantID = "remote-assistant-\(requestID.lowercased())"
+        for item in items {
+            let entry = makeRemoteActivityEntry(
+                item: item,
+                requestID: requestID,
+                userID: userID,
+                timestamp: timestamp,
+                isStreaming: isStreaming
+            )
+            if let existing = tasks[index].entries.firstIndex(where: { $0.id.lowercased() == entry.id.lowercased() }) {
+                tasks[index].entries[existing].title = entry.title
+                tasks[index].entries[existing].body = entry.body
+                tasks[index].entries[existing].toolEvent = entry.toolEvent
+                tasks[index].entries[existing].isStreaming = entry.isStreaming
+            } else if let assistantIdx = tasks[index].entries.firstIndex(where: { $0.id.lowercased() == assistantID }) {
+                tasks[index].entries.insert(entry, at: assistantIdx)
+            } else {
+                tasks[index].entries.append(entry)
+            }
+        }
+    }
+
     private func applyRemoteTurnStarted(
         agentID: String?,
         chatID: String,
         requestID: String,
         prompt: String,
         reply: String?,
-        model: String?
+        model: String?,
+        startedAt: Int64? = nil,
+        activity: [RemoteSyncedActivityItem]? = nil
     ) {
         let index: Int
+        let startedDate = startedAt.map { Date(timeIntervalSince1970: Double($0) / 1000.0) } ?? Date.now
         if let existing = findLocalTask(agentID: agentID, chatID: chatID) {
             index = existing
         } else {
@@ -845,9 +975,19 @@ extension AppState {
 
         let userID = "remote-user-\(requestID.lowercased())"
         if !tasks[index].entries.contains(where: { $0.id.lowercased() == userID || $0.id.lowercased() == requestID.lowercased() }) {
-            var userEntry = TimelineEntry(id: userID, kind: .user, title: "You", body: prompt, timestamp: .now)
+            var userEntry = TimelineEntry(id: userID, kind: .user, title: "You", body: prompt, timestamp: startedDate)
             userEntry.activityGroupID = userID
             tasks[index].entries.append(userEntry)
+        }
+        if let activity, !activity.isEmpty {
+            mergeRemoteActivityItems(
+                activity,
+                intoTaskAt: index,
+                requestID: requestID,
+                userID: userID,
+                timestamp: startedDate,
+                isStreaming: true
+            )
         }
         if let reply, !reply.isEmpty {
             let assistantID = "remote-assistant-\(requestID.lowercased())"
@@ -866,6 +1006,7 @@ extension AppState {
         tasks[index].status = .running
         tasks[index].summary = prompt
         tasks[index].updatedAt = .now
+        remoteActiveTurnTimings[tasks[index].id] = RemoteActiveTurnTiming(userEntryID: userID, startedAt: startedDate)
         if tasks[index].title == "Untitled task" || tasks[index].title == "New agent" {
             tasks[index].title = String(prompt.prefix(80))
         }
@@ -885,12 +1026,32 @@ extension AppState {
         chatID: String,
         requestID: String,
         delta: String,
-        fullText: String
+        fullText: String,
+        startedAt: Int64? = nil,
+        activity: [RemoteSyncedActivityItem]? = nil
     ) {
         guard let index = findLocalTask(agentID: agentID, chatID: chatID) else { return }
         let taskID = tasks[index].id
         let assistantID = "remote-assistant-\(requestID.lowercased())"
         let userID = "remote-user-\(requestID.lowercased())"
+        if remoteActiveTurnTimings[taskID] == nil, let startedAt {
+            remoteActiveTurnTimings[taskID] = RemoteActiveTurnTiming(
+                userEntryID: userID,
+                startedAt: Date(timeIntervalSince1970: Double(startedAt) / 1000.0)
+            )
+        }
+        if let activity, !activity.isEmpty {
+            mergeRemoteActivityItems(
+                activity,
+                intoTaskAt: index,
+                requestID: requestID,
+                userID: userID,
+                timestamp: .now,
+                isStreaming: true
+            )
+            // Insertion before the streaming assistant shifts indices; clear cached anchor cleanly.
+            replyAnchor.removeValue(forKey: taskID)
+        }
 
         if let anchor = replyAnchor[taskID],
            anchor.item == assistantID,
@@ -947,29 +1108,62 @@ extension AppState {
         reply: String?,
         error: String?,
         state: String,
-        model: String?
+        model: String?,
+        startedAt: Int64? = nil,
+        workedForSeconds: Double? = nil,
+        activity: [RemoteSyncedActivityItem]? = nil
     ) {
         if findLocalTask(agentID: agentID, chatID: chatID) == nil {
-            applyRemoteTurnStarted(agentID: agentID, chatID: chatID, requestID: requestID, prompt: prompt, reply: nil, model: model)
+            applyRemoteTurnStarted(agentID: agentID, chatID: chatID, requestID: requestID, prompt: prompt, reply: nil, model: model, startedAt: startedAt, activity: activity)
         }
         guard let index = findLocalTask(agentID: agentID, chatID: chatID) else { return }
         let taskID = tasks[index].id
         replyAnchor.removeValue(forKey: taskID)
+        let remoteTiming = remoteActiveTurnTimings.removeValue(forKey: taskID)
         let userID = "remote-user-\(requestID.lowercased())"
         let assistantID = "remote-assistant-\(requestID.lowercased())"
         let errorID = "remote-error-\(requestID.lowercased())"
+        let computedWorked: TimeInterval? = {
+            if let workedForSeconds, workedForSeconds >= 0 { return workedForSeconds }
+            if let startedAt {
+                return max(0, Date.now.timeIntervalSince(Date(timeIntervalSince1970: Double(startedAt) / 1000.0)))
+            }
+            if let remoteTiming {
+                return max(0, Date.now.timeIntervalSince(remoteTiming.startedAt))
+            }
+            return nil
+        }()
 
         if !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
            !tasks[index].entries.contains(where: { $0.id.lowercased() == userID || $0.id.lowercased() == requestID.lowercased() }) {
-            var userEntry = TimelineEntry(id: userID, kind: .user, title: "You", body: prompt, timestamp: .now)
+            let userTs = startedAt.map { Date(timeIntervalSince1970: Double($0) / 1000.0) } ?? Date.now
+            var userEntry = TimelineEntry(id: userID, kind: .user, title: "You", body: prompt, timestamp: userTs)
             userEntry.activityGroupID = userID
             tasks[index].entries.append(userEntry)
+        }
+
+        if let activity, !activity.isEmpty {
+            mergeRemoteActivityItems(
+                activity,
+                intoTaskAt: index,
+                requestID: requestID,
+                userID: userID,
+                timestamp: .now,
+                isStreaming: false
+            )
+        } else {
+            for idx in tasks[index].entries.indices where tasks[index].entries[idx].activityGroupID == userID && tasks[index].entries[idx].kind == .reasoning {
+                tasks[index].entries[idx].isStreaming = false
+            }
         }
 
         if let reply, !reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             if let entryIdx = tasks[index].entries.firstIndex(where: { $0.id.lowercased() == assistantID }) {
                 tasks[index].entries[entryIdx].body = reply
                 tasks[index].entries[entryIdx].isStreaming = false
+                if state == "completed", let computedWorked {
+                    tasks[index].entries[entryIdx].workedForSeconds = computedWorked
+                }
             } else {
                 tasks[index].entries.append(TimelineEntry(
                     id: assistantID,
@@ -977,6 +1171,7 @@ extension AppState {
                     title: "Kolmogor",
                     body: reply,
                     timestamp: .now,
+                    workedForSeconds: state == "completed" ? computedWorked : nil,
                     isStreaming: false,
                     activityGroupID: userID
                 ))
@@ -1174,20 +1369,23 @@ extension AppState {
         }
     }
 
-    func mirrorLocalTurnStarted(taskID: AgentTask.ID, requestID: String, prompt: String, model: String) {
+    func mirrorLocalTurnStarted(taskID: AgentTask.ID, requestID: String, prompt: String, model: String, startedAt explicitStartedAt: Date? = nil) {
         guard !isApplyingRemoteSync, let transport = agentSyncTransport, !isShuttingDown,
               let task = tasks.first(where: { $0.id == taskID }) else { return }
         let profile = workspaceTabs.agent(for: task)
         let identity = resolveSyncIdentity(for: task)
         let normalizedRequest = UUID(uuidString: requestID)?.uuidString.lowercased()
             ?? deterministicUUID(from: "\(task.id.lowercased()):\(requestID.lowercased())")
+        let startedAt = explicitStartedAt ?? currentLocalTurnStartedAt(for: taskID) ?? Date.now
+        let startedAtMs = Int64(startedAt.timeIntervalSince1970 * 1000)
         activeMirroredTurns[taskID]?.pendingDeltaTask?.cancel()
         activeMirroredTurns[taskID] = ActiveMirroredTurn(
             agentID: identity.agentID,
             chatID: identity.chatID,
             requestID: normalizedRequest,
             prompt: prompt,
-            model: model
+            model: model,
+            startedAt: startedAt
         )
         persistRemoteSyncCache()
         if !syncedRemoteProfileAgentIDs.contains(identity.agentID) {
@@ -1207,7 +1405,8 @@ extension AppState {
             agentName: profile?.name,
             instructions: profile?.instructions,
             updatedAt: Int64(Date.now.timeIntervalSince1970 * 1000),
-            clientId: transport.clientID
+            clientId: transport.clientID,
+            startedAt: startedAtMs
         )
         enqueueOutboundSync(key: "turn:\(identity.chatID)") {
             _ = try? await transport.mirrorTurnStart(agentID: identity.agentID, chatID: identity.chatID, payload: payload)
@@ -1242,10 +1441,134 @@ extension AppState {
         }
     }
 
+    private func buildSyncedActivityItems(from entries: [TimelineEntry]) -> [RemoteSyncedActivityItem] {
+        var out: [RemoteSyncedActivityItem] = []
+        out.reserveCapacity(min(entries.count, 30))
+        for entry in entries where entry.kind == .reasoning || entry.kind == .tool {
+            if out.count >= 30 { break }
+            let trimmedBody = entry.body.trimmingCharacters(in: .whitespacesAndNewlines)
+            if entry.kind == .reasoning && (trimmedBody.isEmpty || trimmedBody == "Reasoning completed.") {
+                continue
+            }
+            let title: String
+            let body: String
+            let status: String?
+            if entry.kind == .tool {
+                let rawTitle = entry.toolEvent?.summary.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                title = truncateUTF8(rawTitle.isEmpty ? entry.title : rawTitle, maxBytes: 220, suffix: "…")
+                let rawBody = entry.toolEvent?.input.trimmingCharacters(in: .whitespacesAndNewlines) ?? trimmedBody
+                body = truncateUTF8(rawBody, maxBytes: 1_800)
+                switch entry.toolEvent?.status {
+                case .running: status = "running"
+                case .failed: status = "failed"
+                case .needsApproval: status = "pending"
+                case .succeeded: status = "succeeded"
+                case .none: status = nil
+                }
+            } else {
+                title = truncateUTF8(entry.title.isEmpty ? "Thinking" : entry.title, maxBytes: 220, suffix: "…")
+                body = truncateUTF8(trimmedBody, maxBytes: 1_800)
+                status = nil
+            }
+            out.append(RemoteSyncedActivityItem(
+                id: String(entry.id.prefix(120)),
+                kind: entry.kind == .tool ? "tool" : "reasoning",
+                title: title,
+                body: body,
+                status: status
+            ))
+        }
+        return out
+    }
+
+    private func currentTurnActivityItems(for task: AgentTask) -> [RemoteSyncedActivityItem] {
+        if let groupID = activeActivityGroupID(for: task.id) {
+            let grouped = task.entries.filter { $0.activityGroupID == groupID }
+            if !grouped.isEmpty {
+                return buildSyncedActivityItems(from: grouped)
+            }
+        }
+        if let lastUserIdx = task.entries.lastIndex(where: { $0.kind == .user }),
+           lastUserIdx + 1 < task.entries.count {
+            return buildSyncedActivityItems(from: Array(task.entries[(lastUserIdx + 1)...]))
+        }
+        return []
+    }
+
+    func mirrorLocalTurnActivity(taskID: AgentTask.ID) {
+        guard !isApplyingRemoteSync, let transport = agentSyncTransport, !isShuttingDown,
+              var active = activeMirroredTurns[taskID],
+              let task = tasks.first(where: { $0.id == taskID }) else { return }
+        let items = currentTurnActivityItems(for: task)
+        guard !items.isEmpty else { return }
+        let sig = items.map { "\($0.id)|\($0.status ?? "")|\($0.body.count)" }.joined(separator: ";")
+        guard sig != active.lastActivitySignature else { return }
+        active.lastActivitySignature = sig
+        let startedAtMs = Int64(active.startedAt.timeIntervalSince1970 * 1000)
+        let now = ContinuousClock.now
+        let shouldPushNow = active.lastStreamPush.map { (now - $0) >= .milliseconds(250) } ?? true
+        if shouldPushNow {
+            active.lastStreamPush = now
+            active.pendingDeltaTask?.cancel()
+            active.pendingDeltaTask = nil
+            activeMirroredTurns[taskID] = active
+            let payload = RemoteMirrorTurnUpdatePayload(
+                delta: nil,
+                reply: active.latestReply.isEmpty ? nil : active.latestReply,
+                error: nil,
+                state: "working",
+                model: active.model,
+                clientId: transport.clientID,
+                startedAt: startedAtMs,
+                activity: items
+            )
+            enqueueOutboundSync(key: "turn:\(active.chatID)") {
+                _ = try? await transport.mirrorTurnUpdate(
+                    agentID: active.agentID,
+                    chatID: active.chatID,
+                    requestID: active.requestID,
+                    payload: payload
+                )
+            }
+        } else {
+            active.pendingDeltaTask?.cancel()
+            active.pendingDeltaTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(260))
+                guard let self, !Task.isCancelled, !self.isShuttingDown,
+                      var latest = self.activeMirroredTurns[taskID],
+                      let latestTask = self.tasks.first(where: { $0.id == taskID }) else { return }
+                let latestItems = self.currentTurnActivityItems(for: latestTask)
+                latest.lastStreamPush = .now
+                latest.pendingDeltaTask = nil
+                self.activeMirroredTurns[taskID] = latest
+                let payload = RemoteMirrorTurnUpdatePayload(
+                    delta: nil,
+                    reply: latest.latestReply.isEmpty ? nil : latest.latestReply,
+                    error: nil,
+                    state: "working",
+                    model: latest.model,
+                    clientId: transport.clientID,
+                    startedAt: Int64(latest.startedAt.timeIntervalSince1970 * 1000),
+                    activity: latestItems.isEmpty ? nil : latestItems
+                )
+                self.enqueueOutboundSync(key: "turn:\(latest.chatID)") {
+                    _ = try? await transport.mirrorTurnUpdate(
+                        agentID: latest.agentID,
+                        chatID: latest.chatID,
+                        requestID: latest.requestID,
+                        payload: payload
+                    )
+                }
+            }
+            activeMirroredTurns[taskID] = active
+        }
+    }
+
     func mirrorLocalTurnDelta(taskID: AgentTask.ID, delta: String, fullText: String) {
         guard !isApplyingRemoteSync, let transport = agentSyncTransport, !isShuttingDown,
               var active = activeMirroredTurns[taskID] else { return }
         active.latestReply = fullText
+        let startedAtMs = Int64(active.startedAt.timeIntervalSince1970 * 1000)
         let now = ContinuousClock.now
         let shouldPushNow: Bool
         if let last = active.lastStreamPush {
@@ -1264,7 +1587,8 @@ extension AppState {
                 error: nil,
                 state: "working",
                 model: active.model,
-                clientId: transport.clientID
+                clientId: transport.clientID,
+                startedAt: startedAtMs
             )
             enqueueOutboundSync(key: "turn:\(active.chatID)") {
                 _ = try? await transport.mirrorTurnUpdate(
@@ -1289,7 +1613,8 @@ extension AppState {
                     error: nil,
                     state: "working",
                     model: latest.model,
-                    clientId: transport.clientID
+                    clientId: transport.clientID,
+                    startedAt: Int64(latest.startedAt.timeIntervalSince1970 * 1000)
                 )
                 self.enqueueOutboundSync(key: "turn:\(latest.chatID)") {
                     _ = try? await transport.mirrorTurnUpdate(
@@ -1335,13 +1660,19 @@ extension AppState {
         default: wireState = "interrupted"
         }
 
+        let lastAssistantEntry = task?.entries.last(where: { $0.kind == .assistant && !$0.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
+        let workedForSeconds: Double = lastAssistantEntry?.workedForSeconds ?? max(0, Date.now.timeIntervalSince(active.startedAt))
+        let finalActivity = task.map { currentTurnActivityItems(for: $0) } ?? []
         let payload = RemoteMirrorTurnUpdatePayload(
             delta: nil,
             reply: finalReply,
             error: finalError,
             state: wireState,
             model: task?.model ?? active.model,
-            clientId: transport.clientID
+            clientId: transport.clientID,
+            startedAt: Int64(active.startedAt.timeIntervalSince1970 * 1000),
+            workedForSeconds: workedForSeconds,
+            activity: finalActivity.isEmpty ? nil : finalActivity
         )
         enqueueOutboundSync(key: "turn:\(active.chatID)") {
             _ = try? await transport.mirrorTurnUpdate(
@@ -1570,7 +1901,10 @@ extension AppState {
         var currentPrompt: String?
         var currentRequestID: String?
         var currentReplies: [String] = []
+        var currentActivityEntries: [TimelineEntry] = []
         var currentError: String?
+        var currentStartedAt: Date?
+        var currentWorkedForSeconds: Double?
         var currentTimestamp: Date = task.updatedAt
 
         func flush() {
@@ -1587,6 +1921,7 @@ extension AppState {
             let boundedReply = replyText.isEmpty ? nil : truncateUTF8(replyText, maxBytes: 240_000)
             let boundedError = replyText.isEmpty ? currentError.map { truncateUTF8($0, maxBytes: 1_800) } : nil
             let state = boundedReply != nil ? "completed" : (boundedError != nil ? "failed" : "interrupted")
+            let activityItems = buildSyncedActivityItems(from: currentActivityEntries)
             result.append(RemoteBackfillTurnItem(
                 request: UUID(uuidString: reqID)?.uuidString.lowercased() ?? uuidKey,
                 prompt: boundedPrompt,
@@ -1594,7 +1929,10 @@ extension AppState {
                 error: boundedError,
                 state: state,
                 model: task.model,
-                updatedAt: Int64(currentTimestamp.timeIntervalSince1970 * 1000)
+                updatedAt: Int64(currentTimestamp.timeIntervalSince1970 * 1000),
+                startedAt: currentStartedAt.map { Int64($0.timeIntervalSince1970 * 1000) },
+                workedForSeconds: currentWorkedForSeconds,
+                activity: activityItems.isEmpty ? nil : activityItems
             ))
         }
 
@@ -1607,11 +1945,17 @@ extension AppState {
                     ? String(entry.id.dropFirst("remote-user-".count))
                     : entry.id
                 currentReplies = []
+                currentActivityEntries = []
                 currentError = nil
+                currentStartedAt = entry.timestamp
+                currentWorkedForSeconds = nil
                 currentTimestamp = entry.timestamp
             case .assistant:
                 if currentPrompt != nil && !entry.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     currentReplies.append(entry.body)
+                    if let worked = entry.workedForSeconds {
+                        currentWorkedForSeconds = worked
+                    }
                     currentTimestamp = max(currentTimestamp, entry.timestamp)
                 }
             case .system:
@@ -1619,7 +1963,9 @@ extension AppState {
                     currentError = entry.body
                 }
             case .reasoning, .tool:
-                break
+                if currentPrompt != nil {
+                    currentActivityEntries.append(entry)
+                }
             }
         }
         flush()
