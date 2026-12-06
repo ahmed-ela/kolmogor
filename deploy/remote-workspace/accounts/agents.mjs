@@ -728,7 +728,7 @@ export class WorkspaceAgents {
       .prepare(
         `SELECT id FROM workspace_agents
          WHERE owner=? ${includeDeleted ? '' : 'AND deleted=0'}
-         ORDER BY updated_at DESC
+         ORDER BY deleted ASC, updated_at DESC
          LIMIT ?`,
       )
       .all(owner, capped);

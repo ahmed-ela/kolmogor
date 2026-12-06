@@ -265,7 +265,7 @@ extension AppState {
             if !localTurns.isEmpty {
                 let backfill = RemoteBackfillPayload(
                     title: task.title,
-                    agentName: profile?.name ?? (task.title == "Untitled task" ? "New agent" : task.title),
+                    agentName: sanitizedRemoteAgentName(profile?.name ?? (task.title == "Untitled task" ? "New agent" : task.title)),
                     archived: false,
                     turns: localTurns,
                     clientId: transport.clientID
@@ -298,7 +298,7 @@ extension AppState {
                 || !serverChatIDs.contains(chatUUID)
                 || (localAvatar != nil && remoteMatch?.avatarDataUrl != localAvatar)
             if needsPush {
-                let name = profile?.name ?? (saved.title.isEmpty ? "New agent" : saved.title)
+                let name = sanitizedRemoteAgentName(profile?.name ?? (saved.title.isEmpty ? "New agent" : saved.title))
                 let historyItems = (profile?.history ?? []).map {
                     RemoteAgentUpsertPayload.HistoryItem(id: $0.id.lowercased(), title: $0.title)
                 }
@@ -1060,7 +1060,7 @@ extension AppState {
         let payload = makeAgentUpsertPayload(for: task, profile: profile, identity: identity, includeAvatar: true)
         let turns = extractBackfillTurns(from: task, excludingRequests: [])
         let title = task.title
-        let agentName = profile?.name ?? (task.title == "Untitled task" ? "New agent" : task.title)
+        let agentName = sanitizedRemoteAgentName(profile?.name ?? (task.title == "Untitled task" ? "New agent" : task.title))
         persistRemoteSyncCache()
         enqueueOutboundSync(key: "agent:\(identity.agentID)") { [weak self] in
             guard let self else { return }
@@ -1297,7 +1297,7 @@ extension AppState {
         let avatarDataURL: String? = includeAvatar
             ? profile?.avatarFile.flatMap { encodeAvatarDataURL(filename: $0) }
             : nil
-        let name = profile?.name ?? (task.title == "Untitled task" || task.title.isEmpty ? "New agent" : task.title)
+        let name = sanitizedRemoteAgentName(profile?.name ?? (task.title == "Untitled task" || task.title.isEmpty ? "New agent" : task.title))
         let historyItems = (profile?.history ?? []).map {
             RemoteAgentUpsertPayload.HistoryItem(id: $0.id.lowercased(), title: $0.title)
         }
@@ -1314,6 +1314,24 @@ extension AppState {
             history: historyItems.isEmpty ? nil : historyItems,
             clientId: agentSyncTransport?.clientID
         )
+    }
+
+    private func sanitizedRemoteAgentName(_ raw: String) -> String {
+        let singleLine = raw
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        guard !singleLine.isEmpty else { return "New agent" }
+        if singleLine.utf8.count <= 240 { return singleLine }
+        var prefix = ""
+        var bytes = 0
+        for ch in singleLine {
+            let len = String(ch).utf8.count
+            if bytes + len > 240 { break }
+            prefix.append(ch)
+            bytes += len
+        }
+        return prefix.isEmpty ? "New agent" : prefix
     }
 
     private func encodeAvatarDataURL(filename: String) -> String? {

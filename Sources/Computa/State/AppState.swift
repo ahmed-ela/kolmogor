@@ -3013,8 +3013,21 @@ final class AppState {
         // while startup awaits disk history. Those newer task values win.
         let loadedTasks = loadedTasks.map { reconcileFirstMessage(with: $0) }
         let loadedIDs = Set(loadedTasks.map { AgentTask.identityKey($0.runtimeThreadID ?? $0.id) })
+        // If remote server reconciliation hydrated a shell copy of a local task before disk history
+        // finished loading, let the authoritative local disk task win (preserving runtimeThreadID,
+        // workspace, and full local history); post-history reconciliation immediately merges any
+        // newer remote turns and pushes missing local avatars/turns back up.
+        let supersededRemoteShellIDs = Set(tasks.compactMap { task -> String? in
+            guard remoteSyncedTaskIDs.contains(task.id) else { return nil }
+            let key = AgentTask.identityKey(task.runtimeThreadID ?? task.id)
+            return loadedIDs.contains(key) ? task.id : nil
+        })
+        if !supersededRemoteShellIDs.isEmpty {
+            remoteSyncedTaskIDs.subtract(supersededRemoteShellIDs)
+        }
         let changedTasks = tasks.filter { task in
-            baselineByID[task.id] != task || (!loadedIDs.contains(AgentTask.identityKey(task.runtimeThreadID ?? task.id))
+            if supersededRemoteShellIDs.contains(task.id) { return false }
+            return baselineByID[task.id] != task || (!loadedIDs.contains(AgentTask.identityKey(task.runtimeThreadID ?? task.id))
                 && (firstMessages[task.id.lowercased()] != nil || restoredWorkspaceDraftIDs.contains(task.id)))
         }
         let changedIDs = Set(changedTasks.map(\.id))

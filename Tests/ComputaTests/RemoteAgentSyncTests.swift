@@ -602,5 +602,26 @@ final class RemoteAgentSyncTests: XCTestCase {
         // Turns for both local Mac agents were backfilled to the server!
         XCTAssertTrue(transport.backfills.contains { $0.chatID == existingChatID && $0.turnCount == 1 })
         XCTAssertTrue(transport.backfills.contains { $0.chatID == freshLocalChatID && $0.turnCount == 1 })
+
+        // 4. Unnamed local task with multiline title must sanitize to a valid single-line server agent name!
+        let multilineChatID = UUID().uuidString.lowercased()
+        let multilineTask = AgentTask(
+            id: multilineChatID,
+            runtimeThreadID: multilineChatID,
+            title: "Continue deploying\nserver sync   \n   now",
+            summary: "deploy",
+            status: .completed,
+            workspace: "/tmp",
+            model: "gpt-5.4",
+            entries: [
+                TimelineEntry(id: UUID().uuidString, kind: .user, title: "You", body: "Deploy"),
+                TimelineEntry(id: UUID().uuidString, kind: .assistant, title: "Kolmogor", body: "Done."),
+            ]
+        )
+        state.replaceTasks(with: [localExisting, localFresh, multilineTask])
+        await state.reconcileAgentsWithServer()
+        let upMulti = try XCTUnwrap(transport.upsertedPayloads.first { $0.agentID == multilineChatID })
+        XCTAssertEqual(upMulti.name, "Continue deploying server sync now")
+        XCTAssertFalse(upMulti.name?.contains("\n") == true)
     }
 }
