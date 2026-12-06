@@ -20,6 +20,7 @@ import {
   shouldShowActivityDisclosure,
 } from './activity.js';
 import { createEdgeSwipeBackController } from './swipe-back.js';
+import { resolveCatalogModelId } from './model-sync.js';
 
 const $ = (id) => document.getElementById(id);
 const sourceName = (model) =>
@@ -147,7 +148,10 @@ export function openChats(account) {
 
   function renderPicker() {
     const scopeKey = selectedChatId || selectedAgentId || '';
-    const choice = choices.get(scopeKey) || storedModel || catalog.find((m) => m.isDefault)?.id || catalog[0]?.id;
+    const explicitChoice = choices.get(scopeKey) || storedModel;
+    const resolvedChoice = resolveCatalogModelId(explicitChoice, catalog);
+    const defaultChoice = catalog.find((m) => m.isDefault)?.id || catalog[0]?.id || '';
+    const choice = resolvedChoice || (!explicitChoice ? defaultChoice : '');
     const options = [];
     for (const [k, label] of [['codex', 'Codex'], ['gemini', 'Gemini'], ['claude', 'Claude']]) {
       const models = catalog.filter((row) => row.provider === k);
@@ -159,10 +163,10 @@ export function openChats(account) {
       options.push(group);
     }
     if (!options.length) options.push(new Option(catalogError || 'Loading models…', ''));
-    else if (choice && !catalog.some((m) => m.id === choice))
-      options.unshift(new Option(choice + ' (unavailable)', ''));
+    else if (explicitChoice && !resolvedChoice)
+      options.unshift(new Option(explicitChoice + ' (unavailable)', ''));
     picker.replaceChildren(...options);
-    picker.value = catalog.some((m) => m.id === choice) ? choice : '';
+    picker.value = choice && catalog.some((m) => m.id === choice) ? choice : '';
     controls();
   }
 
@@ -227,8 +231,37 @@ export function openChats(account) {
     void loadModels();
   };
   picker.onchange = () => {
-    choices.set(selectedChatId || selectedAgentId || '', picker.value);
+    const nextModel = picker.value;
+    const targetAgentId = selectedAgentId;
+    const targetChatId = selectedChatId;
+    const scopeKey = targetChatId || targetAgentId || '';
+    if (scopeKey) choices.set(scopeKey, nextModel);
+    if (nextModel) storedModel = nextModel;
     controls();
+    if (!targetAgentId || viewingArchived || !nextModel) return;
+    const existingAgent = agentsMap.get(targetAgentId);
+    if (existingAgent) {
+      existingAgent.model = nextModel;
+      if (existingAgent.activeChat && (!targetChatId || existingAgent.activeChat.id === targetChatId)) {
+        existingAgent.activeChat.model = nextModel;
+      }
+    }
+    void agentApi('/' + targetAgentId, {
+      method: 'PATCH',
+      data: {
+        model: nextModel,
+        ...(targetChatId ? { chatId: targetChatId } : {}),
+      },
+    })
+      .then((res) => {
+        if (res.syncSeq) lastSyncSeq = Math.max(lastSyncSeq, res.syncSeq);
+        if (res.agent) agentsMap.set(res.agent.id, res.agent);
+      })
+      .catch((err) => {
+        if (selectedAgentId === targetAgentId && selectedChatId === targetChatId) {
+          $('chat-status').textContent = err.message || 'Could not sync model selection.';
+        }
+      });
   };
   $('retry-models').onclick = loadModels;
 
@@ -1859,6 +1892,14 @@ export function openChats(account) {
       if (!selectedAgentId) renderList();
       else if (selectedAgentId === payload.agent.id) {
         updateHeader();
+        if (!viewingArchived) {
+          const incomingModel = payload.agent.activeChat?.model || payload.agent.model || undefined;
+          if (incomingModel && incomingModel !== storedModel) {
+            storedModel = incomingModel;
+            choices.delete(selectedChatId || selectedAgentId || '');
+            renderPicker();
+          }
+        }
         if (prevAvatar !== (payload.agent.avatarDataUrl ?? null)) {
           refreshMessageAvatars();
         }

@@ -2086,7 +2086,7 @@ final class AppState {
         preferences.set(modelID, forKey: Self.defaultModelPreferenceKey)
     }
 
-    private func rememberThreadSelection(_ task: AgentTask) {
+    func rememberThreadSelection(_ task: AgentTask) {
         guard let thread = task.runtimeThreadID else { return }
         threadModelSelections[thread.lowercased()] = .init(model: task.model, threadModel: boundModelByTask[task.id] ?? task.model)
         threadThinkingSelections[thread.lowercased()] = task.thinkingEffort.map { .init(model: task.model, effort: $0) }
@@ -2144,6 +2144,7 @@ final class AppState {
             saveFirstMessage(record, taskID: taskID)
         }
         saveWorkspace()
+        syncAgentProfileToServer(taskID: taskID, includeAvatar: false, bumpUpdatedAt: true)
         guard changedModel else { return true }
         requestAutomaticWebsiteModelRefresh(for: modelID)
         updateWebsitePrewarming()
