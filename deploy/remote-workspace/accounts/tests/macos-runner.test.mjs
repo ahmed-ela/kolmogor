@@ -84,8 +84,8 @@ test('MacOSRunnerBridge enforces bearer auth, rejects browser headers, handles p
   assert.equal(hb.status, 200);
   assert.deepEqual(await hb.json(), { ok: true, aborted: false });
 
-  // Receipt completes the command and truncates >24KB outputs safely.
-  const bigOut = 'A'.repeat(30_000);
+  // Receipt completes the command and truncates >64KB outputs safely (40KB passes untruncated).
+  const bigOut = 'A'.repeat(70_000);
   const rec = await fetch(`${base}/api/devices/macos-runner/receipt`, {
     method: 'POST',
     headers: { Authorization: `Bearer ${token1}`, 'Content-Type': 'application/json' },
@@ -94,7 +94,7 @@ test('MacOSRunnerBridge enforces bearer auth, rejects browser headers, handles p
   assert.equal(rec.status, 200);
   const result = await runPromise;
   assert.equal(result.ok, true);
-  assert.ok(Buffer.byteLength(result.output, 'utf8') <= 24_000);
+  assert.ok(Buffer.byteLength(result.output, 'utf8') <= 64_000);
   assert.match(result.output, /output truncated/);
 
   // Rotating token revokes old token immediately.
@@ -191,4 +191,27 @@ test('WorkspaceChats exposes macosRunner tools only to paired owners and execute
   const withMac = mcp.definitions({ imessage: false, contacts: false, devRunner: true, macosRunner: true }).map(d => d.name);
   assert.ok(withMac.includes('macos_terminal'));
   assert.ok(withMac.includes('macos_status'));
+
+  // Default bridge has no artificial wall-clock command timeout (null) and accepts >4KB commands.
+  assert.equal(store.macosRunner.commandTimeoutSeconds, null);
+  const bigCmd = 'echo ' + 'x'.repeat(10_000);
+  const poll2 = fetch(`${base}/api/devices/macos-runner/poll`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ capabilities: { os: '26.6.2' } }),
+  }).then(r => r.json());
+  await once(store.macosRunner.polls, 'alice');
+  const run2 = store.macosRunner.run('alice', bigCmd);
+  const job2 = await poll2;
+  assert.equal(job2.timeoutSeconds, null);
+  assert.equal(job2.command, bigCmd);
+  const mediumOut = 'B'.repeat(40_000);
+  await fetch(`${base}/api/devices/macos-runner/receipt`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id: job2.id, ok: true, exitCode: 0, output: mediumOut }),
+  });
+  const res2 = await run2;
+  assert.equal(res2.ok, true);
+  assert.equal(res2.output, mediumOut);
 });

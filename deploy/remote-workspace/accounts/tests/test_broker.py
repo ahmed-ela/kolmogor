@@ -36,7 +36,7 @@ class BrokerTests(unittest.TestCase):
             message = {"thread": None, "prompt": "A literal chat message"}
             for invalid in ({"thread": "--last", "prompt": "hi"}, dict(message, command="arbitrary"),
                             dict(message, model=["bad"]), dict(message, model="--config override"),
-                            {"prompt": "hi"}, {"thread": None, "prompt": "x" * 8193}):
+                            {"prompt": "hi"}, {"thread": None, "prompt": "x" * 262145}):
                 with self.assertRaises(ValueError):
                     broker.dispatch(ns, "chat", turn=invalid)
             launch.assert_not_called()
@@ -239,3 +239,60 @@ class BrokerTests(unittest.TestCase):
             sent_turn = broker.json.loads(proc.stdin.getvalue().decode())
             self.assertTrue(sent_turn["tools"].get("macosRunner"))
             self.assertTrue(sent_turn["tools"].get("devRunner"))
+
+    def test_desktop_parity_large_prompts_replies_and_job_cancellation(self):
+        import socket as sockmod
+        ns = "kolmogor-ws-u-" + "4" * 40
+        large_prompt = "P" * 20_000
+        large_reply = "R" * 150_000
+        with patch.object(broker, "allocation", return_value=True), patch.object(broker, "provider_state", return_value=True), patch.object(broker.subprocess, "Popen") as launch:
+            proc = launch.return_value.__enter__.return_value
+            proc.stdin = io.BytesIO()
+            proc.stdout = io.BytesIO(
+                (broker.json.dumps({"delta": large_reply}) + "\n" +
+                 broker.json.dumps({"status": "completed", "thread": "55555555-5555-4555-8555-555555555555", "reply": large_reply}) + "\n").encode()
+            )
+            proc.wait.return_value = 0
+            proc.poll.return_value = 0
+            deltas = []
+            res = broker.dispatch(ns, "chat", turn={"thread": None, "prompt": large_prompt}, on_delta=deltas.append)
+            self.assertEqual(res["status"], "completed")
+            self.assertEqual(res["reply"], large_reply)
+            self.assertEqual("".join(deltas), large_reply)
+
+        # Tool runner accepts >4KB commands, creates jobs without activeDeadlineSeconds, and cancels cleanly on peer EOF.
+        created_jobs = []
+        deleted_jobs = []
+        big_cmd = "echo " + "z" * 12_000
+        def fake_run(args, *, data=None, check=True, timeout=25):
+            proc = MagicMock(returncode=0, stdout="")
+            if "networkpolicy" in args:
+                proc.stdout = broker.json.dumps({"spec": {"podSelector": {"matchLabels": {"app": "workspace-terminal"}}, "policyTypes": ["Ingress", "Egress"]}})
+            elif "create" in args:
+                created_jobs.append(broker.json.loads(data))
+                proc.stdout = "job.batch/chat-command-123\n"
+            elif "delete" in args:
+                deleted_jobs.append(args)
+            elif "logs" in args:
+                proc.stdout = broker.json.dumps({"ok": True, "output": "ok"})
+            return proc
+
+        with patch.object(broker.tool_runner, "_wait_job", return_value="complete"):
+            out = broker.tool_runner.terminal(ns, big_cmd, broker.kubectl, fake_run)
+        self.assertEqual(out, {"ok": True, "output": "ok"})
+        self.assertEqual(len(created_jobs), 1)
+        self.assertNotIn("activeDeadlineSeconds", created_jobs[0]["spec"])
+        self.assertEqual(len(deleted_jobs), 1)
+
+        # _wait_job cancels immediately when peer socket closes.
+        a, b = sockmod.socketpair()
+        try:
+            b.close()
+            fake_wait = MagicMock()
+            fake_wait.poll.return_value = None
+            with patch.object(broker.tool_runner.subprocess, "Popen", return_value=fake_wait):
+                outcome = broker.tool_runner._wait_job(ns, "job.batch/chat-command-123", broker.kubectl, peer=a)
+            self.assertEqual(outcome, "cancelled")
+            self.assertTrue(fake_wait.kill.called)
+        finally:
+            a.close()

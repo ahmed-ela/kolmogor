@@ -151,7 +151,7 @@ export class WorkspaceChats {
       if (action.tool === 'imessage_status') return this.messages.status(workspace);
       if (action.tool === 'macos_terminal') return this.macosRunner.run(workspace, action.command, signal);
       if (action.tool === 'macos_status') return this.macosRunner.status(workspace);
-      return dispatch(workspace, action);
+      return dispatch(workspace, action, signal);
     });
     for (const [table, columns] of [
       ['workspace_prompt_queue', [['browser_profile', 'TEXT'], ['primary_google_email', 'TEXT'], ['effective_profile', 'TEXT'], ['image_ids_json', 'TEXT']]],
@@ -787,9 +787,9 @@ export class WorkspaceChats {
       !chatID.test(request) ||
       typeof normalizedPrompt !== 'string' ||
       (!normalizedPrompt.trim() && !imageIds.length) ||
-      Buffer.byteLength(normalizedPrompt) > 8192
+      Buffer.byteLength(normalizedPrompt) > 262_144
     )
-      throw new ChatError(400, 'Enter a message of up to 8 KB.');
+      throw new ChatError(400, 'Enter a message of up to 256 KB.');
     prompt = normalizedPrompt;
     if (model !== undefined && (typeof model !== 'string' || !modelID.test(model)))
       throw new ChatError(400, 'Choose a valid model.');
@@ -835,13 +835,7 @@ export class WorkspaceChats {
         ))
           throw new ChatError(409, 'Wait for the current reply before sending another message.');
       }
-      if (!allowQueue &&
-        this.db
-          .prepare("SELECT count(*) AS n FROM workspace_turns WHERE owner=? AND state='working' AND COALESCE(source,'server')!='mac'")
-          .get(owner).n >= 2
-      )
-        throw new ChatError(429, 'Two replies are already running in this workspace.');
-      if (this.db.prepare('SELECT count(*) AS n FROM workspace_prompt_queue WHERE owner=?').get(owner).n >= 32)
+      if (this.db.prepare('SELECT count(*) AS n FROM workspace_prompt_queue WHERE owner=?').get(owner).n >= 256)
         throw new ChatError(429, 'Your workspace queue is full. Wait for a prompt to finish.');
       if (imageIds.length) {
         const checkImg = this.db.prepare('SELECT id, request FROM workspace_images WHERE owner=? AND id=?');
@@ -937,9 +931,8 @@ export class WorkspaceChats {
     this.hooks.onBeforeDrain?.(owner);
     // Single writer. Claim and remove the entry in one transaction before calling a provider.
     // An interrupted working turn is never placed back in the queue.
-    // Mac-mirrored turns run on the user's Mac rather than a server worker pod, so only count
-    // server-executed turns against the server concurrency limit while still serializing per chat.
-    while (this.db.prepare("SELECT count(*) AS n FROM workspace_turns WHERE owner=? AND state='working' AND COALESCE(source,'server')!='mac'").get(owner).n < 2) {
+    // Match macOS Desktop: serialize within each chat, with no artificial cap on concurrent chats.
+    while (true) {
       const next = this.db.prepare(`SELECT q.*,c.id,CASE WHEN c.native_tool_thread=1 THEN c.provider_thread END AS provider_thread,c.thread_provider,c.thread_profile,c.profile
         FROM workspace_prompt_queue q JOIN workspace_chats c ON c.owner=q.owner AND c.id=q.chat
         WHERE q.owner=? AND c.queue_held=0 AND NOT EXISTS (
@@ -1115,7 +1108,7 @@ export class WorkspaceChats {
         }
         if (result.action.tool === 'browser_read' && receipt.ok)
           offeredChoice = receipt.accountChoice || receipt.signInChoice;
-        const outputLimit = ['dev_terminal', 'macos_terminal'].includes(result.action.tool) ? 24000 : 7000;
+        const outputLimit = ['terminal', 'dev_terminal', 'macos_terminal'].includes(result.action.tool) ? 64_000 : 16_000;
         const output = Buffer.from(receipt.output).subarray(0, outputLimit).toString('utf8');
         const freshInventory = otherBrowserUsed && (result.action.tool === 'browser_tabs' ||
           (result.action.tool === 'browser_read' && !receipt.ok && !receipt.signInRequired));
@@ -1206,10 +1199,9 @@ export class WorkspaceChats {
       (!model || result.model === model || (result.rerouted === true && modelID.test(result.model ?? ''))) &&
       typeof result.reply === 'string' &&
       result.reply.trim() &&
-      Buffer.byteLength(result.reply) <= 98304;
+      Buffer.byteLength(result.reply) <= 8 * 1024 * 1024;
     const messages = {
       action_stopped: result?.explanation,
-      action_limit: 'This turn reached its workspace action limit. Review its actions before continuing.',
       identity_mismatch: 'The signed-in provider account differs from the selected email. Reconnect the correct account in Connections.',
       disconnected: 'Connect ' + (provider === 'gemini' ? 'Antigravity' : provider === 'claude' ? 'Claude' : 'Codex') + ' in this workspace and send again.',
       usage_limit: 'This OpenAI account reached its Codex usage limit. Try again after it resets, or start a chat with another account.',
@@ -1342,6 +1334,6 @@ export async function chatRoute({ chats, workspace, req, res, url, json, authori
     return json(200, id ? chats.read(workspace, id, before) : chats.list(workspace, before));
   }
   if (req.method !== 'POST') throw new ChatError(405, 'Unsupported chat action.');
-  const data = await readJSON(req, 65536, 'Message too large.', 'Invalid message.');
+  const data = await readJSON(req, 524_288, 'Message too large.', 'Invalid message.');
   return json(202, chats.send(workspace, id, data?.request, data?.prompt, data?.model, data?.profile, data?.browserMode, primaryGoogleEmail, data?.queue, { imageIds: data?.imageIds }));
 }

@@ -33,11 +33,11 @@ function valid(action) {
   return fields.filter(key => key!=='x' && key!=='y').every(key => Object.hasOwn(action, key) && typeof action[key] === 'string' &&
     (key === 'label' || key === 'text' || action[key].trim()) &&
     !/[\u0000-\u0008\u000b-\u001f\u007f\u202a-\u202e\u2066-\u2069]/u.test(action[key]) &&
-    Buffer.byteLength(action[key]) <= 4096);
+    Buffer.byteLength(action[key]) <= (key === 'command' ? 65536 : 4096));
 }
 
 export class WorkspaceActions {
-  constructor(db, dispatch, timeout = 300_000) {
+  constructor(db, dispatch, timeout = null) {
     this.db = db;
     this.dispatch = dispatch;
     this.timeout = timeout;
@@ -98,7 +98,9 @@ export class WorkspaceActions {
       const decision = await new Promise(resolve => {
         this.pending.set(id, {owner,chat,request,resolve});
         signal?.addEventListener('abort',cancel,{once:true});
-        timer = setTimeout(() => { this.pending.delete(id); resolve(null); },this.timeout);
+        if (Number.isFinite(this.timeout) && this.timeout > 0) {
+          timer = setTimeout(() => { this.pending.delete(id); resolve(null); },this.timeout);
+        }
         notify();
       });
       clearTimeout(timer);

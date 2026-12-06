@@ -1,12 +1,17 @@
 """Dispatch verified workspace actions into a tenant's browser or a single-use shell pod."""
 import json
 from pathlib import Path
+import select
+import subprocess
+import time
 
 ROOT = Path(__file__).resolve().parent
 SHELL_RUNNER = (ROOT / 'terminal-command.cjs').read_text()
 DEV_SHELL_RUNNER = (ROOT / 'dev-terminal-command.cjs').read_text()
 BROWSER_RUNNER = (ROOT / 'browser-action.cjs').read_text()
 DEV_RUNNER_IMAGE = 'localhost/kolmogor-dev:v1'
+MAX_COMMAND_BYTES = 65536
+MAX_JOB_LOG_BYTES = 262144
 DEV_EGRESS_EXCEPT = {
     '0.0.0.0/8', '10.0.0.0/8', '100.64.0.0/10', '127.0.0.0/8',
     '169.254.0.0/16', '172.16.0.0/12', '192.168.0.0/16', '224.0.0.0/4', '240.0.0.0/4',
@@ -48,8 +53,47 @@ def _valid_dev_egress_policy(policy):
     return dns_ok and https_ok
 
 
-def dev_terminal(ns, command, kubectl, run):
-    if not isinstance(command, str) or not command.strip() or '\0' in command or len(command.encode()) > 4096:
+def _wait_job(ns, name, kubectl, peer=None):
+    """Wait for a Kubernetes Job to complete or fail without an artificial wall-clock timeout.
+
+    Returns 'complete', 'failed', or 'cancelled' (if the broker peer closes/aborts).
+    """
+    wait_complete = subprocess.Popen(
+        kubectl(ns, 'wait', '--for=condition=complete', name, '--timeout=-1s'),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    wait_failed = subprocess.Popen(
+        kubectl(ns, 'wait', '--for=condition=failed', name, '--timeout=-1s'),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        while True:
+            rc_done = wait_complete.poll()
+            if rc_done is not None:
+                return 'complete' if rc_done == 0 else 'failed'
+            rc_fail = wait_failed.poll()
+            if rc_fail is not None and rc_fail == 0:
+                return 'failed'
+            if peer is not None:
+                readable, _, _ = select.select([peer], [], [], 0.2)
+                if readable:
+                    return 'cancelled'
+            else:
+                time.sleep(0.2)
+    finally:
+        for proc in (wait_complete, wait_failed):
+            if proc.poll() is None:
+                proc.kill()
+            try:
+                proc.wait(timeout=2)
+            except Exception:
+                pass
+
+
+def dev_terminal(ns, command, kubectl, run, peer=None):
+    if not isinstance(command, str) or not command.strip() or '\0' in command or len(command.encode()) > MAX_COMMAND_BYTES:
         raise ValueError('Invalid dev terminal command.')
     if not dev_runner_enabled(ns, kubectl, run):
         return {'ok': False, 'output': 'Dev runner is not enrolled for this workspace.'}
@@ -78,12 +122,16 @@ def dev_terminal(ns, command, kubectl, run):
             'volumeMounts': [{'name': 'dev-workspace', 'mountPath': '/dev-workspace'}, {'name': 'tmp', 'mountPath': '/tmp'}]}],
     }
     job = {'apiVersion': 'batch/v1', 'kind': 'Job', 'metadata': {'generateName': 'dev-command-'},
-           'spec': {'ttlSecondsAfterFinished': 60, 'activeDeadlineSeconds': 600, 'backoffLimit': 0,
+           'spec': {'ttlSecondsAfterFinished': 60, 'backoffLimit': 0,
                     'template': {'metadata': {'labels': {'app': 'workspace-dev-terminal'}}, 'spec': pod}}}
     name = run(kubectl(ns, 'create', '-f', '-', '-o', 'name'), data=json.dumps(job)).stdout.strip()
     try:
-        run(kubectl(ns, 'wait', '--for=condition=complete', name, '--timeout=605s'), timeout=610)
-        return json.loads(run(kubectl(ns, 'logs', name, '-c', 'dev-terminal', '--limit-bytes=65536')).stdout)
+        outcome = _wait_job(ns, name, kubectl, peer=peer)
+        if outcome == 'cancelled':
+            return {'ok': False, 'output': 'Command cancelled.'}
+        if outcome != 'complete':
+            return {'ok': False, 'output': 'Dev terminal job failed before completing.'}
+        return json.loads(run(kubectl(ns, 'logs', name, '-c', 'dev-terminal', f'--limit-bytes={MAX_JOB_LOG_BYTES}')).stdout)
     finally:
         run(kubectl(ns, 'delete', name, '--wait=false', '--ignore-not-found'), check=False)
 
@@ -115,10 +163,10 @@ def deploy_status(ns, kubectl, run):
     return {'ok': True, 'output': json.dumps(summary, indent=2)}
 
 
-def terminal(ns, command, kubectl, run):
+def terminal(ns, command, kubectl, run, peer=None):
     # Shell text is a single data argument inside a disposable, credential-free pod.
-    # A job deletes background children with the container and expires after a broker outage.
-    if not isinstance(command, str) or not command.strip() or '\0' in command or len(command.encode()) > 4096:
+    # A job deletes background children with the container and is removed on completion or cancel.
+    if not isinstance(command, str) or not command.strip() or '\0' in command or len(command.encode()) > MAX_COMMAND_BYTES:
         raise ValueError('Invalid terminal command.')
     query = kubectl(ns,'get','networkpolicy','terminal-isolation','--ignore-not-found','-o','json')
     policy_json = run(query).stdout
@@ -142,24 +190,28 @@ def terminal(ns, command, kubectl, run):
             'volumeMounts':[{'name':'workspace','mountPath':'/workspace'}, {'name':'tmp','mountPath':'/tmp'}]}],
     }
     job = {'apiVersion':'batch/v1','kind':'Job','metadata':{'generateName':'chat-command-'},
-           'spec':{'ttlSecondsAfterFinished':60,'activeDeadlineSeconds':60,'backoffLimit':0,
+           'spec':{'ttlSecondsAfterFinished':60,'backoffLimit':0,
                    'template':{'metadata':{'labels':{'app':'workspace-terminal'}},'spec':pod}}}
     name = run(kubectl(ns,'create','-f','-','-o','name'),data=json.dumps(job)).stdout.strip()
     try:
-        run(kubectl(ns,'wait','--for=condition=complete',name,'--timeout=65s'),timeout=70)
-        return json.loads(run(kubectl(ns,'logs',name,'-c','terminal','--limit-bytes=50000')).stdout)
+        outcome = _wait_job(ns, name, kubectl, peer=peer)
+        if outcome == 'cancelled':
+            return {'ok': False, 'output': 'Command cancelled.'}
+        if outcome != 'complete':
+            return {'ok': False, 'output': 'Workspace terminal job failed before completing.'}
+        return json.loads(run(kubectl(ns,'logs',name,'-c','terminal',f'--limit-bytes={MAX_JOB_LOG_BYTES}')).stdout)
     finally:
         run(kubectl(ns,'delete',name,'--wait=false','--ignore-not-found'),check=False)
 
 
-def execute(ns, action, *, kubectl, run, container, status):
+def execute(ns, action, *, kubectl, run, container, status, peer=None):
     if not isinstance(action,dict):
         raise ValueError('Invalid workspace action.')
     tool = action.get('tool')
     if tool == 'terminal' and set(action) == {'tool','command'}:
-        return terminal(ns,action['command'],kubectl,run)
+        return terminal(ns,action['command'],kubectl,run,peer=peer)
     if tool == 'dev_terminal' and set(action) == {'tool','command'}:
-        return dev_terminal(ns,action['command'],kubectl,run)
+        return dev_terminal(ns,action['command'],kubectl,run,peer=peer)
     if tool == 'deploy_status' and set(action) == {'tool'}:
         return deploy_status(ns,kubectl,run)
     if tool == 'connections' and set(action) == {'tool'}:

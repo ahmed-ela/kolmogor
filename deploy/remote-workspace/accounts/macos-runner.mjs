@@ -3,11 +3,11 @@ import { EventEmitter, once } from 'node:events';
 
 const digest = token => createHash('sha256').update(token).digest('hex');
 const offlineOutput = 'The paired macOS dev VM is offline or has no runner connected. Start the macOS dev VM and try again.';
-const maxCommandBytes = 4096;
-const maxOutputBytes = 24_000;
-const maxReceiptBodyBytes = 48 * 1024;
+const maxCommandBytes = 65536;
+const maxOutputBytes = 64_000;
+const maxReceiptBodyBytes = 128 * 1024;
 const maxPollBodyBytes = 4096;
-const defaultCommandTimeoutSeconds = 600;
+const defaultCommandTimeoutSeconds = null;
 const defaultPollHoldMs = 15_000;
 const defaultReconnectGraceMs = 5_000;
 const defaultRecentPollWindowMs = 25_000;
@@ -247,7 +247,8 @@ export class MacOSRunnerBridge {
       return { ok: false, output: offlineOutput };
     }
     const id = randomUUID();
-    const maxWallMs = (this.commandTimeoutSeconds + 30) * 1000;
+    const hasWallTimeout = Number.isFinite(this.commandTimeoutSeconds) && this.commandTimeoutSeconds > 0;
+    const maxWallMs = hasWallTimeout ? (this.commandTimeoutSeconds + 30) * 1000 : null;
     return new Promise((resolve) => {
       let settled = false;
       const onAbort = () => {
@@ -257,7 +258,7 @@ export class MacOSRunnerBridge {
       const finish = (result) => {
         if (settled) return;
         settled = true;
-        clearTimeout(wallTimer);
+        if (wallTimer) clearTimeout(wallTimer);
         clearTimeout(idleTimer);
         signal?.removeEventListener('abort', onAbort);
         this.active.delete(id);
@@ -265,10 +266,11 @@ export class MacOSRunnerBridge {
       };
       const resetIdle = () => {
         clearTimeout(idleTimer);
-        idleTimer = setTimeout(() => finish(null), Math.min(maxWallMs, Math.max(this.inactivityGraceMs, 100)));
+        const idleMs = Math.max(this.inactivityGraceMs, 100);
+        idleTimer = setTimeout(() => finish(null), maxWallMs !== null ? Math.min(maxWallMs, idleMs) : idleMs);
       };
       let idleTimer;
-      const wallTimer = setTimeout(() => finish(null), maxWallMs);
+      const wallTimer = maxWallMs !== null ? setTimeout(() => finish(null), maxWallMs) : null;
       resetIdle();
       const job = {
         owner,
@@ -279,7 +281,7 @@ export class MacOSRunnerBridge {
       };
       this.active.set(id, job);
       signal?.addEventListener('abort', onAbort, { once: true });
-      poll.finish({ id, command, timeoutSeconds: this.commandTimeoutSeconds });
+      poll.finish({ id, command, timeoutSeconds: hasWallTimeout ? this.commandTimeoutSeconds : null });
     });
   }
 }

@@ -5,7 +5,7 @@ const child = spawn('/bin/bash', ['--noprofile', '--norc', '-c', process.argv[1]
 const parts = [];
 let bytes = 0, truncated = false;
 function capture(data) {
-  const part = data.subarray(0, Math.max(0,6000 - bytes));
+  const part = data.subarray(0, Math.max(0,64000 - bytes));
   if (part.length) parts.push(part);
   bytes += part.length;
   if (part.length !== data.length) truncated = true;

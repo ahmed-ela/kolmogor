@@ -94,7 +94,7 @@ test('turns have no artificial per-turn action count cap for dev or browser tool
   db.close();
 });
 
-test('Claude native worker supports >210 dev/macos tool calls without a count cap and sets 660s MCP workspace timeout', async () => {
+test('Claude native worker supports >210 dev/macos tool calls without a count cap and uses 24h MCP workspace timeout', async () => {
   const thread = randomUUID();
   const totalCalls = 215;
   let initTimeout = null;
@@ -213,8 +213,76 @@ test('Claude native worker supports >210 dev/macos tool calls without a count ca
     },
     start,
   );
-  assert.equal(initTimeout, 660000);
+  assert.equal(initTimeout, 86400000);
   assert.equal(requested, totalCalls);
   assert.equal(result.status, 'completed');
   assert.equal(result.reply, 'completed 215 claude calls');
+});
+
+test('remote server matches macOS Desktop parity: >2 concurrent chats, large prompts/replies/commands/outputs, and no default approval timeout', async () => {
+  const db = new DatabaseSync(':memory:');
+  const resolvers = new Map();
+  const dispatchedCommands = [];
+  const store = new WorkspaceChats(
+    db,
+    async (_owner, turn, onDelta) => {
+      if (turn.prompt?.startsWith('concurrent-')) {
+        const d = Promise.withResolvers();
+        resolvers.set(turn.prompt, { resolve: d.resolve, model: turn.model });
+        return d.promise;
+      }
+      if (turn.toolResult) {
+        const bigReply = 'R'.repeat(150_000) + ':' + turn.toolResult.output.length;
+        onDelta(bigReply);
+        return { status: 'completed', thread: turn.thread, model: turn.model, reply: bigReply };
+      }
+      const bigCmd = 'echo ' + 'C'.repeat(12_000);
+      return {
+        status: 'action',
+        thread: turn.thread || randomUUID(),
+        model: turn.model,
+        action: { tool: 'terminal', command: bigCmd },
+      };
+    },
+    async (_workspace, action) => {
+      dispatchedCommands.push(action.command);
+      return { ok: true, output: 'O'.repeat(50_000) };
+    },
+  );
+  store.actions.setMode('alice', 'full');
+
+  // 1. Default approval timeout is null (no artificial expiry, matching macOS Desktop).
+  assert.equal(store.actions.timeout, null);
+
+  // 2. Four separate chats can run concurrently without hitting a 2-turn cap.
+  const chats = [];
+  for (let i = 1; i <= 4; i++) {
+    chats.push(store.send('alice', null, randomUUID(), `concurrent-${i}`, 'gemini/gemini-4-neon-xhigh'));
+  }
+  assert.equal(resolvers.size, 4);
+  for (const [label, entry] of resolvers) {
+    entry.resolve({ status: 'completed', thread: randomUUID(), model: entry.model, reply: `done-${label}` });
+  }
+  for (let i = 0; i < 40 && chats.some(c => store.read('alice', c.id, all).turns.at(-1).state === 'working'); i++) {
+    await setImmediate();
+  }
+  for (let i = 0; i < 4; i++) {
+    const t = store.read('alice', chats[i].id, all).turns.at(-1);
+    assert.equal(t.state, 'completed');
+    assert.equal(t.reply, `done-concurrent-${i + 1}`);
+  }
+
+  // 3. Large prompt (>8KB), large terminal command (>4KB), large terminal output (>24KB), and large reply (>96KB) succeed.
+  const bigPrompt = 'P'.repeat(20_000);
+  const bigChat = store.send('alice', null, randomUUID(), bigPrompt, 'gemini/gemini-4-neon-xhigh');
+  for (let i = 0; i < 40 && store.read('alice', bigChat.id, all).turns.at(-1).state === 'working'; i++) {
+    await setImmediate();
+  }
+  const bigTurn = store.read('alice', bigChat.id, all).turns.at(-1);
+  assert.equal(bigTurn.state, 'completed');
+  assert.equal(dispatchedCommands.length, 1);
+  assert.ok(dispatchedCommands[0].length > 12_000);
+  assert.equal(bigTurn.reply, 'R'.repeat(150_000) + ':50000');
+
+  db.close();
 });

@@ -6,7 +6,7 @@ const { createInterface } = require('node:readline');
 
 const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
 const gemini = /^gemini-[a-z0-9][a-z0-9.-]{0,110}$/;
-const maxText = 96 * 1024;
+const maxText = 8 * 1024 * 1024;
 const policy = `---
 name: kolmogor-chat
 description: Workspace CLI
@@ -33,7 +33,7 @@ async function reply({ thread, prompt, context, image, images, tools, model }, p
   if (!gemini.test(model) || (thread && !uuid.test(thread))) return { status: 'model_unavailable' };
   // Keep the user's workspace files and project customizations outside this chat.
   const cwd = fs.mkdtempSync('/tmp/kolmogor-gemini-');
-  let proc, timer;
+  let proc;
   try {
     const agents = path.join(cwd, '.agents', 'agents');
     fs.mkdirSync(agents, { recursive: true });
@@ -56,7 +56,6 @@ async function reply({ thread, prompt, context, image, images, tools, model }, p
       }
     }
     signal?.addEventListener('abort',stop,{once:true});
-    timer = setTimeout(stop, 115000);
     proc.stdin.on('error', () => {});
     const closed = new Promise((resolve) => {
       proc.once('error', () => resolve(-1));
@@ -190,7 +189,6 @@ async function reply({ thread, prompt, context, image, images, tools, model }, p
       stop();
     }
   } finally {
-    clearTimeout(timer);
     fs.rmSync(cwd, { recursive: true, force: true });
   }
 }

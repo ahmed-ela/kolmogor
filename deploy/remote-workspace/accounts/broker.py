@@ -272,7 +272,7 @@ def watch_chat_peer(peer, proc, native=False, on_tool_result=None):
                 if not chunk:
                     break
                 buffered.extend(chunk)
-                if len(buffered) > 131072:
+                if len(buffered) > 262144:
                     break
                 while b"\n" in buffered:
                     line, _, rest = buffered.partition(b"\n")
@@ -368,7 +368,7 @@ def chat_reply(ns, turn, on_delta, peer=None):
     thread, prompt = turn["thread"], turn.get("prompt")
     if thread is not None and (not isinstance(thread, str) or not THREAD_ID.fullmatch(thread)):
         raise ValueError("Invalid chat thread.")
-    if "prompt" in turn and (not isinstance(prompt, str) or not prompt.strip() or len(prompt.encode()) > 8192):
+    if "prompt" in turn and (not isinstance(prompt, str) or not prompt.strip() or len(prompt.encode()) > 262144):
         raise ValueError("Invalid chat message.")
     context = turn.get("context")
     if "context" in turn and (not isinstance(context, str) or len(context.encode()) > 32768 or thread is not None):
@@ -377,7 +377,7 @@ def chat_reply(ns, turn, on_delta, peer=None):
         receipt = turn["toolResult"]
         if (thread is None or not isinstance(receipt, dict) or not isinstance(receipt.get("tool"), str)
                 or type(receipt.get("ok")) is not bool or not isinstance(receipt.get("output"), str)
-                or len(json.dumps(receipt, ensure_ascii=False).encode()) > 65536):
+                or len(json.dumps(receipt, ensure_ascii=False).encode()) > 262144):
             raise ValueError("Invalid tool result.")
     if "previousSignIn" in turn:
         ref = turn["previousSignIn"]
@@ -442,48 +442,22 @@ def chat_reply(ns, turn, on_delta, peer=None):
     cmd = container(ns, provider, "node", "-e", worker + "\n" + TURN_INPUT, "workspace-chat", interactive=True)
     with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL) as proc:
-        # Rolling per-step watchdog for native Claude turns (no total turn wall-clock cap):
-        # resets on each delta, extends while a tool/approval is in flight, and resets when
-        # the tool result arrives. Non-native workers already run one step per invocation.
-        deadline_lock = threading.Lock()
-        deadline_holder = [None]
-
-        def reset_deadline(seconds):
-            with deadline_lock:
-                if deadline_holder[0] is not None:
-                    deadline_holder[0].cancel()
-                t = threading.Timer(seconds, proc.kill)
-                t.daemon = True
-                deadline_holder[0] = t
-                t.start()
-
-        def cancel_deadline():
-            with deadline_lock:
-                if deadline_holder[0] is not None:
-                    deadline_holder[0].cancel()
-                    deadline_holder[0] = None
-
+        # Match macOS Desktop: no artificial per-step or wall-clock turn timeout.
+        # Turns end on completion, error, EOF, or peer cancellation via watch_chat_peer.
         def forward_tool(request):
             if (not native or peer is None or not isinstance(request, dict) or
                     request.get("model") != turn["model"] or not THREAD_ID.fullmatch(str(request.get("id"))) or
                     not THREAD_ID.fullmatch(str(request.get("thread"))) or (thread and request["thread"] != thread) or
                     (turn.get("expectedEmail") and request.get("account") != turn["expectedEmail"])):
                 raise ValueError("Invalid native request.")
-            reset_deadline(960)
             frame = {"toolRequest": dict(request, model=model)}
             peer.sendall(json.dumps(frame).encode() + b"\n")
 
-        def handle_delta(text):
-            if native:
-                reset_deadline(150)
-            on_delta(text)
-
-        reset_deadline(150 if native else 125)
         try:
             proc.stdin.write(json.dumps(turn).encode() + b"\n")
             proc.stdin.flush()
-            with watch_chat_peer(peer, proc, native, on_tool_result=(lambda: reset_deadline(150)) if native else None):
-                result = read_chat_frames(proc, handle_delta, forward_tool)
+            with watch_chat_peer(peer, proc, native):
+                result = read_chat_frames(proc, on_delta, forward_tool)
             if proc.wait() == 0 and isinstance(result, dict) and "status" in result:
                 if native and result.get("status") == "action":
                     return {"status": "interrupted"}
@@ -494,7 +468,6 @@ def chat_reply(ns, turn, on_delta, peer=None):
                 return result
             return {"status": "interrupted"}
         finally:
-            cancel_deadline()
             if proc.poll() is None:
                 proc.kill()
 
@@ -502,16 +475,18 @@ def chat_reply(ns, turn, on_delta, peer=None):
 def read_chat_frames(proc, on_delta, on_tool=None):
     result = None
     size = 0
-    while line := proc.stdout.readline(640 * 1024 + 1):
-        if len(line) > 640 * 1024 or not line.endswith(b"\n") or result is not None:
+    max_frame_bytes = 10 * 1024 * 1024
+    max_reply_bytes = 8 * 1024 * 1024
+    while line := proc.stdout.readline(max_frame_bytes + 1):
+        if len(line) > max_frame_bytes or not line.endswith(b"\n") or result is not None:
             raise ValueError("Invalid chat response.")
         frame = json.loads(line)
         if isinstance(frame, dict) and set(frame) == {"delta"} and isinstance(frame["delta"], str):
             size += len(frame["delta"].encode())
-            if size > 98304:
+            if size > max_reply_bytes:
                 raise ValueError("Chat response too large.")
             on_delta(frame["delta"])
-        elif isinstance(frame, dict) and set(frame) == {"toolRequest"} and on_tool and len(line) <= 65536:
+        elif isinstance(frame, dict) and set(frame) == {"toolRequest"} and on_tool and len(line) <= 131072:
             on_tool(frame["toolRequest"])
         else:
             result = frame
@@ -571,7 +546,7 @@ c.on('data',b=>process.stdout.write(b));"""
     if action == "tool":
         if not ready:
             raise ValueError("Workspace is not ready.")
-        return tool_runner.execute(ns,turn,kubectl=kubectl,run=run,container=container,status=lambda:dispatch(ns,"status"))
+        return tool_runner.execute(ns,turn,kubectl=kubectl,run=run,container=container,status=lambda:dispatch(ns,"status"),peer=peer)
     if action == "chat-usage" and provider == "gemini":
         if not ready:
             return {}
@@ -671,7 +646,7 @@ class Handler(socketserver.StreamRequestHandler):
             if len(line) > MAX_CHAT_ENVELOPE_BYTES or not line.endswith(b"\n"):
                 return
             msg = json.loads(line)
-            if msg.get("action") == "tool" and len(line) > 32768:
+            if msg.get("action") == "tool" and len(line) > 131072:
                 return
             if msg.get("action") not in ("chat","tool") and len(line) > 4096:
                 return
@@ -702,7 +677,7 @@ SAFE_ERRORS = {"This server has reached its workspace capacity.", "Start a new s
 
 class Server(socketserver.ThreadingUnixStreamServer):
     daemon_threads = True
-    gate = threading.BoundedSemaphore(24)
+    gate = threading.BoundedSemaphore(128)
 
     def verify_request(self, request, client_address):
         # The socket path alone is insufficient to identify its caller.
