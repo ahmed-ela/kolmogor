@@ -1,4 +1,32 @@
 export const MAX_CHAT_IMAGES = 4;
+export const SAME_ORIGIN_CHAT_IMAGE_RE = /^\/api\/chats\/images\/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
+
+export function isSameOriginChatImageUrl(href) {
+  return typeof href === 'string' && SAME_ORIGIN_CHAT_IMAGE_RE.test(href);
+}
+
+function escapeAttr(value) {
+  return String(value ?? '')
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;');
+}
+
+export function renderSafeReplyImageMarkup(src, alt) {
+  const cleanAlt = typeof alt === 'string' ? alt.trim() : '';
+  if (!isSameOriginChatImageUrl(src)) return escapeAttr(cleanAlt);
+  const safeSrc = escapeAttr(src);
+  const safeAlt = escapeAttr(cleanAlt || 'Image preview');
+  return (
+    `<span class="reply-image-wrap">` +
+    `<button type="button" class="reply-image-btn" data-image-url="${safeSrc}" data-image-alt="${safeAlt}" aria-label="View ${safeAlt}">` +
+    `<img class="reply-image-preview" src="${safeSrc}" alt="${safeAlt}" loading="lazy" decoding="async">` +
+    `</button></span>`
+  );
+}
+
 export const MAX_CHAT_IMAGE_BYTES = 1024 * 1024;
 export const MAX_CHAT_IMAGE_INPUT_BYTES = 25 * 1024 * 1024;
 export const CHAT_IMAGE_MAX_DIMENSION = 1536;

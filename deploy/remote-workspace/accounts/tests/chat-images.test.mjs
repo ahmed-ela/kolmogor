@@ -17,10 +17,11 @@ import { WorkspaceAgents } from '../agents.mjs';
 import {
   MAX_CHAT_IMAGE_BYTES,
   computeScaledDimensions,
+  isSameOriginChatImageUrl,
   isSupportedChatImageFile,
   normalizeChatImageFile,
+  renderSafeReplyImageMarkup,
 } from '../web/chat-images.js';
-import { renderReply } from '../web/reply-markdown.js';
 
 const require = createRequire(import.meta.url);
 const geminiWorker = require('../gemini-chat.cjs');
@@ -521,16 +522,36 @@ test('HTTP /api/chats/images enforces auth, origin, owner isolation, headers, an
   assert.equal(mirroredTurn.images[0].url, macUp.json.url);
 });
 
-test('reply-markdown renders same-origin /api/chats/images/<uuid> inline while blocking external image URLs', () => {
-  const fakeEl = { innerHTML: '', className: '', textContent: '' };
+test('reply-markdown renders same-origin /api/chats/images/<uuid> inline while blocking external image URLs', async () => {
   const safeId = '12345678-1234-4123-8123-123456789abc';
-  renderReply(
-    fakeEl,
-    `Preview:\n\n![Chart preview](/api/chats/images/${safeId})\n\n![Tracker](https://evil.example/pixel.png)`,
-  );
-  assert.equal(fakeEl.className, 'reply-markdown');
-  assert.match(fakeEl.innerHTML, new RegExp(`<button[^>]*class="reply-image-btn"[^>]*data-image-url="/api/chats/images/${safeId}"`));
-  assert.match(fakeEl.innerHTML, new RegExp(`<img class="reply-image-preview" src="/api/chats/images/${safeId}" alt="Chart preview"`));
-  assert.doesNotMatch(fakeEl.innerHTML, /evil\.example/);
-  assert.match(fakeEl.innerHTML, /Tracker/);
+  const safeUrl = `/api/chats/images/${safeId}`;
+  assert.equal(isSameOriginChatImageUrl(safeUrl), true);
+  assert.equal(isSameOriginChatImageUrl('https://evil.example/pixel.png'), false);
+  assert.equal(isSameOriginChatImageUrl('/api/chats/images/../secret'), false);
+
+  const safeHtml = renderSafeReplyImageMarkup(safeUrl, 'Chart preview');
+  assert.match(safeHtml, new RegExp(`<button[^>]*class="reply-image-btn"[^>]*data-image-url="${safeUrl}"`));
+  assert.match(safeHtml, new RegExp(`<img class="reply-image-preview" src="${safeUrl}" alt="Chart preview"`));
+  const blockedHtml = renderSafeReplyImageMarkup('https://evil.example/pixel.png', 'Tracker');
+  assert.equal(blockedHtml, 'Tracker');
+
+  // When markdown-it devDependency is installed (local dev / asset build), also verify full MarkdownIt pipeline.
+  let mod = null;
+  try {
+    mod = await import('../web/reply-markdown.js');
+  } catch (err) {
+    if (err?.code !== 'ERR_MODULE_NOT_FOUND') throw err;
+  }
+  if (mod) {
+    const fakeEl = { innerHTML: '', className: '', textContent: '' };
+    mod.renderReply(
+      fakeEl,
+      `Preview:\n\n![Chart preview](${safeUrl})\n\n![Tracker](https://evil.example/pixel.png)`,
+    );
+    assert.equal(fakeEl.className, 'reply-markdown');
+    assert.match(fakeEl.innerHTML, new RegExp(`<button[^>]*class="reply-image-btn"[^>]*data-image-url="${safeUrl}"`));
+    assert.match(fakeEl.innerHTML, new RegExp(`<img class="reply-image-preview" src="${safeUrl}" alt="Chart preview"`));
+    assert.doesNotMatch(fakeEl.innerHTML, /evil\.example/);
+    assert.match(fakeEl.innerHTML, /Tracker/);
+  }
 });
