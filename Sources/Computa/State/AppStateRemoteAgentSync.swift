@@ -187,6 +187,7 @@ extension AppState {
 
         var serverAgentIDs = Set<String>()
         var serverChatIDs = Set<String>()
+        var paginatedActiveChats: [(agentID: String, chatID: String, nextCursor: Int)] = []
         withRemoteSyncSuppression {
             for remote in response.agents {
                 serverAgentIDs.insert(remote.id.lowercased())
@@ -204,10 +205,26 @@ extension AppState {
                     applyRemoteAgentDeleted(agentID: remote.id, chatIds: [remote.activeChatId].compactMap { $0 } + remote.history.map(\.id))
                 } else {
                     applyRemoteAgentSnapshot(remote, includeTurns: true)
+                    if let chatID = remote.activeChatId ?? remote.activeChat?.id,
+                       let nextCursor = remote.activeChat?.next,
+                       let idx = findLocalTask(agentID: remote.id, chatID: chatID, aliasID: remote.activeChatAlias) {
+                        let localUserTurns = tasks[idx].entries.filter { $0.kind == .user }.count
+                        let serverTurns = remote.activeChat?.turnCount ?? 0
+                        if localUserTurns < serverTurns {
+                            paginatedActiveChats.append((remote.id, chatID, nextCursor))
+                        }
+                    }
                 }
             }
         }
         persistRemoteSyncCache()
+
+        // Hydrate older pages for any remote conversation with >30 turns so a fresh Desktop
+        // sees the complete chronological chat history immediately.
+        for item in paginatedActiveChats {
+            guard !Task.isCancelled, !isShuttingDown else { break }
+            await hydrateOlderRemoteTurns(agentID: item.agentID, chatID: item.chatID, initialBefore: item.nextCursor)
+        }
 
         // Push ALL local Mac agents (never crowded out by server-hydrated tasks!) and their
         // avatars, instructions, histories, and completed turns so Mobile & Desktop stay identical.
@@ -259,26 +276,63 @@ extension AppState {
                 syncedRemoteProfileAgentIDs.insert(identity.agentID)
             }
 
-            // Backfill any completed local turns not yet present on the server.
-            let existingRequests = Set((remoteMatch?.activeChat?.turns ?? []).map { $0.request.lowercased() })
-            let localTurns = extractBackfillTurns(from: task, excludingRequests: existingRequests)
-            if !localTurns.isEmpty {
-                let backfill = RemoteBackfillPayload(
+            // Backfill any completed local turns not yet present on the server (chunked cleanly).
+            let remoteTurns = remoteMatch?.activeChat?.turns ?? []
+            let existingRequests = Set(remoteTurns.map { $0.request.lowercased() })
+            let existingPrompts = Set(remoteTurns.map { $0.prompt.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
+            let allLocalTurns = extractBackfillTurns(from: task, excludingRequests: [], excludingPrompts: [])
+            let serverTurnCount = remoteMatch?.activeChat?.turnCount ?? 0
+            if !allLocalTurns.isEmpty && serverTurnCount < allLocalTurns.count {
+                let pendingTurns = extractBackfillTurns(
+                    from: task,
+                    excludingRequests: existingRequests,
+                    excludingPrompts: existingPrompts
+                )
+                await uploadBackfillChunks(
+                    agentID: identity.agentID,
+                    chatID: identity.chatID,
                     title: task.title,
                     agentName: sanitizedRemoteAgentName(profile?.name ?? (task.title == "Untitled task" ? "New agent" : task.title)),
                     archived: false,
-                    turns: localTurns,
-                    clientId: transport.clientID
+                    turns: pendingTurns,
+                    transport: transport
                 )
-                _ = try? await transport.backfillTurns(
-                    agentID: identity.agentID,
-                    chatID: identity.chatID,
-                    payload: backfill
-                )
+            }
+
+            // Also backfill archived prior conversations in `profile.history` (from Start Fresh)
+            // whenever the server does not yet have their turns.
+            if let profile, !profile.history.isEmpty {
+                for hist in profile.history.prefix(24) {
+                    guard !Task.isCancelled, !isShuttingDown,
+                          let histUUID = UUID(uuidString: hist.id)?.uuidString.lowercased() else { continue }
+                    let serverHistCount = remoteMatch?.history.first { $0.id.lowercased() == histUUID }?.turnCount ?? 0
+                    guard serverHistCount == 0 else { continue }
+                    let histTask: AgentTask?
+                    if let inMemory = resolveAgentTask(id: hist.id), !inMemory.entries.isEmpty {
+                        histTask = inMemory
+                    } else if let runtime = conversationRuntime, var loaded = try? await runtime.readSavedChat(hist.id) {
+                        stitchModelSwitchHistory(onto: &loaded)
+                        histTask = loaded
+                    } else {
+                        histTask = nil
+                    }
+                    guard let histTask else { continue }
+                    let histTurns = extractBackfillTurns(from: histTask, excludingRequests: [], excludingPrompts: [])
+                    await uploadBackfillChunks(
+                        agentID: identity.agentID,
+                        chatID: histUUID,
+                        title: hist.title.isEmpty ? histTask.title : hist.title,
+                        agentName: sanitizedRemoteAgentName(profile.name),
+                        archived: true,
+                        turns: histTurns,
+                        transport: transport
+                    )
+                }
             }
         }
 
-        // Also ensure unopened local savedChats appear as server-side agents (with their PFPs & names).
+        // Also ensure unopened local savedChats appear as server-side agents WITH their PFPs, names, AND chat histories.
+        var savedBackfillBudget = 50
         for saved in savedChats.prefix(100) {
             guard !Task.isCancelled, !isShuttingDown else { break }
             let lowerSaved = saved.id.lowercased()
@@ -293,12 +347,12 @@ extension AppState {
             let remoteMatch = response.agents.first { $0.id.lowercased() == agentID }
             if remoteMatch?.deleted == true { continue }
 
+            let name = sanitizedRemoteAgentName(profile?.name ?? (saved.title.isEmpty ? "New agent" : saved.title))
             let localAvatar = profile?.avatarFile.flatMap { encodeAvatarDataURL(filename: $0) }
             let needsPush = remoteMatch == nil
                 || !serverChatIDs.contains(chatUUID)
                 || (localAvatar != nil && remoteMatch?.avatarDataUrl != localAvatar)
             if needsPush {
-                let name = sanitizedRemoteAgentName(profile?.name ?? (saved.title.isEmpty ? "New agent" : saved.title))
                 let historyItems = (profile?.history ?? []).map {
                     RemoteAgentUpsertPayload.HistoryItem(id: $0.id.lowercased(), title: $0.title)
                 }
@@ -319,6 +373,25 @@ extension AppState {
                     remoteSyncCache.agentIDByChatID[chatUUID] = agentID
                     remoteSyncCache.serverChatIDByLocalKey[lowerSaved] = chatUUID
                     syncedRemoteProfileAgentIDs.insert(agentID)
+                }
+            }
+
+            let serverTurnCount = remoteMatch?.activeChat?.turnCount ?? 0
+            if serverTurnCount == 0, savedBackfillBudget > 0, let runtime = conversationRuntime {
+                savedBackfillBudget -= 1
+                if var loaded = try? await runtime.readSavedChat(saved.id) {
+                    guard !Task.isCancelled, !isShuttingDown else { break }
+                    stitchModelSwitchHistory(onto: &loaded)
+                    let savedTurns = extractBackfillTurns(from: loaded, excludingRequests: [], excludingPrompts: [])
+                    await uploadBackfillChunks(
+                        agentID: agentID,
+                        chatID: chatUUID,
+                        title: saved.title.isEmpty ? loaded.title : saved.title,
+                        agentName: name,
+                        archived: false,
+                        turns: savedTurns,
+                        transport: transport
+                    )
                 }
             }
         }
@@ -542,9 +615,16 @@ extension AppState {
         saveWorkspace()
     }
 
-    private func mergeRemoteTurns(_ turns: [RemoteSyncedTurn], intoTaskAt index: Int, agentID: String, chatID: String) {
+    private func mergeRemoteTurns(
+        _ turns: [RemoteSyncedTurn],
+        intoTaskAt index: Int,
+        agentID: String,
+        chatID: String,
+        prependOlder: Bool = false
+    ) {
         guard tasks.indices.contains(index) else { return }
         var addedRemoteNonMacTurn = false
+        var prependedEntries: [TimelineEntry] = []
         for turn in turns {
             let userID = "remote-user-\(turn.request.lowercased())"
             let assistantID = "remote-assistant-\(turn.request.lowercased())"
@@ -560,7 +640,11 @@ extension AppState {
             if !hasUser && !turn.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 var userEntry = TimelineEntry(id: userID, kind: .user, title: "You", body: turn.prompt, timestamp: timestamp)
                 userEntry.activityGroupID = userID
-                tasks[index].entries.append(userEntry)
+                if prependOlder {
+                    prependedEntries.append(userEntry)
+                } else {
+                    tasks[index].entries.append(userEntry)
+                }
                 if turn.source != "mac" { addedRemoteNonMacTurn = true }
             }
 
@@ -583,7 +667,11 @@ extension AppState {
                             isStreaming: turn.state == "working",
                             activityGroupID: userID
                         )
-                        tasks[index].entries.append(assistantEntry)
+                        if prependOlder {
+                            prependedEntries.append(assistantEntry)
+                        } else {
+                            tasks[index].entries.append(assistantEntry)
+                        }
                         if turn.source != "mac" { addedRemoteNonMacTurn = true }
                     }
                 }
@@ -591,18 +679,27 @@ extension AppState {
 
             if let err = turn.error, !err.isEmpty,
                !tasks[index].entries.contains(where: { $0.id.lowercased() == errorID }) {
-                tasks[index].entries.append(TimelineEntry(
+                let errEntry = TimelineEntry(
                     id: errorID,
                     kind: .system,
                     title: turn.state == "paused" ? "Paused" : "Workspace",
                     body: err,
                     timestamp: timestamp,
                     activityGroupID: userID
-                ))
+                )
+                if prependOlder {
+                    prependedEntries.append(errEntry)
+                } else {
+                    tasks[index].entries.append(errEntry)
+                }
             }
         }
 
-        if let last = turns.last {
+        if !prependedEntries.isEmpty {
+            tasks[index].entries.insert(contentsOf: prependedEntries, at: 0)
+        }
+
+        if !prependOlder, let last = turns.last {
             switch last.state {
             case "working": tasks[index].status = .running
             case "failed": tasks[index].status = .failed
@@ -886,12 +983,42 @@ extension AppState {
 
     private func hydrateRemoteConversation(agentID: String, chatID: String) async {
         guard let transport = agentSyncTransport, !isShuttingDown else { return }
-        guard let response = try? await transport.fetchConversation(agentID: agentID, chatID: chatID) else { return }
+        guard let response = try? await transport.fetchConversation(agentID: agentID, chatID: chatID, before: nil) else { return }
         guard !Task.isCancelled, !isShuttingDown else { return }
         withRemoteSyncSuppression {
             applyRemoteAgentSnapshot(response.agent, includeTurns: false)
             if let idx = findLocalTask(agentID: agentID, chatID: chatID) {
                 mergeRemoteTurns(response.chat.turns, intoTaskAt: idx, agentID: agentID, chatID: chatID)
+            }
+        }
+        if let nextCursor = response.chat.next {
+            await hydrateOlderRemoteTurns(agentID: agentID, chatID: chatID, initialBefore: nextCursor)
+        } else {
+            persistRemoteSyncCache()
+        }
+    }
+
+    private func hydrateOlderRemoteTurns(agentID: String, chatID: String, initialBefore: Int) async {
+        guard let transport = agentSyncTransport, !isShuttingDown else { return }
+        var cursor: Int? = initialBefore
+        var pagesFetched = 0
+        while let before = cursor, pagesFetched < 10, !Task.isCancelled, !isShuttingDown {
+            pagesFetched += 1
+            guard let pageRes = try? await transport.fetchConversation(agentID: agentID, chatID: chatID, before: before) else {
+                break
+            }
+            guard !Task.isCancelled, !isShuttingDown else { break }
+            let olderTurns = pageRes.chat.turns
+            if olderTurns.isEmpty { break }
+            withRemoteSyncSuppression {
+                if let idx = findLocalTask(agentID: agentID, chatID: chatID) {
+                    mergeRemoteTurns(olderTurns, intoTaskAt: idx, agentID: agentID, chatID: chatID, prependOlder: true)
+                }
+            }
+            if let nextCursor = pageRes.chat.next, nextCursor < before {
+                cursor = nextCursor
+            } else {
+                cursor = nil
             }
         }
         persistRemoteSyncCache()
@@ -1018,7 +1145,8 @@ extension AppState {
               let task = tasks.first(where: { $0.id == taskID }) else { return }
         let profile = workspaceTabs.agent(for: task)
         let identity = resolveSyncIdentity(for: task)
-        let normalizedRequest = (UUID(uuidString: requestID) ?? UUID()).uuidString.lowercased()
+        let normalizedRequest = UUID(uuidString: requestID)?.uuidString.lowercased()
+            ?? deterministicUUID(from: "\(task.id.lowercased()):\(requestID.lowercased())")
         activeMirroredTurns[taskID]?.pendingDeltaTask?.cancel()
         activeMirroredTurns[taskID] = ActiveMirroredTurn(
             agentID: identity.agentID,
@@ -1058,7 +1186,7 @@ extension AppState {
         let profile = workspaceTabs.agent(for: task)
         let identity = resolveSyncIdentity(for: task)
         let payload = makeAgentUpsertPayload(for: task, profile: profile, identity: identity, includeAvatar: true)
-        let turns = extractBackfillTurns(from: task, excludingRequests: [])
+        let turns = extractBackfillTurns(from: task, excludingRequests: [], excludingPrompts: [])
         let title = task.title
         let agentName = sanitizedRemoteAgentName(profile?.name ?? (task.title == "Untitled task" ? "New agent" : task.title))
         persistRemoteSyncCache()
@@ -1067,20 +1195,15 @@ extension AppState {
             if (try? await transport.upsertAgent(agentID: identity.agentID, payload: payload)) != nil {
                 self.syncedRemoteProfileAgentIDs.insert(identity.agentID)
             }
-            if !turns.isEmpty {
-                let backfill = RemoteBackfillPayload(
-                    title: title,
-                    agentName: agentName,
-                    archived: false,
-                    turns: turns,
-                    clientId: transport.clientID
-                )
-                _ = try? await transport.backfillTurns(
-                    agentID: identity.agentID,
-                    chatID: identity.chatID,
-                    payload: backfill
-                )
-            }
+            await self.uploadBackfillChunks(
+                agentID: identity.agentID,
+                chatID: identity.chatID,
+                title: title,
+                agentName: agentName,
+                archived: false,
+                turns: turns,
+                transport: transport
+            )
         }
     }
 
@@ -1253,7 +1376,7 @@ extension AppState {
         Task { @MainActor [weak self] in
             guard let self, !self.isShuttingDown else { return }
             do {
-                let res = try await transport.fetchConversation(agentID: identity.agentID, chatID: conversationID)
+                let res = try await transport.fetchConversation(agentID: identity.agentID, chatID: conversationID, before: nil)
                 guard !self.isShuttingDown else { return }
                 self.withRemoteSyncSuppression {
                     let existingIdx = self.tasks.firstIndex { $0.id.lowercased() == conversationID.lowercased() }
@@ -1279,6 +1402,9 @@ extension AppState {
                     }
                     self.mergeRemoteTurns(res.chat.turns, intoTaskAt: idx, agentID: identity.agentID, chatID: res.chat.id)
                     self.selectTask(self.tasks[idx].id)
+                }
+                if let nextCursor = res.chat.next {
+                    await self.hydrateOlderRemoteTurns(agentID: identity.agentID, chatID: res.chat.id, initialBefore: nextCursor)
                 }
             } catch {
                 Self.remoteSyncLog.debug("archived remote conversation load failed")
@@ -1341,7 +1467,56 @@ extension AppState {
         return encoded
     }
 
-    private func extractBackfillTurns(from task: AgentTask, excludingRequests: Set<String>) -> [RemoteBackfillTurnItem] {
+    private func uploadBackfillChunks(
+        agentID: String,
+        chatID: String,
+        title: String,
+        agentName: String,
+        archived: Bool,
+        turns: [RemoteBackfillTurnItem],
+        transport: any RemoteAgentSyncTransport
+    ) async {
+        guard !turns.isEmpty else { return }
+        let chunkSize = 100
+        var offset = 0
+        while offset < turns.count, !Task.isCancelled, !isShuttingDown {
+            let end = min(offset + chunkSize, turns.count)
+            let chunk = Array(turns[offset..<end])
+            let backfill = RemoteBackfillPayload(
+                title: title,
+                agentName: agentName,
+                archived: archived,
+                turns: chunk,
+                clientId: transport.clientID
+            )
+            _ = try? await transport.backfillTurns(
+                agentID: agentID,
+                chatID: chatID,
+                payload: backfill
+            )
+            offset = end
+        }
+    }
+
+    private func truncateUTF8(_ text: String, maxBytes: Int, suffix: String = "\n…[truncated]") -> String {
+        guard text.utf8.count > maxBytes else { return text }
+        let budget = max(0, maxBytes - suffix.utf8.count)
+        var out = ""
+        var bytes = 0
+        for ch in text {
+            let len = String(ch).utf8.count
+            if bytes + len > budget { break }
+            out.append(ch)
+            bytes += len
+        }
+        return out + suffix
+    }
+
+    private func extractBackfillTurns(
+        from task: AgentTask,
+        excludingRequests: Set<String>,
+        excludingPrompts: Set<String> = []
+    ) -> [RemoteBackfillTurnItem] {
         var result: [RemoteBackfillTurnItem] = []
         var currentPrompt: String?
         var currentRequestID: String?
@@ -1355,13 +1530,18 @@ extension AppState {
             let replyText = currentReplies.joined(separator: "\n\n").trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmedPrompt.isEmpty || !replyText.isEmpty else { return }
             let uuidKey = deterministicUUID(from: "\(task.id.lowercased()):\(reqID.lowercased())")
-            guard !excludingRequests.contains(uuidKey), !excludingRequests.contains(reqID.lowercased()) else { return }
-            let state = !replyText.isEmpty ? "completed" : (currentError != nil ? "failed" : "interrupted")
+            guard !excludingRequests.contains(uuidKey),
+                  !excludingRequests.contains(reqID.lowercased()),
+                  !excludingPrompts.contains(trimmedPrompt) else { return }
+            let boundedPrompt = truncateUTF8(prompt, maxBytes: 240_000)
+            let boundedReply = replyText.isEmpty ? nil : truncateUTF8(replyText, maxBytes: 240_000)
+            let boundedError = replyText.isEmpty ? currentError.map { truncateUTF8($0, maxBytes: 1_800) } : nil
+            let state = boundedReply != nil ? "completed" : (boundedError != nil ? "failed" : "interrupted")
             result.append(RemoteBackfillTurnItem(
                 request: UUID(uuidString: reqID)?.uuidString.lowercased() ?? uuidKey,
-                prompt: prompt,
-                reply: replyText.isEmpty ? nil : replyText,
-                error: replyText.isEmpty ? currentError : nil,
+                prompt: boundedPrompt,
+                reply: boundedReply,
+                error: boundedError,
                 state: state,
                 model: task.model,
                 updatedAt: Int64(currentTimestamp.timeIntervalSince1970 * 1000)
@@ -1393,7 +1573,7 @@ extension AppState {
             }
         }
         flush()
-        return Array(result.suffix(100))
+        return Array(result.suffix(400))
     }
 
     private func deterministicUUID(from input: String) -> String {

@@ -428,3 +428,58 @@ test('Mac->Server->Phone live mirror streams over SSE, then Phone->Server->Mac r
   await closedPromise;
   assert.equal(ws2.readyState, WebSocket.CLOSED);
 });
+
+test('backfillTurns orders older history chronologically before newer mirrored turns, deduplicates by content, and truncates oversized fields', async (t) => {
+  const { signIn, api } = await fixture(t);
+  const cookie = await signIn('alice');
+  const agentId = randomUUID();
+  const chatId = randomUUID();
+
+  // 1. Live-mirrored turn #3 arrives first (simulating live turn mirrored before old history backfills).
+  const t3 = Date.now();
+  const req3 = randomUUID();
+  const m3 = await api(cookie, `/api/agents/${agentId}/chats/${chatId}/turns/mirror`, {
+    method: 'POST',
+    jsonBody: {
+      request: req3,
+      prompt: 'Third prompt (newest)',
+      reply: 'Third reply',
+      state: 'completed',
+      model: 'gpt-5.4',
+      source: 'mac',
+      agentName: 'HistoryBot',
+      updatedAt: t3,
+    },
+  });
+  assert.equal(m3.status, 200);
+
+  // 2. Backfill older turns #1 and #2, plus a duplicate of #3 with a DIFFERENT request UUID, plus a >262KB reply!
+  const hugeReply = 'A'.repeat(300_000);
+  const bf = await api(cookie, `/api/agents/${agentId}/chats/${chatId}/turns/backfill`, {
+    method: 'POST',
+    jsonBody: {
+      title: 'HistoryBot',
+      turns: [
+        { request: randomUUID(), prompt: 'First prompt (oldest)', reply: 'First reply', state: 'completed', updatedAt: t3 - 120_000 },
+        { request: randomUUID(), prompt: 'Second prompt (middle)', reply: hugeReply, state: 'completed', updatedAt: t3 - 60_000 },
+        { request: randomUUID(), prompt: 'Third prompt (newest)', reply: 'Third reply', state: 'completed', updatedAt: t3 },
+      ],
+    },
+  });
+  assert.equal(bf.status, 200);
+  assert.equal(bf.json.inserted, 2);
+  assert.equal(bf.json.total, 3);
+  assert.equal(bf.json.reordered, true);
+
+  // 3. Reading the conversation returns exact chronological order [#1, #2, #3] with zero duplicates and truncated #2!
+  const read = await api(cookie, `/api/agents/${agentId}/chats/${chatId}`);
+  assert.equal(read.status, 200);
+  assert.deepEqual(
+    read.json.chat.turns.map((x) => x.prompt),
+    ['First prompt (oldest)', 'Second prompt (middle)', 'Third prompt (newest)'],
+  );
+  assert.ok(read.json.chat.turns[0].seq < read.json.chat.turns[1].seq);
+  assert.ok(read.json.chat.turns[1].seq < read.json.chat.turns[2].seq);
+  assert.ok(read.json.chat.turns[1].reply.endsWith('…[truncated]'));
+  assert.ok(Buffer.byteLength(read.json.chat.turns[1].reply) <= 262_144);
+});

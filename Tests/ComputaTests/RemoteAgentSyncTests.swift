@@ -45,6 +45,7 @@ final class RemoteAgentSyncTests: XCTestCase {
         private let lock = NSLock()
         private var _fetchAgentsResponse: RemoteAgentListResponse
         private var _conversations: [String: RemoteAgentConversationResponse] = [:]
+        private var _pagedConversations: [String: [Int: RemoteAgentConversationResponse]] = [:]
         private var _upsertedAgentIDs: [String] = []
         private var _upsertedPayloads: [(agentID: String, name: String?, avatarDataUrl: String?)] = []
         private var _startFreshCalls: [(agentID: String, newChatID: String?)] = []
@@ -52,7 +53,7 @@ final class RemoteAgentSyncTests: XCTestCase {
         private var _rebindCalls: [(agentID: String, chatID: String, aliasID: String)] = []
         private var _mirrorStarts: [MirrorStartCall] = []
         private var _mirrorUpdates: [MirrorUpdateCall] = []
-        private var _backfills: [(agentID: String, chatID: String, turnCount: Int)] = []
+        private var _backfills: [(agentID: String, chatID: String, turnCount: Int, archived: Bool, payloads: [RemoteBackfillTurnItem])] = []
         private var _frameHandler: (@Sendable (RemoteAgentSyncFrame) -> Void)?
         private var _closeHandler: (@Sendable (RemoteAgentSyncError?) -> Void)?
         private var _connection: MockEventConnection?
@@ -73,10 +74,20 @@ final class RemoteAgentSyncTests: XCTestCase {
         var rebindCalls: [(agentID: String, chatID: String, aliasID: String)] { lock.withLock { _rebindCalls } }
         var mirrorStarts: [MirrorStartCall] { lock.withLock { _mirrorStarts } }
         var mirrorUpdates: [MirrorUpdateCall] { lock.withLock { _mirrorUpdates } }
-        var backfills: [(agentID: String, chatID: String, turnCount: Int)] { lock.withLock { _backfills } }
+        var backfills: [(agentID: String, chatID: String, turnCount: Int, archived: Bool, payloads: [RemoteBackfillTurnItem])] {
+            lock.withLock { _backfills }
+        }
 
-        func setConversation(_ response: RemoteAgentConversationResponse, for chatID: String) {
-            lock.withLock { _conversations[chatID.lowercased()] = response }
+        func setConversation(_ response: RemoteAgentConversationResponse, for chatID: String, before: Int? = nil) {
+            lock.withLock {
+                if let before {
+                    var pages = _pagedConversations[chatID.lowercased()] ?? [:]
+                    pages[before] = response
+                    _pagedConversations[chatID.lowercased()] = pages
+                } else {
+                    _conversations[chatID.lowercased()] = response
+                }
+            }
         }
 
         func emit(_ frame: RemoteAgentSyncFrame) {
@@ -88,8 +99,11 @@ final class RemoteAgentSyncTests: XCTestCase {
             lock.withLock { _fetchAgentsResponse }
         }
 
-        func fetchConversation(agentID _: String, chatID: String) async throws -> RemoteAgentConversationResponse {
-            if let hit = lock.withLock({ _conversations[chatID.lowercased()] }) {
+        func fetchConversation(agentID _: String, chatID: String, before: Int?) async throws -> RemoteAgentConversationResponse {
+            if let before, let hit = lock.withLock({ _pagedConversations[chatID.lowercased()]?[before] }) {
+                return hit
+            }
+            if before == nil, let hit = lock.withLock({ _conversations[chatID.lowercased()] }) {
                 return hit
             }
             throw RemoteAgentSyncError.invalidResponse(404)
@@ -144,7 +158,13 @@ final class RemoteAgentSyncTests: XCTestCase {
 
         func backfillTurns(agentID: String, chatID: String, payload: RemoteBackfillPayload) async throws {
             lock.withLock {
-                _backfills.append((agentID.lowercased(), chatID.lowercased(), payload.turns.count))
+                _backfills.append((
+                    agentID.lowercased(),
+                    chatID.lowercased(),
+                    payload.turns.count,
+                    payload.archived ?? false,
+                    payload.turns
+                ))
             }
         }
 
@@ -623,5 +643,232 @@ final class RemoteAgentSyncTests: XCTestCase {
         let upMulti = try XCTUnwrap(transport.upsertedPayloads.first { $0.agentID == multilineChatID })
         XCTAssertEqual(upMulti.name, "Continue deploying server sync now")
         XCTAssertFalse(upMulti.name?.contains("\n") == true)
+    }
+
+    private actor HistoryBackfillRuntime: AgentRuntimeClient {
+        nonisolated let providerName = "HistoryBackfillRuntime"
+        private let stream = AsyncStream<AgentRuntimeEvent>.makeStream()
+        private let history: WorkspaceHistory
+        private let savedByID: [String: AgentTask]
+
+        init(history: WorkspaceHistory, savedByID: [String: AgentTask]) {
+            self.history = history
+            self.savedByID = savedByID
+        }
+
+        nonisolated func events() -> AsyncStream<AgentRuntimeEvent> { stream.stream }
+        func loadTasks() async throws -> [AgentTask] { history.tasks }
+        func loadWorkspaceHistory(including _: Set<String>, excluding _: Set<String>) async throws -> WorkspaceHistory { history }
+        func readSavedChat(_ id: String) async throws -> AgentTask {
+            guard let task = savedByID[id.lowercased()] else {
+                throw NSError(domain: "HistoryBackfillRuntime", code: 404)
+            }
+            return task
+        }
+        func submit(prompt _: String, toTaskID _: AgentTask.ID, modelID _: String) async throws {}
+        func interrupt(taskID _: AgentTask.ID) async throws {}
+        func resolveApproval(requestID _: String, approved _: Bool) async throws {}
+        func shutdown() async -> RuntimeShutdownReport {
+            stream.continuation.finish()
+            return RuntimeShutdownReport(issues: [])
+        }
+    }
+
+    @MainActor
+    func testFullChatHistoryPaginationAndArchivedSavedChatBackfill() async throws {
+        let nowMs = Int64(Date.now.timeIntervalSince1970 * 1000)
+
+        // 1. Remote agent with 2 paginated pages (server returns latest turn with next=2, older page has turn 1).
+        let remoteAgentID = UUID().uuidString.lowercased()
+        let remoteChatID = UUID().uuidString.lowercased()
+        let remoteTurn1Req = UUID().uuidString.lowercased()
+        let remoteTurn2Req = UUID().uuidString.lowercased()
+        let remoteAgent = RemoteSyncedAgent(
+            id: remoteAgentID,
+            name: "Paginated Server Agent",
+            instructions: "",
+            avatarDataUrl: nil,
+            activeChatId: remoteChatID,
+            activeChatAlias: nil,
+            model: "gpt-5.4",
+            deleted: false,
+            createdAt: nowMs - 60_000,
+            updatedAt: nowMs,
+            activeChat: RemoteSyncedConversationSummary(
+                id: remoteChatID,
+                aliasId: nil,
+                title: "Long Server Chat",
+                model: "gpt-5.4",
+                updated: 2,
+                createdAt: nowMs - 60_000,
+                turnCount: 2,
+                working: false,
+                workingRequest: nil,
+                workingSource: nil,
+                lastPrompt: "Second turn",
+                lastReply: "Second answer",
+                turns: [
+                    RemoteSyncedTurn(
+                        seq: 2,
+                        request: remoteTurn2Req,
+                        prompt: "Second turn",
+                        reply: "Second answer",
+                        error: nil,
+                        state: "completed",
+                        model: "gpt-5.4",
+                        requestedModel: "gpt-5.4",
+                        source: "phone",
+                        updatedAt: nowMs,
+                        liveReply: nil
+                    )
+                ],
+                next: 2
+            ),
+            history: []
+        )
+
+        let transport = MockAgentSyncTransport(agents: [remoteAgent], syncSeq: 50)
+        transport.setConversation(
+            RemoteAgentConversationResponse(
+                agent: remoteAgent,
+                chat: RemoteAgentConversationPage(
+                    id: remoteChatID,
+                    title: "Long Server Chat",
+                    model: "gpt-5.4",
+                    archived: false,
+                    turns: [
+                        RemoteSyncedTurn(
+                            seq: 1,
+                            request: remoteTurn1Req,
+                            prompt: "First turn (older page)",
+                            reply: "First answer",
+                            error: nil,
+                            state: "completed",
+                            model: "gpt-5.4",
+                            requestedModel: "gpt-5.4",
+                            source: "phone",
+                            updatedAt: nowMs - 30_000,
+                            liveReply: nil
+                        )
+                    ],
+                    next: nil
+                ),
+                syncSeq: 50
+            ),
+            for: remoteChatID,
+            before: 2
+        )
+
+        // 2. Local active agent with an archived prior conversation in profile.history + an unopened savedChat + oversized reply.
+        let localAgentUUID = UUID()
+        let activeChatID = UUID().uuidString.lowercased()
+        let archivedChatID = UUID().uuidString.lowercased()
+        let unopenedSavedChatID = UUID().uuidString.lowercased()
+
+        let hugeReply = String(repeating: "X", count: 260_000)
+        let activeTask = AgentTask(
+            id: activeChatID,
+            runtimeThreadID: activeChatID,
+            title: "Local Active",
+            summary: "work",
+            status: .completed,
+            workspace: "/tmp",
+            model: "gpt-5.4",
+            entries: [
+                TimelineEntry(id: UUID().uuidString, kind: .user, title: "You", body: "Big log turn"),
+                TimelineEntry(id: UUID().uuidString, kind: .assistant, title: "Kolmogor", body: hugeReply),
+            ]
+        )
+        let archivedTask = AgentTask(
+            id: archivedChatID,
+            runtimeThreadID: archivedChatID,
+            title: "Earlier Archived Chat",
+            summary: "old",
+            status: .completed,
+            workspace: "/tmp",
+            model: "gpt-5.4",
+            entries: [
+                TimelineEntry(id: UUID().uuidString, kind: .user, title: "You", body: "Archived question"),
+                TimelineEntry(id: UUID().uuidString, kind: .assistant, title: "Kolmogor", body: "Archived answer"),
+            ]
+        )
+        let unopenedSavedTask = AgentTask(
+            id: unopenedSavedChatID,
+            runtimeThreadID: unopenedSavedChatID,
+            title: "Unopened Saved Agent",
+            summary: "saved",
+            status: .completed,
+            workspace: "/tmp",
+            model: "gpt-5.4",
+            entries: [
+                TimelineEntry(id: UUID().uuidString, kind: .user, title: "You", body: "Saved question"),
+                TimelineEntry(id: UUID().uuidString, kind: .assistant, title: "Kolmogor", body: "Saved answer"),
+            ]
+        )
+        let runtime = HistoryBackfillRuntime(
+            history: WorkspaceHistory(
+                tasks: [activeTask],
+                savedChats: [
+                    SavedChatSummary(
+                        id: unopenedSavedChatID,
+                        title: "Unopened Saved Agent",
+                        workspace: "/tmp",
+                        updatedAt: Date.now.timeIntervalSince1970 - 120
+                    )
+                ]
+            ),
+            savedByID: [
+                archivedChatID: archivedTask,
+                unopenedSavedChatID: unopenedSavedTask,
+            ]
+        )
+
+        let state = AppState(
+            tasks: [],
+            runtime: runtime,
+            preferences: makePreferences(),
+            agentSyncTransport: transport,
+            syncedAgentLocalStore: makeTempStore(),
+            workspaceAccount: makeTestAccountController()
+        )
+        state.workspaceTabs.setAgent(
+            SavedWorkspace.Agent(
+                id: localAgentUUID,
+                name: "Local Active",
+                instructions: "",
+                avatarFile: nil,
+                history: [SavedWorkspace.Agent.Conversation(id: archivedChatID, title: "Earlier Archived Chat")]
+            ),
+            for: activeTask
+        )
+
+        // Start runtime so loadWorkspaceHistory populates both `tasks` and `savedChats`, then reconcile!
+        state.start()
+        try await Task.sleep(for: .milliseconds(100))
+        await state.reconcileAgentsWithServer()
+
+        // Verify Server -> Desktop paginated older page was prepended in chronological order!
+        let hydratedRemote = try XCTUnwrap(state.tasks.first { $0.id.lowercased() == remoteChatID })
+        let userBodies = hydratedRemote.entries.filter { $0.kind == .user }.map(\.body)
+        XCTAssertEqual(userBodies, ["First turn (older page)", "Second turn"])
+
+        // Verify active task oversized reply was safely truncated to <= 240 KB during backfill!
+        let activeBF = try XCTUnwrap(transport.backfills.first { $0.chatID == activeChatID })
+        XCTAssertFalse(activeBF.archived)
+        let truncatedReply = try XCTUnwrap(activeBF.payloads.first?.reply)
+        XCTAssertLessThanOrEqual(truncatedReply.utf8.count, 240_000)
+        XCTAssertTrue(truncatedReply.hasSuffix("…[truncated]"))
+
+        // Verify archived prior conversation in profile.history backfilled with archived=true!
+        let archivedBF = try XCTUnwrap(transport.backfills.first { $0.chatID == archivedChatID })
+        XCTAssertTrue(archivedBF.archived)
+        XCTAssertEqual(archivedBF.turnCount, 1)
+        XCTAssertEqual(archivedBF.payloads.first?.prompt, "Archived question")
+
+        // Verify unopened savedChat backfilled its turns automatically!
+        let savedBF = try XCTUnwrap(transport.backfills.first { $0.chatID == unopenedSavedChatID })
+        XCTAssertFalse(savedBF.archived)
+        XCTAssertEqual(savedBF.turnCount, 1)
+        XCTAssertEqual(savedBF.payloads.first?.prompt, "Saved question")
     }
 }
