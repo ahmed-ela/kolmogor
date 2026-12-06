@@ -159,6 +159,8 @@ struct EmbeddedBrowserPane: View {
     var showsNewTabButton = true
     var titlebarLeadingInset: CGFloat = 0
     var titlebarTrailingInset: CGFloat = 0
+    var leadingPeekOverflow: CGFloat = 0
+    var pinnedLeadingRailWidth: CGFloat?
     var isInteractionBlocked = false
     var canLoadModels = false
     var modelSetupStatus: (String) -> WebsiteModelSetupStatus = { _ in .unchecked }
@@ -273,12 +275,16 @@ struct EmbeddedBrowserPane: View {
                 Divider()
             } else if openTitlebarAddress != nil || !usesSidebarTabs || showsNewTabButton {
                 browserHeader
+                    .padding(.leading, -leadingPeekOverflow)
+                    .clipped()
                 Divider()
             }
             if !usesSidebarTabs && !vertical {
                 navigationBar
                     .padding(.horizontal, 10)
                     .frame(height: BrowserChromeMetrics.rowHeight)
+                    .padding(.leading, -leadingPeekOverflow)
+                    .clipped()
                 Divider()
             }
 
@@ -488,13 +494,19 @@ struct EmbeddedBrowserPane: View {
                     EmbeddedBrowserPageHost(session: session, tabID: tab.id, webView: webView,
                                             isInteractionBlocked: isInteractionBlocked,
                                             isBorrowed: tab.isBorrowedForRendering,
-                                            suppressesAutoFocus: suppressesAutoFocus)
+                                            suppressesAutoFocus: suppressesAutoFocus,
+                                            leadingClipOverflow: leadingPeekOverflow,
+                                            pinnedLeadingRailWidth: pinnedLeadingRailWidth)
                     if !tab.isBorrowedForRendering, tab.url == nil, !tab.isLoading, !tab.isPopup {
                         emptyPage(hasTab: true)
+                            .padding(.leading, -leadingPeekOverflow)
+                            .clipped()
                     }
                 }
             } else {
                 emptyPage(hasTab: false)
+                    .padding(.leading, -leadingPeekOverflow)
+                    .clipped()
             }
         }
     }
@@ -2022,6 +2034,8 @@ private struct EmbeddedBrowserPageHost: NSViewRepresentable {
     let isInteractionBlocked: Bool
     let isBorrowed: Bool
     let suppressesAutoFocus: Bool
+    var leadingClipOverflow: CGFloat = 0
+    var pinnedLeadingRailWidth: CGFloat?
 
     func makeNSView(context: Context) -> EmbeddedBrowserPageContainer {
         let view = EmbeddedBrowserPageContainer()
@@ -2035,7 +2049,9 @@ private struct EmbeddedBrowserPageHost: NSViewRepresentable {
     func updateNSView(_ view: EmbeddedBrowserPageContainer, context: Context) {
         view.update(session: session, tabID: tabID, webView: webView,
                     interactionBlocked: isInteractionBlocked,
-                    suppressesAutoFocus: suppressesAutoFocus)
+                    suppressesAutoFocus: suppressesAutoFocus,
+                    leadingClipOverflow: leadingClipOverflow,
+                    pinnedLeadingRailWidth: pinnedLeadingRailWidth)
         view.showBorrowedStatus(isBorrowed)
     }
 
@@ -2051,9 +2067,57 @@ final class EmbeddedBrowserPageContainer: NSView {
     private weak var mountedWebView: WKWebView?
     private var interactionBlocked = false
     private var suppressesAutoFocus = false
+    private var leadingClipOverflow: CGFloat = 0
+    private var pinnedLeadingRailWidth: CGFloat?
     private var findBar: PageFindBar?
     private var pageURL: URL?
     private var borrowedStatus: NSTextField?
+
+    /// When a collapsed left rail peeks over an expanded browser, anchor the
+    /// mounted page to the collapsed rail's edge using live container geometry
+    /// so split-view rounding never causes intermediate WKWebView resizes.
+    private var liveLeadingOverflow: CGFloat {
+        if let pinnedLeadingRailWidth, window != nil {
+            var ancestor = superview
+            while let view = ancestor {
+                if let split = view as? NSSplitView, split.isVertical {
+                    let minX = convert(bounds, to: split).minX
+                    return max(0, minX - (pinnedLeadingRailWidth + split.dividerThickness))
+                }
+                ancestor = view.superview
+            }
+            let minX = convert(bounds, to: nil).minX
+            return max(0, minX - pinnedLeadingRailWidth)
+        }
+        return max(0, leadingClipOverflow)
+    }
+
+    var presentedWebViewFrame: NSRect {
+        let overflow = liveLeadingOverflow
+        return NSRect(x: -overflow, y: 0, width: bounds.width + overflow, height: bounds.height)
+    }
+
+    private func applyMountedWebViewFrame() {
+        guard let webView = mountedWebView, webView.superview === self else { return }
+        if !webView.autoresizingMask.isEmpty { webView.autoresizingMask = [] }
+        let target = presentedWebViewFrame
+        if webView.frame != target { webView.frame = target }
+    }
+
+    override func layout() {
+        super.layout()
+        applyMountedWebViewFrame()
+    }
+
+    override func resizeSubviews(withOldSize oldSize: NSSize) {
+        super.resizeSubviews(withOldSize: oldSize)
+        applyMountedWebViewFrame()
+    }
+
+    override func didAddSubview(_ subview: NSView) {
+        super.didAddSubview(subview)
+        if subview === mountedWebView { applyMountedWebViewFrame() }
+    }
 
     func showBorrowedStatus(_ show: Bool) {
         guard show else {
@@ -2140,9 +2204,14 @@ final class EmbeddedBrowserPageContainer: NSView {
     }
 
     func update(session: EmbeddedBrowserSession, tabID: UUID, webView: WKWebView,
-                interactionBlocked: Bool, suppressesAutoFocus: Bool) {
+                interactionBlocked: Bool, suppressesAutoFocus: Bool,
+                leadingClipOverflow: CGFloat = 0, pinnedLeadingRailWidth: CGFloat? = nil) {
         self.interactionBlocked = interactionBlocked
         self.suppressesAutoFocus = suppressesAutoFocus
+        let overflowChanged = self.leadingClipOverflow != leadingClipOverflow
+            || self.pinnedLeadingRailWidth != pinnedLeadingRailWidth
+        self.leadingClipOverflow = leadingClipOverflow
+        self.pinnedLeadingRailWidth = pinnedLeadingRailWidth
         if mountedWebView !== webView {
             let hadPageFocus = isPageFocused
             detach()
@@ -2151,9 +2220,11 @@ final class EmbeddedBrowserPageContainer: NSView {
             mountedWebView = webView
             if window != nil {
                 try? session.presentTab(tabID, in: self)
+                applyMountedWebViewFrame()
                 applyPendingOrPreservedFocus(for: tabID, webView: webView, session: session, hadPageFocus: hadPageFocus)
             }
         } else if window != nil {
+            if overflowChanged { applyMountedWebViewFrame() }
             applyPendingOrPreservedFocus(for: tabID, webView: webView, session: session, hadPageFocus: false)
         }
         if interactionBlocked || pageURL != webView.url || webView.superview !== self { closePageFind() }
@@ -2170,6 +2241,7 @@ final class EmbeddedBrowserPageContainer: NSView {
             session.detachPresentedTab(mountedTabID, from: self)
         } else {
             try? session.presentTab(mountedTabID, in: self)
+            applyMountedWebViewFrame()
             if let webView = mountedWebView {
                 applyPendingOrPreservedFocus(for: mountedTabID, webView: webView, session: session, hadPageFocus: false)
             }

@@ -3439,8 +3439,13 @@ final class EmbeddedBrowserSession {
         if isMoving { entry.view.removeFromSuperview() }
         entry.frameBeforeToolRendering = nil
         (entry.view as? EmbeddedModelWebView)?.protectsNativeFocus = entry.isModelOwned || entry.isToolOwned
-        entry.view.frame = host.bounds
-        entry.view.autoresizingMask = [.width, .height]
+        if let container = host as? EmbeddedBrowserPageContainer {
+            entry.view.frame = container.presentedWebViewFrame
+            entry.view.autoresizingMask = []
+        } else {
+            entry.view.frame = host.bounds
+            entry.view.autoresizingMask = [.width, .height]
+        }
         (entry.view as? EmbeddedModelWebView)?.captureNativeFocus(in: host.window)
         // The page is the back plane. A re-presentation notification neither
         // detaches a healthy page nor raises it over native controls like Find.
