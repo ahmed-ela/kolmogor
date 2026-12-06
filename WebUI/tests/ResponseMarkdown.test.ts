@@ -211,6 +211,41 @@ describe('ResponseMarkdown', () => {
     }
     expect(tags(local([reference, reference, '![dot](' + embedded + ')', reference, reference].join('\n\n')), 'img')).toBe(4);
   });
+
+  test('renders JPEG, WebP, and scoped absolute or file:// paths inside authorized workspace and artifact roots only', () => {
+    const workspace = '/Users/demo/Library/Application Support/LocalCodex/Workspace';
+    const artifact = '/Users/demo/.gemini/antigravity-cli/brain/03a802d8-fd76-42a6-a199-45f112ad2796';
+    const scoped = (text: string) => renderToStaticMarkup(ResponseMarkdown({
+      text,
+      imageContext: { task: 't', entry: 'e', roots: [workspace, artifact] },
+    })).html;
+
+    const jpgArtifact = `${artifact}/daywake_ios_ui_proposal_1796559414727.jpg`;
+    const jpgHtml = scoped(`![Daywake UI](${jpgArtifact})`);
+    expect(tags(jpgHtml, 'img')).toBe(1);
+    expect(jpgHtml).toContain(`path=${encodeURIComponent(jpgArtifact)}`);
+
+    const spacedFileURL = 'file:///Users/demo/Library/Application%20Support/LocalCodex/Workspace/renders/ui%20preview.webp';
+    const fileHtml = scoped(`![Spaced WebP](${spacedFileURL})`);
+    expect(tags(fileHtml, 'img')).toBe(1);
+    expect(fileHtml).toContain(`path=${encodeURIComponent(spacedFileURL)}`);
+    expect(fileHtml).not.toContain('+');
+
+    expect(tags(scoped('![Rel JPEG](./shots/screen.jpeg)'), 'img')).toBe(1);
+
+    for (const blocked of [
+      '/Users/demo/.gemini/antigravity-cli/brain/other-session-uuid/leak.jpg',
+      `${artifact}/.system_generated/secret.png`,
+      `${artifact}/../other/secret.jpg`,
+      `${workspace}/../../etc/secret.png`,
+      'file://evil.com/Users/demo/Workspace/ui.png',
+      'file:///tmp/x.jpg',
+      `${artifact}/diagram.svg`,
+      `${artifact}/anim.gif`,
+    ]) {
+      expect(tags(scoped(`![blocked](${blocked})`), 'img')).toBe(0);
+    }
+  });
   const pixelBytes = atob(bluePixel);
   test('renders a self-contained PNG and preserves its accessible description', () => {
     const html = render(`![Proposed badge](${embedded})`);

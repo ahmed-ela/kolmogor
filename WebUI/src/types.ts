@@ -152,6 +152,7 @@ export interface TaskSnapshot {
   activeTurnStartedAt?: number;
   activeActivityGroupID?: string;
   workspace: string;
+  artifactDirectory?: string;
   model: string;
   thinkingEffort?: string;
   modelSelectable: boolean;

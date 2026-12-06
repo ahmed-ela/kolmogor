@@ -174,6 +174,9 @@ struct AgentTask: Identifiable, Hashable, Codable, Sendable {
     var status: TaskStatus
     var updatedAt: Date
     var workspace: String
+    /// Optional provider-owned artifact root (e.g. ~/.gemini/antigravity-cli/brain/<session-uuid>)
+    /// strictly bound to this task's session for local chat image previews.
+    var artifactDirectory: String? = nil
     var model: String
     var thinkingEffort: String?
     var branch: String?
@@ -228,6 +231,7 @@ struct AgentTask: Identifiable, Hashable, Codable, Sendable {
         copy.restartModelFromReceipt = restartModelFromReceipt
         copy.restartRequiresReceipt = restartRequiresReceipt
         copy.historyLoadError = historyLoadError
+        copy.artifactDirectory = artifactDirectory
         return copy
     }
 }

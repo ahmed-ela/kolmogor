@@ -280,6 +280,7 @@ struct WebTaskSnapshot: Codable, Equatable, Sendable {
     let statusTone: String
     let updatedAt: TimeInterval
     let workspace: String
+    let artifactDirectory: String?
     let model: String
     let thinkingEffort: String?
     let hasBoundThread: Bool
@@ -335,6 +336,7 @@ struct WebTaskSnapshot: Codable, Equatable, Sendable {
         statusTone = task.status.webTone
         updatedAt = task.updatedAt.timeIntervalSince1970
         workspace = task.workspace
+        artifactDirectory = task.artifactDirectory
         model = task.model
         thinkingEffort = task.thinkingEffort
         hasBoundThread = task.runtimeThreadID != nil
@@ -364,7 +366,7 @@ struct WebTaskSnapshot: Codable, Equatable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, title, summary, status, statusTone, updatedAt, workspace, model, thinkingEffort, modelSelectable, hasBoundThread
+        case id, title, summary, status, statusTone, updatedAt, workspace, artifactDirectory, model, thinkingEffort, modelSelectable, hasBoundThread
         case queuedPrompts, queuePaused, canStartQueuedTurn, canSteer, isBusy, websiteSessionCleanupAvailable
         case supportsImageSteering
         case interruptedTurnID, manualRestartTurnID
@@ -382,6 +384,7 @@ struct WebTaskSnapshot: Codable, Equatable, Sendable {
         statusTone = try values.decode(String.self, forKey: .statusTone)
         updatedAt = try values.decode(TimeInterval.self, forKey: .updatedAt)
         workspace = try values.decode(String.self, forKey: .workspace)
+        artifactDirectory = try values.decodeIfPresent(String.self, forKey: .artifactDirectory)
         model = try values.decode(String.self, forKey: .model)
         thinkingEffort = try values.decodeIfPresent(String.self, forKey: .thinkingEffort)
         hasBoundThread = try values.decodeIfPresent(Bool.self, forKey: .hasBoundThread) ?? false

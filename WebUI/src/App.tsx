@@ -24,7 +24,7 @@ import { ModelLabel, ModelSelector } from './ModelSelector';
 import { CodexCLIUsage, SelectedCLIUsage, codexModelBuckets, isCodexCLIModel } from './CodexCLIUsage';
 import { WebsiteSessionCleanupControl } from './WebsiteSessionCleanupControl';
 import { fileChangeSummary } from './reviewDiff';
-import { ResponseMarkdown } from './ResponseMarkdown';
+import { buildImagePreviewRoots, ResponseMarkdown } from './ResponseMarkdown';
 import { liveReply } from './liveReply';
 import { LiveReplySurface } from './LiveReplySurface';
 import { updateWithResponseSelection } from './responseSelection';
@@ -248,6 +248,8 @@ function UserMessage({ entry, selected }: { entry: EntrySnapshot; selected: bool
 
 type MessageRowProps = Pick<ConversationEntry, 'id' | 'kind' | 'body' | 'title' | 'timestamp' | 'workedForSeconds' | 'isStreaming'> & {
   taskID: string;
+  workspace?: string;
+  artifactDirectory?: string;
   selected: boolean;
   hideAnswerDuration?: boolean;
 };
@@ -257,8 +259,12 @@ type MessageRowProps = Pick<ConversationEntry, 'id' | 'kind' | 'body' | 'title' 
 const TimelineEntry = memo(MessageRow);
 const ActivityMarkdown = memo(ResponseMarkdown);
 
-function MessageRow({ selected, taskID, hideAnswerDuration = false, ...entry }: MessageRowProps) {
+function MessageRow({ selected, taskID, workspace, artifactDirectory, hideAnswerDuration = false, ...entry }: MessageRowProps) {
   const response = useRef<HTMLDivElement | null>(null);
+  const imageContext = useMemo(() => {
+    if (typeof location === 'undefined' || location.protocol !== 'localcodex-app:') return undefined;
+    return { task: taskID, entry: entry.id, roots: buildImagePreviewRoots(workspace, artifactDirectory) };
+  }, [taskID, entry.id, workspace, artifactDirectory]);
   if (entry.kind === 'assistant' && !entry.body.trim()) return null;
   if (entry.kind === 'user') return <UserMessage entry={entry} selected={selected} />;
 
@@ -286,9 +292,8 @@ function MessageRow({ selected, taskID, hideAnswerDuration = false, ...entry }: 
       {!hideAnswerDuration && entry.workedForSeconds != null && Number.isFinite(entry.workedForSeconds) && entry.workedForSeconds >= 0
         ? <div className="assistant-metadata">Worked for {formatWorkedFor(entry.workedForSeconds)}</div> : null}
       {entry.isStreaming
-        ? <LiveReplySurface task={taskID} item={entry.id} body={entry.body} contentRef={response} />
-        : <ResponseMarkdown text={entry.body} contentRef={response}
-          imageContext={typeof location !== 'undefined' && location.protocol === 'localcodex-app:' ? { task: taskID, entry: entry.id } : undefined} />}
+        ? <LiveReplySurface task={taskID} item={entry.id} body={entry.body} workspace={workspace} artifactDirectory={artifactDirectory} contentRef={response} />
+        : <ResponseMarkdown text={entry.body} contentRef={response} imageContext={imageContext} />}
       <MessageActions timestamp={entry.timestamp} label="Copy response" copy={async () => {
         if (!response.current) throw new Error('Response is unavailable');
         await copyText(liveReply.body(taskID, entry.id) ?? entry.body, response.current.innerHTML);
@@ -863,12 +868,13 @@ function ActivityClock({ group }: { group: ActivityGroup }) {
 // Draft edits must not reconcile a chat's entire history. Native snapshots,
 // unlike drafts, do replace entry objects while a new reply is streaming.
 type OpenActivity = (key: string, value: boolean) => void;
-const HistoryActivity = memo(function HistoryActivity({ rowKey, id, timestamp, isRunning, hasFinalAnswer,
+const HistoryActivity = memo(function HistoryActivity({ rowKey, taskID, workspace, artifactDirectory, id, timestamp, isRunning, hasFinalAnswer,
   startedAt, workedForSeconds, entries, manualOpen, onOpen, selectedID, showPayloads }: {
-  rowKey: string; id: string; timestamp: number; isRunning: boolean; hasFinalAnswer: boolean;
+  rowKey: string; taskID: string; workspace?: string; artifactDirectory?: string; id: string; timestamp: number; isRunning: boolean; hasFinalAnswer: boolean;
   startedAt?: number; workedForSeconds?: number; entries?: EntrySnapshot[]; manualOpen?: boolean;
   onOpen: OpenActivity; selectedID?: string; showPayloads: boolean;
 }) {
+  const roots = useMemo(() => buildImagePreviewRoots(workspace, artifactDirectory), [workspace, artifactDirectory]);
   const group = { id, timestamp, isRunning, hasFinalAnswer, startedAt, workedForSeconds, entries: entries ?? [] };
   return <ActivityDisclosure group={group} time={clockTime(timestamp)} label={<ActivityClock group={group} />}
     manualOpen={manualOpen} onOpenChange={open => onOpen(rowKey, open)}>
@@ -878,23 +884,23 @@ const HistoryActivity = memo(function HistoryActivity({ rowKey, id, timestamp, i
       {entry.kind === 'tool'
         ? <ToolDetails entry={entry} showPayload={showPayloads} />
         : entry.kind === 'system' ? <div className="system-message"><div><strong>{entry.title}</strong><p>{entry.body}</p></div></div>
-        : <ActivityMarkdown text={entry.body} />}
+        : <ActivityMarkdown text={entry.body} imageContext={entry.kind === 'assistant' && typeof location !== 'undefined' && location.protocol === 'localcodex-app:' ? { task: taskID, entry: entry.id, roots } : undefined} />}
     </div>)}
   </ActivityDisclosure>;
 });
 
-const TranscriptRows = memo(function TranscriptRows({ rows, taskID, selectedID, showPayloads, overrides, onOpen }: {
-  rows: ReturnType<typeof activityTimeline>; taskID: string; selectedID?: string; showPayloads: boolean;
+const TranscriptRows = memo(function TranscriptRows({ rows, taskID, workspace, artifactDirectory, selectedID, showPayloads, overrides, onOpen }: {
+  rows: ReturnType<typeof activityTimeline>; taskID: string; workspace?: string; artifactDirectory?: string; selectedID?: string; showPayloads: boolean;
   overrides: Record<string, boolean>; onOpen: OpenActivity;
 }) {
   return <>{rows.map(row => {
-    if (row.kind === 'entry') return <TimelineEntry key={row.entry.id} taskID={taskID} id={row.entry.id} kind={row.entry.kind}
+    if (row.kind === 'entry') return <TimelineEntry key={row.entry.id} taskID={taskID} workspace={workspace} artifactDirectory={artifactDirectory} id={row.entry.id} kind={row.entry.kind}
       title={row.entry.title} body={row.entry.body} timestamp={row.entry.timestamp} workedForSeconds={row.entry.workedForSeconds}
       isStreaming={row.entry.isStreaming}
       selected={selectedID === row.entry.id} hideAnswerDuration={row.hideAnswerMetadata} />;
     const g = row.group, key = taskID + ':' + g.id;
     const open = activityDisclosureOpen(g.isRunning, g.hasFinalAnswer, overrides[key]);
-    return <HistoryActivity key={'activity:' + key} rowKey={key} id={g.id} timestamp={g.timestamp}
+    return <HistoryActivity key={'activity:' + key} rowKey={key} taskID={taskID} workspace={workspace} artifactDirectory={artifactDirectory} id={g.id} timestamp={g.timestamp}
       isRunning={g.isRunning} hasFinalAnswer={g.hasFinalAnswer} startedAt={g.startedAt} workedForSeconds={g.workedForSeconds}
       manualOpen={overrides[key]} onOpen={onOpen} entries={open ? g.entries : undefined}
       selectedID={open ? selectedID : undefined} showPayloads={open && showPayloads} />;
@@ -1099,7 +1105,7 @@ function Conversation({
               {showProjectFolderPicker && task.status === 'Draft' && task.entries.length === 0 && !task.isBusy ? <Button variant="outline" size="sm" className="choose-workspace-button" onClick={() => post({ action: 'chooseTaskWorkspace', taskID: task.id })}>Choose a project folder</Button> : null}
             </div>
           ) : (
-            <TranscriptRows rows={rows} taskID={task.id} selectedID={snapshot.selectedEntryID}
+            <TranscriptRows rows={rows} taskID={task.id} workspace={task.workspace} artifactDirectory={task.artifactDirectory} selectedID={snapshot.selectedEntryID}
               showPayloads={snapshot.showToolPayloads} overrides={activityOpenOverrides} onOpen={onActivityOpen} />
           )}
         </div>

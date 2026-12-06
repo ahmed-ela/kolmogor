@@ -475,9 +475,18 @@ private struct CodexWebView: NSViewRepresentable {
                 return state.workspaceWindows.withWindow(windowTabs) {
                     guard let task = state.selectedTask, task.id == taskID,
                           let reply = task.entries.first(where: { $0.id == entryID && $0.kind == .assistant }),
-                          reply.body.contains("](\(path))") || reply.body.contains("](<\(path)>)"),
-                          task.workspace.hasPrefix("/"), task.workspace != "/" else { return nil }
-                    return task.workspace
+                          reply.body.contains("](\(path))")
+                              || reply.body.contains("](<\(path)>)")
+                              || reply.body.contains("](\(path) ") else { return nil }
+                    var roots: [String] = []
+                    if task.workspace.hasPrefix("/"), task.workspace != "/" {
+                        roots.append(task.workspace)
+                    }
+                    if let artifact = task.artifactDirectory,
+                       WorkspacePNGReader.isTrustedArtifactDirectory(artifact) {
+                        roots.append(artifact)
+                    }
+                    return roots.isEmpty ? nil : roots
                 }
             },
             forURLScheme: WebUIResourceLocator.scheme
@@ -1031,21 +1040,116 @@ enum WebUIResourceLocator {
     }
 }
 
-// Relative PNG files only. Walk from the host-selected workspace with directory
-// descriptors: an untrusted reply cannot select a root or follow a symlink.
+// Walk from host-selected roots with directory descriptors: an untrusted reply
+// cannot choose an arbitrary root, follow a symlink, or load non-still images.
 actor WorkspacePNGReader {
+    struct Preview: Sendable {
+        let data: Data
+        let mimeType: String
+    }
+
+    private enum Format {
+        case png, jpeg, webp
+    }
+
     static let shared = WorkspacePNGReader()
+
+    nonisolated static func isTrustedArtifactDirectory(_ path: String) -> Bool {
+        let brainRoot = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".gemini/antigravity-cli/brain", isDirectory: true).path
+        let prefix = brainRoot + "/"
+        guard path.hasPrefix(prefix) else { return false }
+        let tail = String(path.dropFirst(prefix.count)).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        return !tail.isEmpty && !tail.contains("/") && !tail.contains("\\") && UUID(uuidString: tail) != nil
+    }
+
+    /// Strictly relative PNG files inside `directory`.
     func read(directory: String, path: String) -> Data? {
-        let relative = path.hasPrefix("./") ? String(path.dropFirst(2)) : path
+        guard !path.hasPrefix("/"), !path.lowercased().hasPrefix("file://") else { return nil }
+        return readPreview(roots: [directory], path: path, allowJPEGAndWebP: false)?.data
+    }
+
+    /// Still PNG, JPEG, or WebP files referenced either relatively inside the
+    /// workspace (`roots.first`) or by absolute / `file://` path strictly inside
+    /// one of the host-authorized `roots`.
+    func readPreview(roots: [String], path: String, allowJPEGAndWebP: Bool = true) -> Preview? {
+        guard !roots.isEmpty, !path.isEmpty, path.utf8.count <= 2048, !Task.isCancelled else { return nil }
+        let lowerPath = path.lowercased()
+        guard !path.contains("\\"), !path.contains("?"), !path.contains("#"),
+              !lowerPath.contains("%2e"), !lowerPath.contains("%2f"),
+              !lowerPath.contains("%5c"), !lowerPath.contains("%00"),
+              !path.utf8.contains(where: { $0 < 0x20 || $0 == 0x7F }) else { return nil }
+
+        let candidate: String
+        if lowerPath.hasPrefix("file://") {
+            guard lowerPath.hasPrefix("file:///") else { return nil }
+            guard let decoded = String(path.dropFirst("file://".count)).removingPercentEncoding,
+                  decoded.hasPrefix("/"), !decoded.contains("\\"),
+                  !decoded.utf8.contains(where: { $0 < 0x20 || $0 == 0x7F }) else { return nil }
+            candidate = decoded
+        } else if path.contains("://") || path.hasPrefix("//") {
+            return nil
+        } else if path.hasPrefix("/") {
+            if path.contains("%") {
+                guard let decoded = path.removingPercentEncoding,
+                      decoded.hasPrefix("/"), !decoded.contains("\\"),
+                      !decoded.utf8.contains(where: { $0 < 0x20 || $0 == 0x7F }) else { return nil }
+                candidate = decoded
+            } else {
+                candidate = path
+            }
+        } else {
+            guard !path.contains("%") else { return nil }
+            candidate = path
+        }
+
+        let baseRoot: String
+        let relative: String
+        if candidate.hasPrefix("/") {
+            var matched: (String, String)?
+            for rawRoot in roots where rawRoot.hasPrefix("/") && rawRoot != "/" {
+                let trimmed = rawRoot.hasSuffix("/") ? String(rawRoot.dropLast()) : rawRoot
+                if candidate.hasPrefix(trimmed + "/") {
+                    matched = (trimmed, String(candidate.dropFirst(trimmed.count + 1)))
+                    break
+                }
+                let resolved = URL(fileURLWithPath: trimmed).resolvingSymlinksInPath().path
+                if resolved != "/", candidate.hasPrefix(resolved + "/") {
+                    matched = (resolved, String(candidate.dropFirst(resolved.count + 1)))
+                    break
+                }
+            }
+            guard let matched else { return nil }
+            baseRoot = matched.0
+            relative = matched.1
+        } else {
+            guard let first = roots.first, first.hasPrefix("/"), first != "/" else { return nil }
+            baseRoot = first.hasSuffix("/") ? String(first.dropLast()) : first
+            relative = candidate.hasPrefix("./") ? String(candidate.dropFirst(2)) : candidate
+        }
+
         let parts = relative.split(separator: "/", omittingEmptySubsequences: false)
-        guard directory.hasPrefix("/"), directory != "/", parts.count <= 8,
-              relative.lowercased().hasSuffix(".png"),
-              parts.allSatisfy({ !$0.isEmpty && $0.utf8.count <= 128 && $0.first != "." &&
-                  $0.utf8.allSatisfy { (65...90).contains($0) || (97...122).contains($0) ||
-                      (48...57).contains($0) || [45, 46, 95].contains($0) } }),
-              let name = parts.last, !Task.isCancelled else { return nil }
+        guard (1...8).contains(parts.count),
+              parts.allSatisfy({ part in
+                  !part.isEmpty && part.utf8.count <= 128 && part.first != "."
+                      && !part.utf8.contains(where: { $0 < 0x20 || $0 == 0x7F || $0 == 0x25 || $0 == 0x5C })
+              }),
+              let name = parts.last else { return nil }
+
+        let lowerName = name.lowercased()
+        let format: Format
+        if lowerName.hasSuffix(".png") {
+            format = .png
+        } else if allowJPEGAndWebP && (lowerName.hasSuffix(".jpg") || lowerName.hasSuffix(".jpeg")) {
+            format = .jpeg
+        } else if allowJPEGAndWebP && lowerName.hasSuffix(".webp") {
+            format = .webp
+        } else {
+            return nil
+        }
+
         let flags = O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC
-        var parent = open(directory, flags | O_DIRECTORY)
+        var parent = open(baseRoot, flags | O_DIRECTORY)
         guard parent >= 0 else { return nil }
         defer { close(parent) }
         for part in parts.dropLast() {
@@ -1057,12 +1161,57 @@ actor WorkspacePNGReader {
         let fd = openat(parent, String(name), flags)
         guard fd >= 0 else { return nil }
         let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-        let limit = 8 * 1024 * 1024
+        let limit = 16 * 1024 * 1024
         var info = stat()
         guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1,
               info.st_size > 0, info.st_size <= limit,
               let data = try? file.read(upToCount: limit + 1), data.count <= limit else { return nil }
-        return Self.stillPixels(data)
+
+        switch format {
+        case .png:
+            guard let clean = Self.stillPixels(data) else { return nil }
+            return Preview(data: clean, mimeType: "image/png")
+        case .jpeg:
+            guard data.count >= 3, data[0] == 0xFF, data[1] == 0xD8, data[2] == 0xFF else { return nil }
+            return Self.sanitizedStillImage(data, expectedUTI: "public.jpeg", outputUTI: "public.jpeg", mimeType: "image/jpeg")
+        case .webp:
+            guard data.count >= 12,
+                  data[0] == 0x52, data[1] == 0x49, data[2] == 0x46, data[3] == 0x46,
+                  data[8] == 0x57, data[9] == 0x45, data[10] == 0x42, data[11] == 0x50 else { return nil }
+            return Self.sanitizedStillImage(data, expectedUTI: "org.webmproject.webp", outputUTI: "public.png", mimeType: "image/png")
+        }
+    }
+
+    // Re-encode bounded single-frame JPEG/WebP pixels through ImageIO so EXIF,
+    // XMP, polyglot trailing payloads, and animated frames never reach WebKit.
+    private static func sanitizedStillImage(
+        _ data: Data,
+        expectedUTI: String,
+        outputUTI: String,
+        mimeType: String
+    ) -> Preview? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+              CGImageSourceGetType(source) as String? == expectedUTI,
+              CGImageSourceGetCount(source) == 1,
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = props[kCGImagePropertyPixelWidth] as? Int,
+              let height = props[kCGImagePropertyPixelHeight] as? Int,
+              (1...8192).contains(width), (1...8192).contains(height),
+              width * height <= 16 * 1024 * 1024,
+              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                  kCGImageSourceCreateThumbnailFromImageAlways: true,
+                  kCGImageSourceThumbnailMaxPixelSize: 4096,
+                  kCGImageSourceCreateThumbnailWithTransform: true,
+                  kCGImageSourceShouldCacheImmediately: true,
+              ] as CFDictionary) else { return nil }
+        let out = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(out, outputUTI as CFString, 1, nil) else { return nil }
+        let options: CFDictionary? = outputUTI == "public.jpeg"
+            ? [kCGImageDestinationLossyCompressionQuality: 0.9] as CFDictionary
+            : nil
+        CGImageDestinationAddImage(destination, image, options)
+        guard CGImageDestinationFinalize(destination), out.length > 0 else { return nil }
+        return Preview(data: out as Data, mimeType: mimeType)
     }
 
     // Pass only the chunks necessary to decode bounded still pixels. In particular
@@ -1082,7 +1231,7 @@ actor WorkspacePNGReader {
             if i == 8 {
                 guard kind == 0x49484452, length == 13 else { return nil } // IHDR
                 let w = uint(i + 8), h = uint(i + 12)
-                guard (1...8192).contains(w), (1...8192).contains(h), w * h <= 8 * 1024 * 1024 else { return nil }
+                guard (1...8192).contains(w), (1...8192).contains(h), w * h <= 16 * 1024 * 1024 else { return nil }
             } else {
                 switch kind {
                 case 0x49444154: pixels = pixels || length > 0 // IDAT
@@ -1108,12 +1257,12 @@ actor WorkspacePNGReader {
 private final class WebUIResourceSchemeHandler: NSObject, WKURLSchemeHandler {
     private let avatarStore: AgentAvatarStore
 
-    private let previewDirectory: (String, String, String) -> String?
+    private let previewRoots: (String, String, String) -> [String]?
     private var pending: [ObjectIdentifier: Task<Void, Never>] = [:]
 
-    init(avatarStore: AgentAvatarStore, previewDirectory: @escaping (String, String, String) -> String?) {
+    init(avatarStore: AgentAvatarStore, previewRoots: @escaping (String, String, String) -> [String]?) {
         self.avatarStore = avatarStore
-        self.previewDirectory = previewDirectory
+        self.previewRoots = previewRoots
     }
 
     func webView(_ webView: WKWebView, start urlSchemeTask: WKURLSchemeTask) {
@@ -1125,19 +1274,19 @@ private final class WebUIResourceSchemeHandler: NSObject, WKURLSchemeHandler {
                 func param(_ name: String) -> String? { args.first { $0.name == name }?.value }
                 guard urlSchemeTask.request.httpMethod == "GET", args.count == 3,
                       let task = param("task"), let entry = param("entry"), let path = param("path"),
-                      let root = previewDirectory(task, entry, path) else {
+                      let roots = previewRoots(task, entry, path) else {
                     urlSchemeTask.didFailWithError(CocoaError(.fileReadNoPermission)); return
                 }
                 let id = ObjectIdentifier(urlSchemeTask)
                 pending[id] = Task {
-                    let data = await WorkspacePNGReader.shared.read(directory: root, path: path)
+                    let preview = await WorkspacePNGReader.shared.readPreview(roots: roots, path: path)
                     guard !Task.isCancelled else { return }
                     pending[id] = nil
-                    guard let data, previewDirectory(task, entry, path) == root else {
+                    guard let preview, previewRoots(task, entry, path) == roots else {
                         urlSchemeTask.didFailWithError(CocoaError(.fileReadUnknown)); return
                     }
-                    urlSchemeTask.didReceive(URLResponse(url: url, mimeType: "image/png", expectedContentLength: data.count, textEncodingName: nil))
-                    urlSchemeTask.didReceive(data)
+                    urlSchemeTask.didReceive(URLResponse(url: url, mimeType: preview.mimeType, expectedContentLength: preview.data.count, textEncodingName: nil))
+                    urlSchemeTask.didReceive(preview.data)
                     urlSchemeTask.didFinish()
                 }
                 return

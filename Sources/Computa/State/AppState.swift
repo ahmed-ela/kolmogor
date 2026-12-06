@@ -3083,12 +3083,16 @@ final class AppState {
         let priorThreads = Dictionary(uniqueKeysWithValues: tasks.compactMap { task in
             task.runtimeThreadID.map { (task.id, $0) }
         })
+        let priorArtifacts = Dictionary(uniqueKeysWithValues: tasks.compactMap { task in
+            task.artifactDirectory.map { (task.id, $0) }
+        })
         let deleted = workspaceWindows.primary.deletedAgentIDs
         let newTasks = newTasks.filter { !$0.matchesAnyAgentID(in: deleted) }
         let preservedRemote = remoteOnlyTasksPreserved(over: newTasks)
         tasks = newTasks.map { task in
             var restored = task
             if restored.runtimeThreadID == nil { restored.runtimeThreadID = priorThreads[task.id] }
+            if restored.artifactDirectory == nil { restored.artifactDirectory = priorArtifacts[task.id] }
             stitchModelSwitchHistory(onto: &restored)
             restoreThreadSelection(&restored)
             return restored
@@ -3158,6 +3162,12 @@ final class AppState {
         case .taskThreadBound(let taskID, let threadID):
             _ = bindTaskThread(taskID: taskID, threadID: threadID)
 
+        case .taskArtifactDirectoryBound(let taskID, let directory):
+            guard let index = tasks.firstIndex(where: { $0.id == taskID }) else { return }
+            if tasks[index].artifactDirectory != directory {
+                tasks[index].artifactDirectory = directory
+            }
+
         case .taskCompletionObserved(let taskID, let threadID, let turnID):
             guard let stable = ChatUnreadCompletionStore.identity(threadID),
                   let completionID = ChatUnreadCompletionStore.identity(turnID),
@@ -3177,6 +3187,7 @@ final class AppState {
             if let index = tasks.firstIndex(where: { $0.id == task.id }) {
                 var replacement = task
                 if replacement.runtimeThreadID == nil { replacement.runtimeThreadID = tasks[index].runtimeThreadID }
+                if replacement.artifactDirectory == nil { replacement.artifactDirectory = tasks[index].artifactDirectory }
                 if tasks[index].runtimeThreadID == nil, let thread = replacement.runtimeThreadID {
                     workspaceTabs.bindAgent(draft: task.id, thread: thread)
                     bindFirstMessage(taskID: task.id, threadID: thread)

@@ -1,16 +1,18 @@
 import { createRoot, useLayoutEffect, useRef } from 'octane';
 import { liveReply, MarkdownBoundary } from './liveReply';
-import { markdownContent, previews } from './ResponseMarkdown';
+import { buildImagePreviewRoots, markdownContent, previews } from './ResponseMarkdown';
 
 // This subtree owns only the currently streaming answer. Keystrokes and
 // deltas never reconcile the workspace; completed Markdown segments stay put.
 // The original whole-document renderer takes over on authoritative completion
 // (including cross-block constructs such as forward reference definitions).
-export function LiveReplySurface({ task, item, body, plain, contentRef }: {
-  task: string; item: string; body: string; plain?: boolean; contentRef?: { current: HTMLDivElement | null };
+export function LiveReplySurface({ task, item, body, plain, workspace, artifactDirectory, contentRef }: {
+  task: string; item: string; body: string; plain?: boolean; workspace?: string; artifactDirectory?: string; contentRef?: { current: HTMLDivElement | null };
 }) {
   const local = useRef<HTMLDivElement | null>(null);
   const ref = contentRef ?? local;
+  const rootsRef = useRef<string[]>([]);
+  rootsRef.current = buildImagePreviewRoots(workspace, artifactDirectory);
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el) return;
@@ -21,7 +23,9 @@ export function LiveReplySurface({ task, item, body, plain, contentRef }: {
     el.append(para);
     const roots: ReturnType<typeof createRoot>[] = [];
     let boundary = new MarkdownBoundary();
-    const context = location.protocol === 'localcodex-app:' ? { task, entry: item } : undefined;
+    const context = location.protocol === 'localcodex-app:'
+      ? { task, entry: item, roots: () => rootsRef.current }
+      : undefined;
     let preview = previews(context);
     const append = (delta: string) => {
       const cut = plain ? 0 : boundary.consume(delta);
