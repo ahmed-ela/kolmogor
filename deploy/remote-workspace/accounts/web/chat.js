@@ -20,7 +20,7 @@ import {
   shouldShowActivityDisclosure,
 } from './activity.js';
 import { createEdgeSwipeBackController } from './swipe-back.js';
-import { resolveCatalogModelId } from './model-sync.js';
+import { inferModelProvider, resolveCatalogModelId, shouldTreatAsEmptyDraft } from './model-sync.js';
 
 const $ = (id) => document.getElementById(id);
 const sourceName = (model) =>
@@ -134,8 +134,9 @@ export function openChats(account) {
   const choices = new Map();
   const picker = $('chat-model');
   const profilePicker = $('chat-profile'), providerPicker = $('chat-provider');
-  let modelRequest = 0, draftProfile, catalogProfile;
-  let catalog = [], providers = {}, catalogError = '', storedModel, historyReady = false;
+  let modelRequest = 0, draftProfile, catalogProfile, loadedModelsKey = null;
+  let catalog = [], providers = {}, profilesByProvider = {}, lastProfiles = [], lastProfileLabel = '';
+  let catalogError = '', storedModel, historyReady = false, draftProviderTouched = false;
 
   // Global real-time agent sync SSE stream (receives Mac & server events live!)
   let syncSource = null;
@@ -146,11 +147,72 @@ export function openChats(account) {
     return selectedAgentId ? agentsMap.get(selectedAgentId) ?? null : null;
   }
 
+  function isEmptyDraftState() {
+    const agent = currentAgent();
+    const activeCount =
+      agent?.activeChat && (!selectedChatId || agent.activeChat.id === selectedChatId)
+        ? agent.activeChat.turnCount
+        : undefined;
+    return shouldTreatAsEmptyDraft({
+      agentId: selectedAgentId,
+      chatId: selectedChatId,
+      viewingArchived,
+      historyReady,
+      rowsSize: rows.size,
+      agentTurnCount: activeCount,
+    });
+  }
+
+  function activeModelProfile(model = picker.value) {
+    const provider = inferModelProvider(model);
+    if (provider && providers[provider]?.profile) return providers[provider].profile;
+    return catalogProfile;
+  }
+
+  function renderAccountControls() {
+    const isEmptyDraft = isEmptyDraftState();
+    const activeProvider = isEmptyDraft
+      ? providerPicker.value
+      : inferModelProvider(picker.value) || providerPicker.value;
+    const providerGroup = profilesByProvider[activeProvider];
+    const providerChoices = providerGroup?.profiles ?? lastProfiles;
+    const activeProfile =
+      providers[activeProvider]?.profile || providerGroup?.selected || catalogProfile || 'primary';
+    const actual = providers[activeProvider]?.account;
+    profilePicker.replaceChildren(
+      ...providerChoices.map(
+        (p) =>
+          new Option(
+            p.id === 'primary' && ((p.id === activeProfile && actual) || p.email)
+              ? 'Primary · ' + ((p.id === activeProfile && actual) || p.email)
+              : p.label,
+            p.id,
+          ),
+      ),
+    );
+    if (providerChoices.some((p) => p.id === activeProfile)) profilePicker.value = activeProfile;
+    profilePicker.hidden = !isEmptyDraft || providerChoices.length < 2;
+    const indicator = $('thread-profile');
+    const indicatorChoices = providerChoices.length >= 2 ? providerChoices : lastProfiles;
+    indicator.hidden = !selectedChatId || isEmptyDraft || indicatorChoices.length < 2;
+    const matched = indicatorChoices.find((p) => p.id === activeProfile);
+    const label =
+      matched?.id === 'primary' && (actual || matched.email)
+        ? 'Primary · ' + (actual || matched.email)
+        : matched?.label || lastProfileLabel || '';
+    indicator.textContent = label ? 'Account · ' + label : '';
+  }
+
   function renderPicker() {
     const scopeKey = selectedChatId || selectedAgentId || '';
     const explicitChoice = choices.get(scopeKey) || storedModel;
     const resolvedChoice = resolveCatalogModelId(explicitChoice, catalog);
-    const defaultChoice = catalog.find((m) => m.isDefault)?.id || catalog[0]?.id || '';
+    const preferredPool =
+      isEmptyDraftState() && draftProviderTouched
+        ? catalog.filter((m) => m.provider === providerPicker.value)
+        : catalog;
+    const fallbackPool = preferredPool.length ? preferredPool : catalog;
+    const defaultChoice = fallbackPool.find((m) => m.isDefault)?.id || fallbackPool[0]?.id || '';
     const choice = resolvedChoice || (!explicitChoice ? defaultChoice : '');
     const options = [];
     for (const [k, label] of [['codex', 'Codex'], ['gemini', 'Gemini'], ['claude', 'Claude']]) {
@@ -167,6 +229,7 @@ export function openChats(account) {
       options.unshift(new Option(explicitChoice + ' (unavailable)', ''));
     picker.replaceChildren(...options);
     picker.value = choice && catalog.some((m) => m.id === choice) ? choice : '';
+    renderAccountControls();
     controls();
   }
 
@@ -174,9 +237,15 @@ export function openChats(account) {
     const current = ++modelRequest;
     const agentId = selectedAgentId;
     const chat = selectedChatId;
-    const isEmptyDraft = Boolean(agentId && !rows.size && !viewingArchived);
-    const query = new URLSearchParams(chat && !isEmptyDraft ? { chat } : draftProfile ? { profile: draftProfile } : {});
-    if (isEmptyDraft) query.set('provider', providerPicker.value);
+    const isEmptyDraft = isEmptyDraftState();
+    if (isEmptyDraft && !draftProviderTouched) {
+      const inferred = inferModelProvider(choices.get(chat || agentId || '') || storedModel);
+      if (inferred) providerPicker.value = inferred;
+    }
+    const query = new URLSearchParams(
+      chat && !isEmptyDraft ? { chat } : draftProfile ? { profile: draftProfile } : {},
+    );
+    loadedModelsKey = chat && !isEmptyDraft ? 'chat:' + chat : 'draft:' + (draftProfile || 'auto');
     catalog = [];
     catalogProfile = undefined;
     catalogError = '';
@@ -187,57 +256,32 @@ export function openChats(account) {
       catalogProfile = result.profile;
       catalog = result.models || [];
       providers = result.providers || {};
-      const profileChoices = result.profiles ?? [];
-      const actual = providers[providerPicker.value]?.account;
-      profilePicker.replaceChildren(
-        ...profileChoices.map(
-          (p) =>
-            new Option(
-              p.id === 'primary' && ((p.id === catalogProfile && actual) || p.email)
-                ? 'Primary · ' + ((p.id === catalogProfile && actual) || p.email)
-                : p.label,
-              p.id,
-            ),
-        ),
-      );
-      profilePicker.value = catalogProfile;
-      profilePicker.hidden = !isEmptyDraft || profileChoices.length < 2;
-      const indicator = $('thread-profile');
-      indicator.hidden = !chat || isEmptyDraft || profileChoices.length < 2;
-      indicator.textContent = 'Account · ' + (result.profileLabel ?? profileChoices.find((p) => p.id === catalogProfile)?.label ?? '');
-      if (Object.values(providers).some((p) => p.status === 'identity_mismatch'))
+      profilesByProvider = result.profilesByProvider || {};
+      lastProfiles = result.profiles ?? [];
+      lastProfileLabel = result.profileLabel ?? '';
+      const currentDraft = isEmptyDraftState();
+      const scopeKey = chat || agentId || '';
+      const resolvedChoice = resolveCatalogModelId(choices.get(scopeKey) || storedModel, catalog);
+      const selectedChoice = resolvedChoice || catalog.find((m) => m.isDefault)?.id || catalog[0]?.id || '';
+      const activeProvider = inferModelProvider(selectedChoice);
+      if (currentDraft && !draftProviderTouched && activeProvider) {
+        providerPicker.value = activeProvider;
+      }
+      const mismatchedActive = Boolean(activeProvider && providers[activeProvider]?.status === 'identity_mismatch');
+      if ((!catalog.length && Object.values(providers).some((p) => p.status === 'identity_mismatch')) || mismatchedActive)
         catalogError = 'Signed in with a different account. Check Connections.';
       else if (!catalog.length) catalogError = 'Connect this account in Connections';
       else if (Object.values(providers).some((p) => p.status === 'unavailable'))
         catalogError = 'Some models are unavailable';
     } catch {
       if (current !== modelRequest || selectedAgentId !== agentId) return;
+      loadedModelsKey = null;
       catalogError = 'Models unavailable';
     }
     renderPicker();
   }
 
-  providerPicker.onchange = () => {
-    if (rows.size || sending || (retry && retry.prompt === input.value)) return;
-    draftProfile = undefined;
-    choices.delete(selectedChatId || selectedAgentId || '');
-    void loadModels();
-  };
-  profilePicker.onchange = () => {
-    if (rows.size || sending || (retry && retry.prompt === input.value)) return;
-    retry = undefined;
-    draftProfile = profilePicker.value;
-    choices.delete(selectedChatId || selectedAgentId || '');
-    void loadModels();
-  };
-  picker.onchange = () => {
-    const nextModel = picker.value;
-    const targetAgentId = selectedAgentId;
-    const targetChatId = selectedChatId;
-    const scopeKey = targetChatId || targetAgentId || '';
-    if (scopeKey) choices.set(scopeKey, nextModel);
-    if (nextModel) storedModel = nextModel;
-    controls();
+  function syncAgentModelChoice(nextModel, targetAgentId, targetChatId) {
     if (!targetAgentId || viewingArchived || !nextModel) return;
     const existingAgent = agentsMap.get(targetAgentId);
     if (existingAgent) {
@@ -262,6 +306,57 @@ export function openChats(account) {
           $('chat-status').textContent = err.message || 'Could not sync model selection.';
         }
       });
+  }
+
+  providerPicker.onchange = () => {
+    if (rows.size || sending || (retry && retry.prompt === input.value)) return;
+    draftProviderTouched = true;
+    const hadDraftProfile = Boolean(draftProfile);
+    draftProfile = undefined;
+    const scopeKey = selectedChatId || selectedAgentId || '';
+    const providerModels = catalog.filter((row) => row.provider === providerPicker.value);
+    if (!hadDraftProfile && providerModels.length) {
+      const nextModel = providerModels.find((m) => m.isDefault)?.id || providerModels[0].id;
+      if (scopeKey) choices.set(scopeKey, nextModel);
+      storedModel = nextModel;
+      renderPicker();
+      syncAgentModelChoice(nextModel, selectedAgentId, selectedChatId);
+      return;
+    }
+    choices.delete(scopeKey);
+    storedModel = undefined;
+    void loadModels();
+  };
+  profilePicker.onchange = () => {
+    if (rows.size || sending || (retry && retry.prompt === input.value)) return;
+    draftProviderTouched = true;
+    retry = undefined;
+    draftProfile = profilePicker.value;
+    choices.delete(selectedChatId || selectedAgentId || '');
+    void loadModels();
+  };
+  picker.onchange = () => {
+    const nextModel = picker.value;
+    const targetAgentId = selectedAgentId;
+    const targetChatId = selectedChatId;
+    const scopeKey = targetChatId || targetAgentId || '';
+    if (scopeKey) choices.set(scopeKey, nextModel);
+    if (nextModel) storedModel = nextModel;
+    const nextProvider = inferModelProvider(nextModel);
+    let needsReload = false;
+    if (isEmptyDraftState() && nextProvider) {
+      draftProviderTouched = true;
+      providerPicker.value = nextProvider;
+      const validProfiles = profilesByProvider[nextProvider]?.profiles ?? [];
+      if (draftProfile && !validProfiles.some((p) => p.id === draftProfile)) {
+        draftProfile = undefined;
+        needsReload = true;
+      }
+    }
+    renderAccountControls();
+    controls();
+    syncAgentModelChoice(nextModel, targetAgentId, targetChatId);
+    if (needsReload) void loadModels();
   };
   $('retry-models').onclick = loadModels;
 
@@ -362,8 +457,9 @@ export function openChats(account) {
     $('workspace').toggleAttribute('data-thread', visible);
     $('destinations').hidden = visible;
     picker.hidden = !visible || viewingArchived;
-    usage?.select(selectedChatId, catalogProfile, picker.value, picker.selectedOptions[0]?.text);
-    $('browser-profile-choice').hidden = !visible || viewingArchived || !catalogProfile || catalogProfile === 'primary';
+    const effectiveProfile = activeModelProfile(picker.value);
+    usage?.select(isEmptyDraftState() ? '' : selectedChatId, effectiveProfile, picker.value, picker.selectedOptions[0]?.text);
+    $('browser-profile-choice').hidden = !visible || viewingArchived || !effectiveProfile || effectiveProfile === 'primary';
     browserPicker.value = browserChoices.get(selectedChatId || selectedAgentId) ?? savedBrowserMode;
     browserPicker.disabled = !historyReady || sending || Boolean(retry && retry.prompt === input.value);
     profilePicker.disabled = sending || Boolean(retry && retry.prompt === input.value);
@@ -967,7 +1063,14 @@ export function openChats(account) {
     viewingArchived = Boolean(agent && selectedChatId && agent.activeChatId && selectedChatId !== agent.activeChatId);
 
     modelRequest++;
+    draftProfile = undefined;
+    draftProviderTouched = false;
+    loadedModelsKey = null;
     catalog = [];
+    providers = {};
+    profilesByProvider = {};
+    lastProfiles = [];
+    lastProfileLabel = '';
     catalogProfile = undefined;
     $('thread-profile').hidden = true;
     profilePicker.hidden = true;
@@ -1237,12 +1340,14 @@ export function openChats(account) {
     controls();
     $('chat-status').textContent = 'Sending queued message…';
     try {
+      const isEmptyDraft = isEmptyDraftState();
+      const targetProfile = activeModelProfile(modelToUse);
       const payload = {
         prompt: item.text,
         queue: true,
         model: modelToUse,
-        profile: catalogProfile,
-        browserMode: catalogProfile === 'primary' ? 'model' : browserPicker.value,
+        ...(isEmptyDraft && targetProfile ? { profile: targetProfile } : {}),
+        browserMode: !targetProfile || targetProfile === 'primary' ? 'model' : browserPicker.value,
         request: crypto.randomUUID(),
         source: phone ? 'phone' : 'server',
       };
@@ -1860,6 +1965,14 @@ export function openChats(account) {
         historyReady = true;
         renderPicker();
       }
+      const desiredModelsKey = isEmptyDraftState()
+        ? 'draft:' + (draftProfile || 'auto')
+        : selectedChatId
+          ? 'chat:' + selectedChatId
+          : null;
+      if (desiredModelsKey && desiredModelsKey !== loadedModelsKey && !viewingArchived) {
+        void loadModels();
+      }
       controls();
       if (changed || followReply || !rows.size) renderTurns(older);
       const activeWorking = working && [...rows.values()].find((row) => row.state === 'working');
@@ -1897,6 +2010,10 @@ export function openChats(account) {
           if (incomingModel && incomingModel !== storedModel) {
             storedModel = incomingModel;
             choices.delete(selectedChatId || selectedAgentId || '');
+            const inferred = inferModelProvider(incomingModel);
+            if (isEmptyDraftState() && inferred) {
+              providerPicker.value = inferred;
+            }
             renderPicker();
           }
         }
@@ -2250,12 +2367,14 @@ export function openChats(account) {
     }
 
     if (!retry || retry.prompt !== prompt) {
+      const isEmptyDraft = isEmptyDraftState();
+      const targetProfile = activeModelProfile(picker.value);
       retry = {
         prompt,
         queue: true,
         model: picker.value,
-        profile: catalogProfile,
-        browserMode: catalogProfile === 'primary' ? 'model' : browserPicker.value,
+        ...(isEmptyDraft && targetProfile ? { profile: targetProfile } : {}),
+        browserMode: !targetProfile || targetProfile === 'primary' ? 'model' : browserPicker.value,
         request: crypto.randomUUID(),
         source: phone ? 'phone' : 'server',
       };

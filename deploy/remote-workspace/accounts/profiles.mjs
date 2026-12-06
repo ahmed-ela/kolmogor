@@ -60,17 +60,39 @@ export class ConnectionProfiles {
   }
 
   primaryEmail(owner, provider) {
-    return this.db.prepare('SELECT email FROM primary_provider_identities WHERE owner=? AND provider=?').get(owner,provider)?.email;
+    return this.db.prepare('SELECT email FROM primary_provider_identities WHERE owner=? AND provider=?').get(owner,provider)?.email?.trim().toLowerCase();
   }
 
   observePrimary(owner, provider, email) {
-    if (typeof email === 'string' && email.length <= 254 && /^[^@\s]+@[^@\s]+$/.test(email))
+    const normalized = typeof email === 'string' ? email.trim().toLowerCase() : '';
+    if (normalized && normalized.length <= 254 && /^[^@\s]+@[^@\s]+$/.test(normalized))
       this.db.prepare('INSERT INTO primary_provider_identities VALUES(?,?,?) ON CONFLICT(owner,provider) DO UPDATE SET email=excluded.email WHERE email<>excluded.email')
-        .run(owner,provider,email.toLowerCase());
+        .run(owner,provider,normalized);
+  }
+
+  clearPrimary(owner, provider) {
+    this.db.prepare('DELETE FROM primary_provider_identities WHERE owner=? AND provider=?').run(owner,provider);
   }
 
   binding(owner, profile) {
-    return this.db.prepare('SELECT provider,email FROM provider_accounts WHERE owner=? AND profile=?').get(owner,profile);
+    const row = this.db.prepare('SELECT provider,email FROM provider_accounts WHERE owner=? AND profile=?').get(owner,profile);
+    return row ? { provider: row.provider, email: row.email.trim().toLowerCase() } : undefined;
+  }
+
+  supportsProvider(owner, profile, provider) {
+    if (!chatProviders.includes(provider)) return false;
+    if (profile === primaryProfile) return true;
+    const bound = this.binding(owner, profile);
+    if (bound) return bound.provider === provider;
+    const google = this.db.prepare('SELECT 1 FROM profile_google_accounts WHERE owner=? AND profile=?').get(owner, profile);
+    if (google) return provider === 'gemini';
+    return Boolean(this.db.prepare('SELECT 1 FROM connection_profiles WHERE owner=? AND id=?').get(owner, profile));
+  }
+
+  profileForProvider(owner, profile, provider) {
+    if (!chatProviders.includes(provider)) throw new ProfileError(400,'Unknown chat provider.');
+    if (profile && this.supportsProvider(owner, profile, provider)) return profile;
+    return this.list(owner, provider).selected;
   }
 
   forProvider(owner, profile, provider) {

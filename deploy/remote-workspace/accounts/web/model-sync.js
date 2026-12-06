@@ -117,6 +117,54 @@ function matchCodexCatalog(rawSlug, catalog) {
 }
 
 /**
+ * Infers the remote chat provider (`codex`, `gemini`, or `claude`) for a stored or
+ * Desktop-mirrored model ID, or returns null for empty/non-routable IDs.
+ */
+export function inferModelProvider(rawModel) {
+  if (typeof rawModel !== 'string') return null;
+  const trimmed = rawModel.trim();
+  if (!trimmed) return null;
+
+  const cliMatch = /^cli\/([a-z0-9_-]+)\/model\/.+$/i.exec(trimmed);
+  if (cliMatch) {
+    const provider = cliMatch[1].toLowerCase();
+    if (provider === 'antigravity' || provider === 'gemini') return 'gemini';
+    if (provider === 'claude') return 'claude';
+    if (provider === 'codex') return 'codex';
+    return null;
+  }
+
+  if (/^browser\//i.test(trimmed)) return null;
+  if (/^gemini[/-]/i.test(trimmed)) return 'gemini';
+  if (/^claude[/-]/i.test(trimmed)) return 'claude';
+  return 'codex';
+}
+
+/**
+ * Determines whether the mobile UI should treat the currently opened agent conversation
+ * as an empty draft (before its first turn) rather than an existing chat.
+ *
+ * Crucially, before `historyReady` completes on an existing agent whose `rows` map was
+ * just cleared during navigation, we check `agentTurnCount` (and default to non-draft
+ * when a `chatId` is already known) so existing conversations never load as Codex-only drafts.
+ */
+export function shouldTreatAsEmptyDraft({
+  agentId,
+  chatId = null,
+  viewingArchived = false,
+  historyReady = false,
+  rowsSize = 0,
+  agentTurnCount = undefined,
+}) {
+  if (!agentId || viewingArchived) return false;
+  if (historyReady) return rowsSize === 0;
+  if (typeof agentTurnCount === 'number' && Number.isFinite(agentTurnCount)) {
+    return agentTurnCount === 0;
+  }
+  return !chatId;
+}
+
+/**
  * Resolves a stored or Desktop-mirrored model ID (including `cli/<provider>/model/<slug>`
  * identifiers) to the matching live mobile workspace catalog model ID, or null if truly unavailable.
  */
