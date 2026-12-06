@@ -10,15 +10,49 @@ actor ProviderCLIChats {
         var crashTools: [String: TimelineEntry]? = nil
         var replayPromptDigest: String? = nil
     }
+    struct ToolFlags: Equatable {
+        let browser: Bool
+        let workspaceBrowser: Bool
+        let agentManagement: Bool
+        var any: Bool { browser || workspaceBrowser || agentManagement }
+    }
+
+    private struct WarmSession {
+        let token: UUID
+        let provider: ProviderCLI
+        let directoryPath: String
+        let session: String
+        let connection: AgentCLIConnection
+        let bridge: OpenCodeBrowserBridge?
+        let canLoadSession: Bool
+        let supportsImage: Bool
+        let toolFlags: ToolFlags
+        var sessionConfig: [String: Any]
+        var configOptions: [[String: Any]]
+        var appliedModelID: String
+        var appliedThinkingEffort: String?
+        var lastUsed: ContinuousClock.Instant
+        var idleTimer: Task<Void, Never>?
+    }
+
     struct Turn {
         var id = UUID().uuidString
         var connection: AgentCLIConnection?
+        var connectionToken = UUID()
+        var provider: ProviderCLI?
+        var directoryPath: String?
         var session: String?
         var answer = ""
         var tools: [String: TimelineEntry] = [:]
         var item = UUID().uuidString
         var acceptingUpdates = false
         var canLoadSession = false
+        var supportsImage = false
+        var toolFlags = ToolFlags(browser: false, workspaceBrowser: false, agentManagement: false)
+        var sessionConfig: [String: Any] = [:]
+        var configOptions: [[String: Any]] = []
+        var appliedModelID: String?
+        var appliedThinkingEffort: String?
         var restartCancellation: AsyncStream<Void>.Continuation?
         var inFlightAtRestart: Set<String> = []
         var failedDuringRestartCancel = false
@@ -82,10 +116,13 @@ actor ProviderCLIChats {
     let root: URL
     private let restartStore: AgentRestartStore?
     private let searchDirectories: [String]
+    private let warmIdleTimeout: Duration
+    private let maxWarmSessions: Int
     private let publish: @Sendable (AgentRuntimeEvent) -> Void
     private var records: [String: Record] = [:]
     private var directories: [String: String] = [:]
     private var active: [String: Turn] = [:]
+    private var warmSessions: [String: WarmSession] = [:]
     private var permissions: [String: Permission] = [:]
     private var discoveries: [UUID: AgentCLIConnection] = [:]
     private var browserController: EmbeddedBrowserToolController?
@@ -113,10 +150,13 @@ actor ProviderCLIChats {
     }
 
     init(root: URL, searchDirectories: [String] = ProviderCLI.directories(), restartStore: AgentRestartStore? = nil,
+         warmIdleTimeout: Duration = .seconds(600), maxWarmSessions: Int = 3,
          publish: @escaping @Sendable (AgentRuntimeEvent) -> Void) {
         self.root = root
         self.restartStore = restartStore
         self.searchDirectories = searchDirectories
+        self.warmIdleTimeout = warmIdleTimeout
+        self.maxWarmSessions = max(0, maxWarmSessions)
         self.publish = publish
     }
 
@@ -177,7 +217,8 @@ actor ProviderCLIChats {
         return object
     }
 
-    private func connection(_ provider: ProviderCLI, directory: URL, handler: @escaping AgentCLIConnection.MessageHandler) throws -> AgentCLIConnection {
+    private func connection(_ provider: ProviderCLI, directory: URL, onClose: (@Sendable () -> Void)? = nil,
+                            handler: @escaping AgentCLIConnection.MessageHandler) throws -> AgentCLIConnection {
         guard let executable = ProviderCLI.locate(provider.executable, directories: searchDirectories) else {
             let required = provider == .claude ? "Claude Code and its @agentclientprotocol/claude-agent-acp adapter" : provider.name
             throw AgentCLIError.installationRequired("Install " + required + " in Terminal, then return to Kolmogor.")
@@ -195,7 +236,7 @@ actor ProviderCLIChats {
             environment.removeValue(forKey: "CLAUDE_CODE_EXECUTABLE")
         }
         return try AgentCLIConnection(executable: executable, arguments: provider.arguments, directory: directory,
-                                      environment: environment, handler: handler)
+                                      environment: environment, onClose: onClose, handler: handler)
     }
 
     private func initialize(_ conn: AgentCLIConnection) async throws -> [String: Any] {
@@ -311,8 +352,9 @@ actor ProviderCLIChats {
         }
     }
 
+    @discardableResult
     private func selectThinkingEffort(_ effort: String?, wasOverridden: Bool, defaultEffort: String?,
-                                      session: String, configOptions: [[String: Any]], connection conn: AgentCLIConnection) async throws {
+                                      session: String, configOptions: [[String: Any]], connection conn: AgentCLIConnection) async throws -> [[String: Any]] {
         let control = AgentCLIThinkingEffort(configOptions: configOptions)
         if let effort {
             guard let control, control.values.contains(effort) else {
@@ -322,12 +364,12 @@ actor ProviderCLIChats {
                 "sessionId": session, "configId": control.configID, "value": effort,
             ])
             let controls = changed["configOptions"] as? [[String: Any]]
-            guard controls?.first(where: { $0["id"] as? String == control.configID })?["currentValue"] as? String == effort else {
+            guard let controls, controls.first(where: { $0["id"] as? String == control.configID })?["currentValue"] as? String == effort else {
                 throw AgentCLIError.protocolError("The CLI did not confirm the selected thinking effort.")
             }
-            return
+            return controls
         }
-        guard wasOverridden, let control else { return }
+        guard wasOverridden, let control else { return configOptions }
         let target: String?
         if let sentinel = control.providerDefaultValue {
             target = control.currentValue != sentinel ? sentinel : nil
@@ -336,18 +378,188 @@ actor ProviderCLIChats {
         } else {
             target = nil
         }
-        guard let target else { return }
+        guard let target else { return configOptions }
         let changed = try await rpc(conn, "session/set_config_option", [
             "sessionId": session, "configId": control.configID, "value": target,
         ])
         let controls = changed["configOptions"] as? [[String: Any]]
-        guard controls?.first(where: { $0["id"] as? String == control.configID })?["currentValue"] as? String == target else {
+        guard let controls, controls.first(where: { $0["id"] as? String == control.configID })?["currentValue"] as? String == target else {
             throw AgentCLIError.protocolError("The CLI did not confirm the default thinking effort.")
         }
+        return controls
+    }
+
+    private func makeBridgeCall(
+        id: String,
+        turnID: String,
+        prompt: String,
+        directory: URL,
+        controller: EmbeddedBrowserToolController?,
+        workspaceBrowser: WorkspaceBrowserToolController?,
+        agentTools: AgentManagementToolController?
+    ) -> OpenCodeBrowserBridge.Call {
+        let scope = ComputerTaskScope(userPrompt: AgentRestartStore.originalRequest ?? prompt)
+        return { [weak self] tool, input in
+            guard let self else { throw AgentCLIError.cancelled }
+            try await self.admitBridge(id, turn: turnID)
+            if AgentManagementTools.names.contains(tool), let agentTools {
+                try await self.checkActiveUpdates(id, turnID)
+                let response = try await agentTools.execute(tool: tool, argumentsData: input, callingTaskID: id)
+                try await self.checkActiveUpdates(id, turnID)
+                return [response]
+            }
+            if WorkspaceBrowserTools.names.contains(tool), let workspaceBrowser {
+                return try await self.workspaceBrowserCall(tool, input: input, task: id, turn: turnID, controller: workspaceBrowser, scope: scope)
+            }
+            guard let controller else { throw AgentCLIError.unavailable("Browser tools are unavailable.") }
+            return try await self.browserCall(tool, input: input, task: id, turn: turnID, controller: controller, scope: scope, workspace: directory)
+        }
+    }
+
+    private func takeWarmSession(for id: String) -> WarmSession? {
+        guard let warm = warmSessions.removeValue(forKey: id) else { return nil }
+        warm.idleTimer?.cancel()
+        return warm
+    }
+
+    @discardableResult
+    private func closeWarmSession(_ warm: WarmSession) async -> [String] {
+        warm.idleTimer?.cancel()
+        await warm.bridge?.close()
+        return await warm.connection.close()
+    }
+
+    private func closeAllWarmSessions() async -> [String] {
+        let entries = Array(warmSessions.values)
+        warmSessions.removeAll()
+        var issues: [String] = []
+        for warm in entries {
+            issues += await closeWarmSession(warm)
+        }
+        return issues
+    }
+
+    private func evictWarmIfMatching(id: String, token: UUID) async {
+        guard warmSessions[id]?.token == token, let warm = takeWarmSession(for: id) else { return }
+        await closeWarmSession(warm)
+    }
+
+    private func parkWarmSession(id: String, turn: Turn) async -> Bool {
+        guard !shuttingDown, !deletedTaskIDs.contains(id), active[id] == nil,
+              maxWarmSessions > 0, warmIdleTimeout > .zero,
+              let conn = turn.connection, let provider = turn.provider,
+              let directoryPath = turn.directoryPath, let session = turn.session,
+              let appliedModelID = turn.appliedModelID else {
+            return false
+        }
+        if await conn.isStopped { return false }
+        await conn.setHandler { [weak conn] data in
+            guard let conn,
+                  let msg = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let rpcID = msg["id"] else { return }
+            if let reply = try? JSONSerialization.data(withJSONObject: [
+                "jsonrpc": "2.0", "id": rpcID,
+                "error": ["code": -32601, "message": "Unsupported client operation"],
+            ]) {
+                try? await conn.send(reply)
+            }
+        }
+        guard !shuttingDown, !deletedTaskIDs.contains(id), active[id] == nil, !(await conn.isStopped) else {
+            return false
+        }
+        if let existing = takeWarmSession(for: id) {
+            await closeWarmSession(existing)
+        }
+        guard !shuttingDown, !deletedTaskIDs.contains(id), active[id] == nil, !(await conn.isStopped) else {
+            return false
+        }
+        let token = turn.connectionToken
+        let timeout = warmIdleTimeout
+        let timer = Task { [weak self] in
+            do { try await Task.sleep(for: timeout) } catch { return }
+            await self?.evictWarmIfMatching(id: id, token: token)
+        }
+        var config = turn.sessionConfig
+        if !turn.configOptions.isEmpty {
+            config["configOptions"] = turn.configOptions
+        }
+        warmSessions[id] = WarmSession(
+            token: token,
+            provider: provider,
+            directoryPath: directoryPath,
+            session: session,
+            connection: conn,
+            bridge: turn.browser,
+            canLoadSession: turn.canLoadSession,
+            supportsImage: turn.supportsImage,
+            toolFlags: turn.toolFlags,
+            sessionConfig: config,
+            configOptions: turn.configOptions,
+            appliedModelID: appliedModelID,
+            appliedThinkingEffort: turn.appliedThinkingEffort,
+            lastUsed: .now,
+            idleTimer: timer
+        )
+        while warmSessions.count > maxWarmSessions {
+            guard let oldest = warmSessions.filter({ $0.key != id }).min(by: { $0.value.lastUsed < $1.value.lastUsed })?.key,
+                  let evicted = takeWarmSession(for: oldest) else { break }
+            await closeWarmSession(evicted)
+        }
+        return true
+    }
+
+    private func isWarmFallbackError(_ error: Error, connectionStopped: Bool) -> Bool {
+        if error is LoopbackHTTP.Failure || error is POSIXError { return true }
+        if case AgentCLIError.protocolError = error, connectionStopped { return true }
+        return false
+    }
+
+    private func launchTurn(
+        prompt: String,
+        image: ChatInputImage?,
+        id: String,
+        turnID: String,
+        session: String,
+        modelID: String,
+        thinkingEffort: String?,
+        observedDefault: String?,
+        accessMode: AccessMode,
+        directory: URL,
+        saved: Record?,
+        sessionConfig: [String: Any],
+        configOptions: [[String: Any]],
+        conn: AgentCLIConnection
+    ) throws {
+        var task = saved?.task ?? AgentTask(id: id, runtimeThreadID: id, title: String(prompt.prefix(72)),
+            summary: prompt, status: .running, workspace: directory.path, model: modelID, entries: [])
+        task.restartInterruptedTurnID = nil
+        task.restartRequiresReceipt = nil
+        task.model = modelID
+        task.status = .running
+        task.updatedAt = .now
+        task.entries.append(.init(kind: .user, title: "You", body: image == nil ? prompt : prompt + "\n[Image]", turnID: turnID))
+        try save(Record(task: task, session: session, defaultThinkingEffort: observedDefault, appliedThinkingEffort: thinkingEffort,
+            replayPromptDigest: AgentMemorySnapshot.turnContext.map { AgentRestartStore.digest(prompt + $0) }))
+        active[id]?.session = session
+        active[id]?.sessionConfig = sessionConfig
+        active[id]?.configOptions = configOptions
+        active[id]?.appliedModelID = modelID
+        active[id]?.appliedThinkingEffort = thinkingEffort
+        active[id]?.acceptingUpdates = true
+        if image == nil, active[id]?.canLoadSession == true, restartStore != nil {
+            active[id]?.crashReceipt = .init(threadID: id, turnID: turnID, model: modelID, accessMode: accessMode,
+                requestDigest: AgentRestartStore.digest(AgentRestartStore.originalRequest ?? prompt), cliProcessGroup: conn.processIdentifier)
+            checkpointIfSettled(id)
+        }
+        publish(.taskThreadBound(taskID: id, threadID: id))
+        publish(.taskStatusChanged(taskID: id, status: .running))
+        Task { await self.run(prompt, image: image, id: id, turn: turnID, session: session, conn: conn) }
     }
 
     /// A fresh ACP session gets only the messages from the selected thread.
     /// Client capabilities and approval scope belong to this connection.
+    /// Completed sessions remain warm briefly across turns while their loopback
+    /// MCP listener stays closed between turns.
     func submit(_ prompt: String, image: ChatInputImage? = nil, id: String, provider: ProviderCLI, modelID: String, thinkingEffort: String? = nil,
                 accessMode: AccessMode = .askEveryTime) async throws {
         guard UUID(uuidString: id) != nil, !shuttingDown else { throw AgentCLIError.cancelled }
@@ -362,19 +574,127 @@ actor ProviderCLIChats {
             directory = root.appendingPathComponent("Workspaces/" + id, isDirectory: true)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         }
+        let desiredTools = ToolFlags(
+            browser: browserController != nil,
+            workspaceBrowser: workspaceBrowserController != nil,
+            agentManagement: agentManagementController != nil
+        )
+        let hasKolmogorTools = desiredTools.any
         var turn = Turn()
         let turnID = turn.id
-        let conn = try connection(provider, directory: directory) { [weak self] data in await self?.receive(data, id: id, turn: turnID) }
-        turn.connection = conn
+        turn.provider = provider
+        turn.directoryPath = directory.path
+        turn.toolFlags = desiredTools
         active[id] = turn
+        let warmCandidate = takeWarmSession(for: id)
+        var activeConn: AgentCLIConnection?
         do {
+            if let candidate = warmCandidate {
+                let candidateStopped = await candidate.connection.isStopped
+                let compatible = AgentRestartStore.recoveringExternalTurn == nil
+                    && saved?.session == candidate.session
+                    && candidate.provider == provider
+                    && candidate.directoryPath == directory.path
+                    && candidate.toolFlags == desiredTools
+                    && (candidate.bridge != nil) == hasKolmogorTools
+                    && (image == nil || candidate.supportsImage)
+                    && !candidateStopped
+                if !compatible {
+                    await closeWarmSession(candidate)
+                    try check(id, turnID)
+                } else {
+                    try check(id, turnID)
+                    activeConn = candidate.connection
+                    active[id]?.connection = candidate.connection
+                    active[id]?.connectionToken = candidate.token
+                    active[id]?.canLoadSession = candidate.canLoadSession
+                    active[id]?.supportsImage = candidate.supportsImage
+                    active[id]?.session = candidate.session
+                    active[id]?.sessionConfig = candidate.sessionConfig
+                    active[id]?.configOptions = candidate.configOptions
+                    active[id]?.browser = candidate.bridge
+                    active[id]?.browserController = browserController
+                    do {
+                        await candidate.connection.setHandler { [weak self] data in
+                            await self?.receive(data, id: id, turn: turnID)
+                        }
+                        try check(id, turnID)
+                        if let bridge = candidate.bridge {
+                            let bridgeCall = makeBridgeCall(
+                                id: id, turnID: turnID, prompt: prompt, directory: directory,
+                                controller: browserController,
+                                workspaceBrowser: workspaceBrowserController,
+                                agentTools: agentManagementController
+                            )
+                            try await bridge.resume(call: bridgeCall)
+                            try check(id, turnID)
+                        }
+                        var configOptions = candidate.configOptions
+                        var sessionConfig = candidate.sessionConfig
+                        let modelChanged = modelID != candidate.appliedModelID
+                        let effortChanged = thinkingEffort != candidate.appliedThinkingEffort
+                        if modelChanged {
+                            configOptions = try await selectModel(modelID, session: candidate.session, config: sessionConfig, connection: candidate.connection)
+                            if !configOptions.isEmpty { sessionConfig["configOptions"] = configOptions }
+                            try check(id, turnID)
+                        }
+                        let observedDefault = saved?.defaultThinkingEffort ?? AgentCLIThinkingEffort(configOptions: configOptions)?.defaultValue
+                        if modelChanged || effortChanged {
+                            configOptions = try await selectThinkingEffort(
+                                thinkingEffort,
+                                wasOverridden: saved?.appliedThinkingEffort != nil,
+                                defaultEffort: observedDefault,
+                                session: candidate.session,
+                                configOptions: configOptions,
+                                connection: candidate.connection
+                            )
+                            if !configOptions.isEmpty { sessionConfig["configOptions"] = configOptions }
+                            try check(id, turnID)
+                        }
+                        try launchTurn(
+                            prompt: prompt, image: image, id: id, turnID: turnID,
+                            session: candidate.session, modelID: modelID, thinkingEffort: thinkingEffort,
+                            observedDefault: observedDefault, accessMode: accessMode, directory: directory,
+                            saved: saved, sessionConfig: sessionConfig, configOptions: configOptions,
+                            conn: candidate.connection
+                        )
+                        return
+                    } catch {
+                        let stillOwned = active[id]?.id == turnID && active[id]?.ending == false && !shuttingDown
+                        let stopped = await candidate.connection.isStopped
+                        if stillOwned, isWarmFallbackError(error, connectionStopped: stopped) {
+                            active[id]?.connection = nil
+                            active[id]?.browser = nil
+                            active[id]?.browserController = nil
+                            active[id]?.session = nil
+                            active[id]?.sessionConfig = [:]
+                            active[id]?.configOptions = []
+                            activeConn = nil
+                            await closeWarmSession(candidate)
+                            try check(id, turnID)
+                        } else {
+                            throw error
+                        }
+                    }
+                }
+            }
+
+            let connToken = UUID()
+            let conn = try connection(provider, directory: directory, onClose: { [weak self] in
+                Task { await self?.evictWarmIfMatching(id: id, token: connToken) }
+            }) { [weak self] data in await self?.receive(data, id: id, turn: turnID) }
+            activeConn = conn
+            active[id]?.connection = conn
+            active[id]?.connectionToken = connToken
             let initResult = try await initialize(conn)
             try check(id, turnID)
-            active[id]?.canLoadSession = (initResult["agentCapabilities"] as? [String: Any])?["loadSession"] as? Bool == true
-            var params: [String: Any] = ["cwd": directory.path, "mcpServers": [Any]()]
-            let hasKolmogorTools = browserController != nil || workspaceBrowserController != nil || agentManagementController != nil
             let capabilities = initResult["agentCapabilities"] as? [String: Any]
-            if image != nil && (capabilities?["promptCapabilities"] as? [String: Any])?["image"] as? Bool != true {
+            let canLoad = capabilities?["loadSession"] as? Bool == true
+            let supportsImage = (capabilities?["promptCapabilities"] as? [String: Any])?["image"] as? Bool == true
+            active[id]?.canLoadSession = canLoad
+            active[id]?.supportsImage = supportsImage
+            var params: [String: Any] = ["cwd": directory.path, "mcpServers": [Any]()]
+            if image != nil && !supportsImage {
                 throw AgentRuntimeCapabilityError.imageUnsupported
             }
             let supportsHTTPMCP = (capabilities?["mcpCapabilities"] as? [String: Any])?["http"] as? Bool == true
@@ -385,26 +705,16 @@ actor ProviderCLIChats {
                 let controller = browserController
                 let workspaceBrowser = workspaceBrowserController
                 let agentTools = agentManagementController
-                let scope = ComputerTaskScope(userPrompt: AgentRestartStore.originalRequest ?? prompt)
+                let bridgeCall = makeBridgeCall(
+                    id: id, turnID: turnID, prompt: prompt, directory: directory,
+                    controller: controller, workspaceBrowser: workspaceBrowser, agentTools: agentTools
+                )
                 let bridge = OpenCodeBrowserBridge(
                     includeBrowserTools: controller != nil,
                     includeWorkspaceBrowserTools: workspaceBrowser != nil,
-                    includeAgentManagementTools: agentTools != nil
-                ) { [weak self] tool, input in
-                    guard let self else { throw AgentCLIError.cancelled }
-                    try await self.admitBridge(id, turn: turnID)
-                    if AgentManagementTools.names.contains(tool), let agentTools {
-                        try await self.checkActiveUpdates(id, turnID)
-                        let response = try await agentTools.execute(tool: tool, argumentsData: input, callingTaskID: id)
-                        try await self.checkActiveUpdates(id, turnID)
-                        return [response]
-                    }
-                    if WorkspaceBrowserTools.names.contains(tool), let workspaceBrowser {
-                        return try await self.workspaceBrowserCall(tool, input: input, task: id, turn: turnID, controller: workspaceBrowser, scope: scope)
-                    }
-                    guard let controller else { throw AgentCLIError.unavailable("Browser tools are unavailable.") }
-                    return try await self.browserCall(tool, input: input, task: id, turn: turnID, controller: controller, scope: scope, workspace: directory)
-                }
+                    includeAgentManagementTools: agentTools != nil,
+                    call: bridgeCall
+                )
                 active[id]?.browser = bridge
                 active[id]?.browserController = controller
                 let endpoint = try await bridge.start()
@@ -412,9 +722,9 @@ actor ProviderCLIChats {
                 params["mcpServers"] = [supportsHTTPMCP ? endpoint.descriptor : endpoint.stdioDescriptor]
             }
             let session: String
-            let config: [String: Any]
+            var config: [String: Any]
             if let saved {
-                guard (initResult["agentCapabilities"] as? [String: Any])?["loadSession"] as? Bool == true else {
+                guard canLoad else {
                     throw AgentCLIError.unavailable(provider.name + " cannot resume this session. Start a new chat.")
                 }
                 params["sessionId"] = saved.session
@@ -440,44 +750,36 @@ actor ProviderCLIChats {
                 session = newID
             }
             try check(id, turnID)
-            let configOptions = try await selectModel(modelID, session: session, config: config, connection: conn)
+            var configOptions = try await selectModel(modelID, session: session, config: config, connection: conn)
+            if !configOptions.isEmpty { config["configOptions"] = configOptions }
             try check(id, turnID)
             let observedDefault = saved?.defaultThinkingEffort ?? AgentCLIThinkingEffort(configOptions: configOptions)?.defaultValue
-            try await selectThinkingEffort(thinkingEffort, wasOverridden: saved?.appliedThinkingEffort != nil,
+            configOptions = try await selectThinkingEffort(thinkingEffort, wasOverridden: saved?.appliedThinkingEffort != nil,
                 defaultEffort: observedDefault, session: session, configOptions: configOptions, connection: conn)
+            if !configOptions.isEmpty { config["configOptions"] = configOptions }
             try check(id, turnID)
-            var task = saved?.task ?? AgentTask(id: id, runtimeThreadID: id, title: String(prompt.prefix(72)),
-                summary: prompt, status: .running, workspace: directory.path, model: modelID, entries: [])
-            task.restartInterruptedTurnID = nil
-            task.restartRequiresReceipt = nil
-            task.model = modelID
-            task.status = .running
-            task.updatedAt = .now
-            task.entries.append(.init(kind: .user, title: "You", body: image == nil ? prompt : prompt + "\n[Image]", turnID: turnID))
-            try save(Record(task: task, session: session, defaultThinkingEffort: observedDefault, appliedThinkingEffort: thinkingEffort,
-                replayPromptDigest: AgentMemorySnapshot.turnContext.map { AgentRestartStore.digest(prompt + $0) }))
-            active[id]?.session = session
-            active[id]?.acceptingUpdates = true
-            if image == nil, active[id]?.canLoadSession == true, restartStore != nil {
-                active[id]?.crashReceipt = .init(threadID: id, turnID: turnID, model: modelID, accessMode: accessMode,
-                    requestDigest: AgentRestartStore.digest(AgentRestartStore.originalRequest ?? prompt), cliProcessGroup: conn.processIdentifier)
-                checkpointIfSettled(id)
-            }
-            publish(.taskThreadBound(taskID: id, threadID: id))
-            publish(.taskStatusChanged(taskID: id, status: .running))
-            Task { await self.run(prompt, image: image, id: id, turn: turnID, session: session, conn: conn) }
+            try launchTurn(
+                prompt: prompt, image: image, id: id, turnID: turnID,
+                session: session, modelID: modelID, thinkingEffort: thinkingEffort,
+                observedDefault: observedDefault, accessMode: accessMode, directory: directory,
+                saved: saved, sessionConfig: config, configOptions: configOptions,
+                conn: conn
+            )
         } catch {
             if let current = active[id], current.id == turnID, !current.ending {
                 active[id]?.ending = true
-                _ = await retireBrowser(current, task: id)
+                _ = await retireBrowser(current, task: id, suspendBridge: false)
                 active.removeValue(forKey: id)
             }
-            await conn.close()
+            if let activeConn {
+                await activeConn.close()
+            }
             throw error
         }
     }
 
     private func run(_ prompt: String, image: ChatInputImage?, id: String, turn: String, session: String, conn: AgentCLIConnection) async {
+        var keptWarm = false
         do {
             // Unlike setup RPCs, this reply spans the entire interactive turn, including
             // quiet builds and human approvals. Stop, shutdown, and EOF still end the wait.
@@ -487,10 +789,10 @@ actor ProviderCLIChats {
             guard let owner = active[id], owner.id == turn, !owner.ending else { throw AgentCLIError.cancelled }
             if response["stopReason"] as? String == "cancelled", owner.restartCancellation != nil {
                 if canResume(owner, task: id) {
-                    await finish(id, turn: turn, entry: .init(kind: .system, title: "Paused for restart",
+                    _ = await finish(id, turn: turn, entry: .init(kind: .system, title: "Paused for restart",
                         body: "Kolmogor closed during this turn.", turnID: turn), status: .waiting, restarting: true)
                 } else {
-                    await finish(id, turn: turn, entry: .init(kind: .system, title: "CLI interrupted",
+                    _ = await finish(id, turn: turn, entry: .init(kind: .system, title: "CLI interrupted",
                         body: "The task was stopped."), status: .failed)
                 }
                 await conn.close()
@@ -501,33 +803,51 @@ actor ProviderCLIChats {
                   !current.answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 throw AgentCLIError.protocolError("The CLI ended the turn without a completed answer.")
             }
-            await finish(id, turn: turn, entry: .init(id: current.item, kind: .assistant, title: "Kolmogor",
-                body: current.answer, assistantPhase: "final_answer"), status: .completed)
+            keptWarm = await finish(id, turn: turn, entry: .init(id: current.item, kind: .assistant, title: "Kolmogor",
+                body: current.answer, assistantPhase: "final_answer"), status: .completed, allowWarmReuse: true)
         } catch {
-            await finish(id, turn: turn, entry: .init(kind: .system, title: "CLI task failed",
+            _ = await finish(id, turn: turn, entry: .init(kind: .system, title: "CLI task failed",
                 body: error.localizedDescription), status: .failed)
         }
-        await conn.close()
+        if !keptWarm {
+            await conn.close()
+        }
     }
 
-    private func finish(_ id: String, turn: String, entry: TimelineEntry, status: TaskStatus, restarting: Bool = false) async {
-        guard let current = active[id], current.id == turn, !current.ending else { return }
+    @discardableResult
+    private func finish(_ id: String, turn: String, entry: TimelineEntry, status: TaskStatus,
+                        restarting: Bool = false, allowWarmReuse: Bool = false) async -> Bool {
+        guard let current = active[id], current.id == turn, !current.ending else { return false }
         defer { current.restartCancellation?.finish() }
         active[id]?.ending = true
         try? stopCheckpoint(id)
         active[id]?.acceptingUpdates = false
         clearPermissions(id)
-        let issues = await retireBrowser(current, task: id)
+        let connStopped = await current.connection?.isStopped ?? true
+        let eligibleForWarm = allowWarmReuse
+            && status == .completed
+            && !restarting
+            && !shuttingDown
+            && !deletedTaskIDs.contains(id)
+            && current.restartCancellation == nil
+            && !connStopped
+            && maxWarmSessions > 0
+            && warmIdleTimeout > .zero
+        let issues = await retireBrowser(current, task: id, suspendBridge: eligibleForWarm)
         active.removeValue(forKey: id)
         if deletedTaskIDs.remove(id) != nil {
+            if eligibleForWarm { await current.browser?.close() }
             records.removeValue(forKey: id)
             directories.removeValue(forKey: id)
             if UUID(uuidString: id) != nil {
                 try? FileManager.default.removeItem(at: root.appendingPathComponent(id + ".json"))
             }
-            return
+            return false
         }
-        guard var row = records[id] else { return }
+        guard var row = records[id] else {
+            if eligibleForWarm { await current.browser?.close() }
+            return false
+        }
         let status = issues.isEmpty ? status : .failed
         row.task.updatedAt = .now
         row.task.status = status
@@ -539,21 +859,36 @@ actor ProviderCLIChats {
         if let cleanup { row.task.entries.append(cleanup) }
         do { try save(row) }
         catch {
+            if eligibleForWarm { await current.browser?.close() }
             publish(.timelineEntryAppended(taskID: id, entry: .init(kind: .system, title: "CLI transcript could not be saved", body: error.localizedDescription)))
             publish(.taskStatusChanged(taskID: id, status: .failed))
-            return
+            return false
+        }
+        var keptWarm = false
+        if eligibleForWarm && issues.isEmpty {
+            keptWarm = await parkWarmSession(id: id, turn: current)
+            if !keptWarm {
+                await current.browser?.close()
+            }
+        } else if eligibleForWarm {
+            await current.browser?.close()
         }
         publish(.timelineEntryAppended(taskID: id, entry: entry))
         if let cleanup { publish(.timelineEntryAppended(taskID: id, entry: cleanup)) }
         if status == .completed { publish(.taskCompletionObserved(taskID: id, threadID: id, turnID: turn)) }
         publish(.taskStatusChanged(taskID: id, status: status))
+        return keptWarm
     }
 
-    private func retireBrowser(_ current: Turn, task: String) async -> [String] {
+    private func retireBrowser(_ current: Turn, task: String, suspendBridge: Bool = false) async -> [String] {
         for (key, permission) in browserPermissions where permission.task == task && permission.turn == current.id {
             resolveBrowserPermission(key, allowed: false)
         }
-        await current.browser?.close()
+        if suspendBridge {
+            await current.browser?.suspend()
+        } else {
+            await current.browser?.close()
+        }
         return await current.browserController?.release(taskKey: current.id) ?? []
     }
 
@@ -753,13 +1088,19 @@ actor ProviderCLIChats {
     }
 
     func interrupt(_ id: String) async {
+        if let warm = takeWarmSession(for: id) {
+            await closeWarmSession(warm)
+        }
         guard let current = active[id] else { return }
-        await finish(id, turn: current.id, entry: .init(kind: .system, title: "CLI interrupted", body: "The task was stopped."), status: .failed)
+        _ = await finish(id, turn: current.id, entry: .init(kind: .system, title: "CLI interrupted", body: "The task was stopped."), status: .failed)
         await current.connection?.close()
     }
 
     func deleteTask(_ id: String, preserveInFlightTurn: Bool) async {
         deletedTaskIDs.insert(id)
+        if let warm = takeWarmSession(for: id) {
+            await closeWarmSession(warm)
+        }
         if !preserveInFlightTurn, active[id] != nil {
             await interrupt(id)
         }
@@ -838,9 +1179,13 @@ actor ProviderCLIChats {
         let turns = active
         var issues: [String] = []
         await withTaskGroup(of: Void.self) { group in
-            for (id, turn) in turns { group.addTask { await self.cancelForRestart(id, turnID: turn.id) } }
+            for (id, turn) in turns {
+                let turnID = turn.id
+                group.addTask { await self.cancelForRestart(id, turnID: turnID) }
+            }
         }
         for conn in Array(discoveries.values) { issues += await conn.close() }
+        issues += await closeAllWarmSessions()
         var interrupted = [AgentRestartStore.Turn]()
         for (id, turn) in turns {
             if records[id]?.task.restartInterruptedTurnID == turn.id {
@@ -849,6 +1194,7 @@ actor ProviderCLIChats {
             await interrupt(id)
             if let conn = turn.connection { issues += await conn.close() }
         }
+        issues += await closeAllWarmSessions()
         return RuntimeShutdownReport(issues: issues, interruptedTurns: interrupted)
     }
 }

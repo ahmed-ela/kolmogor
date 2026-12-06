@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import XCTest
 @testable import Computa
@@ -1474,6 +1475,316 @@ final class ProviderCLIIntegrationTests: XCTestCase {
             XCTAssertEqual(reopened.tasks.first(where: { $0.id == abortedID })?.status, .failed)
         } catch { _ = await reopened.shutdownRuntime(); throw error }
         _ = await reopened.shutdownRuntime()
+    }
+
+    @MainActor
+    func testWarmACPSessionReusesProcessSuspendsMCPPortBetweenTurnsAndUpdatesTurnScope() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("KolmogorWarmACP-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let rpcLog = root.appendingPathComponent("rpc.jsonl")
+        let agyPy = root.appendingPathComponent("agy.py")
+        let agyBin = root.appendingPathComponent("agy")
+        let script = #"""
+        #!/usr/bin/python3
+        import json, os, subprocess, sys
+        from pathlib import Path
+
+        log_path = Path(os.environ["FIXTURE_LOG"])
+        pid = os.getpid()
+        mcp_proc = None
+        mcp_url = None
+        state = {"model": "gemini-4-neon", "thought": "high"}
+
+        def emit(**obj):
+            print(json.dumps(dict(jsonrpc="2.0", **obj)), flush=True)
+
+        def record(method, extra=None):
+            with log_path.open("a") as f:
+                f.write(json.dumps({"pid": pid, "method": method, "extra": extra}) + "\n")
+
+        def options():
+            return [
+                {
+                    "id": "model", "category": "model", "currentValue": state["model"],
+                    "options": [{"value": "gemini-4-neon", "name": "Gemini 4 Neon"}],
+                },
+                {
+                    "id": "thought_level", "category": "thought_level", "currentValue": state["thought"],
+                    "options": [{"value": v, "name": v.title()} for v in ("low", "medium", "high")],
+                },
+            ]
+
+        def mcp_rpc(i, method, params):
+            msg = {"jsonrpc": "2.0", "method": method, "params": params}
+            if i is not None:
+                msg["id"] = i
+            mcp_proc.stdin.write(json.dumps(msg) + "\n")
+            mcp_proc.stdin.flush()
+            if i is None:
+                return None
+            return json.loads(mcp_proc.stdout.readline())
+
+        try:
+            for line in sys.stdin:
+                m = json.loads(line)
+                method = m["method"]
+                p = m.get("params", {})
+                record(method, p.get("configId") if method == "session/set_config_option" else None)
+                if method == "initialize":
+                    result = {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}
+                elif method == "session/new":
+                    if p.get("mcpServers"):
+                        server, = p["mcpServers"]
+                        env = dict(os.environ)
+                        for item in server["env"]:
+                            env[item["name"]] = item["value"]
+                        mcp_url = env["KOLMOGOR_MCP_URL"]
+                        mcp_proc = subprocess.Popen(
+                            [server["command"]] + server["args"],
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env
+                        )
+                        init_r = mcp_rpc(1, "initialize", {"protocolVersion": "2025-11-25"})
+                        assert "tools" in init_r["result"]["capabilities"]
+                        mcp_rpc(None, "notifications/initialized", {})
+                        tools = mcp_rpc(2, "tools/list", {})["result"]["tools"]
+                        assert any(t["name"] == "browser_tabs" for t in tools)
+                    result = {"sessionId": "warm-sess", "configOptions": options()}
+                elif method == "session/load":
+                    result = {"configOptions": options()}
+                elif method == "session/set_config_option":
+                    if p["configId"] == "model":
+                        state["model"] = p["value"]
+                    elif p["configId"] == "thought_level":
+                        state["thought"] = p["value"]
+                    result = {"configOptions": options()}
+                elif method == "session/prompt":
+                    text = p["prompt"][0]["text"]
+                    if "example.com" in text:
+                        assert not mcp_rpc(3, "tools/call", {"name": "browser_tabs", "arguments": {}})["result"].get("isError")
+                        blocked = mcp_rpc(4, "tools/call", {"name": "browser_open", "arguments": {"url": "https://example.net"}})["result"]
+                        assert blocked.get("isError"), "Turn 1 scope must block example.net"
+                        reply = f"{pid}|{mcp_url}|{state['thought']}"
+                    elif "example.net" in text:
+                        # Reuse the same JSON-RPC id=3 from Turn 1 to confirm per-turn dispatched reset.
+                        assert not mcp_rpc(3, "tools/call", {"name": "browser_tabs", "arguments": {}})["result"].get("isError")
+                        dup = mcp_rpc(3, "tools/call", {"name": "browser_tabs", "arguments": {}})
+                        assert "error" in dup, "Duplicate id within Turn 2 must still be rejected"
+                        blocked = mcp_rpc(4, "tools/call", {"name": "browser_open", "arguments": {"url": "https://example.com"}})["result"]
+                        assert blocked.get("isError"), "Turn 2 scope must block Turn 1's domain"
+                        declined = mcp_rpc(5, "tools/call", {"name": "browser_open", "arguments": {"url": "https://example.net"}})["result"]
+                        assert declined.get("isError") and "declined" in declined["content"][0]["text"]
+                        reply = f"{pid}|turn2-ok|{state['thought']}"
+                    else:
+                        reply = f"{pid}|turn3-ok|{state['thought']}"
+                    emit(method="session/update", params={"sessionId": "warm-sess", "update": {
+                        "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": reply}
+                    }})
+                    result = {"stopReason": "end_turn"}
+                else:
+                    raise ValueError(method)
+                emit(id=m["id"], result=result)
+        finally:
+            if mcp_proc is not None:
+                try: mcp_proc.stdin.close()
+                except Exception: pass
+                try: mcp_proc.wait(timeout=3)
+                except Exception: pass
+        """#
+        try Data(script.utf8).write(to: agyPy)
+        let wrapper = "#!/bin/sh\nFIXTURE_LOG=\(ProviderCLISetup.shellWord(rpcLog.path)) exec /usr/bin/python3 \(ProviderCLISetup.shellWord(agyPy.path)) \"$@\"\n"
+        try Data(wrapper.utf8).write(to: agyBin)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: agyBin.path)
+
+        let session = EmbeddedBrowserSession(persistent: false)
+        defer { session.shutdown() }
+        let events = AsyncStream<AgentRuntimeEvent>.makeStream()
+        let runtime = ProviderCLIChats(root: root.appendingPathComponent("store"), searchDirectories: [root.path, "/usr/bin"]) {
+            events.continuation.yield($0)
+        }
+        await runtime.configureEmbeddedBrowserTools(.init(transport: EmbeddedBrowserTabTransport(session: session)))
+
+        let taskID = UUID().uuidString
+        let model = "cli/antigravity/model/gemini-4-neon"
+
+        // Turn 1: cold start with explicit low effort and example.com scope.
+        try await runtime.submit("Use only https://example.com", id: taskID, provider: .antigravity, modelID: model, thinkingEffort: "low")
+        let reply1 = try await Self.answer(events.stream, id: taskID) { _ in
+            XCTFail("Turn 1 should not trigger browser approval")
+        }
+        let parts1 = reply1.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
+        XCTAssertEqual(parts1.count, 3)
+        let pid1 = try XCTUnwrap(Int32(parts1[0]))
+        let mcpURL = try XCTUnwrap(URL(string: parts1[1]))
+        XCTAssertEqual(parts1[2], "low")
+
+        // Between turns, the loopback MCP port must be closed even though the CLI process stays warm.
+        do {
+            _ = try await URLSession.shared.data(from: mcpURL)
+            XCTFail("Loopback MCP port stayed open between warm turns")
+        } catch let error as URLError {
+            XCTAssertEqual(error.code, .cannotConnectToHost)
+        }
+        XCTAssertEqual(kill(pid1, 0), 0, "Warm ACP process should stay alive between turns")
+
+        // Turn 2: warm reuse with identical model & effort and a fresh example.net scope.
+        try await runtime.submit("Use only https://example.net", id: taskID, provider: .antigravity, modelID: model, thinkingEffort: "low")
+        let reply2 = try await Self.answer(events.stream, id: taskID) { request in
+            XCTAssertEqual(request.kind, .computerUse)
+            XCTAssertEqual(request.summary, "browser_open")
+            XCTAssertTrue(request.details.contains("example.net"))
+            try await runtime.approve(request.id, false)
+        }
+        XCTAssertEqual(reply2, "\(pid1)|turn2-ok|low")
+
+        // Turn 3: warm reuse resetting thinking effort back to provider default ("high").
+        try await runtime.submit("reset effort", id: taskID, provider: .antigravity, modelID: model, thinkingEffort: nil)
+        let reply3 = try await Self.answer(events.stream, id: taskID) { _ in
+            XCTFail("Turn 3 should not trigger browser approval")
+        }
+        XCTAssertEqual(reply3, "\(pid1)|turn3-ok|high")
+
+        // Verify RPC log: 1 process, 1 initialize, 1 session/new, 0 session/load, 3 session/prompt,
+        // and set_config_option called only on Turn 1 (model + thought_level) and Turn 3 (thought_level reset).
+        let logRows = try Data(contentsOf: rpcLog).split(separator: 10).map {
+            try XCTUnwrap(try JSONSerialization.jsonObject(with: Data($0)) as? [String: Any])
+        }
+        let pids = Set(logRows.compactMap { $0["pid"] as? Int })
+        let methods = logRows.compactMap { $0["method"] as? String }
+        XCTAssertEqual(pids, [Int(pid1)], "All three turns must reuse the single warm ACP process")
+        XCTAssertEqual(methods.filter { $0 == "initialize" }.count, 1)
+        XCTAssertEqual(methods.filter { $0 == "session/new" }.count, 1)
+        XCTAssertEqual(methods.filter { $0 == "session/load" }.count, 0)
+        XCTAssertEqual(methods.filter { $0 == "session/prompt" }.count, 3)
+        let setConfigs = logRows.filter { ($0["method"] as? String) == "session/set_config_option" }.compactMap { $0["extra"] as? String }
+        XCTAssertEqual(setConfigs, ["model", "thought_level", "thought_level"])
+
+        // Shutdown must terminate the warm process cleanly.
+        let report = await runtime.shutdownReport()
+        XCTAssertTrue(report.succeeded, report.issues.joined(separator: ", "))
+        XCTAssertNotEqual(kill(pid1, 0), 0, "shutdown must stop warm ACP child processes")
+    }
+
+    @MainActor
+    func testWarmACPSessionEvictsOnIdleTimeoutLRUAndFallsBackColdWhenProcessDies() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("KolmogorWarmEvict-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let rpcLog = root.appendingPathComponent("rpc.jsonl")
+        let agyPy = root.appendingPathComponent("agy.py")
+        let agyBin = root.appendingPathComponent("agy")
+        let script = #"""
+        #!/usr/bin/python3
+        import json, os, sys, uuid
+        from pathlib import Path
+
+        log_path = Path(os.environ["FIXTURE_LOG"])
+        pid = os.getpid()
+        session = None
+
+        def emit(**obj):
+            print(json.dumps(dict(jsonrpc="2.0", **obj)), flush=True)
+
+        for line in sys.stdin:
+            m = json.loads(line)
+            method = m["method"]
+            p = m.get("params", {})
+            with log_path.open("a") as f:
+                f.write(json.dumps({"pid": pid, "method": method}) + "\n")
+            if method == "initialize":
+                result = {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}
+            elif method == "session/new":
+                session = "sess-" + uuid.uuid4().hex[:8]
+                result = {"sessionId": session}
+            elif method == "session/load":
+                session = p["sessionId"]
+                result = {}
+            elif method == "session/prompt":
+                emit(method="session/update", params={"sessionId": session, "update": {
+                    "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"{pid}:{session}"}
+                }})
+                result = {"stopReason": "end_turn"}
+            else:
+                result = {}
+            emit(id=m["id"], result=result)
+        """#
+        try Data(script.utf8).write(to: agyPy)
+        let wrapper = "#!/bin/sh\nFIXTURE_LOG=\(ProviderCLISetup.shellWord(rpcLog.path)) exec /usr/bin/python3 \(ProviderCLISetup.shellWord(agyPy.path)) \"$@\"\n"
+        try Data(wrapper.utf8).write(to: agyBin)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: agyBin.path)
+
+        func waitProcessDead(_ pid: Int32) async throws {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+            while kill(pid, 0) == 0, ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            XCTAssertNotEqual(kill(pid, 0), 0, "Expected warm process \(pid) to exit")
+        }
+
+        // 1. LRU eviction (maxWarmSessions: 2) + idle timeout eviction (warmIdleTimeout: 350ms).
+        let events = AsyncStream<AgentRuntimeEvent>.makeStream()
+        let runtime = ProviderCLIChats(
+            root: root.appendingPathComponent("store"),
+            searchDirectories: [root.path, "/usr/bin"],
+            warmIdleTimeout: .milliseconds(350),
+            maxWarmSessions: 2
+        ) { events.continuation.yield($0) }
+
+        let idA = UUID().uuidString
+        let idB = UUID().uuidString
+        let idC = UUID().uuidString
+        let model = ProviderCLI.antigravity.modelID
+
+        try await runtime.submit("a1", id: idA, provider: .antigravity, modelID: model)
+        let replyA1 = try await Self.answer(events.stream, id: idA) { _ in XCTFail() }
+        let pidA1 = try XCTUnwrap(Int32(replyA1.split(separator: ":")[0]))
+
+        try await runtime.submit("b1", id: idB, provider: .antigravity, modelID: model)
+        let replyB1 = try await Self.answer(events.stream, id: idB) { _ in XCTFail() }
+        let pidB1 = try XCTUnwrap(Int32(replyB1.split(separator: ":")[0]))
+
+        try await runtime.submit("c1", id: idC, provider: .antigravity, modelID: model)
+        let replyC1 = try await Self.answer(events.stream, id: idC) { _ in XCTFail() }
+        let pidC1 = try XCTUnwrap(Int32(replyC1.split(separator: ":")[0]))
+
+        // Chat C pushed warm count to 3 > maxWarmSessions(2), so Chat A (oldest) must be evicted immediately.
+        try await waitProcessDead(pidA1)
+        // Waiting past warmIdleTimeout must evict B and C as well.
+        try await waitProcessDead(pidB1)
+        try await waitProcessDead(pidC1)
+
+        // 2. Follow-up on evicted Chat A cold-reloads via session/load, then external SIGKILL triggers cold fallback.
+        let events2 = AsyncStream<AgentRuntimeEvent>.makeStream()
+        let runtime2 = ProviderCLIChats(
+            root: root.appendingPathComponent("store"),
+            searchDirectories: [root.path, "/usr/bin"],
+            warmIdleTimeout: .seconds(60),
+            maxWarmSessions: 2
+        ) { events2.continuation.yield($0) }
+        _ = try await runtime2.load()
+
+        try await runtime2.submit("a2", id: idA, provider: .antigravity, modelID: model)
+        let replyA2 = try await Self.answer(events2.stream, id: idA) { _ in XCTFail() }
+        let pidA2 = try XCTUnwrap(Int32(replyA2.split(separator: ":")[0]))
+        XCTAssertNotEqual(pidA2, pidA1)
+        XCTAssertEqual(replyA2.split(separator: ":")[1], replyA1.split(separator: ":")[1], "Cold fallback must preserve session ID")
+
+        // Kill the warm process externally; Turn 3 must detect it and recover via cold session/load.
+        kill(pidA2, SIGKILL)
+        try await waitProcessDead(pidA2)
+
+        try await runtime2.submit("a3", id: idA, provider: .antigravity, modelID: model)
+        let replyA3 = try await Self.answer(events2.stream, id: idA) { _ in XCTFail() }
+        let pidA3 = try XCTUnwrap(Int32(replyA3.split(separator: ":")[0]))
+        XCTAssertNotEqual(pidA3, pidA2)
+        XCTAssertEqual(replyA3.split(separator: ":")[1], replyA1.split(separator: ":")[1])
+
+        let report1 = await runtime.shutdownReport()
+        let report2 = await runtime2.shutdownReport()
+        XCTAssertTrue(report1.succeeded, report1.issues.joined(separator: ", "))
+        XCTAssertTrue(report2.succeeded, report2.issues.joined(separator: ", "))
     }
 
     private static func answer(_ events: AsyncStream<AgentRuntimeEvent>, id: String,
