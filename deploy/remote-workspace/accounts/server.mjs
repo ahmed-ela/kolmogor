@@ -130,6 +130,7 @@ export function accountServer({ origin, accounts, google, broker, admit = () => 
       const jar = cookies(req.headers.cookie),
         token = jar.get(prefix + 'session');
       if (path.startsWith('/api/devices/imessage/')) return await chats.messages.route(path,req,res,json);
+      if (path.startsWith('/api/devices/macos-runner/')) return await chats.macosRunner.route(path,req,res,json);
       if (req.method === 'GET' && staticFiles.has(path)) {
         const [file, type] = staticFiles.get(path);
         // PhoneUI is a presentation capability. All clients use the same authenticated routes.

@@ -3,7 +3,7 @@ import io
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 path = Path(__file__).resolve().parents[1] / "broker.py"
 module = importlib.util.spec_from_file_location("broker", path)
@@ -203,3 +203,39 @@ class BrokerTests(unittest.TestCase):
             ]),
             ["accounts", "broker", "dev"],
         )
+
+    def test_macos_runner_flag_validation_and_forwarding(self):
+        ns = "kolmogor-ws-u-" + "3" * 40
+        with patch.object(broker, "provider_state", return_value=True):
+            # macosRunner without workspaceTools must fail closed
+            with self.assertRaises(ValueError):
+                broker.chat_reply(
+                    ns,
+                    {"thread": None, "prompt": "hi", "model": "gemini/gemini-4-neon-xhigh", "macosRunner": True},
+                    lambda _: None,
+                )
+            proc = MagicMock()
+            proc.__enter__.return_value = proc
+            proc.stdin = io.BytesIO()
+            proc.stdout = io.BytesIO(
+                b'{"status":"completed","thread":"44444444-4444-4444-4444-444444444444","reply":"ok","model":"gemini-4-neon-xhigh"}\n'
+            )
+            proc.wait.return_value = 0
+            proc.poll.return_value = 0
+            with patch.object(broker.tool_runner, "dev_runner_enabled", return_value=True), \
+                 patch.object(broker.subprocess, "Popen", return_value=proc):
+                res = broker.chat_reply(
+                    ns,
+                    {
+                        "thread": None,
+                        "prompt": "run swift",
+                        "model": "gemini/gemini-4-neon-xhigh",
+                        "workspaceTools": True,
+                        "macosRunner": True,
+                    },
+                    lambda _: None,
+                )
+            self.assertEqual(res["status"], "completed")
+            sent_turn = broker.json.loads(proc.stdin.getvalue().decode())
+            self.assertTrue(sent_turn["tools"].get("macosRunner"))
+            self.assertTrue(sent_turn["tools"].get("devRunner"))

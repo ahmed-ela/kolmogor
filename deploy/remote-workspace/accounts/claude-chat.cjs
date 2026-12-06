@@ -70,7 +70,7 @@ async function reply({operation,thread,prompt,context,images,tools,model,expecte
             // Claude session before asking the account service to dispatch it.
             const call = [...calls.values()].find(c=>!c.receipt && c.name===name && isDeepStrictEqual(c.args,args));
             if (!sent || !call || !names.has('mcp__workspace__'+name) || Object.hasOwn(args,'tool')) throw Error('Unverified MCP invocation');
-            deadline(name === 'dev_terminal' ? 660000 : 420000);
+            deadline(['dev_terminal', 'macos_terminal'].includes(name) ? 660000 : 420000);
             call.receipt = await tools.request({action:{...args,tool:name},account,model,thread:session});
             deadline(115000);
             const {image,...metadata} = call.receipt;
@@ -125,7 +125,7 @@ async function reply({operation,thread,prompt,context,images,tools,model,expecte
         const blocks=event.message.content;
         if (!Array.isArray(blocks) || blocks.some(b=>b.type==='tool_use' && !names.has(b.name))) throw Error('Unexpected native action');
         for (const block of blocks) if (block.type==='tool_use') {
-          if (!block.id || calls.has(block.id) || calls.size >= 201) throw Error('Unexpected tool call ID');
+          if (!block.id || calls.has(block.id)) throw Error('Unexpected tool call ID');
           calls.set(block.id,{name:block.name.slice('mcp__workspace__'.length),args:block.input});
         }
         assistantText=blocks.filter(b=>b.type==='text').map(b=>b.text).join('');

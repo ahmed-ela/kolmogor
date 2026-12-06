@@ -3,7 +3,8 @@ import { validRecipient } from './imessage.mjs';
 import { isContactsTool, validContactsAction } from './apple-contacts.mjs';
 
 const names = new Map([
-  ['connections', []], ['terminal', ['command']], ['dev_terminal', ['command']], ['deploy_status', []], ['browser_tabs', []],
+  ['connections', []], ['terminal', ['command']], ['dev_terminal', ['command']], ['deploy_status', []],
+  ['macos_terminal', ['command']], ['macos_status', []], ['browser_tabs', []],
   ['imessage_send', ['recipient','text']], ['imessage_status', []],
   ['browser_open', ['url']], ['browser_read', ['tab','url']],
   ['browser_enter_identifier', ['tab','url','ref']],
@@ -121,7 +122,7 @@ export class WorkspaceActions {
         update('failed');
         return {receipt:{ok:false,output:'The screenshot expired before dispatch. Get a fresh screenshot.'}};
       }
-      const ownerScoped = ['terminal','dev_terminal','deploy_status','imessage_send','imessage_status'].includes(action.tool) || isContactsTool(action.tool);
+      const ownerScoped = ['terminal','dev_terminal','deploy_status','macos_terminal','macos_status','imessage_send','imessage_status'].includes(action.tool) || isContactsTool(action.tool);
       const target = action.tool.startsWith('browser_') ? browser.workspace ?? profileWorkspace : ownerScoped ? owner : profileWorkspace;
       const canChoose = ['browser_read','browser_choose_account'].includes(action.tool) && browser.googleEmail;
       if (action.tool==='browser_resend_sms') {
@@ -135,14 +136,18 @@ export class WorkspaceActions {
       }
       const result = await this.dispatch(target,{...action,...(canChoose && {verifiedGoogleEmail:browser.googleEmail}),
         ...(['browser_read','browser_enter_identifier'].includes(action.tool) && browser.outlookEmail && {requestedOutlookEmail:browser.outlookEmail}),
-        ...(action.tool==='browser_read' && browser.resendRequested && {offerSmsResend:true})});
+        ...(action.tool==='browser_read' && browser.resendRequested && {offerSmsResend:true})}, signal);
+      if (signal?.aborted) {
+        update('cancelled');
+        return {stopped:'Action cancelled.'};
+      }
       if (!result || typeof result.ok !== 'boolean' || typeof result.output !== 'string') throw Error('Invalid action receipt');
       const signInRequired = action.tool === 'browser_read' && result.signInRequired === true;
       update(signInRequired ? 'sign_in_required' : result.ok ? 'completed' : 'failed');
       return {receipt: result};
     } catch {
-      update('unconfirmed');
-      return {stopped:'Kolmogor could not confirm the outcome of this action. Check the workspace before trying again.'};
+      update(signal?.aborted ? 'cancelled' : 'unconfirmed');
+      return {stopped: signal?.aborted ? 'Action cancelled.' : 'Kolmogor could not confirm the outcome of this action. Check the workspace before trying again.'};
     } finally {
       notify();
     }

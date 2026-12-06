@@ -38,11 +38,11 @@ export function workspaceBroker(path) {
       const actionSignal = signal ? AbortSignal.any([signal,channel.signal]) : channel.signal;
       const seen = new Set();
       let pending = false;
-      let timeout = setTimeout(fail, action === 'tool' && turn?.tool === 'dev_terminal' ? 630_000 : 150_000);
+      let timeout = setTimeout(fail, action === 'tool' && ['dev_terminal', 'macos_terminal'].includes(turn?.tool) ? 630_000 : 150_000);
       const resetTimeout = ms => { clearTimeout(timeout); timeout = setTimeout(fail,ms); };
       async function answer(request) {
         pending = true;
-        resetTimeout(request?.action?.tool === 'dev_terminal' ? 660_000 : 420_000);
+        resetTimeout(['dev_terminal', 'macos_terminal'].includes(request?.action?.tool) ? 660_000 : 420_000);
         try {
           const {stop,toolResult} = await onTool(request,actionSignal);
           if (actionSignal.aborted) return;
@@ -72,7 +72,7 @@ export function workspaceBroker(path) {
             response = response.subarray(newline + 1);
             if (native && data.toolRequest) {
               const request = data.toolRequest;
-              if (!onTool || pending || actionSignal.aborted || seen.has(request.id) || seen.size >= 201 || request.model !== turn.model ||
+              if (!onTool || pending || actionSignal.aborted || seen.has(request.id) || request.model !== turn.model ||
                   !/^[a-f0-9-]{36}$/.test(request.id)) throw Error('Unexpected native tool request');
               seen.add(request.id);
               handling = answer(request);

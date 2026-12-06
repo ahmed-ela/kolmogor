@@ -52,4 +52,21 @@ KOLMOGOR_VM_NAME=kolmogor-dev-template ./vm stop
 KOLMOGOR_VM_NAME=kolmogor-dev-run ./vm clone kolmogor-dev-template
 ```
 
+## Pairing a cloned macOS dev VM with a remote workspace (`macos_terminal`)
+
+To give any user's remote/mobile workspace direct access to Swift, Xcode, and Apple Silicon macOS builds across one or many Mac minis (with zero inbound ports):
+
+1. Mint a per-owner runner token on `t5810-u01` (stdout redirected to a private file):
+   ```sh
+   kubectl -n kolmogor-control exec deploy/control-plane -c accounts -- \
+     node /app/pair-macos-runner.mjs pair user@example.com kolmogor-dev-vm > /tmp/macos-runner.token
+   chmod 600 /tmp/macos-runner.token
+   ```
+2. Boot a cloned VM from the account-free `kolmogor-dev-template` and enroll the outbound-polling LaunchAgent (`macos-dev-worker.py`):
+   ```sh
+   KOLMOGOR_VM_NAME=kolmogor-dev-vm ./enroll-dev-worker admin /tmp/macos-runner.token https://accounts.kolmogor.com
+   rm -f /tmp/macos-runner.token
+   ```
+3. Once connected, the user's remote workspace automatically advertises `macos_terminal` and `macos_status` alongside Linux `dev_terminal`. To revoke or rotate, re-run `pair-macos-runner.mjs pair` or `unpair`.
+
 For Linux/web/control-plane work (`deploy/remote-workspace/**`), prefer the declarative Linux dev container (`deploy/remote-workspace/Dockerfile.dev`) on `t5810-u01` plus the automated merge deployer (`deploy/remote-workspace/k3s/auto-deploy/`), which require no macOS VM at all.
