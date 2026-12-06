@@ -72,7 +72,7 @@ export function workspaceBroker(path) {
             response = response.subarray(newline + 1);
             if (native && data.toolRequest) {
               const request = data.toolRequest;
-              if (!onTool || pending || actionSignal.aborted || seen.has(request.id) || seen.size >= 33 || request.model !== turn.model ||
+              if (!onTool || pending || actionSignal.aborted || seen.has(request.id) || seen.size >= 201 || request.model !== turn.model ||
                   !/^[a-f0-9-]{36}$/.test(request.id)) throw Error('Unexpected native tool request');
               seen.add(request.id);
               handling = answer(request);

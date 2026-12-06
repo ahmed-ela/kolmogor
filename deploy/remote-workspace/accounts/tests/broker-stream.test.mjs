@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { createServer } from 'node:net';
@@ -29,4 +30,58 @@ test('chat socket preserves split UTF-8 frames and a preview cannot complete a d
   assert.deepEqual(received,['🌲',' cedar']);
   assert.equal(result.reply,received.join(''));
   await assert.rejects(run('interrupt'), /unavailable/);
+});
+
+test('Claude native tool channel supports >33 dev_terminal tool requests before completing', async t => {
+  const dir = mkdtempSync('/tmp/kg-stream-');
+  const path = join(dir,'broker.sock');
+  const thread = randomUUID();
+  const totalRequests = 40;
+  let sent = 0;
+  const server = createServer(socket => {
+    let buf = '';
+    const sendNext = () => {
+      if (sent < totalRequests) {
+        sent += 1;
+        socket.write(JSON.stringify({
+          toolRequest: {
+            id: randomUUID(),
+            model: 'claude/claude-opus-4-6',
+            thread,
+            action: { tool: 'dev_terminal', command: `echo ${sent}` },
+          },
+        }) + '\n');
+      } else {
+        socket.end(JSON.stringify({ status: 'completed', thread, model: 'claude/claude-opus-4-6', reply: 'done 40' }) + '\n');
+      }
+    };
+    socket.on('data', chunk => {
+      buf += chunk.toString();
+      let idx;
+      while ((idx = buf.indexOf('\n')) >= 0) {
+        buf = buf.slice(idx + 1);
+        sendNext();
+      }
+    });
+  }).listen(path);
+  await once(server,'listening');
+  t.after(async () => {
+    await new Promise(resolve => server.close(resolve));
+    rmSync(dir,{recursive:true,force:true});
+  });
+  const broker = workspaceBroker(path);
+  let handled = 0;
+  const result = await broker.chat(
+    'owner',
+    { thread: null, prompt: 'run dev loop', model: 'claude/claude-opus-4-6', workspaceTools: true },
+    () => {},
+    undefined,
+    async (req) => {
+      handled += 1;
+      return { toolResult: { tool: req.action.tool, ok: true, output: 'ok' } };
+    },
+  );
+  assert.equal(handled, totalRequests);
+  assert.equal(result.status, 'completed');
+  assert.equal(result.reply, 'done 40');
 });

@@ -33,6 +33,9 @@ const allowedImageMimes = new Map([
 const strictBase64Pattern = /^[A-Za-z0-9+/]+={0,2}$/;
 const modelID = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,119}$/;
 const routableModel = model => typeof model === 'string' && modelID.test(model) && (!model.includes('/') || model.startsWith('gemini/') || model.startsWith('claude/'));
+export const maxStandardActionsPerTurn = 32;
+export const maxTurnActions = 200;
+const shellActionTools = new Set(['dev_terminal', 'deploy_status', 'terminal']);
 
 export function matchesImageMagicBytes(mimeType, buf) {
   if (!Buffer.isBuffer(buf)) return false;
@@ -1029,14 +1032,16 @@ export class WorkspaceChats {
         ? originalLoginReference(!resendRequested) : undefined;
       const methodSteps = new Set();
       let visualObservation, identifierSubmitted=false;
-      let count = 0, offeredChoice, resumedSms = false, resentSms = false;
+      let count = 0, standardCount = 0, offeredChoice, resumedSms = false, resentSms = false;
       const handleAction = async (result, actionSignal = signal) => {
         actionSignal.throwIfAborted();
         const actualAccount = typeof result.account === 'string' ? result.account.trim().toLowerCase() : undefined;
         if ((turnExpectedEmail && actualAccount !== turnExpectedEmail) || !model || result.model !== model || !chatID.test(result.thread) || (previousThread && result.thread !== previousThread))
           throw Error('Unverified tool request');
         previousThread = result.thread;
-        if (++count > 32) return {stop:{status:'action_limit'}};
+        const isShellAction = shellActionTools.has(result.action?.tool);
+        if (++count > maxTurnActions || (!isShellAction && ++standardCount > maxStandardActionsPerTurn))
+          return {stop:{status:'action_limit'}};
         if (isContactsTool(result.action?.tool) && !tools.contacts) {
           return {stop:{status:'action_stopped',explanation:'A connected Contacts-capable Mac worker is required.'}};
         }

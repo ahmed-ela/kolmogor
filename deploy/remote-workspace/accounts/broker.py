@@ -443,7 +443,7 @@ def chat_reply(ns, turn, on_delta, peer=None):
 
         # Restricted approvals can wait for five minutes. The client also enforces
         # separate deadlines for approval and inference on the open channel.
-        deadline = threading.Timer(1800 if native else 125, proc.kill)
+        deadline = threading.Timer(3600 if native else 125, proc.kill)
         deadline.start()
         try:
             proc.stdin.write(json.dumps(turn).encode() + b"\n")
