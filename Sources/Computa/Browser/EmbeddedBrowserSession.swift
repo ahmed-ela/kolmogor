@@ -40,6 +40,7 @@ final class EmbeddedBrowserTab: Identifiable {
     fileprivate(set) var savedLoginOrigin: String?
     fileprivate(set) var savedLoginAccounts: [String] = []
     fileprivate(set) var hasLoginForm = false
+    fileprivate(set) var dismissedCookieBannerCount = 0
 
     fileprivate init(id: UUID = UUID(), workspaceID: UUID = UUID(), isPopup: Bool = false, kimiProfileID: UUID? = nil, requestsMobileSite: Bool = false) {
         self.workspaceID = workspaceID
@@ -100,10 +101,8 @@ final class EmbeddedBrowserSession {
     @ObservationIgnored private var dismissedAutofillDocuments: [UUID: UUID] = [:]
     @ObservationIgnored private var rememberedLoginUsernames: [UUID: (origin: String, username: String)] = [:]
     private var neverSaveOriginsInMemory: Set<String> = []
-    // TODO(browser-cookies): Extend per-site cookie controls with automatic cookie-banner /
-    // CMP overlay detection (e.g. IAB TCF / CCPA vendor walls) and optional quick-toggle or
-    // auto-reject actions surfaced in BrowserSiteButton / BrowserSitePanel.
     private(set) var siteCookiePolicies: [String: BrowserCookiePolicy] = [:]
+    private(set) var cookieBannerOptOutHosts: Set<String> = []
     @ObservationIgnored private var humanCookieRuleList: WKContentRuleList?
     @ObservationIgnored private var cookieRuleListStore: WKContentRuleListStore?
     @ObservationIgnored private var cookieRuleListTempDirectory: URL?
@@ -123,6 +122,11 @@ final class EmbeddedBrowserSession {
     private var siteCookiePoliciesKey: String? {
         guard let profile = workspaceProfileID ?? profileID else { return nil }
         return "Computa.EmbeddedBrowser.SiteCookiePolicies.v1." + profile.uuidString
+    }
+
+    private var cookieBannerOptOutKey: String? {
+        guard let profile = workspaceProfileID ?? profileID else { return nil }
+        return "Computa.EmbeddedBrowser.CookieBannerOptOutHosts.v1." + profile.uuidString
     }
 
     func isNeverSaveOrigin(_ origin: String) -> Bool {
@@ -282,6 +286,29 @@ final class EmbeddedBrowserSession {
         scheduleHumanCookieRuleListCompilation()
     }
 
+    func blocksCookieBanners(for host: String) -> Bool {
+        guard let normalized = BrowserCookieRules.normalizedHost(host) else { return true }
+        return !cookieBannerOptOutHosts.contains(normalized)
+    }
+
+    func setBlocksCookieBanners(_ enabled: Bool, for site: BrowserSiteDocument) {
+        guard !isShutdown, siteDocument(tabID: site.tabID) == site,
+              let host = BrowserCookieRules.normalizedHost(site.host) else { return }
+        if enabled {
+            cookieBannerOptOutHosts.remove(host)
+        } else {
+            if !cookieBannerOptOutHosts.contains(host),
+               cookieBannerOptOutHosts.count >= Self.maxStoredCookiePolicies,
+               let evicted = cookieBannerOptOutHosts.min() {
+                cookieBannerOptOutHosts.remove(evicted)
+            }
+            cookieBannerOptOutHosts.insert(host)
+        }
+        persistCookieBannerOptOutHosts()
+        applyHumanCookieBannerScriptToOpenTabs()
+        scheduleHumanCookieRuleListCompilation()
+    }
+
     func clearSiteData(for site: BrowserSiteDocument) async -> Bool {
         guard !isShutdown, siteDocument(tabID: site.tabID) == site, let entry = entries[site.tabID] else { return false }
         let types = Set(BrowserSiteDocument.dataTypes.keys)
@@ -303,18 +330,38 @@ final class EmbeddedBrowserSession {
         entries[tabID]?.hasHumanCookieRuleList == true
     }
 
-    private func loadSiteCookiePolicies() {
-        guard let key = siteCookiePoliciesKey,
-              let saved = defaults.dictionary(forKey: key) as? [String: String] else { return }
-        var loaded: [String: BrowserCookiePolicy] = [:]
-        for (rawHost, rawPolicy) in saved.sorted(by: { $0.key < $1.key }) {
-            guard loaded.count < Self.maxStoredCookiePolicies,
-                  let host = BrowserCookieRules.normalizedHost(rawHost),
-                  let policy = BrowserCookiePolicy(rawValue: rawPolicy),
-                  policy != .defaultPolicy else { continue }
-            loaded[host] = policy
+    func hasCookieBannerScriptInstalled(tabID: UUID) -> Bool {
+        guard let entry = entries[tabID] else { return false }
+        if entry.cookieConsentUserScript != nil { return true }
+        if let openerID = entry.popupOpenerTabID {
+            return entries[openerID]?.cookieConsentUserScript != nil
         }
-        siteCookiePolicies = loaded
+        return false
+    }
+
+    private func loadSiteCookiePolicies() {
+        if let key = siteCookiePoliciesKey,
+           let saved = defaults.dictionary(forKey: key) as? [String: String] {
+            var loaded: [String: BrowserCookiePolicy] = [:]
+            for (rawHost, rawPolicy) in saved.sorted(by: { $0.key < $1.key }) {
+                guard loaded.count < Self.maxStoredCookiePolicies,
+                      let host = BrowserCookieRules.normalizedHost(rawHost),
+                      let policy = BrowserCookiePolicy(rawValue: rawPolicy),
+                      policy != .defaultPolicy else { continue }
+                loaded[host] = policy
+            }
+            siteCookiePolicies = loaded
+        }
+        if let key = cookieBannerOptOutKey,
+           let saved = defaults.stringArray(forKey: key) {
+            var optOuts = Set<String>()
+            for rawHost in saved.sorted() {
+                guard optOuts.count < Self.maxStoredCookiePolicies,
+                      let host = BrowserCookieRules.normalizedHost(rawHost) else { continue }
+                optOuts.insert(host)
+            }
+            cookieBannerOptOutHosts = optOuts
+        }
     }
 
     private func persistSiteCookiePolicies() {
@@ -323,6 +370,15 @@ final class EmbeddedBrowserSession {
             defaults.removeObject(forKey: key)
         } else {
             defaults.set(siteCookiePolicies.mapValues(\.rawValue), forKey: key)
+        }
+    }
+
+    private func persistCookieBannerOptOutHosts() {
+        guard let key = cookieBannerOptOutKey else { return }
+        if cookieBannerOptOutHosts.isEmpty {
+            defaults.removeObject(forKey: key)
+        } else {
+            defaults.set(cookieBannerOptOutHosts.sorted(), forKey: key)
         }
     }
 
@@ -346,7 +402,10 @@ final class EmbeddedBrowserSession {
         guard !isShutdown, let store = resolvedCookieRuleListStore() else { return }
         cookieRuleCompilationGeneration &+= 1
         let generation = cookieRuleCompilationGeneration
-        let encoded = BrowserCookieRules.encodedRuleList(policies: siteCookiePolicies)
+        let encoded = BrowserCookieRules.encodedRuleList(
+            policies: siteCookiePolicies,
+            cookieBannerOptOutHosts: cookieBannerOptOutHosts
+        )
         cookieRuleCompilationTask?.cancel()
         cookieRuleCompilationTask = Task { @MainActor [weak self] in
             let compiled = try? await store.compileContentRuleList(
@@ -369,11 +428,64 @@ final class EmbeddedBrowserSession {
         } else {
             entry.hasHumanCookieRuleList = false
         }
+        applyHumanCookieBannerScript(to: entry)
+    }
+
+    private func applyHumanCookieBannerScript(to entry: Entry) {
+        // Popups share their opener's WKUserContentController; only the controller owner manages scripts/handlers.
+        guard entry.popupOpenerTabID == nil else { return }
+        let controller = entry.view.configuration.userContentController
+        if let existing = entry.cookieConsentUserScript {
+            entry.cookieConsentUserScript = nil
+            let surviving = controller.userScripts.filter { $0 !== existing }
+            controller.removeAllUserScripts()
+            surviving.forEach(controller.addUserScript)
+        }
+        if entry.appliesHumanCookiePolicy {
+            let script = BrowserCookieConsentBlocker.userScript(optOutHosts: cookieBannerOptOutHosts)
+            controller.addUserScript(script)
+            entry.cookieConsentUserScript = script
+            if !entry.ownsCookieConsentHandler {
+                controller.add(
+                    EmbeddedCookieConsentHandler(session: self),
+                    contentWorld: BrowserCookieConsentBlocker.contentWorld,
+                    name: BrowserCookieConsentBlocker.messageHandlerName
+                )
+                entry.ownsCookieConsentHandler = true
+            }
+        } else if entry.ownsCookieConsentHandler {
+            controller.removeScriptMessageHandler(
+                forName: BrowserCookieConsentBlocker.messageHandlerName,
+                contentWorld: BrowserCookieConsentBlocker.contentWorld
+            )
+            entry.ownsCookieConsentHandler = false
+        }
+    }
+
+    private func applyHumanCookieBannerScriptToOpenTabs() {
+        for entry in entries.values {
+            applyHumanCookieBannerScript(to: entry)
+        }
     }
 
     private func applyHumanCookieRuleListToOpenTabs() {
         for entry in entries.values {
             applyHumanCookieRuleList(to: entry)
+        }
+    }
+
+    fileprivate func receivedCookieConsentMessage(_ message: WKScriptMessage) {
+        guard !isShutdown,
+              let webView = message.webView,
+              let entry = entries.values.first(where: { $0.view === webView }),
+              entry.appliesHumanCookiePolicy,
+              let body = message.body as? [String: Any],
+              body["kind"] as? String == "dismissed" else { return }
+        if let pageHost = webView.url?.host(percentEncoded: true), !blocksCookieBanners(for: pageHost) {
+            return
+        }
+        if entry.tab.dismissedCookieBannerCount < 99 {
+            entry.tab.dismissedCookieBannerCount += 1
         }
     }
 
@@ -772,6 +884,8 @@ final class EmbeddedBrowserSession {
         var isAvailableToBrowserTools: Bool { isRegularBrowserTab && tab.setupProvider == nil && tab.cliSignInRoute == nil }
         var suppressesHumanCookiePolicy = false
         var hasHumanCookieRuleList = false
+        var ownsCookieConsentHandler = false
+        var cookieConsentUserScript: WKUserScript?
         /// Never apply human cookie-blocking rules to model inference tabs, tool tabs,
         /// dedicated provider sign-in flows, or Kimi profile tabs.
         var appliesHumanCookiePolicy: Bool {
@@ -1717,6 +1831,14 @@ final class EmbeddedBrowserSession {
                 contentWorld: .defaultClient
             )
         }
+        if entry.ownsCookieConsentHandler {
+            entry.view.configuration.userContentController.removeScriptMessageHandler(
+                forName: BrowserCookieConsentBlocker.messageHandlerName,
+                contentWorld: BrowserCookieConsentBlocker.contentWorld
+            )
+            entry.ownsCookieConsentHandler = false
+        }
+        entry.cookieConsentUserScript = nil
         if pendingHumanFocusTabID == id { pendingHumanFocusTabID = nil }
         dismissedAutofillDocuments.removeValue(forKey: id)
         rememberedLoginUsernames.removeValue(forKey: id)
@@ -5239,6 +5361,7 @@ final class EmbeddedBrowserSession {
         refresh(tabID, view: view, committedNavigation: true)
         if !entry.isModelOwned && !entry.isToolOwned {
             entry.tab.hasLoginForm = false
+            entry.tab.dismissedCookieBannerCount = 0
             if autofillPromptTabID == tabID { autofillPromptTabID = nil }
             let newOrigin = BrowserSavedLogins.origin(for: view.url)
             if let pending = pendingLoginSave, pending.tabID == tabID, pending.origin != newOrigin {
@@ -5550,6 +5673,16 @@ private final class EmbeddedLoginMonitorHandler: NSObject, WKScriptMessageHandle
     init(session: EmbeddedBrowserSession) { self.session = session }
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         session?.receivedLoginMonitorMessage(message)
+    }
+}
+
+@MainActor
+private final class EmbeddedCookieConsentHandler: NSObject, WKScriptMessageHandler {
+    private weak var session: EmbeddedBrowserSession?
+
+    init(session: EmbeddedBrowserSession) { self.session = session }
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        session?.receivedCookieConsentMessage(message)
     }
 }
 
