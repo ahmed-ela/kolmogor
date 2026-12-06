@@ -193,3 +193,174 @@ test('dictationProxy refuses non-loopback upstream URLs', () => {
   assert.throws(() => dictationProxy({ baseUrl: 'https://example.com' }), /loopback/);
   assert.throws(() => dictationProxy({ baseUrl: 'http://10.0.0.5:8787' }), /loopback/);
 });
+
+
+
+test('dictation stream WebSocket enforces auth/origin and relays binary audio + JSON partials/final', async (t) => {
+  const { WebSocketServer, default: WebSocket } = await import('ws');
+  const upstreamWsServer = http.createServer((req, res) => {
+    if (req.url === '/health') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ready: true, streaming: true, model: 'nemotron-0.6b', chunkMs: 560, language: 'en' }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  const mockAsrWss = new WebSocketServer({ server: upstreamWsServer, path: '/stream' });
+  mockAsrWss.on('connection', (ws) => {
+    ws.send(JSON.stringify({ type: 'ready', model: 'nemotron-0.6b', sampleRate: 16000, chunkMs: 560 }));
+    let bytes = 0;
+    ws.on('message', (data, isBinary) => {
+      if (isBinary) {
+        bytes += data.length;
+        ws.send(JSON.stringify({ type: 'partial', text: 'Live stream ' + bytes, seq: 1, durationMs: 160 }));
+      } else {
+        const msg = JSON.parse(data.toString('utf8'));
+        if (msg.type === 'finish') {
+          ws.send(JSON.stringify({ type: 'final', text: 'Live stream complete.', durationMs: 320, inferenceMs: 42 }));
+          ws.close(1000);
+        }
+      }
+    });
+  });
+  upstreamWsServer.listen(0, '127.0.0.1');
+  await once(upstreamWsServer, 'listening');
+  t.after(() => {
+    mockAsrWss.close();
+    upstreamWsServer.closeAllConnections();
+    upstreamWsServer.close();
+  });
+
+  const accounts = new Accounts(':memory:');
+  const server = accountServer({
+    origin,
+    accounts,
+    google: {
+      url: (tx) => 'https://accounts.google.com/?state=' + tx.state,
+      verify: async (code, tx) => ({
+        sub: code,
+        email: code + '@example.invalid',
+        email_verified: true,
+        nonce: tx.nonce,
+      }),
+    },
+    broker: {
+      async call() { return { ready: true }; },
+      async chat() { return { status: 'completed', thread: 't', reply: 'ok' }; },
+      display() { throw Error('unused'); },
+    },
+    dictation: dictationProxy({
+      baseUrl: `http://127.0.0.1:${upstreamWsServer.address().port}`,
+      streamUrl: `http://127.0.0.1:${upstreamWsServer.address().port}`,
+    }),
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+    accounts.db.close();
+  });
+
+  const port = server.address().port;
+  function req(path, headers = {}) {
+    return new Promise((resolve, reject) => {
+      const r = http.request({ host: '127.0.0.1', port, path, headers: { host, ...headers } }, (res) => {
+        let body = '';
+        res.on('data', (c) => (body += c));
+        res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body }));
+      });
+      r.on('error', reject);
+      r.end();
+    });
+  }
+
+  // 1. Unauthenticated upgrade rejected with 403
+  await assert.rejects(
+    () =>
+      new Promise((resolve, reject) => {
+        const ws = new WebSocket(`ws://127.0.0.1:${port}/api/dictation/stream`, {
+          headers: { host, origin },
+        });
+        ws.on('open', () => resolve());
+        ws.on('unexpected-response', (_req, res) => reject(new Error('HTTP_' + res.statusCode)));
+        ws.on('error', reject);
+      }),
+    /HTTP_403/
+  );
+
+  // Sign in
+  const first = await req('/auth/google');
+  const state = new URL(first.headers.location).searchParams.get('state');
+  const loginCookie = first.headers['set-cookie'][0].split(';')[0];
+  const done = await req('/oauth/callback?state=' + state + '&code=bob', { cookie: loginCookie });
+  const sessionCookie = done.headers['set-cookie'].find((c) => c.startsWith('__Host-kg_session=')).split(';')[0];
+
+  // 2. Wrong origin rejected with 403
+  await assert.rejects(
+    () =>
+      new Promise((resolve, reject) => {
+        const ws = new WebSocket(`ws://127.0.0.1:${port}/api/dictation/stream`, {
+          headers: { host, origin: 'https://evil.example', cookie: sessionCookie },
+        });
+        ws.on('open', () => resolve());
+        ws.on('unexpected-response', (_req, res) => reject(new Error('HTTP_' + res.statusCode)));
+        ws.on('error', reject);
+      }),
+    /HTTP_403/
+  );
+
+  // 3. Authenticated stream relays PCM binary -> partial -> finish -> final
+  const messages = await new Promise((resolve, reject) => {
+    const seen = [];
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/api/dictation/stream`, {
+      headers: { host, origin, cookie: sessionCookie },
+    });
+    ws.on('error', reject);
+    ws.on('message', (data) => {
+      const parsed = JSON.parse(data.toString('utf8'));
+      seen.push(parsed);
+      if (parsed.type === 'ready') {
+        ws.send(Buffer.alloc(3200, 1));
+      } else if (parsed.type === 'partial') {
+        ws.send(JSON.stringify({ type: 'finish' }));
+      } else if (parsed.type === 'final') {
+        ws.close(1000);
+        resolve(seen);
+      }
+    });
+  });
+
+  assert.equal(messages[0].type, 'ready');
+  assert.equal(messages[1].type, 'partial');
+  assert.equal(messages[1].text, 'Live stream 3200');
+  assert.equal(messages[2].type, 'final');
+  assert.equal(messages[2].text, 'Live stream complete.');
+
+  // 4. Status reflects streaming=true
+  const statusRes = await req('/api/dictation/status', { cookie: sessionCookie });
+  assert.equal(statusRes.status, 200);
+  const st = JSON.parse(statusRes.body);
+  assert.equal(st.available, true);
+  assert.equal(st.streaming, true);
+  assert.equal(st.streamingModel, 'nemotron-0.6b');
+
+  // 5. Non-loopback streamUrl rejected by default; *.svc.cluster.local allowed only when opted in
+  assert.throws(() => dictationProxy({ streamUrl: 'http://10.0.0.5:8788' }), /loopback/);
+  assert.throws(
+    () => dictationProxy({ streamUrl: 'http://asr-stream.kolmogor-asr.svc.cluster.local:8788' }),
+    /loopback/
+  );
+  assert.doesNotThrow(() =>
+    dictationProxy({
+      baseUrl: 'http://asr-batch.kolmogor-asr.svc.cluster.local:8787',
+      streamUrl: 'http://asr-stream.kolmogor-asr.svc.cluster.local:8788',
+      allowClusterInternal: true,
+    })
+  );
+  assert.throws(
+    () => dictationProxy({ baseUrl: 'http://10.0.0.5:8787', allowClusterInternal: true }),
+    /loopback/
+  );
+});

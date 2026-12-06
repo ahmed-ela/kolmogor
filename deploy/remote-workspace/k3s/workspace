@@ -8,12 +8,13 @@ import pwd
 from pathlib import Path
 import re
 import secrets
+import shlex
 import subprocess
 import sys
 from urllib.request import build_opener, ProxyHandler, Request
 
 HERE = Path(__file__).resolve().parent
-KUBE = ['k3s', 'kubectl']
+KUBE = shlex.split(os.environ.get('KUBECTL_CMD', 'k3s kubectl'))
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('namespace', help='kolmogor (original pilot) or kolmogor-ws-NAME')
 actions = parser.add_subparsers(dest='action', required=True)
@@ -88,7 +89,7 @@ def route():
         if args.provider == 'codex':
             command.extend(['-c', 'mcp_servers.browser.url="http://browser:8931/mcp"'])
         extra = args.args[1:] if args.args[:1] == ['--'] else args.args
-        os.execvp('k3s', kubectl + ['exec', '-i', *tty, deployment, '-c', receipt['deployment'],
+        os.execvp(KUBE[0], kubectl + ['exec', '-i', *tty, deployment, '-c', receipt['deployment'],
                                    '--', *command, *extra])
     print(json.dumps(receipt))
 
@@ -98,7 +99,7 @@ if args.action == 'provision':
 elif args.action == 'view':
     if not 1 <= args.port <= 65535:
         parser.error('Invalid local port')
-    os.execvp('k3s', kubectl + ['port-forward', '--address=127.0.0.1', 'deployment/browser', f'{args.port}:5900'])
+    os.execvp(KUBE[0], kubectl + ['port-forward', '--address=127.0.0.1', 'deployment/browser', f'{args.port}:5900'])
 elif args.action == 'share':
     from viewer import share_display
     share_display(kubectl, ns, pwd.getpwnam(args.user).pw_uid, args.minutes * 60)

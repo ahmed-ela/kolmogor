@@ -1,0 +1,31 @@
+[Unit]
+Description=Kolmogor loopback real-time English streaming ASR (Nemotron 0.6B 560ms INT8)
+After=network-online.target
+
+[Service]
+Type=simple
+User=kolmogor-asr
+Group=kolmogor-asr
+WorkingDirectory=/opt/kolmogor-asr
+Environment=ASR_STREAM_HOST=127.0.0.1
+Environment=ASR_STREAM_PORT=8788
+Environment=ASR_STREAM_MODEL_DIR=/opt/kolmogor-asr/models/sherpa-onnx-nemotron-speech-streaming-en-0.6b-560ms-int8-2026-04-25
+Environment=ASR_STREAM_NUM_THREADS=4
+Environment=OMP_NUM_THREADS=4
+Environment=ORT_LOG_SEVERITY_LEVEL=3
+ExecStart=/opt/kolmogor-asr/venv/bin/python /opt/kolmogor-asr/asr_stream_server.py
+Restart=on-failure
+RestartSec=2
+MemoryMax=4G
+CPUQuota=600%
+UMask=0077
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+NoNewPrivileges=true
+CapabilityBoundingSet=
+RestrictSUIDSGID=true
+
+[Install]
+WantedBy=multi-user.target

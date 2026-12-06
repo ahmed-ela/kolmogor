@@ -28,6 +28,6 @@ const server = accountServer({
     join(process.env.STATE_DIRECTORY || '/var/lib/kolmogor-accounts', 'accounts.sqlite')
   ),
   google: googleProvider({ origin, clientId: web.client_id, clientSecret: web.client_secret }),
-  broker: workspaceBroker('/run/kolmogor-broker/accounts.sock'),
+  broker: workspaceBroker(process.env.BROKER_SOCKET || '/run/kolmogor-broker/accounts.sock'),
 });
-server.listen(8786, '127.0.0.1');
+server.listen(Number(process.env.LISTEN_PORT || 8786), process.env.LISTEN_HOST || '127.0.0.1');

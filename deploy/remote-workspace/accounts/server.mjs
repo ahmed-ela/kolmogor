@@ -208,6 +208,21 @@ export function accountServer({
   server.on('upgrade', (req, socket, head) => {
     const token = cookies(req.headers.cookie).get(prefix + 'session'),
       user = currentUser(token);
+    if (req.url === '/api/dictation/stream') {
+      if (req.headers.host !== base.host || req.headers.origin !== origin || !user) {
+        socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+        return;
+      }
+      dictation.handleUpgrade({
+        wss,
+        workspace: workspaceFor(user.subject),
+        req,
+        socket,
+        head,
+        isAuthorized: () => Boolean(currentUser(token)),
+      });
+      return;
+    }
     if (
       req.headers.host !== base.host ||
       req.headers.origin !== origin ||

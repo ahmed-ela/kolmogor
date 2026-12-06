@@ -10,3 +10,12 @@ for target in agent claude antigravity headed-browser; do
     podman build --target "$target" -t "$image" .
     podman save --format oci-archive -o "$out/$target.oci" "$image"
 done
+
+podman build -t localhost/kolmogor-asr:v1 ./asr
+podman save --format oci-archive -o "$out/asr.oci" localhost/kolmogor-asr:v1
+
+podman build -t localhost/kolmogor-accounts:v1 ./accounts
+podman save --format oci-archive -o "$out/accounts.oci" localhost/kolmogor-accounts:v1
+
+podman build -f ./Dockerfile.broker -t localhost/kolmogor-broker:v1 .
+podman save --format oci-archive -o "$out/broker.oci" localhost/kolmogor-broker:v1

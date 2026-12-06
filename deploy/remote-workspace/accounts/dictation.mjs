@@ -1,18 +1,25 @@
+import WebSocket from 'ws';
+
 const ALLOWED_WAV_TYPES = new Set(['audio/wav', 'audio/wave', 'audio/x-wav']);
 const DEFAULT_MAX_BYTES = 10 * 1024 * 1024; // 10 MiB
 const DEFAULT_RATE_LIMIT = 30;
 const DEFAULT_RATE_WINDOW_MS = 5 * 60_000;
 const DEFAULT_MAX_CONCURRENT = 2;
 const DEFAULT_TIMEOUT_MS = 60_000;
+const DEFAULT_STREAM_TIMEOUT_MS = 330_000; // 5.5 min hard cap
+const MAX_PENDING_CLIENT_FRAMES = 64;
 
-function assertLoopbackURL(raw) {
+function assertAllowedUpstreamURL(raw, label = 'ASR upstream URL', allowClusterInternal = false) {
   const parsed = new URL(raw);
   const host = parsed.hostname.toLowerCase();
-  if (
-    parsed.protocol !== 'http:' ||
-    (host !== '127.0.0.1' && host !== '::1' && host !== '[::1]' && host !== 'localhost')
-  ) {
-    throw Error('ASR upstream URL must be a loopback http:// address.');
+  const isLoopback = host === '127.0.0.1' || host === '::1' || host === '[::1]' || host === 'localhost';
+  const isClusterInternal =
+    allowClusterInternal &&
+    /^[a-z0-9-]+\.[a-z0-9-]+\.svc\.cluster\.local$/.test(host) &&
+    !parsed.username &&
+    !parsed.password;
+  if (parsed.protocol !== 'http:' || (!isLoopback && !isClusterInternal)) {
+    throw Error(`${label} must be a loopback http:// address.`);
   }
   return parsed.origin;
 }
@@ -45,16 +52,22 @@ async function readBinaryBody(req, maxBytes) {
 
 export function dictationProxy({
   baseUrl = process.env.ASR_URL || 'http://127.0.0.1:8787',
+  streamUrl = process.env.ASR_STREAM_URL || 'http://127.0.0.1:8788',
   maxBytes = DEFAULT_MAX_BYTES,
   rateLimit = DEFAULT_RATE_LIMIT,
   rateWindowMs = DEFAULT_RATE_WINDOW_MS,
   maxConcurrentPerUser = DEFAULT_MAX_CONCURRENT,
   timeoutMs = DEFAULT_TIMEOUT_MS,
+  streamTimeoutMs = DEFAULT_STREAM_TIMEOUT_MS,
+  allowClusterInternal = process.env.ASR_ALLOW_CLUSTER_INTERNAL === '1',
   fetchImpl = fetch,
 } = {}) {
-  const upstreamOrigin = assertLoopbackURL(baseUrl);
+  const upstreamOrigin = assertAllowedUpstreamURL(baseUrl, 'ASR upstream URL', allowClusterInternal);
+  const streamOrigin = assertAllowedUpstreamURL(streamUrl, 'ASR stream upstream URL', allowClusterInternal);
+  const streamWsOrigin = streamOrigin.replace(/^http:/, 'ws:');
   const windows = new Map();
   const inflight = new Map();
+  const streamInflight = new Map();
 
   function allowRequest(workspace) {
     const now = Date.now();
@@ -72,25 +85,42 @@ export function dictationProxy({
     return true;
   }
 
-  async function status() {
+  async function probeHealth(origin) {
     try {
-      const response = await fetchImpl(upstreamOrigin + '/health', {
+      const response = await fetchImpl(origin + '/health', {
         method: 'GET',
-        signal: AbortSignal.timeout(2_000),
+        signal: AbortSignal.timeout(1_500),
       });
-      if (!response.ok) return { available: false, language: 'en' };
-      const data = await response.json();
-      return {
-        available: Boolean(data?.ready),
-        model: typeof data?.model === 'string' ? data.model : undefined,
-        language: typeof data?.language === 'string' ? data.language : 'en',
-        maxBytes: typeof data?.maxBytes === 'number' ? data.maxBytes : maxBytes,
-        maxDurationSeconds:
-          typeof data?.maxDurationSeconds === 'number' ? data.maxDurationSeconds : 300,
-      };
+      if (!response.ok) return null;
+      return await response.json();
     } catch {
-      return { available: false, language: 'en' };
+      return null;
     }
+  }
+
+  async function status() {
+    const [batchData, streamData] = await Promise.all([
+      probeHealth(upstreamOrigin),
+      probeHealth(streamOrigin),
+    ]);
+    const batchReady = Boolean(batchData?.ready);
+    const streamReady = Boolean(streamData?.ready && streamData?.streaming);
+    return {
+      available: batchReady || streamReady,
+      streaming: streamReady,
+      model: typeof batchData?.model === 'string' ? batchData.model : undefined,
+      streamingModel: typeof streamData?.model === 'string' ? streamData.model : undefined,
+      streamingChunkMs: typeof streamData?.chunkMs === 'number' ? streamData.chunkMs : undefined,
+      language:
+        typeof streamData?.language === 'string'
+          ? streamData.language
+          : typeof batchData?.language === 'string'
+            ? batchData.language
+            : 'en',
+      maxBytes: typeof batchData?.maxBytes === 'number' ? batchData.maxBytes : maxBytes,
+      maxDurationSeconds:
+        typeof batchData?.maxDurationSeconds === 'number' ? batchData.maxDurationSeconds : 300,
+    };
   }
 
   async function route({ workspace, path, req, res, json }) {
@@ -136,37 +166,150 @@ export function dictationProxy({
       });
 
       const rawText = await upstream.text();
-      let payload = {};
+      let data = null;
       try {
-        payload = rawText ? JSON.parse(rawText) : {};
+        data = JSON.parse(rawText);
       } catch {
-        payload = {};
+        data = null;
       }
 
       if (!upstream.ok) {
-        if ([400, 413, 415].includes(upstream.status)) {
-          return json(upstream.status, {
-            error: typeof payload.error === 'string' ? payload.error : 'Invalid audio upload.',
-          });
-        }
-        return json(503, { error: 'Voice dictation server is currently unavailable.' });
+        const message =
+          typeof data?.error === 'string' && data.error
+            ? data.error
+            : 'Voice dictation service could not transcribe this audio.';
+        const statusCode = upstream.status >= 400 && upstream.status < 500 ? upstream.status : 503;
+        return json(statusCode, { error: message });
       }
 
       return json(200, {
-        text: typeof payload.text === 'string' ? payload.text : '',
-        model: typeof payload.model === 'string' ? payload.model : 'parakeet-tdt-0.6b-v2-int8',
-        language: typeof payload.language === 'string' ? payload.language : 'en',
-        durationMs: typeof payload.durationMs === 'number' ? payload.durationMs : 0,
-        inferenceMs: typeof payload.inferenceMs === 'number' ? payload.inferenceMs : 0,
+        text: typeof data?.text === 'string' ? data.text : '',
+        model: typeof data?.model === 'string' ? data.model : undefined,
+        language: typeof data?.language === 'string' ? data.language : 'en',
+        durationMs: typeof data?.durationMs === 'number' ? data.durationMs : 0,
+        inferenceMs: typeof data?.inferenceMs === 'number' ? data.inferenceMs : 0,
       });
-    } catch {
-      return json(503, { error: 'Voice dictation server is currently unavailable.' });
+    } catch (err) {
+      const timedOut = err?.name === 'TimeoutError' || err?.name === 'AbortError';
+      return json(
+        timedOut ? 504 : 503,
+        {
+          error: timedOut
+            ? 'Voice dictation timed out. Try a shorter recording.'
+            : 'Voice dictation service is temporarily unavailable.',
+        }
+      );
     } finally {
-      const remaining = (inflight.get(workspace) || 1) - 1;
-      if (remaining <= 0) inflight.delete(workspace);
-      else inflight.set(workspace, remaining);
+      const next = (inflight.get(workspace) || 1) - 1;
+      if (next <= 0) inflight.delete(workspace);
+      else inflight.set(workspace, next);
     }
   }
 
-  return { status, route };
+  function handleUpgrade({ wss, workspace, req, socket, head, isAuthorized }) {
+    if (!allowRequest(workspace)) {
+      socket.end('HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n');
+      return;
+    }
+    const active = streamInflight.get(workspace) || 0;
+    if (active >= maxConcurrentPerUser) {
+      socket.end('HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n');
+      return;
+    }
+    streamInflight.set(workspace, active + 1);
+
+    let released = false;
+    function releaseSlot() {
+      if (released) return;
+      released = true;
+      const next = (streamInflight.get(workspace) || 1) - 1;
+      if (next <= 0) streamInflight.delete(workspace);
+      else streamInflight.set(workspace, next);
+    }
+
+    wss.handleUpgrade(req, socket, head, (clientWs) => {
+      const upstreamWs = new WebSocket(streamWsOrigin + '/stream', {
+        perMessageDeflate: false,
+        handshakeTimeout: 5_000,
+      });
+      const pendingFrames = [];
+      let closed = false;
+
+      const authCheck = setInterval(() => {
+        if (!isAuthorized()) teardown(1008, 'unauthorized');
+      }, 1_000);
+      const hardTimeout = setTimeout(() => teardown(1000, 'timeout'), streamTimeoutMs);
+
+      function teardown(code = 1000, reason = '') {
+        if (closed) return;
+        closed = true;
+        clearInterval(authCheck);
+        clearTimeout(hardTimeout);
+        pendingFrames.length = 0;
+        releaseSlot();
+        try {
+          if (clientWs.readyState === WebSocket.OPEN || clientWs.readyState === WebSocket.CONNECTING) {
+            clientWs.close(code, reason);
+          }
+        } catch {
+          clientWs.terminate();
+        }
+        try {
+          if (upstreamWs.readyState === WebSocket.OPEN || upstreamWs.readyState === WebSocket.CONNECTING) {
+            upstreamWs.close(1000);
+          }
+        } catch {
+          upstreamWs.terminate();
+        }
+      }
+
+      clientWs.on('message', (data, isBinary) => {
+        if (closed) return;
+        if (upstreamWs.readyState === WebSocket.OPEN) {
+          upstreamWs.send(data, { binary: isBinary });
+        } else if (upstreamWs.readyState === WebSocket.CONNECTING) {
+          if (pendingFrames.length >= MAX_PENDING_CLIENT_FRAMES) {
+            teardown(1013, 'backpressure');
+            return;
+          }
+          pendingFrames.push({ data, isBinary });
+        }
+      });
+
+      upstreamWs.on('open', () => {
+        if (closed) {
+          upstreamWs.terminate();
+          return;
+        }
+        for (const frame of pendingFrames.splice(0)) {
+          if (upstreamWs.readyState === WebSocket.OPEN) {
+            upstreamWs.send(frame.data, { binary: frame.isBinary });
+          }
+        }
+      });
+
+      upstreamWs.on('message', (data, isBinary) => {
+        if (closed || clientWs.readyState !== WebSocket.OPEN) return;
+        clientWs.send(data, { binary: isBinary });
+      });
+
+      upstreamWs.on('close', (code) => {
+        const safeCode = code >= 1000 && code <= 4999 && code !== 1005 && code !== 1006 ? code : 1000;
+        teardown(safeCode);
+      });
+      upstreamWs.on('error', () => {
+        if (!closed && clientWs.readyState === WebSocket.OPEN) {
+          try {
+            clientWs.send(JSON.stringify({ type: 'error', error: 'Streaming dictation service is unavailable.' }));
+          } catch {}
+        }
+        teardown(1011, 'upstream_error');
+      });
+
+      clientWs.on('close', () => teardown(1000));
+      clientWs.on('error', () => teardown(1011));
+    });
+  }
+
+  return { route, status, handleUpgrade };
 }
