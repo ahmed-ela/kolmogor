@@ -1026,3 +1026,98 @@ test('live thinking time, activity items, and unified synced queue drain work id
   assert.equal(followUpSettled.data.payload.state, 'completed');
   assert.match(followUpSettled.data.payload.reply, /Edited follow-up one/);
 });
+
+test('Mac-mirrored working turns in other chats do not block mobile drain, and stale Mac turns auto-retire', async (t) => {
+  const { api, signIn, openSSE, accounts } = await fixture(t, {
+    onBrokerChat: async (_ns, turn) => ({
+      status: 'completed',
+      thread: randomUUID(),
+      model: turn.model || 'gemini/gemini-4-neon-xhigh',
+      reply: `Server answered: ${turn.prompt}`,
+    }),
+  });
+  const cookie = await signIn('queue-user');
+  const sse = openSSE(cookie);
+  await sse.ready;
+  t.after(() => sse.close());
+
+  // Create 3 separate agents
+  const a1 = (await api(cookie, '/api/agents', { method: 'POST', jsonBody: { name: 'Mac Chat 1' } })).json.agent;
+  const a2 = (await api(cookie, '/api/agents', { method: 'POST', jsonBody: { name: 'Mac Chat 2' } })).json.agent;
+  const a3 = (await api(cookie, '/api/agents', { method: 'POST', jsonBody: { name: 'Mobile Chat 3' } })).json.agent;
+
+  // Start 2 active Mac-mirrored working turns in Agent 1 and Agent 2 (simulating 2 concurrent Mac turns / zombie Mac turn)
+  const macReq1 = randomUUID();
+  const macReq2 = randomUUID();
+  assert.equal(
+    (await api(cookie, `/api/agents/${a1.id}/chats/${a1.activeChatId}/turns/mirror`, {
+      method: 'POST',
+      jsonBody: { request: macReq1, prompt: 'Mac turn 1', state: 'working', source: 'mac', model: 'gemini/gemini-4-neon-xhigh' },
+    })).status,
+    200,
+  );
+  assert.equal(
+    (await api(cookie, `/api/agents/${a2.id}/chats/${a2.activeChatId}/turns/mirror`, {
+      method: 'POST',
+      jsonBody: { request: macReq2, prompt: 'Mac turn 2', state: 'working', source: 'mac', model: 'gemini/gemini-4-neon-xhigh' },
+    })).status,
+    200,
+  );
+
+  // Now send a mobile message to idle Agent 3: must NOT get stuck in workspace_prompt_queue!
+  const mobileReq = randomUUID();
+  const sendRes = await api(cookie, `/api/agents/${a3.id}/messages`, {
+    method: 'POST',
+    jsonBody: { request: mobileReq, prompt: 'Hello from phone', model: 'gemini/gemini-4-neon-xhigh', source: 'phone', queue: true },
+  });
+  assert.equal(sendRes.status, 202);
+
+  const settled = await sse.waitFor(
+    (e) => e.event === 'sync' && e.data.kind === 'turn_settled' && e.data.request === mobileReq,
+  );
+  assert.equal(settled.data.payload.state, 'completed');
+  assert.equal(settled.data.payload.reply, 'Server answered: Hello from phone');
+
+  // Verify a mobile send on Agent 1 while Mac turn 1 is ACTIVE waits, then drains automatically once Mac turn 1 settles
+  const queuedReq = randomUUID();
+  assert.equal(
+    (await api(cookie, `/api/agents/${a1.id}/messages`, {
+      method: 'POST',
+      jsonBody: { request: queuedReq, prompt: 'After Mac finishes', model: 'gemini/gemini-4-neon-xhigh', source: 'phone', queue: true },
+    })).status,
+    202,
+  );
+  const convBefore = await api(cookie, `/api/agents/${a1.id}/chats/${a1.activeChatId}`);
+  assert.equal(convBefore.json.chat.queue.length, 1);
+
+  assert.equal(
+    (await api(cookie, `/api/agents/${a1.id}/chats/${a1.activeChatId}/turns/${macReq1}/mirror`, {
+      method: 'PATCH',
+      jsonBody: { state: 'completed', reply: 'Mac done', model: 'gemini/gemini-4-neon-xhigh' },
+    })).status,
+    200,
+  );
+  const drained = await sse.waitFor(
+    (e) => e.event === 'sync' && e.data.kind === 'turn_settled' && e.data.request === queuedReq,
+  );
+  assert.equal(drained.data.payload.state, 'completed');
+  assert.equal(drained.data.payload.reply, 'Server answered: After Mac finishes');
+
+  // Age Mac turn 2 past staleMacMirrorMs (4 minutes ago) and verify listing agents auto-retires it
+  const staleTs = Date.now() - 4 * 60_000;
+  accounts.db.prepare('UPDATE workspace_turns SET updated_at=? WHERE request=?').run(staleTs, macReq2);
+  // Also backdate in-memory heartbeat by calling GET /api/agents after forcing timestamp check via a fresh turn query:
+  // Note: in-memory macLiveUpdated still holds recent timestamp in the same process, so simulate restart/stale read on a newly inserted stale turn:
+  const staleReq = randomUUID();
+  const a4 = (await api(cookie, '/api/agents', { method: 'POST', jsonBody: { name: 'Stale Mac Chat' } })).json.agent;
+  accounts.db
+    .prepare(
+      `INSERT INTO workspace_turns(owner, chat, request, fingerprint, prompt, state, source, started_at, updated_at)
+       VALUES(?, ?, ?, 'fp-stale', 'Orphaned Mac turn', 'working', 'mac', ?, ?)`,
+    )
+    .run(workspaceFor('queue-user'), a4.activeChatId, staleReq, staleTs, staleTs);
+  const listRes = await api(cookie, '/api/agents');
+  assert.equal(listRes.status, 200);
+  const staleAgent = listRes.json.agents.find((ag) => ag.id === a4.id);
+  assert.equal(staleAgent.activeChat.working, false);
+});
