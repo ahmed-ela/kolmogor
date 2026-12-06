@@ -570,7 +570,9 @@ extension AppState {
             targetIndex = existing
         } else {
             let initialTitle = remote.activeChat?.title.isEmpty == false ? remote.activeChat!.title : remote.name
-            let initialModel = resolvedLocalModel(from: remote.activeChat?.model ?? remote.model)
+            let resolvedSelection = resolvedLocalModelSelection(from: remote.activeChat?.model ?? remote.model)
+            let initialModel = resolvedSelection?.modelID ?? defaultModel
+            let initialEffort = resolvedSelection?.thinkingEffort ?? defaultThinkingEffort
             let created = AgentTask(
                 id: chatID,
                 runtimeThreadID: nil,
@@ -580,7 +582,7 @@ extension AppState {
                 updatedAt: Date(timeIntervalSince1970: Double(remote.updatedAt) / 1000.0),
                 workspace: "No workspace selected",
                 model: initialModel,
-                thinkingEffort: defaultThinkingEffort,
+                thinkingEffort: initialEffort,
                 entries: []
             )
             tasks.insert(created, at: 0)
@@ -609,6 +611,24 @@ extension AppState {
             profile.history = mergedHistory + extraLocal
         }
         workspaceTabs.setAgent(profile, for: tasks[targetIndex])
+
+        if let remoteModel = remote.activeChat?.model ?? remote.model,
+           !remoteModel.isEmpty,
+           canChangeModel(for: localTaskID),
+           let resolved = resolvedLocalModelSelection(from: remoteModel) {
+            let nextEffort = resolved.thinkingEffort
+                ?? (tasks[targetIndex].model == resolved.modelID ? tasks[targetIndex].thinkingEffort : nil)
+            if tasks[targetIndex].model != resolved.modelID || tasks[targetIndex].thinkingEffort != nextEffort {
+                if tasks[targetIndex].runtimeThreadID != nil, boundModelByTask[localTaskID] == nil {
+                    boundModelByTask[localTaskID] = tasks[targetIndex].model
+                }
+                tasks[targetIndex].model = resolved.modelID
+                tasks[targetIndex].thinkingEffort = nextEffort
+                rememberThreadSelection(tasks[targetIndex])
+                contextUsageByTask.removeValue(forKey: localTaskID)
+                compactionStateByTask.removeValue(forKey: localTaskID)
+            }
+        }
 
         // Sync avatar image if remote provides one and local doesn't match.
         // Never wipe a local Mac custom avatar just because a remote snapshot hasn't received it yet
@@ -1304,12 +1324,18 @@ extension AppState {
         }
     }
 
-    func syncAgentProfileToServer(taskID: String, includeAvatar: Bool = true) {
+    func syncAgentProfileToServer(taskID: String, includeAvatar: Bool = true, bumpUpdatedAt: Bool = false) {
         guard !isApplyingRemoteSync, let transport = agentSyncTransport, !isShuttingDown,
               let task = resolveAgentTask(id: taskID) else { return }
         let profile = workspaceTabs.agent(for: task)
         let identity = resolveSyncIdentity(for: task)
-        let payload = makeAgentUpsertPayload(for: task, profile: profile, identity: identity, includeAvatar: includeAvatar)
+        let payload = makeAgentUpsertPayload(
+            for: task,
+            profile: profile,
+            identity: identity,
+            includeAvatar: includeAvatar,
+            bumpUpdatedAt: bumpUpdatedAt
+        )
         persistRemoteSyncCache()
         enqueueOutboundSync(key: "agent:\(identity.agentID)") { [weak self] in
             guard let self else { return }
@@ -1334,7 +1360,7 @@ extension AppState {
         remoteSyncCache.agentIDByChatID[newChatID] = agentID
         persistRemoteSyncCache()
         let title = profile?.name ?? newTask.title
-        let model = newTask.model
+        let model = remoteModelID(for: newTask.model, thinkingEffort: newTask.thinkingEffort)
         enqueueOutboundSync(key: "agent:\(agentID)") { [weak self] in
             guard let self else { return }
             do {
@@ -1378,13 +1404,14 @@ extension AppState {
             ?? deterministicUUID(from: "\(task.id.lowercased()):\(requestID.lowercased())")
         let startedAt = explicitStartedAt ?? currentLocalTurnStartedAt(for: taskID) ?? Date.now
         let startedAtMs = Int64(startedAt.timeIntervalSince1970 * 1000)
+        let syncedModel = remoteModelID(for: model, thinkingEffort: task.thinkingEffort)
         activeMirroredTurns[taskID]?.pendingDeltaTask?.cancel()
         activeMirroredTurns[taskID] = ActiveMirroredTurn(
             agentID: identity.agentID,
             chatID: identity.chatID,
             requestID: normalizedRequest,
             prompt: prompt,
-            model: model,
+            model: syncedModel,
             startedAt: startedAt
         )
         persistRemoteSyncCache()
@@ -1399,7 +1426,7 @@ extension AppState {
             reply: nil,
             error: nil,
             state: "working",
-            model: model,
+            model: syncedModel,
             source: "mac",
             title: task.title == "Untitled task" ? String((cleanPrompt.isEmpty ? prompt : cleanPrompt).prefix(80)) : task.title,
             agentName: profile?.name,
@@ -1668,7 +1695,7 @@ extension AppState {
             reply: finalReply,
             error: finalError,
             state: wireState,
-            model: task?.model ?? active.model,
+            model: task.map { remoteModelID(for: $0.model, thinkingEffort: $0.thinkingEffort) } ?? active.model,
             clientId: transport.clientID,
             startedAt: Int64(active.startedAt.timeIntervalSince1970 * 1000),
             workedForSeconds: workedForSeconds,
@@ -1784,7 +1811,8 @@ extension AppState {
         for task: AgentTask,
         profile: SavedWorkspace.Agent?,
         identity: (agentID: String, chatID: String, aliasID: String?),
-        includeAvatar: Bool
+        includeAvatar: Bool,
+        bumpUpdatedAt: Bool = false
     ) -> RemoteAgentUpsertPayload {
         let avatarDataURL: String? = includeAvatar
             ? profile?.avatarFile.flatMap { encodeAvatarDataURL(filename: $0) }
@@ -1793,6 +1821,9 @@ extension AppState {
         let historyItems = (profile?.history ?? []).map {
             RemoteAgentUpsertPayload.HistoryItem(id: $0.id.lowercased(), title: $0.title)
         }
+        let updatedSeconds = bumpUpdatedAt
+            ? max(task.updatedAt.timeIntervalSince1970, Date.now.timeIntervalSince1970)
+            : task.updatedAt.timeIntervalSince1970
         return RemoteAgentUpsertPayload(
             name: name,
             instructions: profile?.instructions ?? "",
@@ -1800,9 +1831,9 @@ extension AppState {
             includeAvatarField: includeAvatar,
             activeChatId: identity.chatID,
             activeChatAlias: identity.aliasID,
-            model: task.model,
+            model: remoteModelID(for: task.model, thinkingEffort: task.thinkingEffort),
             title: task.title == "Untitled task" ? name : task.title,
-            updatedAt: Int64(task.updatedAt.timeIntervalSince1970 * 1000),
+            updatedAt: Int64(updatedSeconds * 1000),
             history: historyItems.isEmpty ? nil : historyItems,
             clientId: agentSyncTransport?.clientID
         )
@@ -1928,7 +1959,7 @@ extension AppState {
                 reply: boundedReply,
                 error: boundedError,
                 state: state,
-                model: task.model,
+                model: remoteModelID(for: task.model, thinkingEffort: task.thinkingEffort),
                 updatedAt: Int64(currentTimestamp.timeIntervalSince1970 * 1000),
                 startedAt: currentStartedAt.map { Int64($0.timeIntervalSince1970 * 1000) },
                 workedForSeconds: currentWorkedForSeconds,
@@ -1991,10 +2022,131 @@ extension AppState {
         return "\(a)-\(b)-\(c)-\(d)-\(e)"
     }
 
+    func remoteModelID(for localModelID: String, thinkingEffort: String?) -> String {
+        let trimmed = localModelID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return trimmed }
+        if trimmed.hasPrefix("cli/antigravity/model/") {
+            let slug = String(trimmed.dropFirst("cli/antigravity/model/".count))
+            guard !slug.isEmpty else { return trimmed }
+            let lower = slug.lowercased()
+            if lower.hasSuffix("-xhigh") || lower.hasSuffix("-high") || lower.hasSuffix("-medium") || lower.hasSuffix("-low") {
+                return "gemini/\(slug)"
+            }
+            if let normalizedEffort = normalizedRemoteEffort(thinkingEffort) {
+                return "gemini/\(slug)-\(normalizedEffort)"
+            }
+            return "gemini/\(slug)"
+        }
+        if trimmed.hasPrefix("cli/codex/model/") {
+            let slug = String(trimmed.dropFirst("cli/codex/model/".count))
+            return slug.isEmpty ? trimmed : slug
+        }
+        if trimmed.hasPrefix("cli/claude/model/") {
+            let slug = String(trimmed.dropFirst("cli/claude/model/".count))
+            guard !slug.isEmpty else { return trimmed }
+            return slug.hasPrefix("claude/") ? slug : "claude/\(slug)"
+        }
+        return trimmed
+    }
+
+    private func normalizedRemoteEffort(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let compact = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            .replacingOccurrences(of: "_", with: "")
+            .replacingOccurrences(of: "-", with: "")
+            .replacingOccurrences(of: " ", with: "")
+        switch compact {
+        case "xhigh", "extrahigh": return "xhigh"
+        case "high": return "high"
+        case "medium", "med": return "medium"
+        case "low": return "low"
+        default: return nil
+        }
+    }
+
+    private func matchingLocalEffort(_ normalizedRemote: String?, for option: LocalModelOption) -> String? {
+        guard let normalizedRemote, let supported = option.thinkingEfforts, !supported.isEmpty else { return nil }
+        let candidates: [String]
+        switch normalizedRemote {
+        case "xhigh": candidates = ["xhigh", "extra_high", "extra-high", "extra high", "high"]
+        case "high": candidates = ["high"]
+        case "medium": candidates = ["medium", "med"]
+        case "low": candidates = ["low"]
+        default: candidates = [normalizedRemote]
+        }
+        for candidate in candidates {
+            if let hit = supported.first(where: { $0.lowercased() == candidate }) {
+                return hit
+            }
+        }
+        return nil
+    }
+
+    func resolvedLocalModelSelection(from remoteModel: String?) -> (modelID: String, thinkingEffort: String?)? {
+        resolvedLocalModelSelection(from: remoteModel, in: modelOptions)
+    }
+
+    func resolvedLocalModelSelection(
+        from remoteModel: String?,
+        in options: [LocalModelOption]
+    ) -> (modelID: String, thinkingEffort: String?)? {
+        guard let raw = remoteModel?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+        let selectable = options.filter { $0.available != false && $0.selectable != false }
+        if let exact = selectable.first(where: { $0.id == raw })
+            ?? selectable.first(where: { $0.id.lowercased() == raw.lowercased() }) {
+            return (exact.id, nil)
+        }
+        let lower = raw.lowercased()
+        if lower.hasPrefix("gemini/") || lower.hasPrefix("cli/antigravity/model/") {
+            let prefixLen = lower.hasPrefix("gemini/") ? "gemini/".count : "cli/antigravity/model/".count
+            let rawSlug = String(raw.dropFirst(prefixLen))
+            let rawSlugLower = rawSlug.lowercased()
+            var baseSlug = rawSlug
+            var desiredEffort: String? = nil
+            for suffix in ["-xhigh", "-extra_high", "-extra-high", "-high", "-medium", "-low"] {
+                if rawSlugLower.hasSuffix(suffix) {
+                    baseSlug = String(rawSlug.dropLast(suffix.count))
+                    desiredEffort = normalizedRemoteEffort(String(suffix.dropFirst()))
+                    break
+                }
+            }
+            let candidates = ["cli/antigravity/model/\(rawSlug)", "cli/antigravity/model/\(baseSlug)"]
+            for candidate in candidates {
+                if let hit = selectable.first(where: { $0.id.lowercased() == candidate.lowercased() }) {
+                    return (hit.id, matchingLocalEffort(desiredEffort, for: hit))
+                }
+            }
+            return nil
+        }
+        if lower.hasPrefix("claude/") || lower.hasPrefix("cli/claude/model/") {
+            let prefixLen = lower.hasPrefix("claude/") ? "claude/".count : "cli/claude/model/".count
+            let rawSlug = String(raw.dropFirst(prefixLen))
+            let rawSlugLower = rawSlug.lowercased()
+            let strippedClaude = rawSlugLower.hasPrefix("claude-") ? String(rawSlug.dropFirst("claude-".count)) : rawSlug
+            let claudeOptions = selectable.filter { $0.id.lowercased().hasPrefix("cli/claude/model/") }
+            for candidate in ["cli/claude/model/\(rawSlug)", "cli/claude/model/\(strippedClaude)"] {
+                if let hit = claudeOptions.first(where: { $0.id.lowercased() == candidate.lowercased() }) {
+                    return (hit.id, nil)
+                }
+            }
+            let family: String? = rawSlugLower.contains("opus") ? "opus"
+                : rawSlugLower.contains("sonnet") ? "sonnet"
+                : rawSlugLower.contains("haiku") ? "haiku"
+                : nil
+            if let family, let hit = claudeOptions.first(where: { $0.id.lowercased().contains(family) }) {
+                return (hit.id, nil)
+            }
+            return nil
+        }
+        let codexCandidate = "cli/codex/model/\(raw)"
+        if let hit = selectable.first(where: { $0.id.lowercased() == codexCandidate.lowercased() }) {
+            return (hit.id, nil)
+        }
+        return nil
+    }
+
     private func resolvedLocalModel(from remoteModel: String?) -> String {
-        guard let remoteModel, !remoteModel.isEmpty else { return defaultModel }
-        if modelOptions.contains(where: { $0.id == remoteModel }) { return remoteModel }
-        return defaultModel
+        resolvedLocalModelSelection(from: remoteModel)?.modelID ?? defaultModel
     }
 
     private func cacheConversation(for task: AgentTask, agentID: String, chatID: String) {

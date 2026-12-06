@@ -566,9 +566,16 @@ export class WorkspaceAgents {
           info.request,
         );
         if (agentId) {
-          this.db
-            .prepare('UPDATE workspace_agents SET updated_at=? WHERE owner=? AND id=?')
-            .run(now, owner, agentId);
+          const turnModel = sanitizeModel(info.model);
+          if (turnModel) {
+            this.db
+              .prepare('UPDATE workspace_agents SET model=?, updated_at=? WHERE owner=? AND id=?')
+              .run(turnModel, now, owner, agentId);
+          } else {
+            this.db
+              .prepare('UPDATE workspace_agents SET updated_at=? WHERE owner=? AND id=?')
+              .run(now, owner, agentId);
+          }
         }
         this.hub.publish(owner, 'turn_started', {
           agentId,
@@ -614,9 +621,16 @@ export class WorkspaceAgents {
           .prepare('UPDATE workspace_turns SET updated_at=?, worked_for_seconds=coalesce(worked_for_seconds, ?) WHERE owner=? AND request=?')
           .run(now, worked, owner, info.request);
         if (agentId) {
-          this.db
-            .prepare('UPDATE workspace_agents SET updated_at=? WHERE owner=? AND id=?')
-            .run(now, owner, agentId);
+          const turnModel = sanitizeModel(info.model);
+          if (turnModel) {
+            this.db
+              .prepare('UPDATE workspace_agents SET model=?, updated_at=? WHERE owner=? AND id=?')
+              .run(turnModel, now, owner, agentId);
+          } else {
+            this.db
+              .prepare('UPDATE workspace_agents SET updated_at=? WHERE owner=? AND id=?')
+              .run(now, owner, agentId);
+          }
         }
         const turnRow = this.db
           .prepare(
@@ -1195,6 +1209,13 @@ export class WorkspaceAgents {
             )
             .run(nextName, nextInstructions, nextAvatar, nextActive, nextModel, Math.max(updatedAt, Number(existing.updated_at), now), owner, id);
         }
+        if (shouldApplyMeta && hasModel && nextActive && nextModel) {
+          const activeRow = this.resolveChat(owner, nextActive);
+          if (activeRow && activeRow.model !== nextModel) {
+            this.db.prepare('UPDATE workspace_chats SET model=? WHERE owner=? AND id=?').run(nextModel, owner, activeRow.id);
+            changed = true;
+          }
+        }
       }
       this.db.exec('COMMIT');
     } catch (err) {
@@ -1231,6 +1252,14 @@ export class WorkspaceAgents {
         'UPDATE workspace_agents SET name=?, instructions=?, avatar_data_url=?, model=?, updated_at=? WHERE owner=? AND id=?',
       )
       .run(name, instructions, avatarDataUrl, model, now, owner, id);
+    if (patch.model !== undefined) {
+      const targetChat =
+        (patch.chatId ? this.resolveChat(owner, patch.chatId) : null) ||
+        (existing.active_chat_id ? this.resolveChat(owner, existing.active_chat_id) : null);
+      if (targetChat && (!targetChat.agentId || targetChat.agentId === id)) {
+        this.db.prepare('UPDATE workspace_chats SET model=? WHERE owner=? AND id=?').run(model, owner, targetChat.id);
+      }
+    }
     const agent = this.buildAgentDTO(owner, id, { includeTurns: false });
     const syncSeq = this.hub.publish(owner, 'agent_upserted', {
       agentId: id,

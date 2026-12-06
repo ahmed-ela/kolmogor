@@ -52,6 +52,7 @@ final class RemoteAgentSyncTests: XCTestCase {
         private var _pagedConversations: [String: [Int: RemoteAgentConversationResponse]] = [:]
         private var _upsertedAgentIDs: [String] = []
         private var _upsertedPayloads: [(agentID: String, name: String?, avatarDataUrl: String?)] = []
+        private var _upsertedModels: [(agentID: String, model: String?)] = []
         private var _startFreshCalls: [(agentID: String, newChatID: String?)] = []
         private var _deletedAgentIDs: [String] = []
         private var _rebindCalls: [(agentID: String, chatID: String, aliasID: String)] = []
@@ -73,6 +74,7 @@ final class RemoteAgentSyncTests: XCTestCase {
 
         var upsertedAgentIDs: [String] { lock.withLock { _upsertedAgentIDs } }
         var upsertedPayloads: [(agentID: String, name: String?, avatarDataUrl: String?)] { lock.withLock { _upsertedPayloads } }
+        var upsertedModels: [(agentID: String, model: String?)] { lock.withLock { _upsertedModels } }
         var startFreshCalls: [(agentID: String, newChatID: String?)] { lock.withLock { _startFreshCalls } }
         var deletedAgentIDs: [String] { lock.withLock { _deletedAgentIDs } }
         var rebindCalls: [(agentID: String, chatID: String, aliasID: String)] { lock.withLock { _rebindCalls } }
@@ -117,6 +119,7 @@ final class RemoteAgentSyncTests: XCTestCase {
             lock.withLock {
                 _upsertedAgentIDs.append(agentID.lowercased())
                 _upsertedPayloads.append((agentID.lowercased(), payload.name, payload.avatarDataUrl))
+                _upsertedModels.append((agentID.lowercased(), payload.model))
             }
             return RemoteAgentMutationResponse(agent: nil, previousChatId: nil, activeChatId: nil, skippedDeleted: false, syncSeq: 11)
         }
@@ -1367,5 +1370,153 @@ final class RemoteAgentSyncTests: XCTestCase {
         let finalUpdate = try XCTUnwrap(transport.mirrorUpdates.last)
         XCTAssertEqual(finalUpdate.state, "completed")
         XCTAssertEqual(try XCTUnwrap(finalUpdate.workedForSeconds), 22.0, accuracy: 0.001)
+    }
+
+    @MainActor
+    func testBidirectionalModelSelectionSyncNormalizesDesktopCLIAndRemoteModels() async throws {
+        let agentID = UUID().uuidString.lowercased()
+        let chatID = UUID().uuidString.lowercased()
+        let nowMs = Int64(Date.now.timeIntervalSince1970 * 1000)
+
+        let transport = MockAgentSyncTransport(agents: [], syncSeq: 40)
+        let task = AgentTask(
+            id: chatID,
+            runtimeThreadID: chatID,
+            title: "kolmogor",
+            summary: "sync",
+            status: .completed,
+            updatedAt: Date(timeIntervalSince1970: Double(nowMs - 60_000) / 1000.0),
+            workspace: "/tmp",
+            model: LocalModelCatalog.defaultModelID,
+            entries: []
+        )
+        let state = AppState(
+            tasks: [task],
+            runtime: nil,
+            preferences: makePreferences(),
+            agentSyncTransport: transport,
+            syncedAgentLocalStore: makeTempStore(),
+            workspaceAccount: makeTestAccountController()
+        )
+        state.workspaceTabs.setAgent(
+            SavedWorkspace.Agent(id: try XCTUnwrap(UUID(uuidString: agentID)), name: "kolmogor"),
+            for: task
+        )
+
+        // 1. Pure Desktop CLI -> Remote model ID normalization
+        XCTAssertEqual(
+            state.remoteModelID(for: "cli/antigravity/model/gemini-4-neon", thinkingEffort: "xhigh"),
+            "gemini/gemini-4-neon-xhigh"
+        )
+        XCTAssertEqual(
+            state.remoteModelID(for: "cli/antigravity/model/gemini-4-neon", thinkingEffort: "extra_high"),
+            "gemini/gemini-4-neon-xhigh"
+        )
+        XCTAssertEqual(
+            state.remoteModelID(for: "cli/antigravity/model/gemini-4-neon", thinkingEffort: "medium"),
+            "gemini/gemini-4-neon-medium"
+        )
+        XCTAssertEqual(
+            state.remoteModelID(for: "cli/codex/model/gpt-6.2-astra", thinkingEffort: "high"),
+            "gpt-6.2-astra"
+        )
+        XCTAssertEqual(
+            state.remoteModelID(for: "cli/claude/model/sonnet", thinkingEffort: nil),
+            "claude/sonnet"
+        )
+
+        // 2. Pure Remote -> Desktop CLI model + thinkingEffort resolution
+        let cliCatalog: [LocalModelOption] = [
+            LocalModelOption(
+                id: "cli/antigravity/model/gemini-4-neon",
+                label: "Gemini 4 Neon",
+                detail: "Antigravity CLI",
+                highMemory: false,
+                available: true,
+                selectable: true,
+                thinkingEfforts: ["low", "medium", "high", "xhigh"],
+                defaultThinkingEffort: "high"
+            ),
+            LocalModelOption(
+                id: "cli/codex/model/gpt-6.2-astra",
+                label: "GPT-6.2 Astra",
+                detail: "Codex CLI",
+                highMemory: false,
+                available: true,
+                selectable: true
+            ),
+            LocalModelOption(
+                id: "cli/claude/model/sonnet",
+                label: "Claude Sonnet",
+                detail: "Claude Code",
+                highMemory: false,
+                available: true,
+                selectable: true
+            ),
+        ]
+        let neonXHigh = state.resolvedLocalModelSelection(from: "gemini/gemini-4-neon-xhigh", in: cliCatalog)
+        XCTAssertEqual(neonXHigh?.modelID, "cli/antigravity/model/gemini-4-neon")
+        XCTAssertEqual(neonXHigh?.thinkingEffort, "xhigh")
+
+        let astra = state.resolvedLocalModelSelection(from: "gpt-6.2-astra", in: cliCatalog)
+        XCTAssertEqual(astra?.modelID, "cli/codex/model/gpt-6.2-astra")
+
+        let sonnet = state.resolvedLocalModelSelection(from: "claude/claude-sonnet-4-6", in: cliCatalog)
+        XCTAssertEqual(sonnet?.modelID, "cli/claude/model/sonnet")
+
+        // 3. Outbound: setTaskModel on Desktop immediately pushes model to server
+        let selectableLocal = try XCTUnwrap(
+            state.modelOptions.first { $0.id != task.model && $0.available != false && $0.selectable != false }
+        )
+        XCTAssertTrue(state.setTaskModel(selectableLocal.id, taskID: chatID))
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(transport.upsertedModels.last?.agentID, agentID)
+        XCTAssertEqual(transport.upsertedModels.last?.model, selectableLocal.id)
+
+        // 4. Inbound: agent_upserted from Mobile updates Desktop's task model live
+        let alternateLocal = try XCTUnwrap(
+            state.modelOptions.first { $0.id != selectableLocal.id && $0.available != false && $0.selectable != false }
+        )
+        let mobileAgent = RemoteSyncedAgent(
+            id: agentID,
+            name: "kolmogor",
+            instructions: "",
+            avatarDataUrl: nil,
+            activeChatId: chatID,
+            activeChatAlias: nil,
+            model: alternateLocal.id,
+            deleted: false,
+            createdAt: nowMs,
+            updatedAt: nowMs + 5000,
+            activeChat: RemoteSyncedConversationSummary(
+                id: chatID,
+                aliasId: nil,
+                title: "kolmogor",
+                model: alternateLocal.id,
+                updated: 2,
+                createdAt: nowMs,
+                turnCount: 1,
+                working: false,
+                workingRequest: nil,
+                workingSource: nil,
+                lastPrompt: nil,
+                lastReply: nil,
+                turns: nil,
+                next: nil,
+                queuedCount: 0,
+                workingStartedAt: nil
+            ),
+            history: []
+        )
+        state.handleRemoteSyncFrame(.event(RemoteAgentSyncEvent(
+            seq: 41,
+            kind: "agent_upserted",
+            agentId: agentID,
+            chatId: chatID,
+            request: nil,
+            originClientId: "web-phone-1",
+            payload: .agentUpserted(mobileAgent)
+        )))
+        XCTAssertEqual(state.tasks.first?.model, alternateLocal.id)
     }
 }
