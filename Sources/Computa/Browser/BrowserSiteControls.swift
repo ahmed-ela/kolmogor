@@ -68,10 +68,6 @@ struct BrowserSiteDocument: Equatable {
     ]
 }
 
-// TODO(browser-cookies): In a future enhancement, detect cookie-consent / CMP overlays
-// (e.g. IAB TCF / CCPA vendor walls such as monkeytype.com's consent dialog) and surface
-// an unobtrusive indicator or auto-reject / quick per-site cookie toggle in this leading
-// URL-bar site menu.
 enum BrowserCookiePolicy: String, CaseIterable, Sendable, Equatable, Identifiable {
     case blockThirdParty = "block_third_party"
     case blockAll = "block_all"
@@ -109,7 +105,7 @@ enum BrowserCookiePolicy: String, CaseIterable, Sendable, Equatable, Identifiabl
 }
 
 enum BrowserCookieRules {
-    static let ruleListIdentifier = "com.ahmedelamin.Kolmogor.HumanCookiePolicy.v1"
+    static let ruleListIdentifier = "com.ahmedelamin.Kolmogor.HumanCookiePolicy.v2"
 
     static func normalizedHost(_ raw: String) -> String? {
         var host = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -139,7 +135,8 @@ enum BrowserCookieRules {
         return ["^https?://\(escaped)[:/]"]
     }
 
-    static func encodedRuleList(policies: [String: BrowserCookiePolicy]) -> String {
+    static func encodedRuleList(policies: [String: BrowserCookiePolicy],
+                                cookieBannerOptOutHosts: Set<String> = []) -> String {
         var allowAllHosts: [String] = []
         var blockAllHosts: [String] = []
         for (rawHost, policy) in policies {
@@ -178,6 +175,24 @@ enum BrowserCookieRules {
             ])
         }
 
+        let bannerOptOutPatterns = cookieBannerOptOutHosts
+            .compactMap(normalizedHost)
+            .sorted()
+            .flatMap(topURLPatterns(for:))
+        for cmpFilter in BrowserCookieConsentBlocker.thirdPartyCMPURLFilters {
+            var cmpTrigger: [String: Any] = [
+                "url-filter": cmpFilter,
+                "load-type": ["third-party"]
+            ]
+            if !bannerOptOutPatterns.isEmpty {
+                cmpTrigger["unless-top-url"] = bannerOptOutPatterns
+            }
+            rules.append([
+                "trigger": cmpTrigger,
+                "action": ["type": "block"]
+            ])
+        }
+
         guard let data = try? JSONSerialization.data(withJSONObject: rules, options: [.sortedKeys]),
               let encoded = String(data: data, encoding: .utf8) else {
             return "[{\"action\":{\"type\":\"block-cookies\"},\"trigger\":{\"load-type\":[\"third-party\"],\"url-filter\":\".*\"}}]"
@@ -209,7 +224,11 @@ struct BrowserSiteButton: View {
     var body: some View {
         if allowed(), let site = session.siteDocument(tabID: tab.id) {
             let cookiePolicy = session.cookiePolicy(for: site.host)
-            let hasCustomCookiePolicy = cookiePolicy != .defaultPolicy
+            let blocksBanners = session.blocksCookieBanners(for: site.host)
+            let hasCustomCookiePolicy = cookiePolicy != .defaultPolicy || !blocksBanners
+            let bannerSuffix = !blocksBanners
+                ? " · Cookie banners allowed"
+                : (tab.dismissedCookieBannerCount > 0 ? " · Cookie banner dismissed" : "")
             Button { if allowed() { open.toggle() } } label: {
                 Image(systemName: "slider.horizontal.3")
                     .font(.system(size: 13, weight: .medium))
@@ -219,7 +238,7 @@ struct BrowserSiteButton: View {
             }
             .buttonStyle(.plain)
             .focused($focused)
-            .help("Site information and settings — \(cookiePolicy.shortStatus)")
+            .help("Site information and settings — \(cookiePolicy.shortStatus)\(bannerSuffix)")
             .accessibilityLabel("Site information for " + site.authority)
             .accessibilityIdentifier("browser-site-info")
             .popover(isPresented: $open) {
@@ -245,6 +264,7 @@ struct BrowserSitePanel: View {
 
     var body: some View {
         let cookiePolicy = session.cookiePolicy(for: site.host)
+        let blocksBanners = session.blocksCookieBanners(for: site.host)
         VStack(alignment: .leading, spacing: 12) {
             Text(site.authority).font(.headline).lineLimit(2)
             Divider()
@@ -273,6 +293,30 @@ struct BrowserSitePanel: View {
                     }
                     .pickerStyle(.menu)
                     Text(cookiePolicy.detail).font(.caption).foregroundStyle(.secondary)
+                    Toggle("Block cookie banners", isOn: Binding(
+                        get: { session.blocksCookieBanners(for: site.host) },
+                        set: { enabled in
+                            guard allowed(), enabled != session.blocksCookieBanners(for: site.host) else { return }
+                            session.setBlocksCookieBanners(enabled, for: site)
+                            cookiePolicyChanged = true
+                            clearStatusMessage = nil
+                        }
+                    ))
+                    Text(blocksBanners
+                         ? "Blocks and auto-rejects cookie consent popups on this site."
+                         : "Cookie consent popups are allowed to show on this site.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    if tab.dismissedCookieBannerCount > 0 {
+                        Label(
+                            tab.dismissedCookieBannerCount == 1
+                                ? "Dismissed cookie banner on this page."
+                                : "Dismissed \(tab.dismissedCookieBannerCount) cookie banners on this page.",
+                            systemImage: "checkmark.shield"
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    }
                     if cookiePolicyChanged {
                         Button("Reload page to apply") {
                             guard allowed() else { return }
@@ -309,6 +353,7 @@ struct BrowserSitePanel: View {
                 case .settings:
                     Text("Site settings").bold()
                     LabeledContent("Cookies", value: cookiePolicy.shortStatus)
+                    LabeledContent("Cookie banners", value: blocksBanners ? "Auto-rejected" : "Allowed")
                     Button("Manage cookies and site data") { self.section = .data }
                         .buttonStyle(.link)
                         .font(.caption)
