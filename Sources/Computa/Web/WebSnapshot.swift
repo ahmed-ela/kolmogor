@@ -63,7 +63,7 @@ struct WebUISnapshot: Codable, Equatable, Sendable {
     let primaryBrowserID: String?
     let isBrowserExpanded: Bool
     let selectedTaskID: String?
-    let selectedEntryID: String?
+    var selectedEntryID: String?
     let selectedAgentProfile: SavedWorkspace.Agent?
     let selectedMemory: AgentMemorySnapshot?
     let memoryNotice: String?
@@ -526,5 +526,66 @@ private extension PermissionGrant {
         case .granted: "Granted"
         case .notGranted: "Not granted"
         }
+    }
+}
+
+/// Incremental diff between two consecutive `WebUISnapshot`s when only the selected task's
+/// metadata or trailing entries changed (tool calls, reasoning steps, turn status changes).
+/// Avoids re-encoding and XPC-bridging hundreds of unchanged historical entries on every event.
+struct WebSnapshotPatch: Codable, Equatable, Sendable {
+    let baseRevision: UInt64
+    let revision: UInt64
+    let selectedEntryID: String?
+    let nativeSidebarControls: Bool
+    let taskIndex: Int
+    let taskID: String
+    let taskWithoutEntries: WebTaskSnapshot
+    let prefixCount: Int
+    let tailEntries: [WebEntrySnapshot]
+
+    static func make(from previous: WebUISnapshot, to current: WebUISnapshot) -> WebSnapshotPatch? {
+        guard previous.revision > 0, current.revision > previous.revision,
+              previous.selectedTaskID == current.selectedTaskID,
+              let selectedID = current.selectedTaskID,
+              previous.tasks.count == current.tasks.count,
+              let idx = current.tasks.firstIndex(where: { $0.id == selectedID }),
+              previous.tasks[idx].id == selectedID else { return nil }
+
+        let prevEntries = previous.tasks[idx].entries
+        let nextEntries = current.tasks[idx].entries
+        let limit = min(prevEntries.count, nextEntries.count)
+        var prefixCount = 0
+        while prefixCount < limit && prevEntries[prefixCount] == nextEntries[prefixCount] {
+            prefixCount &+= 1
+        }
+        guard prefixCount >= 4 else { return nil }
+
+        // Mathematically verify no other top-level field or non-selected task changed.
+        var prevNormalized = previous
+        var nextNormalized = current
+        prevNormalized.revision = 0
+        nextNormalized.revision = 0
+        prevNormalized.selectedEntryID = nil
+        nextNormalized.selectedEntryID = nil
+        prevNormalized.nativeSidebarControls = false
+        nextNormalized.nativeSidebarControls = false
+        prevNormalized.tasks[idx].entries = []
+        nextNormalized.tasks[idx] = prevNormalized.tasks[idx]
+        guard prevNormalized == nextNormalized else { return nil }
+
+        var taskMeta = current.tasks[idx]
+        taskMeta.entries = []
+        let tail = prefixCount < nextEntries.count ? Array(nextEntries[prefixCount...]) : []
+        return WebSnapshotPatch(
+            baseRevision: previous.revision,
+            revision: current.revision,
+            selectedEntryID: current.selectedEntryID,
+            nativeSidebarControls: current.nativeSidebarControls,
+            taskIndex: idx,
+            taskID: selectedID,
+            taskWithoutEntries: taskMeta,
+            prefixCount: prefixCount,
+            tailEntries: tail
+        )
     }
 }

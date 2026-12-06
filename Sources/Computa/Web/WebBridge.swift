@@ -28,6 +28,7 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKScriptMessageHandlerW
     private let windowTabs: WorkspaceTabs
     private weak var webView: WKWebView?
     private var latestSnapshot: WebUISnapshot?
+    private var lastDeliveredSnapshot: WebUISnapshot?
     private var nextRevision: UInt64 = 0
     private var replySubscription: AnyCancellable?
     private var dictationLevelSubscription: AnyCancellable?
@@ -328,6 +329,7 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKScriptMessageHandlerW
             state.windowHosting.beginTabDrag(tab, from: windowTabs, sidebar: webView)
         case "ready":
             pageIsReady = true
+            lastDeliveredSnapshot = nil
             if let webView {
                 Self.diagnostic("client ready frame=\(webView.frame) bounds=\(webView.bounds) safeArea=\(webView.safeAreaInsets)")
             }
@@ -952,6 +954,33 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKScriptMessageHandlerW
         snapshot.revision = nextRevision
         snapshot.nativeSidebarControls = webView.window?.styleMask.contains(.titled) == true
         do {
+            if let previous = lastDeliveredSnapshot,
+               let patch = WebSnapshotPatch.make(from: previous, to: snapshot) {
+                let data = try JSONEncoder().encode(patch)
+                inFlight = true
+                webView.callAsyncJavaScript(
+                    "return window.__localCodexPatchState?.(JSON.parse(json)) === true",
+                    arguments: ["json": String(decoding: data, as: UTF8.self)],
+                    in: nil,
+                    in: .page
+                ) { [weak self] result in
+                    guard let self else { return }
+                    self.inFlight = false
+                    if (try? result.get()) as? Bool == true {
+                        self.lastDeliveredSnapshot = snapshot
+                    } else {
+                        self.lastDeliveredSnapshot = nil
+                        self.fullPending = true
+                    }
+                    self.pump()
+                    guard Self.diagnosticsEnabled else { return }
+                    if case .failure(let error) = result {
+                        let value = error as NSError
+                        Self.diagnostic("patch failed domain=\(value.domain) code=\(value.code)")
+                    }
+                }
+                return
+            }
             let data = try JSONEncoder().encode(snapshot)
             inFlight = true
             webView.callAsyncJavaScript(
@@ -962,6 +991,11 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKScriptMessageHandlerW
             ) { [weak self] result in
                 guard let self else { return }
                 self.inFlight = false
+                if case .success = result {
+                    self.lastDeliveredSnapshot = snapshot
+                } else {
+                    self.lastDeliveredSnapshot = nil
+                }
                 self.pump()
                 guard Self.diagnosticsEnabled else { return }
                 switch result {

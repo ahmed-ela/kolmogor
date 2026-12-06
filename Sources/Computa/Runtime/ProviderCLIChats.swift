@@ -10,6 +10,10 @@ actor ProviderCLIChats {
         var crashTools: [String: TimelineEntry]? = nil
         var replayPromptDigest: String? = nil
     }
+    private struct CrashToolsSidecar: Codable {
+        let turnID: String
+        let tools: [String: TimelineEntry]
+    }
     struct ToolFlags: Equatable {
         let browser: Bool
         let workspaceBrowser: Bool
@@ -70,6 +74,31 @@ actor ProviderCLIChats {
     struct RecoveryReplay {
         var user = "", collecting = false, uncertain = true, possibleAnswer = false
         var statuses: [String: String] = [:]
+        mutating func observe(_ update: SIMDJSONScanner.ACPUpdateKind) {
+            switch update {
+            case .userMessageChunk(let text):
+                if !collecting { user = ""; statuses = [:]; uncertain = false; possibleAnswer = false }
+                collecting = true
+                guard let text, text.utf8.count <= 262144 - user.utf8.count else { uncertain = true; return }
+                user += text
+                return
+            case .ignorable:
+                collecting = false
+            case .agentMessageChunk, .agentMessageChunkNonText:
+                collecting = false
+                possibleAnswer = true
+            case .toolCall(let isUpdate, let id, _, let status):
+                collecting = false
+                guard !id.isEmpty, id.utf8.count <= 512,
+                      statuses[id] != nil || statuses.count < 512 else { uncertain = true; return }
+                if !isUpdate, statuses[id] == nil { possibleAnswer = false }
+                if let status { statuses[id] = status }
+                else if statuses[id] == nil { statuses[id] = "unknown" }
+            case .other:
+                collecting = false
+                uncertain = true
+            }
+        }
         mutating func observe(_ update: [String: Any]) {
             let kind = update["sessionUpdate"] as? String
             if kind == "user_message_chunk" {
@@ -168,6 +197,33 @@ actor ProviderCLIChats {
         records[record.task.id] = record
     }
 
+    private func crashToolsSidecarURL(for id: String) -> URL? {
+        guard UUID(uuidString: id) != nil else { return nil }
+        return root.appendingPathComponent(id + ".crashtools.json")
+    }
+
+    private func saveCrashToolsSidecar(_ tools: [String: TimelineEntry], taskID id: String, turnID: String) throws {
+        guard let url = crashToolsSidecarURL(for: id) else { return }
+        let fm = FileManager.default
+        try fm.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let data = try JSONEncoder().encode(CrashToolsSidecar(turnID: turnID, tools: tools))
+        try data.write(to: url, options: .atomic)
+        records[id]?.crashTools = tools
+    }
+
+    private func removeCrashToolsSidecar(for id: String) {
+        guard let url = crashToolsSidecarURL(for: id) else { return }
+        try? FileManager.default.removeItem(at: url)
+    }
+
+    private func loadCrashToolsSidecar(for id: String, turnID: String) -> [String: TimelineEntry]? {
+        guard let url = crashToolsSidecarURL(for: id),
+              let data = try? Data(contentsOf: url),
+              let sidecar = try? JSONDecoder().decode(CrashToolsSidecar.self, from: data),
+              sidecar.turnID == turnID else { return nil }
+        return sidecar.tools
+    }
+
     private static func artifactDirectory(provider: ProviderCLI, session: String) -> String? {
         guard provider == .antigravity, UUID(uuidString: session) != nil,
               !session.contains("/"), !session.contains("\\"), !session.contains("..") else { return nil }
@@ -194,6 +250,9 @@ actor ProviderCLIChats {
                     row.task.status = .waiting
                     row.task.restartInterruptedTurnID = turn
                     row.task.restartRequiresReceipt = true
+                    if let sidecarTools = loadCrashToolsSidecar(for: row.task.id, turnID: turn) {
+                        row.crashTools = sidecarTools
+                    }
                     row.task.entries += (row.crashTools ?? [:]).values.sorted { $0.timestamp < $1.timestamp }
                 } else {
                     row.task.status = .failed
@@ -554,6 +613,7 @@ actor ProviderCLIChats {
         task.updatedAt = .now
         let entryBody = image == nil ? prompt : prompt + "\n[Image]"
         task.entries.append(.init(kind: .user, title: "You", body: entryBody, turnID: turnID))
+        removeCrashToolsSidecar(for: id)
         try save(Record(task: task, session: session, defaultThinkingEffort: observedDefault, appliedThinkingEffort: thinkingEffort,
             replayPromptDigest: AgentMemorySnapshot.turnContext.map { AgentRestartStore.digest(prompt + $0) }))
         active[id]?.session = session
@@ -860,6 +920,7 @@ actor ProviderCLIChats {
             directories.removeValue(forKey: id)
             if UUID(uuidString: id) != nil {
                 try? FileManager.default.removeItem(at: root.appendingPathComponent(id + ".json"))
+                removeCrashToolsSidecar(for: id)
             }
             return false
         }
@@ -876,7 +937,10 @@ actor ProviderCLIChats {
         row.task.entries.append(entry)
         let cleanup = issues.isEmpty ? nil : TimelineEntry(kind: .system, title: "Browser cleanup unconfirmed", body: issues.joined(separator: " "))
         if let cleanup { row.task.entries.append(cleanup) }
-        do { try save(row) }
+        do {
+            try save(row)
+            removeCrashToolsSidecar(for: id)
+        }
         catch {
             if eligibleForWarm { await current.browser?.close() }
             publish(.timelineEntryAppended(taskID: id, entry: .init(kind: .system, title: "CLI transcript could not be saved", body: error.localizedDescription)))
@@ -1013,17 +1077,16 @@ actor ProviderCLIChats {
     }
 
     private func receive(_ data: Data, id: String, turn: String) async {
-        guard let current = active[id], current.id == turn, let conn = current.connection,
-              let msg = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let method = msg["method"] as? String else { return }
-        let params = msg["params"] as? [String: Any] ?? [:]
-        let owned = current.acceptingUpdates && current.session != nil && params["sessionId"] as? String == current.session
-        if current.replay != nil, msg["id"] == nil, method == "session/update", params["sessionId"] as? String == current.session,
-           let update = params["update"] as? [String: Any] {
-            active[id]?.replay?.observe(update)
+        guard let current = active[id], current.id == turn, let conn = current.connection else { return }
+        switch SIMDJSONScanner.parseACPMessage(data) {
+        case .invalid, .otherNotification, .sessionUpdateMissingOrMalformed:
             return
-        }
-        if let rpcID = msg["id"] {
+        case .requestWithID:
+            guard let msg = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let method = msg["method"] as? String,
+                  let rpcID = msg["id"] else { return }
+            let params = msg["params"] as? [String: Any] ?? [:]
+            let owned = current.acceptingUpdates && current.session != nil && params["sessionId"] as? String == current.session
             guard method == "session/request_permission", owned, let choices = params["options"] as? [[String: Any]],
                   let rawID = try? JSONSerialization.data(withJSONObject: rpcID, options: .fragmentsAllowed) else {
                 if let reply = try? JSONSerialization.data(withJSONObject: ["jsonrpc": "2.0", "id": rpcID, "error": ["code": -32601, "message": "Unsupported client operation"]]) { try? await conn.send(reply) }
@@ -1039,55 +1102,59 @@ actor ProviderCLIChats {
             let title = call?["title"] as? String ?? "CLI tool request"
             let details = call?["rawInput"].flatMap { try? JSONSerialization.data(withJSONObject: $0, options: [.prettyPrinted, .fragmentsAllowed]) }
             publish(.approvalRequested(.init(id: key, taskID: id, kind: call?["kind"] as? String == "edit" ? .fileChange : .command,
-                title: title, summary: title, details: details.flatMap {String(data: $0, encoding: .utf8)} ?? title)))
+                title: title, summary: title, details: details.flatMap { String(data: $0, encoding: .utf8) } ?? title)))
             return
+        case .sessionUpdate(let sessionID, let update):
+            if current.replay != nil, sessionID == current.session {
+                active[id]?.replay?.observe(update)
+                return
+            }
+            guard current.acceptingUpdates, current.session != nil, sessionID == current.session else { return }
+            switch update {
+            case .toolCall(_, let toolID, let rawTitle, let rawStatus):
+                let previous = current.tools[toolID]
+                let title = rawTitle ?? previous?.title ?? "CLI tool"
+                let status: ToolRunStatus = switch rawStatus {
+                case "failed": .failed
+                case "completed": .succeeded
+                default: previous?.toolEvent?.status ?? .running
+                }
+                let abortedByRestart = status == .failed
+                    && current.restartCancellation != nil
+                    && (current.inFlightAtRestart.contains(toolID) || previous == nil || previous?.toolEvent?.status == .running)
+                if abortedByRestart {
+                    active[id]?.failedDuringRestartCancel = true
+                }
+                let settledFailure: Bool? = switch status {
+                case .failed:
+                    abortedByRestart ? nil : (previous?.toolEvent?.status == .failed ? previous?.toolEvent?.recordedSettledFailure : true)
+                default:
+                    nil
+                }
+                let entry = TimelineEntry(id: previous?.id ?? UUID().uuidString, kind: .tool, title: title,
+                    body: title, timestamp: previous?.timestamp ?? .now,
+                    toolEvent: .init(name: "providerTool", summary: title, status: status, input: "", output: nil, duration: nil,
+                        recordedSettledFailure: settledFailure),
+                    turnID: turn)
+                active[id]?.tools[toolID] = entry
+                if active[id]?.crashReceipt != nil {
+                    do {
+                        try active[id]?.checkpoint?.retire()
+                        active[id]?.checkpoint = nil
+                        if records[id] != nil, let tools = active[id]?.tools, tools.count <= 512 {
+                            try saveCrashToolsSidecar(tools, taskID: id, turnID: turn)
+                            checkpointIfSettled(id)
+                        } else { try stopCheckpoint(id) }
+                    } catch { try? stopCheckpoint(id) }
+                }
+                publish(.timelineEntryAppended(taskID: id, entry: entry))
+            case .agentMessageChunk(let text):
+                active[id]?.answer.append(text)
+                publish(.assistantMessageDelta(taskID: id, itemID: current.item, delta: text))
+            case .agentMessageChunkNonText, .userMessageChunk, .ignorable, .other:
+                return
+            }
         }
-        guard method == "session/update", owned, let u = params["update"] as? [String: Any] else { return }
-        if ["tool_call", "tool_call_update"].contains(u["sessionUpdate"] as? String ?? ""),
-           let toolID = u["toolCallId"] as? String, !toolID.isEmpty {
-            let previous = current.tools[toolID]
-            let title = u["title"] as? String ?? previous?.title ?? "CLI tool"
-            let status: ToolRunStatus = switch u["status"] as? String {
-            case "failed": .failed
-            case "completed": .succeeded
-            default: previous?.toolEvent?.status ?? .running
-            }
-            let abortedByRestart = status == .failed
-                && current.restartCancellation != nil
-                && (current.inFlightAtRestart.contains(toolID) || previous == nil || previous?.toolEvent?.status == .running)
-            if abortedByRestart {
-                active[id]?.failedDuringRestartCancel = true
-            }
-            let settledFailure: Bool? = switch status {
-            case .failed:
-                abortedByRestart ? nil : (previous?.toolEvent?.status == .failed ? previous?.toolEvent?.recordedSettledFailure : true)
-            default:
-                nil
-            }
-            let entry = TimelineEntry(id: previous?.id ?? UUID().uuidString, kind: .tool, title: title,
-                body: title, timestamp: previous?.timestamp ?? .now,
-                toolEvent: .init(name: "providerTool", summary: title, status: status, input: "", output: nil, duration: nil,
-                    recordedSettledFailure: settledFailure),
-                turnID: turn)
-            active[id]?.tools[toolID] = entry
-            if active[id]?.crashReceipt != nil {
-                do {
-                    try active[id]?.checkpoint?.retire()
-                    active[id]?.checkpoint = nil
-                    if var row = records[id], let tools = active[id]?.tools, tools.count <= 512 {
-                        row.crashTools = tools
-                        try save(row)
-                        checkpointIfSettled(id)
-                    } else { try stopCheckpoint(id) }
-                } catch { try? stopCheckpoint(id) }
-            }
-            publish(.timelineEntryAppended(taskID: id, entry: entry))
-            return
-        }
-        guard u["sessionUpdate"] as? String == "agent_message_chunk", let content = u["content"] as? [String: Any],
-              content["type"] as? String == "text", let text = content["text"] as? String else { return }
-        active[id]?.answer.append(text)
-        publish(.assistantMessageDelta(taskID: id, itemID: current.item, delta: text))
     }
 
     func approve(_ key: String, _ allowed: Bool) async throws {
@@ -1127,6 +1194,7 @@ actor ProviderCLIChats {
         directories.removeValue(forKey: id)
         if UUID(uuidString: id) != nil {
             try? FileManager.default.removeItem(at: root.appendingPathComponent(id + ".json"))
+            removeCrashToolsSidecar(for: id)
         }
         if !preserveInFlightTurn {
             deletedTaskIDs.remove(id)
