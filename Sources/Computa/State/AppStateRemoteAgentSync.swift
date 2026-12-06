@@ -259,7 +259,8 @@ extension AppState {
             if remoteMatch?.deleted == true { continue }
 
             let localAvatar = profile?.avatarFile.flatMap { encodeAvatarDataURL(filename: $0) }
-            let missingAvatarOnServer = localAvatar != nil && remoteMatch?.avatarDataUrl != localAvatar
+            let remoteHasAvatar = remoteMatch?.avatarDataUrl?.isEmpty == false
+            let missingAvatarOnServer = localAvatar != nil && !remoteHasAvatar
             let missingProfileMeta = profile.map { p in
                 remoteMatch?.name != p.name
                     || (!p.instructions.isEmpty && remoteMatch?.instructions != p.instructions)
@@ -273,12 +274,13 @@ extension AppState {
                 || missingProfileMeta
 
             if needsAgentPush {
-                let payload = makeAgentUpsertPayload(for: task, profile: profile, identity: identity, includeAvatar: true)
+                let includeAvatar = !remoteHasAvatar || remoteMatch == nil
+                let payload = makeAgentUpsertPayload(for: task, profile: profile, identity: identity, includeAvatar: includeAvatar)
                 if (try? await transport.upsertAgent(agentID: identity.agentID, payload: payload)) != nil {
-                    syncedRemoteProfileAgentIDs.insert(identity.agentID)
+                    syncedRemoteProfileAgentIDs.insert(identity.agentID.lowercased())
                 }
             } else {
-                syncedRemoteProfileAgentIDs.insert(identity.agentID)
+                syncedRemoteProfileAgentIDs.insert(identity.agentID.lowercased())
             }
 
             // Backfill any completed local turns not yet present on the server (chunked cleanly).
@@ -588,6 +590,7 @@ extension AppState {
         // Never wipe a local Mac custom avatar just because a remote snapshot hasn't received it yet
         // (e.g., created on server via mirrorTurnStart before the avatar PNG uploaded).
         if let avatarDataUrl = remote.avatarDataUrl, !avatarDataUrl.isEmpty {
+            syncedRemoteProfileAgentIDs.insert(lowerAgent)
             let currentDataUrl = profile.avatarFile.flatMap { encodeAvatarDataURL(filename: $0) }
             if currentDataUrl != avatarDataUrl {
                 Task { @MainActor [weak self] in

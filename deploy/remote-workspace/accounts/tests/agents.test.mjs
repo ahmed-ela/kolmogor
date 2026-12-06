@@ -6,6 +6,14 @@ import { once } from 'node:events';
 import { WebSocket } from 'ws';
 import { Accounts, workspaceFor } from '../identity.mjs';
 import { accountServer } from '../server.mjs';
+import {
+  MAX_AVATAR_BYTES,
+  computeSquareCrop,
+  chooseAvatarDimension,
+  isSupportedImageFile,
+  isValidAvatarDataUrl,
+  normalizeAvatarFile,
+} from '../web/avatar.js';
 
 const origin = 'https://accounts.example.invalid';
 const host = new URL(origin).host;
@@ -535,4 +543,114 @@ test('server restart leaves active mac-mirrored turns working and completion cle
   assert.equal(completedRow.state, 'completed');
   assert.equal(completedRow.reply, 'Finished cleanly on Mac');
   assert.equal(completedRow.error, null, 'Completing a mirrored turn must clear any stale error');
+});
+
+test('mobile avatar helpers crop, compress under 256 KB, and reject invalid files', async () => {
+  assert.deepEqual(computeSquareCrop(4032, 3024), { sx: 504, sy: 0, side: 3024 });
+  assert.deepEqual(computeSquareCrop(1080, 1920), { sx: 0, sy: 420, side: 1080 });
+  assert.equal(chooseAvatarDimension(3024), 256);
+  assert.equal(chooseAvatarDimension(96), 96);
+
+  assert.equal(isSupportedImageFile({ name: 'IMG_001.HEIC', type: '' }), true);
+  assert.equal(isSupportedImageFile({ name: 'avatar.png', type: 'image/png' }), true);
+  assert.equal(isSupportedImageFile({ name: 'notes.txt', type: 'text/plain' }), false);
+
+  const smallPng = 'data:image/png;base64,' + Buffer.from('tiny-png').toString('base64');
+  const hugePng = 'data:image/png;base64,' + 'A'.repeat(MAX_AVATAR_BYTES + 100);
+  const compactJpeg = 'data:image/jpeg;base64,' + Buffer.from('compact-jpeg').toString('base64');
+  assert.equal(isValidAvatarDataUrl(smallPng), true);
+  assert.equal(isValidAvatarDataUrl(hugePng), false);
+
+  // Prefers 256x256 PNG when it fits
+  let closed = false;
+  const attempts1 = [];
+  const pngOut = await normalizeAvatarFile(
+    { name: 'photo.jpg', type: 'image/jpeg', size: 120_000 },
+    {
+      decode: async () => ({ source: 'bmp', width: 800, height: 600, close: () => { closed = true; } }),
+      encodeCanvas: (_src, crop, size, mime, quality) => {
+        attempts1.push({ crop, size, mime, quality });
+        return smallPng;
+      },
+    },
+  );
+  assert.equal(pngOut, smallPng);
+  assert.equal(closed, true);
+  assert.deepEqual(attempts1, [{ crop: { sx: 100, sy: 0, side: 600 }, size: 256, mime: 'image/png', quality: undefined }]);
+
+  // Falls back cleanly to JPEG when PNG exceeds 256 KB
+  const attempts2 = [];
+  const jpegOut = await normalizeAvatarFile(
+    { name: 'noisy.heic', type: 'image/heic', size: 4_000_000 },
+    {
+      decode: async () => ({ source: 'bmp', width: 4032, height: 3024, close: () => {} }),
+      encodeCanvas: (_src, _crop, size, mime, quality) => {
+        attempts2.push({ size, mime, quality });
+        return mime === 'image/jpeg' ? compactJpeg : hugePng;
+      },
+    },
+  );
+  assert.equal(jpegOut, compactJpeg);
+  assert.equal(attempts2.at(-1).mime, 'image/jpeg');
+
+  await assert.rejects(
+    () => normalizeAvatarFile({ name: 'doc.pdf', type: 'application/pdf', size: 1000 }),
+    /PNG, JPEG, HEIC, WebP, GIF, or SVG/i,
+  );
+  await assert.rejects(
+    () => normalizeAvatarFile({ name: 'huge.png', type: 'image/png', size: 20 * 1024 * 1024 }),
+    /15 MB/i,
+  );
+});
+
+test('mobile PFP create, update, removal propagate over SSE and mobile UI serves avatar controls', async (t) => {
+  const { api, request, signIn, openSSE } = await fixture(t);
+  const cookie = await signIn('mobile-pfp');
+  const sse = openSSE(cookie);
+  await sse.ready;
+  t.after(() => sse.close());
+
+  const png1 = 'data:image/png;base64,' + Buffer.from('mobile-pfp-1').toString('base64');
+  const png2 = 'data:image/png;base64,' + Buffer.from('mobile-pfp-2').toString('base64');
+
+  // 1. Create agent with initial PFP from phone
+  const created = await api(cookie, '/api/agents', {
+    method: 'POST',
+    jsonBody: { name: 'Photo Agent', avatarDataUrl: png1, clientId: 'web-phone-1' },
+  });
+  assert.equal(created.status, 201);
+  assert.equal(created.json.agent.avatarDataUrl, png1);
+  const agentId = created.json.agent.id;
+
+  // 2. Replace PFP via PATCH -> SSE emits agent_upserted with png2
+  const updated = await api(cookie, `/api/agents/${agentId}`, {
+    method: 'PATCH',
+    jsonBody: { avatarDataUrl: png2, clientId: 'web-phone-1' },
+  });
+  assert.equal(updated.status, 200);
+  assert.equal(updated.json.agent.avatarDataUrl, png2);
+  const upEv = await sse.waitFor(
+    (e) => e.event === 'sync' && e.data.kind === 'agent_upserted' && e.data.agentId === agentId && e.data.payload.agent.avatarDataUrl === png2,
+  );
+  assert.equal(upEv.data.payload.agent.avatarDataUrl, png2);
+
+  // 3. Remove PFP via PATCH { avatarDataUrl: null } -> SSE emits agent_upserted with null
+  const removed = await api(cookie, `/api/agents/${agentId}`, {
+    method: 'PATCH',
+    jsonBody: { avatarDataUrl: null, clientId: 'web-phone-1' },
+  });
+  assert.equal(removed.status, 200);
+  assert.equal(removed.json.agent.avatarDataUrl, null);
+  const rmEv = await sse.waitFor(
+    (e) => e.event === 'sync' && e.data.kind === 'agent_upserted' && e.data.agentId === agentId && e.data.payload.agent.avatarDataUrl === null,
+  );
+  assert.equal(rmEv.data.payload.agent.avatarDataUrl, null);
+
+  // 4. Mobile UI HTML exposes PFP picker & remove controls in both New Agent and Agent Settings dialogs
+  const html = await request('/', { headers: { cookie, 'user-agent': 'KolmogorIOS/1.0' } });
+  assert.equal(html.status, 200);
+  assert.match(html.body, /id="new-agent-avatar-file"/);
+  assert.match(html.body, /id="agent-avatar-file"/);
+  assert.match(html.body, /id="agent-avatar-remove"/);
+  assert.match(html.body, /id="draft-agent-avatar"/);
 });

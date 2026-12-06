@@ -973,4 +973,116 @@ final class RemoteAgentSyncTests: XCTestCase {
         XCTAssertTrue(workspaceErrors.isEmpty, "Must not stack stale Mac server-restart Workspace error cards onto local Mac chat")
         XCTAssertEqual(updated.status, .running, "Reconcile must not overwrite an actively running local Mac task with stale interrupted state")
     }
+
+    @MainActor
+    func testMobileAvatarUpdateSurvivesReconcileAndMobileRemovalDeletesLocalAvatar() async throws {
+        // 1x1 red PNG and 1x1 blue PNG
+        let pngRed = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+        let pngBlue = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPj/HwADBwIAMCbHYQAAAABJRU5ErkJggg=="
+
+        let avatarDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("MobileAvatarSyncTests-\(UUID().uuidString)", isDirectory: true)
+        let avatarStore = AgentAvatarStore(directory: avatarDir)
+        let oldLocalFile = try await avatarStore.saveImage(fromBase64: pngRed)
+
+        let agentUUID = UUID()
+        let agentID = agentUUID.uuidString.lowercased()
+        let chatID = UUID().uuidString.lowercased()
+
+        let localTask = AgentTask(
+            id: chatID,
+            runtimeThreadID: chatID,
+            title: "Photo Agent",
+            summary: "Hello",
+            status: .completed,
+            updatedAt: .now,
+            workspace: "/tmp",
+            model: "gpt-5.4",
+            entries: [
+                TimelineEntry(id: UUID().uuidString, kind: .user, title: "You", body: "Hello"),
+                TimelineEntry(id: UUID().uuidString, kind: .assistant, title: "Kolmogor", body: "Hi"),
+            ]
+        )
+
+        let remoteWithNewAvatar = RemoteSyncedAgent(
+            id: agentID,
+            name: "Photo Agent",
+            instructions: "",
+            avatarDataUrl: pngBlue,
+            activeChatId: chatID,
+            activeChatAlias: nil,
+            model: "gpt-5.4",
+            deleted: false,
+            createdAt: 1000,
+            updatedAt: 5000,
+            activeChat: RemoteSyncedConversationSummary(
+                id: chatID,
+                aliasId: nil,
+                title: "Photo Agent",
+                model: "gpt-5.4",
+                updated: 2,
+                createdAt: 1000,
+                turnCount: 1,
+                working: false,
+                workingRequest: nil,
+                workingSource: nil,
+                lastPrompt: "Hello",
+                lastReply: "Hi",
+                turns: [],
+                next: nil
+            ),
+            history: []
+        )
+
+        let transport = MockAgentSyncTransport(agents: [remoteWithNewAvatar], syncSeq: 10)
+        let state = AppState(
+            tasks: [localTask],
+            runtime: nil,
+            preferences: makePreferences(),
+            agentSyncTransport: transport,
+            syncedAgentLocalStore: makeTempStore(),
+            workspaceAccount: makeTestAccountController(),
+            agentAvatarStore: avatarStore
+        )
+        state.workspaceTabs.setAgent(
+            SavedWorkspace.Agent(id: agentUUID, name: "Photo Agent", instructions: "", avatarFile: oldLocalFile),
+            for: localTask
+        )
+
+        // 1. Reconcile downloads Mobile's new blue PFP and must NOT push Mac's stale red PFP back over it.
+        await state.reconcileAgentsWithServer()
+        try await Task.sleep(for: .milliseconds(150))
+        XCTAssertTrue(
+            transport.upsertedPayloads.allSatisfy { $0.avatarDataUrl == nil },
+            "Reconcile must not overwrite Mobile's newer server avatar with Mac's stale local avatar"
+        )
+        let downloadedFile = try XCTUnwrap(state.workspaceTabs.agent(for: localTask)?.avatarFile)
+        XCTAssertNotEqual(downloadedFile, oldLocalFile, "Mac should have downloaded Mobile's new avatar PNG")
+
+        // 2. Live WebSocket event when Mobile removes the PFP -> clears local Mac avatar!
+        let remoteRemovedAvatar = RemoteSyncedAgent(
+            id: agentID,
+            name: "Photo Agent",
+            instructions: "",
+            avatarDataUrl: nil,
+            activeChatId: chatID,
+            activeChatAlias: nil,
+            model: "gpt-5.4",
+            deleted: false,
+            createdAt: 1000,
+            updatedAt: 6000,
+            activeChat: remoteWithNewAvatar.activeChat,
+            history: []
+        )
+        state.handleRemoteSyncFrame(.event(RemoteAgentSyncEvent(
+            seq: 11,
+            kind: "agent_upserted",
+            agentId: agentID,
+            chatId: chatID,
+            request: nil,
+            originClientId: "web-phone-1",
+            payload: .agentUpserted(remoteRemovedAvatar)
+        )))
+        XCTAssertNil(state.workspaceTabs.agent(for: localTask)?.avatarFile, "Live avatar removal from Mobile must clear Mac's local avatar")
+    }
 }

@@ -1,6 +1,7 @@
 import { renderReply } from './reply-markdown.js';
 import { phoneUsage } from './usage.js';
 import { createMobileDictationController } from './voice-dictation.js';
+import { normalizeAvatarFile } from './avatar.js';
 
 const $ = (id) => document.getElementById(id);
 const sourceName = (model) =>
@@ -276,6 +277,8 @@ export function openChats(account) {
     avatarEl.hidden = !visible;
     if (visible) {
       renderAvatar(avatarEl, agent);
+      const draftAvatar = $('draft-agent-avatar');
+      if (draftAvatar) renderAvatar(draftAvatar, agent);
       $('chat-heading').textContent = agent?.name || 'Agent';
       $('draft-agent-title').textContent = agent?.name ? agent.name : 'Kolmogor will take care of it.';
       const pill = $('agent-instructions-pill');
@@ -560,27 +563,88 @@ export function openChats(account) {
   const newAgentDialog = $('new-agent-dialog');
   const agentSheet = $('agent-sheet');
   let confirmDeleteArmed = false;
+  let pendingNewAgentAvatar = null;
+  let newAvatarBusy = false;
+  let editAvatarBusy = false;
+
+  function renderNewAgentAvatar() {
+    const previewEl = $('new-agent-avatar-preview');
+    const pickBtn = $('new-agent-avatar-pick');
+    const removeBtn = $('new-agent-avatar-remove');
+    renderAvatar(previewEl, {
+      name: $('new-agent-name').value.trim(),
+      avatarDataUrl: pendingNewAgentAvatar,
+    });
+    previewEl.disabled = newAvatarBusy;
+    pickBtn.disabled = newAvatarBusy;
+    pickBtn.textContent = pendingNewAgentAvatar ? 'Change photo…' : 'Choose photo…';
+    removeBtn.hidden = !pendingNewAgentAvatar;
+    removeBtn.disabled = newAvatarBusy;
+  }
 
   function openNewAgentDialog() {
+    pendingNewAgentAvatar = null;
+    newAvatarBusy = false;
     $('new-agent-name').value = '';
     $('new-agent-instructions').value = '';
+    $('new-agent-avatar-file').value = '';
     $('new-agent-status').textContent = '';
     $('create-agent-submit').disabled = false;
+    renderNewAgentAvatar();
     newAgentDialog.showModal();
     $('new-agent-name').focus();
   }
 
+  $('new-agent-name').addEventListener('input', () => {
+    if (!pendingNewAgentAvatar) renderNewAgentAvatar();
+  });
+  $('new-agent-avatar-preview').onclick = $('new-agent-avatar-pick').onclick = () => {
+    if (!newAvatarBusy) $('new-agent-avatar-file').click();
+  };
+  $('new-agent-avatar-remove').onclick = () => {
+    if (newAvatarBusy) return;
+    pendingNewAgentAvatar = null;
+    $('new-agent-avatar-file').value = '';
+    $('new-agent-status').textContent = '';
+    renderNewAgentAvatar();
+  };
+  $('new-agent-avatar-file').onchange = async (event) => {
+    const inputEl = event.currentTarget;
+    const file = inputEl.files?.[0];
+    if (!file) return;
+    newAvatarBusy = true;
+    $('create-agent-submit').disabled = true;
+    $('new-agent-status').textContent = 'Processing photo…';
+    renderNewAgentAvatar();
+    try {
+      pendingNewAgentAvatar = await normalizeAvatarFile(file);
+      $('new-agent-status').textContent = 'Photo ready.';
+    } catch (err) {
+      $('new-agent-status').textContent = err.message || 'Could not use that photo.';
+    } finally {
+      inputEl.value = '';
+      newAvatarBusy = false;
+      $('create-agent-submit').disabled = false;
+      renderNewAgentAvatar();
+    }
+  };
+
   $('new-agent-form').onsubmit = async (event) => {
     event.preventDefault();
+    if (newAvatarBusy) return;
     const btn = $('create-agent-submit');
     const name = $('new-agent-name').value.trim() || 'New agent';
     const instructions = $('new-agent-instructions').value.trim();
+    const avatarDataUrl = pendingNewAgentAvatar;
     btn.disabled = true;
     $('new-agent-status').textContent = 'Creating agent…';
     try {
-      const res = await agentApi('', { method: 'POST', data: { name, instructions } });
+      const payload = { name, instructions };
+      if (avatarDataUrl) payload.avatarDataUrl = avatarDataUrl;
+      const res = await agentApi('', { method: 'POST', data: payload });
       if (res.syncSeq) lastSyncSeq = Math.max(lastSyncSeq, res.syncSeq);
       agentsMap.set(res.agent.id, res.agent);
+      pendingNewAgentAvatar = null;
       newAgentDialog.close();
       selectAgent(res.agent.id, res.agent.activeChatId, true);
       input.focus();
@@ -633,21 +697,110 @@ export function openChats(account) {
     }
   }
 
+  function renderAgentSheetAvatar(agent) {
+    const previewEl = $('agent-avatar-preview');
+    const pickBtn = $('agent-avatar-pick');
+    const removeBtn = $('agent-avatar-remove');
+    renderAvatar(previewEl, agent);
+    previewEl.disabled = editAvatarBusy;
+    pickBtn.disabled = editAvatarBusy;
+    pickBtn.textContent = agent?.avatarDataUrl ? 'Change photo…' : 'Choose photo…';
+    removeBtn.hidden = !agent?.avatarDataUrl;
+    removeBtn.disabled = editAvatarBusy;
+  }
+
+  function refreshMessageAvatars() {
+    const agent = currentAgent();
+    const badges = $('messages').querySelectorAll('li.agent-message > strong > [data-agent-reply-badge]');
+    for (const oldBadge of badges) {
+      oldBadge.replaceWith(createAgentReplyBadge(agent));
+    }
+  }
+
+  function createAgentReplyBadge(agent) {
+    if (agent?.avatarDataUrl) {
+      const badge = document.createElement('span');
+      badge.className = 'agent-avatar agent-avatar-xs';
+      badge.dataset.agentReplyBadge = '1';
+      badge.setAttribute('aria-hidden', 'true');
+      renderAvatar(badge, agent);
+      return badge;
+    }
+    const svg = icon('brand');
+    svg.dataset.agentReplyBadge = '1';
+    return svg;
+  }
+
   function openAgentSheet() {
     const agent = currentAgent();
     if (!agent) return;
     confirmDeleteArmed = false;
+    editAvatarBusy = false;
     $('agent-delete').textContent = 'Delete agent';
     $('agent-edit-name').value = agent.name || '';
     $('agent-edit-instructions').value = agent.instructions || '';
+    $('agent-avatar-file').value = '';
     $('agent-sheet-status').textContent = '';
     $('agent-save-btn').disabled = false;
     $('agent-start-fresh').disabled = working;
+    renderAgentSheetAvatar(agent);
     renderAgentHistoryList(agent);
     agentSheet.showModal();
   }
 
+  $('agent-avatar-preview').onclick = $('agent-avatar-pick').onclick = () => {
+    if (!editAvatarBusy) $('agent-avatar-file').click();
+  };
+  $('agent-avatar-file').onchange = async (event) => {
+    const inputEl = event.currentTarget;
+    const file = inputEl.files?.[0];
+    const agent = currentAgent();
+    if (!file || !agent) return;
+    editAvatarBusy = true;
+    $('agent-sheet-status').textContent = 'Uploading photo…';
+    renderAgentSheetAvatar(agent);
+    try {
+      const avatarDataUrl = await normalizeAvatarFile(file);
+      const res = await agentApi('/' + agent.id, { method: 'PATCH', data: { avatarDataUrl } });
+      if (res.syncSeq) lastSyncSeq = Math.max(lastSyncSeq, res.syncSeq);
+      agentsMap.set(res.agent.id, res.agent);
+      updateHeader();
+      renderList();
+      refreshMessageAvatars();
+      $('agent-sheet-status').textContent = 'Photo updated and synced.';
+    } catch (err) {
+      $('agent-sheet-status').textContent = err.message || 'Could not update photo.';
+    } finally {
+      inputEl.value = '';
+      editAvatarBusy = false;
+      renderAgentSheetAvatar(currentAgent());
+    }
+  };
+  $('agent-avatar-remove').onclick = async () => {
+    const agent = currentAgent();
+    if (!agent || !agent.avatarDataUrl || editAvatarBusy) return;
+    editAvatarBusy = true;
+    $('agent-sheet-status').textContent = 'Removing photo…';
+    renderAgentSheetAvatar(agent);
+    try {
+      const res = await agentApi('/' + agent.id, { method: 'PATCH', data: { avatarDataUrl: null } });
+      if (res.syncSeq) lastSyncSeq = Math.max(lastSyncSeq, res.syncSeq);
+      agentsMap.set(res.agent.id, res.agent);
+      updateHeader();
+      renderList();
+      refreshMessageAvatars();
+      $('agent-sheet-status').textContent = 'Photo removed and synced.';
+    } catch (err) {
+      $('agent-sheet-status').textContent = err.message || 'Could not remove photo.';
+    } finally {
+      editAvatarBusy = false;
+      renderAgentSheetAvatar(currentAgent());
+    }
+  };
+
   $('agent-manage').onclick = openAgentSheet;
+  $('agent-header-avatar').onclick = openAgentSheet;
+  $('draft-agent-avatar').onclick = openAgentSheet;
   $('chat-heading').onclick = () => {
     if (selectedAgentId) openAgentSheet();
   };
@@ -884,13 +1037,14 @@ export function openChats(account) {
     const turns = [...rows.values()].sort((a, b) => a.seq - b.seq);
     const messages = [];
     legacyObserver.disconnect();
-    const agentName = currentAgent()?.name || '';
+    const activeAgent = currentAgent();
+    const agentName = activeAgent?.name || '';
     const line = (role, text, modelLabel) => {
       const li = document.createElement('li'),
         who = document.createElement('strong'),
         content = document.createElement('div');
       li.className = role === 'You' ? 'user-message' : 'agent-message';
-      if (role === 'Codex' || role === 'Gemini' || role === 'Claude') who.append(icon('brand'));
+      if (role === 'Codex' || role === 'Gemini' || role === 'Claude') who.append(createAgentReplyBadge(activeAgent));
       who.append(modelLabel || role);
       if (role === 'You' || role === 'Workspace') content.textContent = text;
       else renderReply(content, text);
@@ -1092,9 +1246,11 @@ export function openChats(account) {
       if (epoch !== generation) return;
       if (res.syncSeq) lastSyncSeq = Math.max(lastSyncSeq, res.syncSeq);
       if (res.agent) {
+        const prevAvatar = agentsMap.get(res.agent.id)?.avatarDataUrl ?? null;
         agentsMap.set(res.agent.id, res.agent);
         viewingArchived = Boolean(res.agent.activeChatId && selectedChatId !== res.agent.activeChatId);
         updateHeader();
+        if (prevAvatar !== (res.agent.avatarDataUrl ?? null)) refreshMessageAvatars();
       }
       const page = res.chat;
       const incoming = page.turns || [];
@@ -1167,11 +1323,18 @@ export function openChats(account) {
     const { kind, agentId, chatId, request, payload } = ev;
 
     if (kind === 'agent_upserted' && payload?.agent) {
+      const prevAvatar = agentsMap.get(payload.agent.id)?.avatarDataUrl ?? null;
       agentsMap.set(payload.agent.id, payload.agent);
       if (!selectedAgentId) renderList();
       else if (selectedAgentId === payload.agent.id) {
         updateHeader();
-        if (agentSheet.open) renderAgentHistoryList(payload.agent);
+        if (prevAvatar !== (payload.agent.avatarDataUrl ?? null)) {
+          refreshMessageAvatars();
+        }
+        if (agentSheet.open) {
+          renderAgentSheetAvatar(payload.agent);
+          renderAgentHistoryList(payload.agent);
+        }
       }
       return;
     }
