@@ -398,6 +398,7 @@ final class WorkspaceAccountController {
     @ObservationIgnored private let httpClient: any WorkspaceAccountHTTPClient
     @ObservationIgnored private let browserAuth: any WorkspaceAccountBrowserAuth
     @ObservationIgnored private let onSessionMutated: @MainActor () -> Void
+    @ObservationIgnored var onStatusChanged: (@MainActor (WorkspaceAccountSnapshot.Status) -> Void)?
     @ObservationIgnored private var activeTask: Task<Void, Never>?
     @ObservationIgnored private var activeGeneration = UUID()
 
@@ -421,22 +422,28 @@ final class WorkspaceAccountController {
         guard snapshot.status != .signingIn else { return }
         guard let cookie = await cookieStore.sessionCookieHeader(for: origin), !cookie.isEmpty else {
             if snapshot.status != .signingIn {
+                let changed = snapshot.status != .signedOut
                 snapshot.status = .signedOut
                 snapshot.email = nil
+                if changed { onStatusChanged?(.signedOut) }
             }
             return
         }
         do {
             if let email = try await httpClient.fetchCurrentEmail(cookieHeader: cookie) {
                 guard snapshot.status != .signingIn else { return }
+                let changed = snapshot.status != .signedIn
                 snapshot.status = .signedIn
                 snapshot.email = email
                 snapshot.error = nil
+                if changed { onStatusChanged?(.signedIn) }
             } else {
                 await cookieStore.clearSessionCookie(for: origin)
                 guard snapshot.status != .signingIn else { return }
+                let changed = snapshot.status != .signedOut
                 snapshot.status = .signedOut
                 snapshot.email = nil
+                if changed { onStatusChanged?(.signedOut) }
             }
         } catch {
             // Keep existing state if temporarily offline; don't log out on transient network errors.
@@ -485,6 +492,7 @@ final class WorkspaceAccountController {
                     error: nil
                 )
                 self.onSessionMutated()
+                self.onStatusChanged?(.signedIn)
                 Self.log.notice("google sign-in succeeded")
             } catch is CancellationError {
                 guard self.activeGeneration == generation else { return }
@@ -524,6 +532,7 @@ final class WorkspaceAccountController {
             guard self.activeGeneration == generation else { return }
             self.snapshot = WorkspaceAccountSnapshot(status: .signedOut, email: nil, error: nil)
             self.onSessionMutated()
+            self.onStatusChanged?(.signedOut)
             Self.log.notice("google sign-out completed")
         }
     }

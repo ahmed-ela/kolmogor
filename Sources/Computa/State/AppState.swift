@@ -46,6 +46,18 @@ final class AppState {
     private static let unreadLog = Logger(subsystem: "com.ahmedelamin.LocalCodex", category: "ChatReadState")
     @ObservationIgnored private let queuedPromptStore: QueuedPromptStore?
     @ObservationIgnored private let queueSyncTransport: (any WorkspaceQueueSyncTransport)?
+    @ObservationIgnored let agentSyncTransport: (any RemoteAgentSyncTransport)?
+    @ObservationIgnored let syncedAgentLocalStore: SyncedAgentLocalStore?
+    @ObservationIgnored var remoteSyncCache = SyncedAgentLocalStore.Snapshot()
+    @ObservationIgnored var isApplyingRemoteSync = false
+    @ObservationIgnored var remoteSyncStream: (any RemoteAgentEventConnection)?
+    @ObservationIgnored var remoteSyncLifecycleTask: Task<Void, Never>?
+    @ObservationIgnored var remoteSyncReconnectTask: Task<Void, Never>?
+    @ObservationIgnored var remoteSyncReconnectAttempt = 0
+    @ObservationIgnored var remoteSyncOutboundTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored var activeMirroredTurns: [AgentTask.ID: ActiveMirroredTurn] = [:]
+    @ObservationIgnored var remoteSyncNeedsContextHandoff: Set<AgentTask.ID> = []
+    @ObservationIgnored var remoteSyncedTaskIDs: Set<AgentTask.ID> = []
     @ObservationIgnored private var queuedPromptStoreLoaded = true
     @ObservationIgnored private var persistedQueueRecords: [String: QueuedPromptStore.TaskQueue] = [:]
     @ObservationIgnored private var restoredUnpausedQueueKeys: Set<String> = []
@@ -90,7 +102,7 @@ final class AppState {
     private static let queueLog = Logger(subsystem: "com.ahmedelamin.LocalCodex", category: "ChatQueueState")
     let voiceDictation: VoiceDictationController
     let workspaceAccount: WorkspaceAccountController
-    @ObservationIgnored private let cookieMaintenanceOnlyLaunch: Bool
+    @ObservationIgnored let cookieMaintenanceOnlyLaunch: Bool
     @ObservationIgnored private let cookieMaintenanceRunner: @MainActor (EmbeddedBrowserSession) async -> Void
     @ObservationIgnored private var embeddedModelTransport: EmbeddedWebModelTransport?
     @ObservationIgnored private let websiteModelDiscovery: (@MainActor (String) async throws -> [WebsiteModelChoice])?
@@ -153,7 +165,7 @@ final class AppState {
 
     // One canonical transcript. Structural edits invalidate normal observers; a
     // continuation of an already visible answer only invalidates its text sink.
-    @ObservationIgnored private var taskStorage: [AgentTask]
+    @ObservationIgnored var taskStorage: [AgentTask]
     private var taskGraphRevision: UInt64 = 0
     var tasks: [AgentTask] {
         get { _ = taskGraphRevision; return taskStorage }
@@ -166,7 +178,7 @@ final class AppState {
         let offset: Int // UTF-8 bytes in the canonical text before this append
     }
     @ObservationIgnored let replyAppends = PassthroughSubject<ReplyAppend, Never>()
-    @ObservationIgnored private var replyAnchor: [String: (item: String, index: Int)] = [:]
+    @ObservationIgnored var replyAnchor: [String: (item: String, index: Int)] = [:]
     private(set) var savedChats: [SavedChatSummary] = []
     func removeSavedChats(matching lowerIDs: Set<String>) {
         savedChats.removeAll { lowerIDs.contains($0.id.lowercased()) }
@@ -360,6 +372,8 @@ final class AppState {
         unreadCompletionStore: ChatUnreadCompletionStore? = nil,
         queuedPromptStore: QueuedPromptStore? = nil,
         queueSyncTransport: (any WorkspaceQueueSyncTransport)? = nil,
+        agentSyncTransport: (any RemoteAgentSyncTransport)? = nil,
+        syncedAgentLocalStore: SyncedAgentLocalStore? = nil,
         browserSession: EmbeddedBrowserSession? = nil,
         voiceDictation: VoiceDictationController? = nil,
         workspaceAccount: WorkspaceAccountController? = nil,
@@ -399,6 +413,8 @@ final class AppState {
         }
         self.queuedPromptStore = queuedPromptStore
         self.queueSyncTransport = queueSyncTransport
+        self.agentSyncTransport = agentSyncTransport
+        self.syncedAgentLocalStore = syncedAgentLocalStore
         do {
             let loadedQueues = try queuedPromptStore?.load() ?? [:]
             let recoveredQueues = QueuedPromptStore.normalizeForRecovery(loadedQueues)
@@ -534,10 +550,18 @@ final class AppState {
             for window in workspaceWindows.all { window.onChange = save }
             self.browserSession.onWorkspacePageChanged = save
         }
-        if runtime != nil {
+        if runtime != nil || agentSyncTransport != nil {
+            self.workspaceAccount.onStatusChanged = { [weak self] status in
+                self?.handleWorkspaceAccountStatusChange(status)
+            }
             WorkspaceAccountWindow.shared.onSessionChanged = { [weak self] in
                 guard let self else { return }
-                Task { @MainActor in await self.workspaceAccount.refresh() }
+                Task { @MainActor in
+                    await self.workspaceAccount.refresh()
+                    if self.workspaceAccount.snapshot.status == .signedIn {
+                        self.startRemoteAgentSync()
+                    }
+                }
             }
             Task { @MainActor [weak self] in
                 await self?.workspaceAccount.refresh()
@@ -605,6 +629,7 @@ final class AppState {
             }
         }
         loadModelSwitchRecords()
+        loadCachedRemoteSyncedAgents()
         if !tasks.isEmpty { saveWorkspace() }
     }
 
@@ -1741,6 +1766,7 @@ final class AppState {
         rebindModelSwitchRecord(taskID: taskID, threadID: stable)
         rememberThreadSelection(tasks[index])
         bindFirstMessage(taskID: taskID, threadID: stable)
+        syncChatRebindToServer(taskID: taskID, draftID: taskID, threadID: stable)
         saveWorkspace()
         return true
     }
@@ -1803,6 +1829,7 @@ final class AppState {
         tasks.insert(fresh, at: 0)
         workspaceTabs.startConversation(after: old, newID: fresh.id)
         updateSelectedConversation(fresh.id, acknowledging: false)
+        syncStartFreshToServer(oldTask: old, newTask: fresh)
     }
 
     func saveAgentSettings(taskID: String, name: String, instructions: String) {
@@ -1814,6 +1841,7 @@ final class AppState {
         agent.name = name
         agent.instructions = instructions.trimmingCharacters(in: .whitespacesAndNewlines)
         workspaceTabs.setAgent(agent, for: task)
+        syncAgentProfileToServer(taskID: task.id)
     }
 
     func openAgentHistory(taskID: String, conversationID: String) {
@@ -1821,7 +1849,11 @@ final class AppState {
               workspaceTabs.agent(for: task)?.history.contains(where: { $0.id == conversationID }) == true else { return }
         let local = tasks.first { $0.runtimeThreadID?.lowercased() == conversationID.lowercased() }?.id
         let saved = savedChats.first { $0.id.lowercased() == conversationID.lowercased() }?.id
-        if let id = local ?? saved { selectSidebarChat(id) }
+        if let id = local ?? saved {
+            selectSidebarChat(id)
+        } else {
+            openRemoteArchivedConversation(taskID: taskID, conversationID: conversationID)
+        }
     }
 
     @discardableResult
@@ -2819,6 +2851,7 @@ final class AppState {
         guard !isShuttingDown else { return }
         saveWorkspace()
         isShuttingDown = true
+        stopRemoteAgentSync()
         startupQueueSyncTask?.cancel()
         voiceDictation.cancel()
         workspaceAccount.shutdown()
@@ -3012,13 +3045,14 @@ final class AppState {
         })
         let deleted = workspaceWindows.primary.deletedAgentIDs
         let newTasks = newTasks.filter { !$0.matchesAnyAgentID(in: deleted) }
+        let preservedRemote = remoteOnlyTasksPreserved(over: newTasks)
         tasks = newTasks.map { task in
             var restored = task
             if restored.runtimeThreadID == nil { restored.runtimeThreadID = priorThreads[task.id] }
             stitchModelSwitchHistory(onto: &restored)
             restoreThreadSelection(&restored)
             return restored
-        }
+        } + preservedRemote
         waitingForWorkspaceHistory = false
         restoredWorkspaceDraftIDs.removeAll()
         for window in workspaceWindows.all {
@@ -3168,6 +3202,7 @@ final class AppState {
                     assistantItemPhases.removeValue(forKey: taskID)
                 }
                 pauseReasoningStreaming(taskID: taskID, taskIndex: index)
+                observeLocalAssistantEntry(taskID: taskID, body: completedEntry.body)
             } else if entry.kind == .reasoning {
                 guard !discardedReasoningItemIDs[taskID, default: []].contains(entry.id) else { return }
                 completedEntry.isStreaming = false
@@ -3242,6 +3277,7 @@ final class AppState {
                 taskStorage[index].entries[anchor.index].body.append(contentsOf: delta)
                 taskStorage[index].updatedAt = .now
                 replyAppends.send(.init(task: taskID, item: itemID, text: delta, index: anchor.index, offset: offset))
+                mirrorLocalTurnDelta(taskID: taskID, delta: delta, fullText: taskStorage[index].entries[anchor.index].body)
                 return
             }
             let slot: Int
@@ -3266,6 +3302,7 @@ final class AppState {
             if !taskStorage[index].entries[slot].body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 replyAnchor[taskID] = (itemID, slot)
             }
+            mirrorLocalTurnDelta(taskID: taskID, delta: delta, fullText: taskStorage[index].entries[slot].body)
 
         case .assistantMessagesDiscarded(let taskID):
             discardAssistantDrafts(taskID: taskID)
@@ -3342,6 +3379,7 @@ final class AppState {
                     // scopes when the turn finishes, including interrupted work.
                     requestReviewRefresh(taskID: taskID)
                 }
+                mirrorLocalTurnFinished(taskID: taskID, status: status)
             }
 
         case .contextUsageUpdated(let taskID, let usage):
@@ -3523,6 +3561,7 @@ final class AppState {
         let task = tasks[index]
         guard image == nil || task.model == imageModel else { return .notDelivered("The selected model changed. Review the image before sending.") }
         let isHandoff = needsCrossProviderHandoff(for: task)
+        let isRemoteSyncHandoff = !isHandoff && originalEntryID == nil && needsRemoteSyncContextHandoff(for: task)
         if originalEntryID != nil, isHandoff || task.runtimeThreadID == nil {
             return .notDelivered("Cannot continue the interrupted request in a different thread.")
         }
@@ -3534,6 +3573,12 @@ final class AppState {
             let prepared: PreparedCrossProviderHandoff
             do { prepared = try prepareCrossProviderModelSwitch(taskIndex: index, userText: userText) }
             catch { return .notDelivered("Could not save this conversation before switching models. " + error.localizedDescription) }
+            submitTaskID = prepared.backendTaskID
+            displayPrompt = prepared.displayPrompt
+            wirePrompt = prepared.wirePrompt
+            newThread = true
+        } else if isRemoteSyncHandoff {
+            let prepared = prepareRemoteSyncContextHandoff(taskIndex: index, userText: userText)
             submitTaskID = prepared.backendTaskID
             displayPrompt = prepared.displayPrompt
             wirePrompt = prepared.wirePrompt
@@ -3572,6 +3617,7 @@ final class AppState {
         if selectedTaskID == taskID {
             selectedEntryID = originalEntryID ?? entry.id
         }
+        mirrorLocalTurnStarted(taskID: taskID, requestID: originalEntryID ?? entry.id, prompt: userText, model: tasks[index].model)
 
         if let runtime {
             let modelID = tasks[index].model
@@ -3649,6 +3695,7 @@ final class AppState {
                 if selectedTaskID == taskID {
                     selectedEntryID = failure.id
                 }
+                mirrorLocalTurnFinished(taskID: taskID, status: cancelled ? .waiting : .failed, explicitError: error.localizedDescription)
                 return rejectedBeforeDispatch ? .notDelivered(error.localizedDescription) : .uncertain(error.localizedDescription)
             }
         }
@@ -4425,7 +4472,7 @@ final class AppState {
         }
     }
 
-    private func startRemoteQueueSync() {
+    func startRemoteQueueSync() {
         guard queueSyncTransport != nil else { return }
         startupQueueSyncTask?.cancel()
         startupQueueSyncTask = Task { @MainActor [weak self] in

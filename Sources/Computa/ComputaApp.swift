@@ -43,7 +43,13 @@ enum ComputaLaunchMode: Equatable {
             RemoteWorkspaceQueueTransport(origin: WorkspaceAccountWindow.defaultOrigin) {
                 await WorkspaceAccountWindow.sessionCookieHeader()
             }
-        }
+        },
+        agentSyncTransportFactory: () -> (any RemoteAgentSyncTransport)? = {
+            LiveRemoteAgentSyncTransport(origin: WorkspaceAccountWindow.defaultOrigin) {
+                await WorkspaceAccountWindow.sessionCookieHeader()
+            }
+        },
+        syncedAgentLocalStoreFactory: () -> SyncedAgentLocalStore? = { .applicationDefault }
     ) -> AppState {
         switch self {
         case .application:
@@ -55,6 +61,8 @@ enum ComputaLaunchMode: Equatable {
                             unreadCompletionStore: unreadCompletionStoreFactory(),
                             queuedPromptStore: queuedPromptStoreFactory(),
                             queueSyncTransport: queueSyncTransportFactory(),
+                            agentSyncTransport: agentSyncTransportFactory(),
+                            syncedAgentLocalStore: syncedAgentLocalStoreFactory(),
                             browserSession: browser)
         case .testHost:
             // A unique suite prevents even incidental test-host state changes

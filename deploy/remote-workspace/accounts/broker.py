@@ -1,5 +1,7 @@
 """Local, fixed-operation broker. The account service cannot supply commands or Kubernetes manifests."""
 import base64
+from contextlib import contextmanager
+import select
 from concurrent.futures import ThreadPoolExecutor
 import pwd
 import json
@@ -17,6 +19,10 @@ import time
 from urllib.parse import parse_qs, urlsplit
 
 ROOT = Path(__file__).resolve().parent
+# The systemd service runs Python in isolated mode. Load siblings exclusively
+# from the same root-owned install directory as this broker.
+sys.path.insert(0, str(ROOT))
+import tool_runner
 K3S = shlex.split(os.environ.get("KUBECTL_CMD", "/usr/local/bin/k3s kubectl"))
 WORKSPACE = ROOT.parent / "k3s" / "workspace"
 STATE = Path(os.environ.get("STATE_DIRECTORY", "/var/lib/kolmogor-broker"))
@@ -42,7 +48,15 @@ const pw = require(require.resolve('playwright', {paths: ['/opt/workspace-tools'
 (async () => {
   const browser = await pw.chromium.connectOverCDP('http://127.0.0.1:9222');
   try {
-    console.log(JSON.stringify(await workspaceAccount(browser.contexts()[0], process.argv[1])));
+    const context = browser.contexts()[0];
+    if (process.argv[1] === 'authorize') {
+      const url = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+      const page = context.pages().find(p => p.url() === url) ?? await context.newPage();
+      if (page.url() !== url) await page.goto(url, {waitUntil:'commit', timeout:15000});
+      await page.bringToFront();
+    } else {
+      console.log(JSON.stringify(await workspaceAccount(context, process.argv[1])));
+    }
   } finally {
     await browser.close();
   }
@@ -130,6 +144,11 @@ def browser_account(ns, action):
     return json.loads(proc.stdout) is True
 
 
+def viewer(ns):
+    secret = run(kubectl(ns, "get", "secret", "browser-viewer", "-o", "jsonpath={.data.password}")).stdout
+    return {"password": base64.b64decode(secret).decode()}
+
+
 def sign_in_details(provider, output):
     output = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", output)
     endpoints = {
@@ -163,7 +182,7 @@ def sign_in_details(provider, output):
     match = re.search(r"(?<![A-Za-z0-9])([A-Z0-9]{4,6}-[A-Z0-9]{4,6})(?![A-Za-z0-9])", output)
     if not match:
         return {"message": "Waiting for the Codex device code…"}
-    return {"url": url, "message": f"Open the Codex device page and enter {match[1]}."}
+    return {"url": url, "userCode": match[1], "message": f"Open the Codex device page and enter {match[1]}."}
 
 
 class Login:
@@ -213,6 +232,7 @@ class Login:
 
 
 CHAT_WORKER = (ROOT / "codex-chat.cjs").read_text()
+CLAUDE_WORKER = (ROOT / "claude-chat.cjs").read_text()
 GEMINI_WORKER = (ROOT / "gemini-chat.cjs").read_text()
 THREAD_ID = re.compile(r"[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}")
 
@@ -229,56 +249,155 @@ def gemini_models(ns):
     return {"models": list(models.values())}
 
 
-def chat_reply(ns, turn, on_delta):
-    if not isinstance(turn, dict) or not {"thread", "prompt"} <= set(turn) <= {"thread", "prompt", "model", "context"}:
+TURN_INPUT = ("const workspaceMcpSource = " + json.dumps((ROOT / "workspace-mcp.cjs").read_text()) + ";\n" +
+              (ROOT / "turn-input.cjs").read_text())
+
+
+@contextmanager
+def watch_chat_peer(peer, proc, native=False):
+    # Only the account service owns this socket. Closing an iPhone's SSE stream
+    # does not touch it. Wake the watcher on normal completion as well.
+    if peer is None:
+        yield
+        return
+    done, wake = socket.socketpair()
+    def watch():
+        buffered = bytearray()
+        try:
+            while True:
+                readable, _, _ = select.select([peer, done], [], [])
+                if done in readable:
+                    return
+                chunk = peer.recv(8192) if native else b""
+                if not chunk:
+                    break
+                buffered.extend(chunk)
+                if len(buffered) > 131072:
+                    break
+                while b"\n" in buffered:
+                    line, _, rest = buffered.partition(b"\n")
+                    buffered = bytearray(rest)
+                    frame = json.loads(line)
+                    if not isinstance(frame, dict) or set(frame) != {"id", "toolResult"} or not THREAD_ID.fullmatch(str(frame["id"])):
+                        raise ValueError("Unexpected native continuation")
+                    proc.stdin.write(line + b"\n")
+                    proc.stdin.flush()
+        except (ValueError, OSError):
+            pass
+        try:
+            proc.stdin.write(b"pause\n")
+            proc.stdin.flush()
+        except (ValueError, OSError):
+            pass
+    with done, wake:
+        watcher = threading.Thread(target=watch, daemon=True)
+        watcher.start()
+        try:
+            yield
+        finally:
+            wake.sendall(b"x")
+            watcher.join()
+
+
+def chat_reply(ns, turn, on_delta, peer=None):
+    fields = {"thread", "prompt", "model", "context", "previousSignIn", "toolResult",
+              "workspaceTools", "expectedEmail", "imessage", "contacts"}
+    if (not isinstance(turn, dict) or "thread" not in turn or not set(turn) <= fields
+            or ("prompt" in turn) == ("toolResult" in turn)):
         raise ValueError("Invalid chat turn.")
     if "model" in turn and (not isinstance(turn["model"], str) or
                             not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,119}", turn["model"])):
         raise ValueError("Invalid chat model.")
-    thread, prompt = turn["thread"], turn["prompt"]
+    if "expectedEmail" in turn and (not isinstance(turn["expectedEmail"], str) or len(turn["expectedEmail"]) > 254):
+        raise ValueError("Invalid provider identity.")
+    thread, prompt = turn["thread"], turn.get("prompt")
     if thread is not None and (not isinstance(thread, str) or not THREAD_ID.fullmatch(thread)):
         raise ValueError("Invalid chat thread.")
-    if not isinstance(prompt, str) or not prompt.strip() or len(prompt.encode()) > 8192:
+    if "prompt" in turn and (not isinstance(prompt, str) or not prompt.strip() or len(prompt.encode()) > 8192):
         raise ValueError("Invalid chat message.")
     context = turn.get("context")
     if "context" in turn and (not isinstance(context, str) or len(context.encode()) > 32768 or thread is not None):
         raise ValueError("Invalid chat context.")
+    if "toolResult" in turn:
+        receipt = turn["toolResult"]
+        if (thread is None or not isinstance(receipt, dict) or not isinstance(receipt.get("tool"), str)
+                or type(receipt.get("ok")) is not bool or not isinstance(receipt.get("output"), str)
+                or len(json.dumps(receipt, ensure_ascii=False).encode()) > 65536):
+            raise ValueError("Invalid tool result.")
+    if "previousSignIn" in turn:
+        ref = turn["previousSignIn"]
+        if (not isinstance(ref, dict) or set(ref) != {"tab", "url"} or not isinstance(ref["tab"], str)
+                or not re.fullmatch(r"[0-9a-fA-F]{32}", ref["tab"]) or not isinstance(ref["url"], str)
+                or len(ref["url"]) > 4096):
+            raise ValueError("Invalid browser context.")
     model = turn.get("model", "")
     gemini = model.startswith("gemini/")
-    provider = "antigravity" if gemini else "codex"
+    claude = model.startswith("claude/")
+    provider = "antigravity" if gemini else "claude" if claude else "codex"
     if not provider_state(ns, provider):
         return {"status": "disconnected"}
     turn = dict(turn)
-    if gemini:
-        turn["model"] = model.removeprefix("gemini/")
-    if context:
-        turn["prompt"] = ("Earlier completed messages from this chat follow as JSON.\n"
-                          + context + "\nCurrent user message:\n" + prompt)
-    turn.pop("context", None)
+    if gemini or claude:
+        turn["model"] = model.split("/",1)[1]
+    tools_enabled = turn.pop("workspaceTools", False)
+    imessage = turn.pop("imessage", False)
+    contacts = turn.pop("contacts", False)
+    if type(contacts) is not bool or (contacts and not imessage):
+        raise ValueError("Invalid Contacts mode.")
+    if type(imessage) is not bool or (imessage and not tools_enabled):
+        raise ValueError("Invalid Messages mode.")
+    if type(tools_enabled) is not bool or (tools_enabled and not model):
+        raise ValueError("Invalid tool mode.")
+    native = claude and tools_enabled
+    if native:
+        if "toolResult" in turn:
+            raise ValueError("Claude receipts belong to the active tool call.")
+        turn["nativeTools"] = True
+    if "toolResult" in turn:
+        receipt = dict(turn.pop("toolResult"))
+        if "image" in receipt:
+            image = receipt.pop("image")
+            if (receipt["tool"] != "browser_screenshot" or not receipt["ok"] or
+                    not isinstance(image, str) or len(image) > 56000 or not re.fullmatch(r"/9j/[A-Za-z0-9+/]*={0,2}", image)):
+                raise ValueError("Invalid screenshot receipt.")
+            turn["image"] = image
+        turn["prompt"] = json.dumps({"toolResult": receipt}, ensure_ascii=False)
+    if "previousSignIn" in turn:
+        metadata = {"previousSignIn": turn.pop("previousSignIn")}
+        if context:
+            metadata["history"] = json.loads(context)
+        turn["context"] = json.dumps(metadata, ensure_ascii=False)
+    if tools_enabled:
+        turn["tools"] = {"imessage": imessage, "contacts": contacts}
     # User input is stdin data. Neither the executable nor its arguments come from the HTTP client.
-    cmd = container(ns, provider, "node", "-e", GEMINI_WORKER if gemini else CHAT_WORKER, interactive=True)
+    if peer is not None and select.select([peer], [], [], 0)[0]:
+        return {"status": "paused"}
+    worker = GEMINI_WORKER if gemini else CLAUDE_WORKER if claude else CHAT_WORKER
+    cmd = container(ns, provider, "node", "-e", worker + "\n" + TURN_INPUT, "workspace-chat", interactive=True)
     with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL) as proc:
-        deadline = threading.Timer(125, proc.kill)
+        def forward_tool(request):
+            if (not native or peer is None or not isinstance(request, dict) or
+                    request.get("model") != turn["model"] or not THREAD_ID.fullmatch(str(request.get("id"))) or
+                    not THREAD_ID.fullmatch(str(request.get("thread"))) or (thread and request["thread"] != thread) or
+                    (turn.get("expectedEmail") and request.get("account") != turn["expectedEmail"])):
+                raise ValueError("Invalid native request.")
+            frame = {"toolRequest": dict(request, model=model)}
+            peer.sendall(json.dumps(frame).encode() + b"\n")
+
+        # Restricted approvals can wait for five minutes. The client also enforces
+        # separate deadlines for approval and inference on the open channel.
+        deadline = threading.Timer(1800 if native else 125, proc.kill)
         deadline.start()
         try:
-            proc.stdin.write(json.dumps(turn).encode())
-            proc.stdin.close()
-            result = None
-            size = 0
-            while line := proc.stdout.readline(640 * 1024 + 1):
-                if len(line) > 640 * 1024 or not line.endswith(b"\n") or result is not None:
-                    raise ValueError("Invalid chat response.")
-                frame = json.loads(line)
-                if isinstance(frame, dict) and set(frame) == {"delta"} and isinstance(frame["delta"], str):
-                    size += len(frame["delta"].encode())
-                    if size > 98304:
-                        raise ValueError("Chat response too large.")
-                    on_delta(frame["delta"])
-                else:
-                    result = frame
+            proc.stdin.write(json.dumps(turn).encode() + b"\n")
+            proc.stdin.flush()
+            with watch_chat_peer(peer, proc, native):
+                result = read_chat_frames(proc, on_delta, forward_tool)
             if proc.wait() == 0 and isinstance(result, dict) and "status" in result:
-                if gemini and result.get("status") == "completed":
+                if native and result.get("status") == "action":
+                    return {"status": "interrupted"}
+                if (gemini or claude) and result.get("status") in ("completed", "action"):
                     if result.get("model") != turn["model"]:
                         return {"status": "interrupted"}
                     result["model"] = model
@@ -290,15 +409,97 @@ def chat_reply(ns, turn, on_delta):
                 proc.kill()
 
 
-def dispatch(ns, action, provider=None, code=None, turn=None, on_delta=lambda _text: None):
+def read_chat_frames(proc, on_delta, on_tool=None):
+    result = None
+    size = 0
+    while line := proc.stdout.readline(640 * 1024 + 1):
+        if len(line) > 640 * 1024 or not line.endswith(b"\n") or result is not None:
+            raise ValueError("Invalid chat response.")
+        frame = json.loads(line)
+        if isinstance(frame, dict) and set(frame) == {"delta"} and isinstance(frame["delta"], str):
+            size += len(frame["delta"].encode())
+            if size > 98304:
+                raise ValueError("Chat response too large.")
+            on_delta(frame["delta"])
+        elif isinstance(frame, dict) and set(frame) == {"toolRequest"} and on_tool and len(line) <= 65536:
+            on_tool(frame["toolRequest"])
+        else:
+            result = frame
+    return result
+
+
+def dispatch(ns, action, provider=None, code=None, turn=None, on_delta=lambda _text: None, peer=None):
     if not isinstance(ns, str) or not NAMESPACE.fullmatch(ns):
         raise ValueError("Invalid workspace.")
-    if action == "switch" and provider != "codex":
+    if (action == "switch" and provider not in ("codex", "claude")) or (action == "authorize" and provider not in DEPLOYMENTS):
         raise ValueError("Unknown workspace operation.")
-    if action not in ("ensure", "status", "start", "switch", "code", "display", "chat", "chat-models") or (
+    if action not in ("ensure", "status", "start", "switch", "code", "authorize", "display", "chat", "chat-models", "chat-usage", "identity", "tool", "browser-sign-in", "browser-sign-in-status", "browser-view-size", "saved-login-status", "saved-login-prepare", "saved-login-submit") or (
             action in ("start", "code") and provider not in (*DEPLOYMENTS, "chrome")):
         raise ValueError("Unknown workspace operation.")
     ready = allocation(ns, ensure=action == "ensure")
+    if action == "browser-view-size":
+        if (not ready or not isinstance(turn, dict) or set(turn) != {"view","width","height"} or
+                not isinstance(turn["view"], str) or not re.fullmatch(r"[a-f0-9-]{36}",turn["view"]) or
+                type(turn["width"]) is not int or not 240 <= turn["width"] <= 800 or
+                type(turn["height"]) is not int or not 140 <= turn["height"] <= 900):
+            return {"ready":False}
+        resize = """const net=require('net');const c=net.connect('/tmp/kolmogor-size-'+process.argv[1]+'.sock');
+c.setTimeout(1800,()=>c.destroy());c.on('error',()=>{});c.on('connect',()=>c.end(process.argv[2]));
+c.on('data',b=>process.stdout.write(b));"""
+        proc = run(container(ns,"chrome","node","-e",resize,turn["view"],str(turn["width"])+"x"+str(turn["height"])),timeout=5)
+        return {"ready":proc.stdout == "1"}
+    if action in ("saved-login-status", "saved-login-prepare", "saved-login-submit"):
+        shape = {"tab", "url"}
+        if action != "saved-login-status":
+            shape.add("ticket")
+        if action == "saved-login-submit":
+            shape.update(("document", "account"))
+        if not ready or not isinstance(turn, dict) or set(turn) != shape or any(not isinstance(v, str) for v in turn.values()):
+            return {"ready": False}
+        if (not re.fullmatch(r"[A-F0-9]{32}", turn["tab"]) or len(turn["url"]) > 2048
+                or ("ticket" in turn and not re.fullmatch(r"[a-f0-9]{64}", turn["ticket"]))
+                or ("document" in turn and not re.fullmatch(r"[A-F0-9]{32}", turn["document"]))
+                or ("account" in turn and len(turn["account"]) > 254)):
+            return {"ready": False}
+        operation = {"saved-login-status": "inspect_saved_login", "saved-login-prepare": "prepare_saved_login",
+                     "saved-login-submit": "submit_saved_login"}[action]
+        proc = run(container(ns, "chrome", "node", "-e", tool_runner.BROWSER_RUNNER, interactive=True),
+                   data=json.dumps({"tool":operation, **turn}), timeout=25)
+        reply = json.loads(proc.stdout)
+        return {"ready": reply.get("ok") is True, "status": reply.get("status")}
+    if action in ("browser-sign-in", "browser-sign-in-status"):
+        if not ready or not isinstance(turn, dict) or set(turn) != {"tab", "url"}:
+            return {"ready": False}
+        result = run(container(ns, "chrome", "node", "-e", tool_runner.BROWSER_RUNNER, interactive=True),
+                     data=json.dumps({"tool": "inspect_sign_in" if action == "browser-sign-in-status" else "focus_sign_in", **turn}), timeout=25)
+        receipt = json.loads(result.stdout)
+        if action == "browser-sign-in-status":
+            return {"ready": True, "status": receipt["status"]} if receipt.get("ok") and receipt.get("status") else {"ready": False}
+        if not receipt.get("ok"):
+            return {"ready": False}
+        return {"ready": True, **viewer(ns), "inset":receipt.get("inset")}
+    if action == "tool":
+        if not ready:
+            raise ValueError("Workspace is not ready.")
+        return tool_runner.execute(ns,turn,kubectl=kubectl,run=run,container=container,status=lambda:dispatch(ns,"status"))
+    if action == "chat-usage" and provider == "gemini":
+        if not ready:
+            return {}
+        proc = run(container(ns, "antigravity", "agy", "-p", "/usage", "--output-format", "json"), check=False, timeout=20)
+        if proc.returncode:
+            return {}
+        reply = json.loads(proc.stdout)
+        command = reply.get("command") or {}
+        if reply.get("status") == "SUCCESS" and reply.get("num_turns") == 0 and command.get("name") == "usage":
+            return {"usage": {"groups": command.get("data", {}).get("groups", [])}}
+        return {}
+    if action in ("identity", "chat-usage") or (action == "chat-models" and provider == "claude"):
+        if provider not in ("codex","claude") or not ready or not provider_state(ns,provider):
+            return {"status":"disconnected","models":[]}
+        worker = CLAUDE_WORKER if provider == "claude" else CHAT_WORKER
+        op = {"identity": "account", "chat-usage": "usage", "chat-models": "models"}[action]
+        proc = run(container(ns,provider,"node","-e",worker,interactive=True),data=json.dumps({"operation":op}))
+        return json.loads(proc.stdout)
     if action == "chat-models":
         if provider == "gemini":
             return gemini_models(ns) if ready else {"models": [], "status": "capacity"}
@@ -310,7 +511,7 @@ def dispatch(ns, action, provider=None, code=None, turn=None, on_delta=lambda _t
                       data=json.dumps({"operation": "models"}))
         return json.loads(process.stdout)
     if action == "chat":
-        return chat_reply(ns, turn, on_delta) if ready else {"status": "capacity"}
+        return chat_reply(ns, turn, on_delta, peer) if ready else {"status": "capacity"}
     if action == "ensure" or not ready:
         return {"ready": ready}
     if action == "display":
@@ -328,9 +529,16 @@ def dispatch(ns, action, provider=None, code=None, turn=None, on_delta=lambda _t
         if action != "start":
             raise ValueError("Use Chrome’s own sign-in page.")
         browser_account(ns, "start")
-        secret = run(kubectl(ns, "get", "secret", "browser-viewer", "-o", "jsonpath={.data.password}")).stdout
-        return {"password": base64.b64decode(secret).decode()}
+        return viewer(ns)
     key = (ns, provider)
+    if action == "authorize":
+        with LOCK:
+            login = logins.get(key)
+            url = login.details().get("url") if login and login.proc.poll() is None else None
+        if not url:
+            raise ValueError("Start a new sign-in.")
+        run(container(ns, "chrome", "node", "-e", BROWSER, "authorize", interactive=True), data=json.dumps(url))
+        return viewer(ns)
     with LOCK:
         login = logins.get(key)
         if action == "code":
@@ -373,16 +581,20 @@ class Handler(socketserver.StreamRequestHandler):
             if len(line) > 262144 or not line.endswith(b"\n"):
                 return
             msg = json.loads(line)
-            if msg.get("action") != "chat" and len(line) > 4096:
+            if msg.get("action") == "tool" and len(line) > 32768:
+                return
+            if msg.get("action") not in ("chat","tool") and len(line) > 4096:
                 return
             def delta(text):
                 self.wfile.write(json.dumps({"delta": text}, ensure_ascii=False).encode() + b"\n")
 
             result = dispatch(msg.get("workspace"), msg.get("action"), msg.get("provider"),
-                              msg.get("code"), msg.get("turn"), on_delta=delta)
+                              msg.get("code"), msg.get("turn"), on_delta=delta, peer=self.request)
             if msg.get("action") == "display" and result is None:
                 self.wfile.write(b'{"display":true}\n')
-                subprocess.run(container(msg["workspace"], "chrome", "node", "-e", RFB, interactive=True),
+                layout = msg.get("turn")
+                command = [RFB] if layout is None else [tool_runner.BROWSER_RUNNER, "mobile-display", json.dumps(layout)]
+                subprocess.run(container(msg["workspace"], "chrome", "node", "-e", *command, interactive=True),
                                stdin=self.request, stdout=self.request, stderr=subprocess.DEVNULL, timeout=900)
                 return
             self.wfile.write(json.dumps(result, ensure_ascii=False).encode() + b"\n")

@@ -1,0 +1,1764 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { ChatError, chatID } from './chats.mjs';
+import { LiveReply } from './reply-stream.mjs';
+import { primaryProfile } from './profiles.mjs';
+
+const maxNameBytes = 256;
+const maxInstructionsBytes = 4096;
+const maxAvatarBytes = 262_144;
+const maxMirrorFieldBytes = 262_144;
+const maxMirrorErrorBytes = 2048;
+const maxMirrorPayloadBytes = 512 * 1024;
+const maxBackfillPayloadBytes = 4 * 1024 * 1024;
+const maxBackfillTurns = 200;
+const maxAgentPayloadBytes = 512 * 1024;
+const maxRetainedEventsPerOwner = 2000;
+const maxSyncConnectionsPerOwner = 8;
+const staleMacMirrorMs = 3 * 60_000;
+
+const syncModelID = /^[A-Za-z0-9][A-Za-z0-9._:/@ -]{0,160}$/;
+const avatarDataURLPattern = /^data:image\/(?:png|jpeg|webp|gif|svg\+xml);base64,[A-Za-z0-9+/]+=*$/;
+const clientIDPattern = /^[A-Za-z0-9._:-]{1,96}$/;
+
+function normalizeUUID(value) {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim().toLowerCase();
+  return chatID.test(trimmed) ? trimmed : null;
+}
+
+function normalizeClientID(value) {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return clientIDPattern.test(trimmed) ? trimmed : null;
+}
+
+function sanitizeName(value, fallback = null) {
+  if (value === undefined || value === null) return fallback;
+  if (typeof value !== 'string') throw new ChatError(400, 'Invalid agent name.');
+  const trimmed = value.trim();
+  if (!trimmed) {
+    if (fallback !== null) return fallback;
+    throw new ChatError(400, 'Agent name cannot be empty.');
+  }
+  if (/[\r\n]/.test(trimmed) || Buffer.byteLength(trimmed) > maxNameBytes)
+    throw new ChatError(400, 'Agent name must be a single line up to 256 bytes.');
+  return trimmed;
+}
+
+function sanitizeInstructions(value) {
+  if (value === undefined || value === null) return '';
+  if (typeof value !== 'string') throw new ChatError(400, 'Invalid agent instructions.');
+  const trimmed = value.trim();
+  if (Buffer.byteLength(trimmed) > maxInstructionsBytes)
+    throw new ChatError(400, 'Agent instructions must be 4096 bytes or fewer.');
+  return trimmed;
+}
+
+function sanitizeAvatar(value) {
+  if (value === undefined) return undefined;
+  if (value === null || value === '') return null;
+  if (typeof value !== 'string' || Buffer.byteLength(value) > maxAvatarBytes || !avatarDataURLPattern.test(value))
+    throw new ChatError(400, 'Invalid agent avatar image.');
+  return value;
+}
+
+function sanitizeModel(value) {
+  if (value === undefined) return undefined;
+  if (value === null || value === '') return null;
+  if (typeof value !== 'string') throw new ChatError(400, 'Invalid model identifier.');
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  if (!syncModelID.test(trimmed)) return null;
+  return trimmed;
+}
+
+function sanitizeTitle(value, fallback = 'New conversation') {
+  if (typeof value !== 'string') return fallback;
+  const clean = Array.from(value.trim().replace(/\s+/gu, ' ')).slice(0, 120).join('');
+  return clean || fallback;
+}
+
+function normalizeTimestamp(value, fallback = Date.now()) {
+  if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
+    // Accept either seconds or milliseconds epoch cleanly.
+    return value > 1e11 ? Math.floor(value) : Math.floor(value * 1000);
+  }
+  return fallback;
+}
+
+async function readJSON(req, limit, tooLarge, invalid) {
+  const ct = req.headers['content-type']?.split(';')[0]?.trim().toLowerCase();
+  if (ct && ct !== 'application/json') throw new ChatError(415, 'Send JSON.');
+  let bytes = 0;
+  const chunks = [];
+  for await (const chunk of req) {
+    if ((bytes += chunk.length) > limit) throw new ChatError(413, tooLarge);
+    chunks.push(chunk);
+  }
+  const raw = Buffer.concat(chunks).toString('utf8').trim();
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw Error('object');
+    return parsed;
+  } catch {
+    throw new ChatError(400, invalid);
+  }
+}
+
+export class AgentSyncHub {
+  constructor(db) {
+    this.db = db;
+    this.subscribers = new Map(); // owner -> Set<{ send, close, token }>
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS workspace_agent_events (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        owner TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        agent_id TEXT,
+        chat_id TEXT,
+        request TEXT,
+        origin_client_id TEXT,
+        payload TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS workspace_agent_events_owner_seq
+        ON workspace_agent_events(owner, seq);
+    `);
+  }
+
+  latestSeq(owner) {
+    const row = this.db
+      .prepare('SELECT COALESCE(MAX(seq), 0) AS seq FROM workspace_agent_events WHERE owner=?')
+      .get(owner);
+    return Number(row?.seq ?? 0);
+  }
+
+  oldestRetainedSeq(owner) {
+    const row = this.db
+      .prepare('SELECT MIN(seq) AS seq FROM workspace_agent_events WHERE owner=?')
+      .get(owner);
+    return row?.seq == null ? null : Number(row.seq);
+  }
+
+  eventsSince(owner, sinceSeq) {
+    const latest = this.latestSeq(owner);
+    if (!Number.isSafeInteger(sinceSeq) || sinceSeq < 0) return { resync: false, events: [], syncSeq: latest };
+    if (sinceSeq >= latest) return { resync: false, events: [], syncSeq: latest };
+    const oldest = this.oldestRetainedSeq(owner);
+    if (oldest !== null && sinceSeq > 0 && sinceSeq < oldest - 1) {
+      return { resync: true, events: [], syncSeq: latest };
+    }
+    const rows = this.db
+      .prepare(
+        `SELECT seq, kind, agent_id AS agentId, chat_id AS chatId, request,
+                origin_client_id AS originClientId, payload, created_at AS createdAt
+         FROM workspace_agent_events
+         WHERE owner=? AND seq>?
+         ORDER BY seq ASC
+         LIMIT 500`,
+      )
+      .all(owner, sinceSeq);
+    if (rows.length >= 500 && rows.at(-1).seq < latest) {
+      return { resync: true, events: [], syncSeq: latest };
+    }
+    const events = rows.map((row) => ({
+      seq: Number(row.seq),
+      kind: row.kind,
+      agentId: row.agentId ?? null,
+      chatId: row.chatId ?? null,
+      request: row.request ?? null,
+      originClientId: row.originClientId ?? null,
+      payload: JSON.parse(row.payload),
+      createdAt: Number(row.createdAt),
+    }));
+    return { resync: false, events, syncSeq: latest };
+  }
+
+  publish(owner, kind, { agentId = null, chatId = null, request = null, originClientId = null, payload = {}, persist = true } = {}) {
+    const createdAt = Date.now();
+    let seq = this.latestSeq(owner);
+    if (persist) {
+      const info = this.db
+        .prepare(
+          `INSERT INTO workspace_agent_events(owner, kind, agent_id, chat_id, request, origin_client_id, payload, created_at)
+           VALUES(?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(owner, kind, agentId, chatId, request, originClientId, JSON.stringify(payload), createdAt);
+      seq = Number(info.lastInsertRowid);
+      if (seq % 100 === 0) this.prune(owner);
+    }
+    const envelope = {
+      seq,
+      kind,
+      agentId,
+      chatId,
+      request,
+      originClientId,
+      payload,
+      createdAt,
+    };
+    const subs = this.subscribers.get(owner);
+    if (subs) {
+      for (const sub of [...subs]) {
+        try {
+          sub.send(envelope);
+        } catch {
+          sub.close();
+        }
+      }
+    }
+    return seq;
+  }
+
+  prune(owner) {
+    const cutoff = this.db
+      .prepare('SELECT seq FROM workspace_agent_events WHERE owner=? ORDER BY seq DESC LIMIT 1 OFFSET ?')
+      .get(owner, maxRetainedEventsPerOwner);
+    if (cutoff) {
+      this.db.prepare('DELETE FROM workspace_agent_events WHERE owner=? AND seq<=?').run(owner, cutoff.seq);
+    }
+  }
+
+  addSubscriber(owner, sub) {
+    let subs = this.subscribers.get(owner);
+    if (!subs) {
+      subs = new Set();
+      this.subscribers.set(owner, subs);
+    }
+    if (subs.size >= maxSyncConnectionsPerOwner) return false;
+    subs.add(sub);
+    return true;
+  }
+
+  removeSubscriber(owner, sub) {
+    const subs = this.subscribers.get(owner);
+    if (!subs) return;
+    subs.delete(sub);
+    if (!subs.size) this.subscribers.delete(owner);
+  }
+
+  disconnectSession(token) {
+    if (!token) return;
+    for (const subs of this.subscribers.values()) {
+      for (const sub of [...subs]) {
+        if (sub.token === token) sub.close();
+      }
+    }
+  }
+
+  serveSSE({ owner, req, res, url, authorized, token }) {
+    const sinceRaw = url.searchParams.get('since') ?? req.headers['last-event-id'];
+    const sinceSeq = sinceRaw !== null && sinceRaw !== undefined && sinceRaw !== '' ? Number(sinceRaw) : null;
+    const sub = {
+      token,
+      send(envelope) {
+        if (res.destroyed || res.writableEnded) return;
+        if (!authorized()) return sub.close();
+        if (res.writableLength > 512 * 1024) return sub.close();
+        const idLine = envelope.seq ? 'id: ' + envelope.seq + '\n' : '';
+        res.write(idLine + 'event: sync\ndata: ' + JSON.stringify(envelope) + '\n\n');
+      },
+      close() {
+        clearInterval(heartbeat);
+        hub.removeSubscriber(owner, sub);
+        if (!res.destroyed && !res.writableEnded) res.end();
+      },
+    };
+    const hub = this;
+    if (!this.addSubscriber(owner, sub)) {
+      res.writeHead(429, { 'Retry-After': '3' });
+      res.end();
+      return;
+    }
+    res.setTimeout?.(0);
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'private, no-store, no-transform',
+      'X-Accel-Buffering': 'no',
+    });
+    const heartbeat = setInterval(() => {
+      if (!authorized() || res.destroyed || res.writableEnded || !res.write(': keepalive\n\n')) {
+        sub.close();
+      }
+    }, 15_000);
+    res.once('close', () => {
+      clearInterval(heartbeat);
+      this.removeSubscriber(owner, sub);
+    });
+    const syncSeq = this.latestSeq(owner);
+    res.write('event: ready\ndata: ' + JSON.stringify({ syncSeq }) + '\n\n');
+    if (sinceSeq !== null && Number.isSafeInteger(sinceSeq) && sinceSeq >= 0) {
+      const catchup = this.eventsSince(owner, sinceSeq);
+      if (catchup.resync) {
+        res.write('event: resync\ndata: ' + JSON.stringify({ syncSeq: catchup.syncSeq }) + '\n\n');
+      } else {
+        for (const ev of catchup.events) sub.send(ev);
+      }
+    }
+  }
+
+  handleUpgrade({ wss, owner, req, socket, head, url, isAuthorized, token }) {
+    const subs = this.subscribers.get(owner);
+    if (subs && subs.size >= maxSyncConnectionsPerOwner) {
+      socket.end('HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n');
+      return;
+    }
+    const sinceRaw = url.searchParams.get('since');
+    const sinceSeq = sinceRaw !== null && sinceRaw !== '' ? Number(sinceRaw) : null;
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      const hub = this;
+      const sub = {
+        token,
+        send(envelope) {
+          if (ws.readyState !== 1) return;
+          if (!isAuthorized()) return sub.close();
+          if (ws.bufferedAmount > 512 * 1024) return sub.close();
+          ws.send(JSON.stringify({ type: 'event', ...envelope }));
+        },
+        close() {
+          clearInterval(authCheck);
+          clearInterval(pingTimer);
+          hub.removeSubscriber(owner, sub);
+          if (ws.readyState === 0 || ws.readyState === 1) ws.close(1000);
+        },
+      };
+      if (!this.addSubscriber(owner, sub)) {
+        ws.close(1013, 'Too many sync connections');
+        return;
+      }
+      const authCheck = setInterval(() => {
+        if (!isAuthorized()) sub.close();
+      }, 5_000);
+      const pingTimer = setInterval(() => {
+        if (ws.readyState === 1) {
+          try {
+            ws.ping();
+          } catch {
+            sub.close();
+          }
+        }
+      }, 25_000);
+      ws.on('error', () => sub.close());
+      ws.on('close', () => {
+        clearInterval(authCheck);
+        clearInterval(pingTimer);
+        this.removeSubscriber(owner, sub);
+      });
+      ws.on('message', (raw) => {
+        // Clients may send lightweight ping JSON frames if desired.
+        try {
+          const msg = JSON.parse(String(raw));
+          if (msg?.type === 'ping' && ws.readyState === 1) {
+            ws.send(JSON.stringify({ type: 'pong', syncSeq: this.latestSeq(owner) }));
+          }
+        } catch {
+          // Ignore malformed keepalive payloads.
+        }
+      });
+      const syncSeq = this.latestSeq(owner);
+      ws.send(JSON.stringify({ type: 'ready', syncSeq }));
+      if (sinceSeq !== null && Number.isSafeInteger(sinceSeq) && sinceSeq >= 0) {
+        const catchup = this.eventsSince(owner, sinceSeq);
+        if (catchup.resync) {
+          ws.send(JSON.stringify({ type: 'resync', syncSeq: catchup.syncSeq }));
+        } else {
+          for (const ev of catchup.events) sub.send(ev);
+        }
+      }
+    });
+  }
+}
+
+export class WorkspaceAgents {
+  constructor(db, chats, hub = new AgentSyncHub(db)) {
+    this.db = db;
+    this.chats = chats;
+    this.hub = hub;
+    this.macLiveUpdated = new Map(); // `${owner}:${chatId}` -> timestamp ms
+
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS workspace_agents (
+        owner TEXT NOT NULL,
+        id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        instructions TEXT NOT NULL DEFAULT '',
+        avatar_data_url TEXT,
+        active_chat_id TEXT,
+        model TEXT,
+        deleted INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (owner, id)
+      );
+      CREATE INDEX IF NOT EXISTS workspace_agents_activity
+        ON workspace_agents(owner, deleted, updated_at DESC);
+    `);
+
+    for (const [table, columns] of [
+      [
+        'workspace_chats',
+        [
+          ['agent_id', 'TEXT'],
+          ['archived', 'INTEGER NOT NULL DEFAULT 0'],
+          ['client_alias', 'TEXT'],
+          ['created_at', 'INTEGER NOT NULL DEFAULT 0'],
+        ],
+      ],
+      [
+        'workspace_turns',
+        [
+          ['source', "TEXT NOT NULL DEFAULT 'server'"],
+          ['updated_at', 'INTEGER NOT NULL DEFAULT 0'],
+        ],
+      ],
+    ]) {
+      const existing = new Set(db.prepare(`PRAGMA table_info(${table})`).all().map((row) => row.name));
+      for (const [column, type] of columns) {
+        if (!existing.has(column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
+      }
+    }
+
+    db.exec(`
+      CREATE INDEX IF NOT EXISTS workspace_chats_agent
+        ON workspace_chats(owner, agent_id, archived, updated DESC);
+      CREATE INDEX IF NOT EXISTS workspace_chats_alias
+        ON workspace_chats(owner, client_alias)
+        WHERE client_alias IS NOT NULL;
+    `);
+
+    this.migrateLegacyChats();
+  }
+
+  migrateLegacyChats() {
+    const orphans = this.db
+      .prepare('SELECT id, owner, title, model, updated FROM workspace_chats WHERE agent_id IS NULL')
+      .all();
+    if (!orphans.length) return;
+    const now = Date.now();
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const insertAgent = this.db.prepare(
+        `INSERT OR IGNORE INTO workspace_agents(owner, id, name, instructions, avatar_data_url, active_chat_id, model, deleted, created_at, updated_at)
+         VALUES(?, ?, ?, '', NULL, ?, ?, 0, ?, ?)`,
+      );
+      const linkChat = this.db.prepare(
+        'UPDATE workspace_chats SET agent_id=?, created_at=CASE WHEN created_at=0 THEN ? ELSE created_at END WHERE owner=? AND id=? AND agent_id IS NULL',
+      );
+      for (const chat of orphans) {
+        // Order legacy agents deterministically by existing monotonic `updated` counter.
+        const ts = now - Math.max(0, 100000 - Number(chat.updated || 0)) * 1000;
+        const name = sanitizeTitle(chat.title, 'New agent');
+        insertAgent.run(chat.owner, chat.id, name, chat.id, chat.model ?? null, ts, ts);
+        linkChat.run(chat.id, ts, chat.owner, chat.id);
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  chatHooks() {
+    return {
+      getInstructions: (owner, chatId) => {
+        const row = this.db
+          .prepare(
+            `SELECT a.instructions
+             FROM workspace_chats c
+             JOIN workspace_agents a ON a.owner=c.owner AND a.id=c.agent_id
+             WHERE c.owner=? AND c.id=? AND a.deleted=0`,
+          )
+          .get(owner, chatId);
+        return row?.instructions?.trim() || '';
+      },
+      onChatCreated: (owner, chatId, title, model) => {
+        const existing = this.db
+          .prepare('SELECT agent_id FROM workspace_chats WHERE owner=? AND id=?')
+          .get(owner, chatId);
+        if (existing?.agent_id) return;
+        const now = Date.now();
+        const name = sanitizeTitle(title, 'New agent');
+        this.db
+          .prepare(
+            `INSERT OR IGNORE INTO workspace_agents(owner, id, name, instructions, avatar_data_url, active_chat_id, model, deleted, created_at, updated_at)
+             VALUES(?, ?, ?, '', NULL, ?, ?, 0, ?, ?)`,
+          )
+          .run(owner, chatId, name, chatId, model ?? null, now, now);
+        this.db
+          .prepare('UPDATE workspace_chats SET agent_id=?, created_at=CASE WHEN created_at=0 THEN ? ELSE created_at END WHERE owner=? AND id=?')
+          .run(chatId, now, owner, chatId);
+        const agent = this.buildAgentDTO(owner, chatId, { includeTurns: false });
+        if (agent) {
+          this.hub.publish(owner, 'agent_upserted', {
+            agentId: agent.id,
+            chatId,
+            payload: { agent },
+          });
+        }
+      },
+      onTurnStarted: (owner, chatId, info) => {
+        const agentId = this.agentIdForChat(owner, chatId);
+        const now = Date.now();
+        this.db.prepare('UPDATE workspace_turns SET source=?, updated_at=? WHERE owner=? AND request=?').run(
+          info.source || 'server',
+          now,
+          owner,
+          info.request,
+        );
+        if (agentId) {
+          this.db
+            .prepare('UPDATE workspace_agents SET updated_at=? WHERE owner=? AND id=?')
+            .run(now, owner, agentId);
+        }
+        this.hub.publish(owner, 'turn_started', {
+          agentId,
+          chatId,
+          request: info.request,
+          originClientId: info.clientId ?? null,
+          payload: {
+            seq: info.seq ?? null,
+            request: info.request,
+            prompt: info.prompt,
+            model: info.model ?? null,
+            requestedModel: info.model ?? null,
+            state: 'working',
+            source: info.source || 'server',
+            updatedAt: now,
+          },
+        });
+      },
+      onTurnDelta: (owner, chatId, info) => {
+        const agentId = this.agentIdForChat(owner, chatId);
+        this.hub.publish(owner, 'turn_delta', {
+          agentId,
+          chatId,
+          request: info.request,
+          originClientId: info.clientId ?? null,
+          persist: false,
+          payload: {
+            request: info.request,
+            delta: info.delta ?? '',
+            text: info.text ?? '',
+            source: info.source || 'server',
+          },
+        });
+      },
+      onTurnSettled: (owner, chatId, info) => {
+        const agentId = this.agentIdForChat(owner, chatId);
+        const now = Date.now();
+        this.db
+          .prepare('UPDATE workspace_turns SET updated_at=? WHERE owner=? AND request=?')
+          .run(now, owner, info.request);
+        if (agentId) {
+          this.db
+            .prepare('UPDATE workspace_agents SET updated_at=? WHERE owner=? AND id=?')
+            .run(now, owner, agentId);
+        }
+        const turnRow = this.db
+          .prepare(
+            `SELECT seq, request, prompt, reply,
+                    CASE WHEN state='interrupted' AND pause_requested=1 AND error IS NULL THEN 'paused' ELSE state END AS state,
+                    pause_requested AS pauseRequested, error, requested_model AS requestedModel, model, source, updated_at AS updatedAt
+             FROM workspace_turns WHERE owner=? AND chat=? AND request=?`,
+          )
+          .get(owner, chatId, info.request);
+        this.hub.publish(owner, 'turn_settled', {
+          agentId,
+          chatId,
+          request: info.request,
+          originClientId: info.clientId ?? null,
+          payload: {
+            seq: turnRow?.seq ?? info.seq ?? null,
+            request: info.request,
+            prompt: turnRow?.prompt ?? info.prompt ?? '',
+            reply: turnRow?.reply ?? info.reply ?? null,
+            error: turnRow?.error ?? info.error ?? null,
+            state: turnRow?.state ?? info.state ?? 'completed',
+            model: turnRow?.model ?? info.model ?? null,
+            requestedModel: turnRow?.requestedModel ?? info.requestedModel ?? null,
+            source: turnRow?.source ?? info.source ?? 'server',
+            updatedAt: now,
+          },
+        });
+      },
+    };
+  }
+
+  agentIdForChat(owner, chatId) {
+    const row = this.db
+      .prepare('SELECT agent_id FROM workspace_chats WHERE owner=? AND (id=? OR client_alias=?)')
+      .get(owner, chatId, chatId);
+    return row?.agent_id ?? null;
+  }
+
+  resolveChat(owner, rawChatId) {
+    const id = normalizeUUID(rawChatId);
+    if (!id) return null;
+    return this.db
+      .prepare(
+        'SELECT id, agent_id AS agentId, title, model, updated, archived, client_alias AS clientAlias, created_at AS createdAt, profile, browser_profile AS browserProfile FROM workspace_chats WHERE owner=? AND (id=? OR client_alias=?)',
+      )
+      .get(owner, id, id);
+  }
+
+  nextChatActivity(owner) {
+    const row = this.db
+      .prepare('SELECT COALESCE(MAX(updated), 0) + 1 AS next FROM workspace_chats WHERE owner=?')
+      .get(owner);
+    return Number(row?.next ?? 1);
+  }
+
+  loadTurns(owner, chatId, limit = 30, before = Number.MAX_SAFE_INTEGER) {
+    const rows = this.db
+      .prepare(
+        `SELECT seq, request, prompt, reply,
+                CASE WHEN state='interrupted' AND pause_requested=1 AND error IS NULL THEN 'paused' ELSE state END AS state,
+                pause_requested AS pauseRequested, error, requested_model AS requestedModel, model, source, updated_at AS updatedAt
+         FROM workspace_turns
+         WHERE owner=? AND chat=? AND seq<?
+         ORDER BY seq DESC
+         LIMIT ?`,
+      )
+      .all(owner, chatId, before, limit + 1);
+    const turns = rows.slice(0, limit).reverse();
+    for (const turn of turns) {
+      turn.actions = this.chats.actions.list(owner, chatId, turn.request);
+      if (turn.state === 'working') {
+        const live = this.chats.live.get(chatId);
+        if (live && live.request === turn.request && live.text) {
+          turn.liveReply = live.text;
+        }
+      }
+    }
+    return {
+      turns,
+      next: rows.length > limit ? turns[0].seq : null,
+    };
+  }
+
+  buildAgentDTO(owner, agentId, { includeTurns = false } = {}) {
+    const row = this.db
+      .prepare(
+        `SELECT id, name, instructions, avatar_data_url AS avatarDataUrl, active_chat_id AS activeChatId,
+                model, deleted, created_at AS createdAt, updated_at AS updatedAt
+         FROM workspace_agents WHERE owner=? AND id=?`,
+      )
+      .get(owner, agentId);
+    if (!row) return null;
+
+    const chats = this.db
+      .prepare(
+        `SELECT c.id, c.title, c.model, c.updated, c.archived, c.client_alias AS clientAlias, c.created_at AS createdAt,
+                (SELECT COUNT(*) FROM workspace_turns t WHERE t.owner=c.owner AND t.chat=c.id) AS turnCount
+         FROM workspace_chats c
+         WHERE c.owner=? AND c.agent_id=?
+         ORDER BY c.updated DESC, c.created_at DESC`,
+      )
+      .all(owner, agentId);
+
+    const activeRow =
+      chats.find((c) => c.id === row.activeChatId) ??
+      chats.find((c) => !c.archived) ??
+      chats[0] ??
+      null;
+
+    let activeChat = null;
+    if (activeRow) {
+      const latestTurn = this.db
+        .prepare(
+          `SELECT seq, request, prompt, reply, state, source, updated_at AS updatedAt
+           FROM workspace_turns WHERE owner=? AND chat=? ORDER BY seq DESC LIMIT 1`,
+        )
+        .get(owner, activeRow.id);
+      const workingTurn = this.db
+        .prepare(
+          `SELECT request, source FROM workspace_turns WHERE owner=? AND chat=? AND state='working' ORDER BY seq DESC LIMIT 1`,
+        )
+        .get(owner, activeRow.id);
+      const turnsPage = includeTurns ? this.loadTurns(owner, activeRow.id, 30) : null;
+      activeChat = {
+        id: activeRow.id,
+        aliasId: activeRow.clientAlias ?? null,
+        title: activeRow.title,
+        model: activeRow.model ?? row.model ?? null,
+        updated: Number(activeRow.updated ?? 0),
+        createdAt: Number(activeRow.createdAt ?? row.createdAt),
+        turnCount: Number(activeRow.turnCount ?? 0),
+        working: Boolean(workingTurn),
+        workingRequest: workingTurn?.request ?? null,
+        workingSource: workingTurn?.source ?? null,
+        lastPrompt: latestTurn?.prompt ?? null,
+        lastReply: latestTurn?.reply ?? null,
+        ...(includeTurns ? { turns: turnsPage.turns, next: turnsPage.next } : {}),
+      };
+    }
+
+    const history = chats
+      .filter((c) => !activeRow || c.id !== activeRow.id)
+      .map((c) => ({
+        id: c.id,
+        aliasId: c.clientAlias ?? null,
+        title: c.title,
+        model: c.model ?? null,
+        updated: Number(c.updated ?? 0),
+        createdAt: Number(c.createdAt ?? 0),
+        turnCount: Number(c.turnCount ?? 0),
+      }));
+
+    return {
+      id: row.id,
+      name: row.name,
+      instructions: row.instructions ?? '',
+      avatarDataUrl: row.avatarDataUrl ?? null,
+      activeChatId: activeRow?.id ?? row.activeChatId ?? null,
+      activeChatAlias: activeRow?.clientAlias ?? null,
+      model: row.model ?? activeRow?.model ?? null,
+      deleted: Boolean(row.deleted),
+      createdAt: Number(row.createdAt),
+      updatedAt: Number(row.updatedAt),
+      activeChat,
+      history,
+    };
+  }
+
+  list(owner, { includeDeleted = false, includeTurns = false, limit = 100 } = {}) {
+    const capped = Math.max(1, Math.min(200, Number(limit) || 100));
+    const rows = this.db
+      .prepare(
+        `SELECT id FROM workspace_agents
+         WHERE owner=? ${includeDeleted ? '' : 'AND deleted=0'}
+         ORDER BY updated_at DESC
+         LIMIT ?`,
+      )
+      .all(owner, capped);
+    const agents = rows.map((r) => this.buildAgentDTO(owner, r.id, { includeTurns })).filter(Boolean);
+    return { agents, syncSeq: this.hub.latestSeq(owner) };
+  }
+
+  get(owner, rawAgentId) {
+    const id = normalizeUUID(rawAgentId);
+    if (!id) throw new ChatError(404, 'Agent not found.');
+    const agent = this.buildAgentDTO(owner, id, { includeTurns: true });
+    if (!agent || agent.deleted) throw new ChatError(404, 'Agent not found.');
+    return { agent, syncSeq: this.hub.latestSeq(owner) };
+  }
+
+  create(owner, payload, clientId = null) {
+    const id = normalizeUUID(payload.id) ?? randomUUID();
+    const activeChatId = normalizeUUID(payload.activeChatId) ?? randomUUID();
+    const name = sanitizeName(payload.name, 'New agent');
+    const instructions = sanitizeInstructions(payload.instructions);
+    const avatarDataUrl = sanitizeAvatar(payload.avatarDataUrl) ?? null;
+    const model = sanitizeModel(payload.model) ?? null;
+    const now = Date.now();
+    const profile = typeof payload.profile === 'string' && payload.profile ? payload.profile : primaryProfile;
+    this.chats.profiles.namespace(owner, profile);
+
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const existing = this.db
+        .prepare('SELECT id, deleted FROM workspace_agents WHERE owner=? AND id=?')
+        .get(owner, id);
+      if (existing && !existing.deleted) {
+        this.db.exec('COMMIT');
+        const agent = this.buildAgentDTO(owner, id, { includeTurns: true });
+        return { created: false, agent, syncSeq: this.hub.latestSeq(owner) };
+      }
+      const nextAct = this.nextChatActivity(owner);
+      const existingChat = this.resolveChat(owner, activeChatId);
+      const canonicalChatId = existingChat ? existingChat.id : activeChatId;
+      if (!existingChat) {
+        this.db
+          .prepare(
+            `INSERT INTO workspace_chats(id, owner, title, model, profile, browser_profile, agent_id, archived, created_at, updated)
+             VALUES(?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+          )
+          .run(canonicalChatId, owner, sanitizeTitle(payload.title || name, 'New conversation'), model, profile, profile, id, now, nextAct);
+      } else {
+        this.db
+          .prepare('UPDATE workspace_chats SET agent_id=?, archived=0 WHERE owner=? AND id=?')
+          .run(id, owner, canonicalChatId);
+      }
+      this.db
+        .prepare(
+          `INSERT INTO workspace_agents(owner, id, name, instructions, avatar_data_url, active_chat_id, model, deleted, created_at, updated_at)
+           VALUES(?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+           ON CONFLICT(owner, id) DO UPDATE SET
+             name=excluded.name,
+             instructions=excluded.instructions,
+             avatar_data_url=excluded.avatar_data_url,
+             active_chat_id=excluded.active_chat_id,
+             model=coalesce(excluded.model, workspace_agents.model),
+             deleted=0,
+             updated_at=excluded.updated_at`,
+        )
+        .run(owner, id, name, instructions, avatarDataUrl, canonicalChatId, model, now, now);
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+
+    const agent = this.buildAgentDTO(owner, id, { includeTurns: true });
+    const syncSeq = this.hub.publish(owner, 'agent_upserted', {
+      agentId: id,
+      chatId: agent.activeChatId,
+      originClientId: clientId,
+      payload: { agent },
+    });
+    return { created: true, agent, syncSeq };
+  }
+
+  upsert(owner, rawAgentId, payload, clientId = null) {
+    const id = normalizeUUID(rawAgentId);
+    if (!id) throw new ChatError(400, 'Invalid agent identifier.');
+    const now = Date.now();
+    const updatedAt = normalizeTimestamp(payload.updatedAt, now);
+    const hasName = payload.name !== undefined;
+    const hasInstructions = payload.instructions !== undefined;
+    const hasAvatar = payload.avatarDataUrl !== undefined;
+    const hasModel = payload.model !== undefined;
+    const requestedChatId = normalizeUUID(payload.activeChatId);
+    const requestedAlias = normalizeUUID(payload.activeChatAlias);
+
+    const existing = this.db
+      .prepare('SELECT * FROM workspace_agents WHERE owner=? AND id=?')
+      .get(owner, id);
+
+    // Respect newer tombstone so offline Mac doesn't accidentally resurrect a Phone-deleted agent.
+    if (existing?.deleted && updatedAt <= Number(existing.updated_at)) {
+      return {
+        agent: this.buildAgentDTO(owner, id, { includeTurns: false }),
+        skippedDeleted: true,
+        syncSeq: this.hub.latestSeq(owner),
+      };
+    }
+
+    const name = hasName
+      ? sanitizeName(payload.name, existing?.name || 'New agent')
+      : existing?.name || 'New agent';
+    const instructions = hasInstructions
+      ? sanitizeInstructions(payload.instructions)
+      : existing?.instructions ?? '';
+    const avatarDataUrl = hasAvatar ? sanitizeAvatar(payload.avatarDataUrl) : existing?.avatar_data_url ?? null;
+    const model = hasModel ? sanitizeModel(payload.model) : existing?.model ?? null;
+
+    let canonicalChatId = existing?.active_chat_id ?? null;
+    let changed = !existing;
+
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      if (requestedChatId || requestedAlias) {
+        const found =
+          (requestedChatId && this.resolveChat(owner, requestedChatId)) ||
+          (requestedAlias && this.resolveChat(owner, requestedAlias)) ||
+          null;
+        if (found) {
+          canonicalChatId = found.id;
+          if (found.agentId !== id) {
+            this.db.prepare('UPDATE workspace_chats SET agent_id=?, archived=0 WHERE owner=? AND id=?').run(id, owner, found.id);
+            changed = true;
+          }
+          const aliasCandidate =
+            requestedAlias && requestedAlias !== found.id
+              ? requestedAlias
+              : requestedChatId && requestedChatId !== found.id
+                ? requestedChatId
+                : null;
+          if (aliasCandidate && found.clientAlias !== aliasCandidate) {
+            this.db.prepare('UPDATE workspace_chats SET client_alias=? WHERE owner=? AND id=?').run(aliasCandidate, owner, found.id);
+          }
+        } else {
+          canonicalChatId = requestedChatId ?? requestedAlias;
+          const nextAct = this.nextChatActivity(owner);
+          this.db
+            .prepare(
+              `INSERT INTO workspace_chats(id, owner, title, model, profile, browser_profile, agent_id, archived, client_alias, created_at, updated)
+               VALUES(?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
+            )
+            .run(
+              canonicalChatId,
+              owner,
+              sanitizeTitle(payload.title || name, 'New conversation'),
+              model,
+              primaryProfile,
+              primaryProfile,
+              id,
+              requestedAlias && requestedAlias !== canonicalChatId ? requestedAlias : null,
+              updatedAt,
+              nextAct,
+            );
+          changed = true;
+        }
+      } else if (!canonicalChatId) {
+        canonicalChatId = randomUUID();
+        const nextAct = this.nextChatActivity(owner);
+        this.db
+          .prepare(
+            `INSERT INTO workspace_chats(id, owner, title, model, profile, browser_profile, agent_id, archived, created_at, updated)
+             VALUES(?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+          )
+          .run(
+            canonicalChatId,
+            owner,
+            sanitizeTitle(payload.title || name, 'New conversation'),
+            model,
+            primaryProfile,
+            primaryProfile,
+            id,
+            updatedAt,
+            nextAct,
+          );
+        changed = true;
+      }
+
+      if (Array.isArray(payload.history)) {
+        for (const item of payload.history.slice(0, 64)) {
+          const histId = normalizeUUID(item?.id);
+          if (!histId || histId === canonicalChatId) continue;
+          const existingHist = this.resolveChat(owner, histId);
+          if (existingHist) {
+            if (!existingHist.agentId) {
+              this.db
+                .prepare('UPDATE workspace_chats SET agent_id=?, archived=1 WHERE owner=? AND id=?')
+                .run(id, owner, existingHist.id);
+            }
+          } else {
+            this.db
+              .prepare(
+                `INSERT INTO workspace_chats(id, owner, title, model, profile, browser_profile, agent_id, archived, created_at, updated)
+                 VALUES(?, ?, ?, ?, ?, ?, ?, 1, ?, 0)`,
+              )
+              .run(histId, owner, sanitizeTitle(item?.title, 'Previous conversation'), model, primaryProfile, primaryProfile, id, updatedAt);
+          }
+        }
+      }
+
+      if (!existing) {
+        this.db
+          .prepare(
+            `INSERT INTO workspace_agents(owner, id, name, instructions, avatar_data_url, active_chat_id, model, deleted, created_at, updated_at)
+             VALUES(?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+          )
+          .run(owner, id, name, instructions, avatarDataUrl, canonicalChatId, model, updatedAt, Math.max(updatedAt, now));
+      } else {
+        const shouldApplyMeta = updatedAt >= Number(existing.updated_at) || payload.force === true;
+        const nextName = shouldApplyMeta ? name : existing.name;
+        const nextInstructions = shouldApplyMeta ? instructions : existing.instructions;
+        const nextAvatar = shouldApplyMeta ? avatarDataUrl : existing.avatar_data_url;
+        const nextModel = shouldApplyMeta ? model : existing.model;
+        const nextActive = canonicalChatId || existing.active_chat_id;
+        if (
+          nextName !== existing.name ||
+          nextInstructions !== existing.instructions ||
+          nextAvatar !== existing.avatar_data_url ||
+          nextModel !== existing.model ||
+          nextActive !== existing.active_chat_id ||
+          existing.deleted
+        ) {
+          changed = true;
+          this.db
+            .prepare(
+              `UPDATE workspace_agents
+               SET name=?, instructions=?, avatar_data_url=?, active_chat_id=?, model=?, deleted=0, updated_at=?
+               WHERE owner=? AND id=?`,
+            )
+            .run(nextName, nextInstructions, nextAvatar, nextActive, nextModel, Math.max(updatedAt, Number(existing.updated_at), now), owner, id);
+        }
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+
+    const agent = this.buildAgentDTO(owner, id, { includeTurns: false });
+    const syncSeq = changed
+      ? this.hub.publish(owner, 'agent_upserted', {
+          agentId: id,
+          chatId: agent.activeChatId,
+          originClientId: clientId,
+          payload: { agent },
+        })
+      : this.hub.latestSeq(owner);
+    return { agent, syncSeq };
+  }
+
+  update(owner, rawAgentId, patch, clientId = null) {
+    const id = normalizeUUID(rawAgentId);
+    if (!id) throw new ChatError(404, 'Agent not found.');
+    const existing = this.db
+      .prepare('SELECT * FROM workspace_agents WHERE owner=? AND id=? AND deleted=0')
+      .get(owner, id);
+    if (!existing) throw new ChatError(404, 'Agent not found.');
+    const name = patch.name !== undefined ? sanitizeName(patch.name) : existing.name;
+    const instructions = patch.instructions !== undefined ? sanitizeInstructions(patch.instructions) : existing.instructions;
+    const avatarDataUrl = patch.avatarDataUrl !== undefined ? sanitizeAvatar(patch.avatarDataUrl) : existing.avatar_data_url;
+    const model = patch.model !== undefined ? sanitizeModel(patch.model) : existing.model;
+    const now = Date.now();
+    this.db
+      .prepare(
+        'UPDATE workspace_agents SET name=?, instructions=?, avatar_data_url=?, model=?, updated_at=? WHERE owner=? AND id=?',
+      )
+      .run(name, instructions, avatarDataUrl, model, now, owner, id);
+    const agent = this.buildAgentDTO(owner, id, { includeTurns: false });
+    const syncSeq = this.hub.publish(owner, 'agent_upserted', {
+      agentId: id,
+      chatId: agent.activeChatId,
+      originClientId: clientId,
+      payload: { agent },
+    });
+    return { agent, syncSeq };
+  }
+
+  startFresh(owner, rawAgentId, payload = {}, clientId = null) {
+    const id = normalizeUUID(rawAgentId);
+    if (!id) throw new ChatError(404, 'Agent not found.');
+    const existing = this.db
+      .prepare('SELECT * FROM workspace_agents WHERE owner=? AND id=? AND deleted=0')
+      .get(owner, id);
+    if (!existing) throw new ChatError(404, 'Agent not found.');
+    const previousChatId = existing.active_chat_id;
+    const newChatId = normalizeUUID(payload.newChatId) ?? randomUUID();
+    if (previousChatId && newChatId === previousChatId) {
+      throw new ChatError(400, 'New conversation identifier must differ from the current one.');
+    }
+    const now = Date.now();
+    const model = sanitizeModel(payload.model) ?? existing.model ?? null;
+    const title = sanitizeTitle(payload.title || existing.name, 'New conversation');
+
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      if (previousChatId) {
+        const working = this.db
+          .prepare("SELECT 1 FROM workspace_turns WHERE owner=? AND chat=? AND state='working'")
+          .get(owner, previousChatId);
+        if (working && !payload.force) {
+          throw new ChatError(409, 'Wait for the current reply to finish before starting fresh.');
+        }
+        this.db
+          .prepare('UPDATE workspace_chats SET archived=1 WHERE owner=? AND id=?')
+          .run(owner, previousChatId);
+      }
+      const existingNew = this.resolveChat(owner, newChatId);
+      const canonicalNewId = existingNew ? existingNew.id : newChatId;
+      const nextAct = this.nextChatActivity(owner);
+      if (!existingNew) {
+        this.db
+          .prepare(
+            `INSERT INTO workspace_chats(id, owner, title, model, profile, browser_profile, agent_id, archived, created_at, updated)
+             VALUES(?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+          )
+          .run(canonicalNewId, owner, title, model, primaryProfile, primaryProfile, id, now, nextAct);
+      } else {
+        this.db
+          .prepare('UPDATE workspace_chats SET agent_id=?, archived=0, updated=? WHERE owner=? AND id=?')
+          .run(id, nextAct, owner, canonicalNewId);
+      }
+      this.db
+        .prepare('UPDATE workspace_agents SET active_chat_id=?, updated_at=? WHERE owner=? AND id=?')
+        .run(canonicalNewId, now, owner, id);
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+
+    const agent = this.buildAgentDTO(owner, id, { includeTurns: true });
+    const syncSeq = this.hub.publish(owner, 'agent_started_fresh', {
+      agentId: id,
+      chatId: agent.activeChatId,
+      originClientId: clientId,
+      payload: {
+        agent,
+        previousChatId,
+        activeChatId: agent.activeChatId,
+      },
+    });
+    return { agent, previousChatId, activeChatId: agent.activeChatId, syncSeq };
+  }
+
+  delete(owner, rawAgentId, clientId = null) {
+    const id = normalizeUUID(rawAgentId);
+    if (!id) throw new ChatError(404, 'Agent not found.');
+    const existing = this.db
+      .prepare('SELECT id, deleted FROM workspace_agents WHERE owner=? AND id=?')
+      .get(owner, id);
+    if (!existing) throw new ChatError(404, 'Agent not found.');
+    const chatRows = this.db
+      .prepare('SELECT id, client_alias AS alias FROM workspace_chats WHERE owner=? AND agent_id=?')
+      .all(owner, id);
+    const chatIds = [];
+    for (const r of chatRows) {
+      chatIds.push(r.id);
+      if (r.alias) chatIds.push(r.alias);
+    }
+    const now = Date.now();
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db
+        .prepare('UPDATE workspace_agents SET deleted=1, updated_at=? WHERE owner=? AND id=?')
+        .run(now, owner, id);
+      for (const r of chatRows) {
+        this.db.prepare('DELETE FROM workspace_prompt_queue WHERE owner=? AND chat=?').run(owner, r.id);
+        this.db.prepare('DELETE FROM workspace_queued_prompts WHERE owner=? AND chat=?').run(owner, r.id);
+        const live = this.chats.live.get(r.id);
+        if (live?.controller) live.controller.abort();
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+    const syncSeq = this.hub.publish(owner, 'agent_deleted', {
+      agentId: id,
+      chatId: chatRows[0]?.id ?? null,
+      originClientId: clientId,
+      payload: { agentId: id, chatIds, updatedAt: now },
+    });
+    return { deleted: true, agentId: id, chatIds, syncSeq };
+  }
+
+  rebindChat(owner, rawAgentId, rawChatId, rawAliasId) {
+    const agentId = normalizeUUID(rawAgentId);
+    const chatId = normalizeUUID(rawChatId);
+    const aliasId = normalizeUUID(rawAliasId);
+    if (!agentId || !chatId || !aliasId) throw new ChatError(400, 'Invalid chat binding.');
+    const chat = this.resolveChat(owner, chatId);
+    if (!chat) throw new ChatError(404, 'Chat not found.');
+    if (chat.id !== aliasId) {
+      this.db
+        .prepare('UPDATE workspace_chats SET client_alias=? WHERE owner=? AND id=?')
+        .run(aliasId, owner, chat.id);
+    }
+    return { chatId: chat.id, aliasId };
+  }
+
+  readConversation(owner, rawAgentId, rawChatId, before = Number.MAX_SAFE_INTEGER) {
+    const agentId = normalizeUUID(rawAgentId);
+    if (!agentId) throw new ChatError(404, 'Agent not found.');
+    const agent = this.buildAgentDTO(owner, agentId, { includeTurns: false });
+    if (!agent || agent.deleted) throw new ChatError(404, 'Agent not found.');
+    const chat = this.resolveChat(owner, rawChatId);
+    if (!chat || (chat.agentId && chat.agentId !== agentId)) throw new ChatError(404, 'Conversation not found.');
+    const page = this.chats.read(owner, chat.id, before);
+    return {
+      agent,
+      chat: {
+        ...page,
+        agentId,
+        archived: Boolean(chat.archived),
+      },
+      syncSeq: this.hub.latestSeq(owner),
+    };
+  }
+
+  sendMessage(owner, rawAgentId, payload, primaryGoogleEmail, clientId = null) {
+    const agentId = normalizeUUID(rawAgentId);
+    if (!agentId) throw new ChatError(404, 'Agent not found.');
+    const existing = this.db
+      .prepare('SELECT id, name, active_chat_id AS activeChatId, model, deleted FROM workspace_agents WHERE owner=? AND id=?')
+      .get(owner, agentId);
+    if (!existing || existing.deleted) throw new ChatError(404, 'Agent not found.');
+    let chatId = existing.activeChatId;
+    if (!chatId || !this.resolveChat(owner, chatId)) {
+      chatId = randomUUID();
+      const now = Date.now();
+      const nextAct = this.nextChatActivity(owner);
+      this.db
+        .prepare(
+          `INSERT INTO workspace_chats(id, owner, title, model, profile, browser_profile, agent_id, archived, created_at, updated)
+           VALUES(?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+        )
+        .run(chatId, owner, sanitizeTitle(payload?.prompt, existing.name), existing.model ?? null, primaryProfile, primaryProfile, agentId, now, nextAct);
+      this.db
+        .prepare('UPDATE workspace_agents SET active_chat_id=?, updated_at=? WHERE owner=? AND id=?')
+        .run(chatId, now, owner, agentId);
+    }
+    // If the active chat had an empty/placeholder title and 0 turns, title it from the first prompt.
+    const turnCount = this.db
+      .prepare('SELECT COUNT(*) AS n FROM workspace_turns WHERE owner=? AND chat=?')
+      .get(owner, chatId).n;
+    if (turnCount === 0 && typeof payload?.prompt === 'string' && payload.prompt.trim()) {
+      const chatTitle = sanitizeTitle(payload.prompt, existing.name);
+      this.db.prepare('UPDATE workspace_chats SET title=? WHERE owner=? AND id=?').run(chatTitle, owner, chatId);
+    }
+    // If a stale Mac-mirrored working turn was abandoned > 3 minutes ago, retire it before queuing/sending.
+    this.retireStaleMacMirror(owner, chatId);
+    const result = this.chats.send(
+      owner,
+      chatId,
+      payload?.request,
+      payload?.prompt,
+      payload?.model,
+      payload?.profile,
+      payload?.browserMode,
+      primaryGoogleEmail,
+      payload?.queue ?? true,
+      { source: payload?.source === 'phone' ? 'phone' : 'server', clientId },
+    );
+    return { ...result, agentId };
+  }
+
+  retireStaleMacMirror(owner, chatId) {
+    const working = this.db
+      .prepare("SELECT request, source, updated_at AS updatedAt FROM workspace_turns WHERE owner=? AND chat=? AND state='working'")
+      .get(owner, chatId);
+    if (!working || working.source !== 'mac') return;
+    const key = owner + ':' + chatId;
+    const lastSeen = Math.max(Number(working.updatedAt || 0), this.macLiveUpdated.get(key) || 0);
+    if (Date.now() - lastSeen < staleMacMirrorMs) return;
+    const live = this.chats.live.get(chatId);
+    const partial = live?.request === working.request && live.text ? live.text : null;
+    this.db
+      .prepare("UPDATE workspace_turns SET state='interrupted', reply=coalesce(?, reply), error='Mac disconnected before finishing this reply.', updated_at=? WHERE owner=? AND chat=? AND request=? AND state='working'")
+      .run(partial, Date.now(), owner, chatId, working.request);
+    if (live?.request === working.request) {
+      this.chats.live.delete(chatId);
+      live.finish();
+    }
+    this.macLiveUpdated.delete(key);
+  }
+
+  mirrorTurnStart(owner, rawAgentId, rawChatId, payload, clientId = null) {
+    const agentId = normalizeUUID(rawAgentId);
+    const chatInput = normalizeUUID(rawChatId);
+    const request = normalizeUUID(payload?.request);
+    if (!agentId || !chatInput || !request) throw new ChatError(400, 'Invalid mirror turn identifiers.');
+    if (typeof payload.prompt !== 'string' || !payload.prompt.trim() || Buffer.byteLength(payload.prompt) > maxMirrorFieldBytes)
+      throw new ChatError(400, 'Invalid mirrored prompt.');
+    const state = payload.state ?? 'working';
+    if (!['working', 'completed', 'failed', 'interrupted'].includes(state))
+      throw new ChatError(400, 'Invalid mirrored turn state.');
+    const reply =
+      payload.reply === undefined || payload.reply === null
+        ? null
+        : typeof payload.reply === 'string' && Buffer.byteLength(payload.reply) <= maxMirrorFieldBytes
+          ? payload.reply
+          : (() => { throw new ChatError(400, 'Invalid mirrored reply.'); })();
+    const errorText =
+      payload.error === undefined || payload.error === null
+        ? null
+        : typeof payload.error === 'string' && Buffer.byteLength(payload.error) <= maxMirrorErrorBytes
+          ? payload.error
+          : (() => { throw new ChatError(400, 'Invalid mirrored error.'); })();
+    const model = sanitizeModel(payload.model) ?? null;
+    const source = payload.source === 'phone' ? 'phone' : 'mac';
+    const now = Date.now();
+    const updatedAt = normalizeTimestamp(payload.updatedAt, now);
+
+    // Ensure agent + chat exist so mirroring works even on first message before explicit upsert completes.
+    let agentRow = this.db.prepare('SELECT id, deleted, active_chat_id FROM workspace_agents WHERE owner=? AND id=?').get(owner, agentId);
+    if (agentRow?.deleted) throw new ChatError(404, 'Agent was deleted.');
+    let chatRow = this.resolveChat(owner, chatInput);
+    const canonicalChatId = chatRow ? chatRow.id : chatInput;
+    const promptTitle = sanitizeTitle(payload.title || payload.prompt, 'New conversation');
+    const fingerprint = createHash('sha256')
+      .update(JSON.stringify(['mirror', agentId, canonicalChatId, request]))
+      .digest('hex');
+
+    let seq = null;
+    let wasCreated = false;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      if (!chatRow) {
+        const nextAct = this.nextChatActivity(owner);
+        this.db
+          .prepare(
+            `INSERT INTO workspace_chats(id, owner, title, model, profile, browser_profile, agent_id, archived, created_at, updated)
+             VALUES(?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+          )
+          .run(canonicalChatId, owner, promptTitle, model, primaryProfile, primaryProfile, agentId, updatedAt, nextAct);
+      } else {
+        const nextAct = this.nextChatActivity(owner);
+        const turnCount = this.db
+          .prepare('SELECT COUNT(*) AS n FROM workspace_turns WHERE owner=? AND chat=?')
+          .get(owner, canonicalChatId).n;
+        this.db
+          .prepare(
+            `UPDATE workspace_chats
+             SET agent_id=coalesce(agent_id, ?),
+                 title=CASE WHEN ?=0 AND (title='' OR title='New conversation' OR title='Untitled task' OR title='New agent') THEN ? ELSE title END,
+                 provider_thread=NULL,
+                 thread_provider=NULL,
+                 updated=?
+             WHERE owner=? AND id=?`,
+          )
+          .run(agentId, turnCount, promptTitle, nextAct, owner, canonicalChatId);
+      }
+      if (!agentRow) {
+        this.db
+          .prepare(
+            `INSERT INTO workspace_agents(owner, id, name, instructions, avatar_data_url, active_chat_id, model, deleted, created_at, updated_at)
+             VALUES(?, ?, ?, ?, NULL, ?, ?, 0, ?, ?)`,
+          )
+          .run(owner, agentId, sanitizeName(payload.agentName, promptTitle), sanitizeInstructions(payload.instructions), canonicalChatId, model, updatedAt, now);
+      } else {
+        this.db
+          .prepare('UPDATE workspace_agents SET updated_at=? WHERE owner=? AND id=?')
+          .run(now, owner, agentId);
+      }
+
+      // If another Mac-mirrored working turn is lingering on this chat, interrupt it cleanly so chat_inflight stays valid.
+      if (state === 'working') {
+        const existingWorking = this.db
+          .prepare("SELECT request, source FROM workspace_turns WHERE owner=? AND chat=? AND state='working'")
+          .get(owner, canonicalChatId);
+        if (existingWorking && existingWorking.request !== request) {
+          if (existingWorking.source === 'mac') {
+            this.db
+              .prepare("UPDATE workspace_turns SET state='interrupted', error='Superseded by a newer turn from Mac.', updated_at=? WHERE owner=? AND chat=? AND request=? AND state='working'")
+              .run(now, owner, canonicalChatId, existingWorking.request);
+            const oldLive = this.chats.live.get(canonicalChatId);
+            if (oldLive?.request === existingWorking.request) {
+              this.chats.live.delete(canonicalChatId);
+              oldLive.finish();
+            }
+          } else {
+            throw new ChatError(409, 'A server reply is already in progress on this conversation.');
+          }
+        }
+      }
+
+      const existingTurn = this.db
+        .prepare('SELECT seq, state FROM workspace_turns WHERE owner=? AND request=?')
+        .get(owner, request);
+      if (!existingTurn) {
+        const info = this.db
+          .prepare(
+            `INSERT INTO workspace_turns(owner, chat, request, fingerprint, prompt, reply, error, state, requested_model, model, browser_profile, source, updated_at)
+             VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(owner, canonicalChatId, request, fingerprint, payload.prompt, reply, errorText, state, model, model, primaryProfile, source, now);
+        seq = Number(info.lastInsertRowid);
+        wasCreated = true;
+      } else {
+        seq = Number(existingTurn.seq);
+        this.db
+          .prepare(
+            `UPDATE workspace_turns
+             SET reply=coalesce(?, reply), error=?, state=?, model=coalesce(?, model), updated_at=?
+             WHERE owner=? AND request=?`,
+          )
+          .run(reply, errorText, state, model, now, owner, request);
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+
+    const key = owner + ':' + canonicalChatId;
+    if (state === 'working') {
+      this.macLiveUpdated.set(key, now);
+      let live = this.chats.live.get(canonicalChatId);
+      if (!live || live.request !== request) {
+        live = new LiveReply();
+        live.request = request;
+        this.chats.live.set(canonicalChatId, live);
+      }
+      if (reply && reply.length > live.text.length && reply.startsWith(live.text)) {
+        try { live.append(reply.slice(live.text.length)); } catch { /* bounded preview */ }
+      }
+      const syncSeq = this.hub.publish(owner, 'turn_started', {
+        agentId,
+        chatId: canonicalChatId,
+        request,
+        originClientId: clientId,
+        payload: {
+          seq,
+          request,
+          prompt: payload.prompt,
+          reply,
+          model,
+          requestedModel: model,
+          state: 'working',
+          source,
+          updatedAt: now,
+        },
+      });
+      return { ok: true, created: wasCreated, agentId, chatId: canonicalChatId, request, seq, syncSeq };
+    }
+
+    // Terminal state right away
+    this.macLiveUpdated.delete(key);
+    const live = this.chats.live.get(canonicalChatId);
+    if (live?.request === request) {
+      this.chats.live.delete(canonicalChatId);
+      live.finish();
+    }
+    const syncSeq = this.hub.publish(owner, 'turn_settled', {
+      agentId,
+      chatId: canonicalChatId,
+      request,
+      originClientId: clientId,
+      payload: {
+        seq,
+        request,
+        prompt: payload.prompt,
+        reply,
+        error: errorText,
+        state,
+        model,
+        requestedModel: model,
+        source,
+        updatedAt: now,
+      },
+    });
+    this.chats.drain(owner);
+    return { ok: true, created: wasCreated, agentId, chatId: canonicalChatId, request, seq, syncSeq };
+  }
+
+  mirrorTurnUpdate(owner, rawAgentId, rawChatId, rawRequest, payload, clientId = null) {
+    const agentId = normalizeUUID(rawAgentId);
+    const chatInput = normalizeUUID(rawChatId);
+    const request = normalizeUUID(rawRequest);
+    if (!agentId || !chatInput || !request) throw new ChatError(400, 'Invalid mirror update identifiers.');
+    const chatRow = this.resolveChat(owner, chatInput);
+    const canonicalChatId = chatRow ? chatRow.id : chatInput;
+    const turn = this.db
+      .prepare('SELECT seq, chat, prompt, reply, error, state, model, requested_model AS requestedModel, source FROM workspace_turns WHERE owner=? AND chat=? AND request=?')
+      .get(owner, canonicalChatId, request);
+    if (!turn) throw new ChatError(404, 'Mirrored turn not found.');
+
+    const state = payload.state ?? turn.state;
+    if (!['working', 'completed', 'failed', 'interrupted'].includes(state))
+      throw new ChatError(400, 'Invalid mirrored turn state.');
+    const delta = typeof payload.delta === 'string' ? payload.delta : '';
+    const reply =
+      payload.reply !== undefined
+        ? payload.reply === null
+          ? null
+          : typeof payload.reply === 'string' && Buffer.byteLength(payload.reply) <= maxMirrorFieldBytes
+            ? payload.reply
+            : (() => { throw new ChatError(400, 'Invalid mirrored reply.'); })()
+        : undefined;
+    const errorText =
+      payload.error !== undefined
+        ? payload.error === null
+          ? null
+          : typeof payload.error === 'string' && Buffer.byteLength(payload.error) <= maxMirrorErrorBytes
+            ? payload.error
+            : (() => { throw new ChatError(400, 'Invalid mirrored error.'); })()
+        : turn.error;
+    const model = payload.model !== undefined ? sanitizeModel(payload.model) : turn.model;
+    const now = Date.now();
+    const key = owner + ':' + canonicalChatId;
+
+    if (state === 'working') {
+      this.macLiveUpdated.set(key, now);
+      let live = this.chats.live.get(canonicalChatId);
+      if (!live || live.request !== request) {
+        live = new LiveReply();
+        live.request = request;
+        this.chats.live.set(canonicalChatId, live);
+      }
+      let emittedDelta = delta;
+      if (reply !== undefined && reply !== null) {
+        if (reply.startsWith(live.text)) {
+          emittedDelta = reply.slice(live.text.length);
+          if (emittedDelta) {
+            try { live.append(emittedDelta); } catch { /* preview cap */ }
+          }
+        } else {
+          // Full replacement preview if text diverged
+          live.text = reply.slice(0, 96 * 1024);
+          live.bytes = Buffer.byteLength(live.text);
+          emittedDelta = delta;
+        }
+      } else if (delta) {
+        try { live.append(delta); } catch { /* preview cap */ }
+      }
+      this.db
+        .prepare('UPDATE workspace_turns SET updated_at=? WHERE owner=? AND request=?')
+        .run(now, owner, request);
+      const syncSeq = this.hub.publish(owner, 'turn_delta', {
+        agentId,
+        chatId: canonicalChatId,
+        request,
+        originClientId: clientId,
+        persist: false,
+        payload: {
+          request,
+          delta: emittedDelta,
+          text: reply ?? live.text,
+          source: turn.source || 'mac',
+        },
+      });
+      return { ok: true, agentId, chatId: canonicalChatId, request, syncSeq };
+    }
+
+    const finalReply = reply !== undefined ? reply : (this.chats.live.get(canonicalChatId)?.text || turn.reply || null);
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const nextAct = this.nextChatActivity(owner);
+      this.db
+        .prepare(
+          `UPDATE workspace_turns
+           SET reply=?, error=?, state=?, model=coalesce(?, model), updated_at=?
+           WHERE owner=? AND chat=? AND request=?`,
+        )
+        .run(finalReply, errorText, state, model, now, owner, canonicalChatId, request);
+      this.db
+        .prepare('UPDATE workspace_chats SET provider_thread=NULL, thread_provider=NULL, updated=? WHERE owner=? AND id=?')
+        .run(nextAct, owner, canonicalChatId);
+      this.db
+        .prepare('UPDATE workspace_agents SET updated_at=? WHERE owner=? AND id=?')
+        .run(now, owner, agentId);
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    } finally {
+      this.macLiveUpdated.delete(key);
+      const live = this.chats.live.get(canonicalChatId);
+      if (live?.request === request) {
+        this.chats.live.delete(canonicalChatId);
+        live.finish();
+      }
+    }
+
+    const syncSeq = this.hub.publish(owner, 'turn_settled', {
+      agentId,
+      chatId: canonicalChatId,
+      request,
+      originClientId: clientId,
+      payload: {
+        seq: Number(turn.seq),
+        request,
+        prompt: turn.prompt,
+        reply: finalReply,
+        error: errorText,
+        state,
+        model: model ?? turn.model ?? null,
+        requestedModel: turn.requestedModel ?? null,
+        source: turn.source || 'mac',
+        updatedAt: now,
+      },
+    });
+    this.chats.drain(owner);
+    return { ok: true, agentId, chatId: canonicalChatId, request, syncSeq };
+  }
+
+  backfillTurns(owner, rawAgentId, rawChatId, payload, clientId = null) {
+    const agentId = normalizeUUID(rawAgentId);
+    const chatInput = normalizeUUID(rawChatId);
+    if (!agentId || !chatInput) throw new ChatError(400, 'Invalid backfill identifiers.');
+    if (!Array.isArray(payload?.turns) || payload.turns.length > maxBackfillTurns)
+      throw new ChatError(400, 'Invalid backfill turns payload.');
+
+    const existingAgent = this.db
+      .prepare('SELECT id, deleted FROM workspace_agents WHERE owner=? AND id=?')
+      .get(owner, agentId);
+    if (existingAgent?.deleted) throw new ChatError(404, 'Agent was deleted.');
+    let chatRow = this.resolveChat(owner, chatInput);
+    const canonicalChatId = chatRow ? chatRow.id : chatInput;
+    const now = Date.now();
+    const cleaned = [];
+    for (const raw of payload.turns) {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw))
+        throw new ChatError(400, 'Invalid backfill turn.');
+      const request = normalizeUUID(raw.request);
+      if (!request) throw new ChatError(400, 'Each backfill turn requires a UUID request.');
+      const prompt = typeof raw.prompt === 'string' ? raw.prompt : '';
+      const reply = typeof raw.reply === 'string' ? raw.reply : null;
+      const error = typeof raw.error === 'string' ? raw.error : null;
+      if (
+        Buffer.byteLength(prompt) > maxMirrorFieldBytes ||
+        (reply !== null && Buffer.byteLength(reply) > maxMirrorFieldBytes) ||
+        (error !== null && Buffer.byteLength(error) > maxMirrorErrorBytes)
+      ) {
+        throw new ChatError(400, 'Backfill turn content too large.');
+      }
+      if (!prompt.trim() && !(reply && reply.trim()) && !(error && error.trim())) continue;
+      const state = ['completed', 'failed', 'interrupted'].includes(raw.state)
+        ? raw.state
+        : reply && reply.trim()
+          ? 'completed'
+          : 'interrupted';
+      const model = sanitizeModel(raw.model) ?? null;
+      const updatedAt = normalizeTimestamp(raw.updatedAt, now);
+      const fingerprint = createHash('sha256')
+        .update(JSON.stringify(['backfill', agentId, canonicalChatId, request]))
+        .digest('hex');
+      cleaned.push({ request, prompt, reply, error, state, model, updatedAt, fingerprint });
+    }
+
+    let inserted = 0;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      if (!chatRow) {
+        const title = sanitizeTitle(payload.title || cleaned[0]?.prompt, 'Conversation');
+        const nextAct = this.nextChatActivity(owner);
+        this.db
+          .prepare(
+            `INSERT INTO workspace_chats(id, owner, title, model, profile, browser_profile, agent_id, archived, created_at, updated)
+             VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(canonicalChatId, owner, title, cleaned.at(-1)?.model ?? null, primaryProfile, primaryProfile, agentId, payload.archived ? 1 : 0, now, nextAct);
+      }
+      if (!existingAgent) {
+        const name = sanitizeName(payload.agentName, sanitizeTitle(payload.title || cleaned[0]?.prompt, 'New agent'));
+        this.db
+          .prepare(
+            `INSERT INTO workspace_agents(owner, id, name, instructions, avatar_data_url, active_chat_id, model, deleted, created_at, updated_at)
+             VALUES(?, ?, ?, '', NULL, ?, ?, 0, ?, ?)`,
+          )
+          .run(owner, agentId, name, canonicalChatId, cleaned.at(-1)?.model ?? null, now, now);
+      }
+      const insertTurn = this.db.prepare(
+        `INSERT OR IGNORE INTO workspace_turns(owner, chat, request, fingerprint, prompt, reply, error, state, requested_model, model, browser_profile, source, updated_at)
+         VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'mac', ?)`,
+      );
+      for (const t of cleaned) {
+        const res = insertTurn.run(
+          owner,
+          canonicalChatId,
+          t.request,
+          t.fingerprint,
+          t.prompt,
+          t.reply,
+          t.error,
+          t.state,
+          t.model,
+          t.model,
+          primaryProfile,
+          t.updatedAt,
+        );
+        inserted += Number(res.changes || 0);
+      }
+      if (inserted > 0) {
+        const nextAct = this.nextChatActivity(owner);
+        this.db
+          .prepare('UPDATE workspace_chats SET provider_thread=NULL, thread_provider=NULL, updated=? WHERE owner=? AND id=?')
+          .run(nextAct, owner, canonicalChatId);
+        this.db
+          .prepare('UPDATE workspace_agents SET updated_at=? WHERE owner=? AND id=?')
+          .run(now, owner, agentId);
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+
+    const total = this.db
+      .prepare('SELECT COUNT(*) AS n FROM workspace_turns WHERE owner=? AND chat=?')
+      .get(owner, canonicalChatId).n;
+    const syncSeq =
+      inserted > 0
+        ? this.hub.publish(owner, 'chat_updated', {
+            agentId,
+            chatId: canonicalChatId,
+            originClientId: clientId,
+            payload: { agentId, chatId: canonicalChatId, inserted, total },
+          })
+        : this.hub.latestSeq(owner);
+    return { inserted, total, syncSeq };
+  }
+}
+
+export async function agentRoute({ agents, workspace, req, res, url, json, authorized, primaryGoogleEmail, token }) {
+  const headerClientId = normalizeClientID(req.headers['x-kolmogor-client-id']);
+
+  if (url.pathname === '/api/agents/events') {
+    if (req.method !== 'GET') throw new ChatError(405, 'Unsupported agent action.');
+    return agents.hub.serveSSE({ owner: workspace, req, res, url, authorized, token });
+  }
+
+  if (url.pathname === '/api/agents') {
+    if (req.method === 'GET') {
+      const includeDeleted = url.searchParams.get('includeDeleted') === '1';
+      const includeTurns = url.searchParams.get('includeTurns') === '1';
+      const limit = Number(url.searchParams.get('limit') ?? 100);
+      return json(200, agents.list(workspace, { includeDeleted, includeTurns, limit }));
+    }
+    if (req.method === 'POST') {
+      const data = await readJSON(req, maxAgentPayloadBytes, 'Agent payload too large.', 'Invalid agent payload.');
+      const clientId = normalizeClientID(data.clientId) ?? headerClientId;
+      const result = agents.create(workspace, data, clientId);
+      return json(result.created ? 201 : 200, result);
+    }
+    throw new ChatError(405, 'Unsupported agent action.');
+  }
+
+  const mirrorPatch = /^\/api\/agents\/([a-f0-9-]+)\/chats\/([a-f0-9-]+)\/turns\/([a-f0-9-]+)\/mirror$/i.exec(url.pathname);
+  if (mirrorPatch) {
+    if (req.method !== 'PATCH' && req.method !== 'POST') throw new ChatError(405, 'Unsupported agent action.');
+    const data = await readJSON(req, maxMirrorPayloadBytes, 'Mirrored turn too large.', 'Invalid mirrored turn.');
+    const clientId = normalizeClientID(data.clientId) ?? headerClientId;
+    return json(200, agents.mirrorTurnUpdate(workspace, mirrorPatch[1], mirrorPatch[2], mirrorPatch[3], data, clientId));
+  }
+
+  const mirrorStart = /^\/api\/agents\/([a-f0-9-]+)\/chats\/([a-f0-9-]+)\/turns\/mirror$/i.exec(url.pathname);
+  if (mirrorStart) {
+    if (req.method !== 'POST') throw new ChatError(405, 'Unsupported agent action.');
+    const data = await readJSON(req, maxMirrorPayloadBytes, 'Mirrored turn too large.', 'Invalid mirrored turn.');
+    const clientId = normalizeClientID(data.clientId) ?? headerClientId;
+    return json(200, agents.mirrorTurnStart(workspace, mirrorStart[1], mirrorStart[2], data, clientId));
+  }
+
+  const backfill = /^\/api\/agents\/([a-f0-9-]+)\/chats\/([a-f0-9-]+)\/turns\/backfill$/i.exec(url.pathname);
+  if (backfill) {
+    if (req.method !== 'POST') throw new ChatError(405, 'Unsupported agent action.');
+    const data = await readJSON(req, maxBackfillPayloadBytes, 'Backfill payload too large.', 'Invalid backfill payload.');
+    const clientId = normalizeClientID(data.clientId) ?? headerClientId;
+    return json(200, agents.backfillTurns(workspace, backfill[1], backfill[2], data, clientId));
+  }
+
+  const rebind = /^\/api\/agents\/([a-f0-9-]+)\/chats\/([a-f0-9-]+)\/rebind$/i.exec(url.pathname);
+  if (rebind) {
+    if (req.method !== 'POST') throw new ChatError(405, 'Unsupported agent action.');
+    const data = await readJSON(req, 4096, 'Rebind payload too large.', 'Invalid rebind payload.');
+    return json(200, agents.rebindChat(workspace, rebind[1], rebind[2], data.aliasId));
+  }
+
+  const readChat = /^\/api\/agents\/([a-f0-9-]+)\/chats\/([a-f0-9-]+)$/i.exec(url.pathname);
+  if (readChat) {
+    if (req.method !== 'GET') throw new ChatError(405, 'Unsupported agent action.');
+    const before = Number(url.searchParams.get('before') ?? Number.MAX_SAFE_INTEGER);
+    if (!Number.isSafeInteger(before) || before < 1) throw new ChatError(400, 'Invalid page.');
+    return json(200, agents.readConversation(workspace, readChat[1], readChat[2], before));
+  }
+
+  const startFresh = /^\/api\/agents\/([a-f0-9-]+)\/start-fresh$/i.exec(url.pathname);
+  if (startFresh) {
+    if (req.method !== 'POST') throw new ChatError(405, 'Unsupported agent action.');
+    const data = await readJSON(req, 8192, 'Start-fresh payload too large.', 'Invalid start-fresh payload.');
+    const clientId = normalizeClientID(data.clientId) ?? headerClientId;
+    return json(200, agents.startFresh(workspace, startFresh[1], data, clientId));
+  }
+
+  const sendMsg = /^\/api\/agents\/([a-f0-9-]+)\/messages$/i.exec(url.pathname);
+  if (sendMsg) {
+    if (req.method !== 'POST') throw new ChatError(405, 'Unsupported agent action.');
+    const data = await readJSON(req, 65536, 'Message too large.', 'Invalid message.');
+    const clientId = normalizeClientID(data.clientId) ?? headerClientId;
+    return json(202, agents.sendMessage(workspace, sendMsg[1], data, primaryGoogleEmail, clientId));
+  }
+
+  const single = /^\/api\/agents\/([a-f0-9-]+)$/i.exec(url.pathname);
+  if (single) {
+    const id = single[1];
+    if (req.method === 'GET') return json(200, agents.get(workspace, id));
+    if (req.method === 'PUT') {
+      const data = await readJSON(req, maxAgentPayloadBytes, 'Agent payload too large.', 'Invalid agent payload.');
+      const clientId = normalizeClientID(data.clientId) ?? headerClientId;
+      return json(200, agents.upsert(workspace, id, data, clientId));
+    }
+    if (req.method === 'PATCH') {
+      const data = await readJSON(req, maxAgentPayloadBytes, 'Agent payload too large.', 'Invalid agent payload.');
+      const clientId = normalizeClientID(data.clientId) ?? headerClientId;
+      return json(200, agents.update(workspace, id, data, clientId));
+    }
+    if (req.method === 'DELETE') {
+      const queryClientId = normalizeClientID(url.searchParams.get('clientId'));
+      const clientId = queryClientId ?? headerClientId;
+      return json(200, agents.delete(workspace, id, clientId));
+    }
+    throw new ChatError(405, 'Unsupported agent action.');
+  }
+
+  throw new ChatError(404, 'Agent route not found.');
+}
