@@ -278,7 +278,7 @@ pre, code, .mono { font-family: ui-monospace, "SFMono-Regular", Menlo, monospace
 .assistant-copy :where(p, ul, ol, blockquote, pre, .response-table, hr) { margin: 0 0 12px; }
 .assistant-copy > :first-child { margin-top: 0; }
 .assistant-copy > :last-child { margin-bottom: 0; }
-.assistant-copy .chat-image-preview { max-width: 100%; max-height: 480px; width: auto; height: auto; object-fit: contain; vertical-align: middle; }
+.assistant-copy .chat-image-preview { display: block; max-width: 100%; max-height: 520px; width: auto; height: auto; margin: 6px 0; border-radius: 8px; border: 1px solid var(--border); background: var(--surface-subtle); object-fit: contain; }
 .assistant-copy :where(h1, h2, h3, h4, h5, h6) { margin: 22px 0 8px; color: var(--text); font-weight: 600; line-height: 1.4; letter-spacing: -.2px; }
 .assistant-copy h1 { font-size: 20px; }
 .assistant-copy h2 { font-size: 17px; }

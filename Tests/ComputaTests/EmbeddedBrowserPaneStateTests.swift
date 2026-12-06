@@ -4049,6 +4049,106 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
     }
 
     @MainActor
+    func testWorkspaceImageReaderAndWebViewRenderJPEGAndArtifactDirectoryImages() async throws {
+        let fm = FileManager.default
+        let workspace = fm.temporaryDirectory.appendingPathComponent("My Workspace \(UUID().uuidString)")
+        let artSubdir = workspace.appendingPathComponent("renders")
+        let outside = fm.temporaryDirectory.appendingPathComponent("Outside-\(UUID().uuidString)")
+        let testSessionID = UUID().uuidString.lowercased()
+        let brainDir = fm.homeDirectoryForCurrentUser
+            .appendingPathComponent(".gemini/antigravity-cli/brain/\(testSessionID)", isDirectory: true)
+        try fm.createDirectory(at: artSubdir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: outside, withIntermediateDirectories: true)
+        try fm.createDirectory(at: brainDir, withIntermediateDirectories: true)
+        defer {
+            try? fm.removeItem(at: workspace)
+            try? fm.removeItem(at: outside)
+            try? fm.removeItem(at: brainDir)
+        }
+
+        // Synthesize a valid 16x12 JPEG via ImageIO.
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let ctx = try XCTUnwrap(CGContext(
+            data: nil, width: 16, height: 12, bitsPerComponent: 8, bytesPerRow: 16 * 4,
+            space: colorSpace, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        ctx.setFillColor(red: 0.2, green: 0.5, blue: 0.9, alpha: 1.0)
+        ctx.fill(CGRect(x: 0, y: 0, width: 16, height: 12))
+        let cgImage = try XCTUnwrap(ctx.makeImage())
+        let jpegOut = NSMutableData()
+        let dest = try XCTUnwrap(CGImageDestinationCreateWithData(jpegOut, "public.jpeg" as CFString, 1, nil))
+        CGImageDestinationAddImage(dest, cgImage, nil)
+        XCTAssertTrue(CGImageDestinationFinalize(dest))
+        let jpegBytes = jpegOut as Data
+
+        let workspaceJPEG = artSubdir.appendingPathComponent("ui preview.jpg")
+        let artifactJPEG = brainDir.appendingPathComponent("daywake_ios_ui_proposal.jpg")
+        let outsideJPEG = outside.appendingPathComponent("secret.jpg")
+        let fakeJPEG = artSubdir.appendingPathComponent("fake.jpg")
+        try jpegBytes.write(to: workspaceJPEG)
+        try jpegBytes.write(to: artifactJPEG)
+        try jpegBytes.write(to: outsideJPEG)
+        try Data("<svg/>".utf8).write(to: fakeJPEG)
+        try fm.createSymbolicLink(at: artSubdir.appendingPathComponent("link.jpg"), withDestinationURL: outsideJPEG)
+
+        // 1. Reader unit checks (relative, absolute, file:// with %20, artifact dir, and security blocks).
+        XCTAssertTrue(WorkspacePNGReader.isTrustedArtifactDirectory(brainDir.path))
+        XCTAssertFalse(WorkspacePNGReader.isTrustedArtifactDirectory(workspace.path))
+        XCTAssertFalse(WorkspacePNGReader.isTrustedArtifactDirectory(brainDir.deletingLastPathComponent().path))
+        XCTAssertFalse(WorkspacePNGReader.isTrustedArtifactDirectory(brainDir.path + "/../other"))
+
+        let roots = [workspace.path, brainDir.path]
+        let rel = await WorkspacePNGReader.shared.readPreview(roots: roots, path: "./renders/ui preview.jpg")
+        XCTAssertEqual(rel?.mimeType, "image/jpeg")
+        let absWS = await WorkspacePNGReader.shared.readPreview(roots: roots, path: workspaceJPEG.path)
+        XCTAssertEqual(absWS?.mimeType, "image/jpeg")
+        let fileURLPath = workspaceJPEG.absoluteString // file:///.../My%20Workspace/renders/ui%20preview.jpg
+        let fromFileURL = await WorkspacePNGReader.shared.readPreview(roots: roots, path: fileURLPath)
+        XCTAssertEqual(fromFileURL?.mimeType, "image/jpeg")
+        let fromArtifact = await WorkspacePNGReader.shared.readPreview(roots: roots, path: artifactJPEG.path)
+        XCTAssertEqual(fromArtifact?.mimeType, "image/jpeg")
+
+        for blocked in [
+            outsideJPEG.path,
+            outsideJPEG.absoluteString,
+            fakeJPEG.path,
+            artSubdir.appendingPathComponent("link.jpg").path,
+            workspace.path + "/../" + outside.lastPathComponent + "/secret.jpg",
+            "file://evil.com" + workspaceJPEG.path,
+            "https://example.com/pixel.jpg",
+        ] {
+            let result = await WorkspacePNGReader.shared.readPreview(roots: roots, path: blocked)
+            XCTAssertNil(result, "Must reject \(blocked)")
+        }
+
+        // 2. End-to-end WKWebView rendering of an Antigravity artifact JPEG referenced by absolute path.
+        let reply = "Proposal ready:\n\n![Daywake iOS UI Proposal](\(artifactJPEG.path))"
+        var task = AgentTask(title: "Daywake", summary: "", status: .completed, workspace: workspace.path, model: "cli/antigravity/model/gemini-4-neon",
+                             entries: [.init(kind: .assistant, title: "Assistant", body: reply)])
+        task.artifactDirectory = brainDir.path
+        let prefs = isolatedTestPreferences()
+        let session = EmbeddedBrowserSession(persistent: false, defaults: prefs)
+        defer { session.shutdown() }
+        let state = AppState(tasks: [task], preferences: prefs, browserSession: session)
+        state.selectTask(task.id)
+        let host = NSHostingView(rootView: WebWorkspaceView(state: state))
+        let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 960, height: 700), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer { window.close() }
+        await settleLayout(host)
+        let web = try XCTUnwrap(nativeViews(in: host).compactMap { $0 as? WKWebView }.first {
+            $0.configuration.urlSchemeHandler(forURLScheme: WebUIResourceLocator.scheme) != nil
+        })
+        let decoded = await waitForScriptBool(
+            on: web,
+            script: "document.querySelector('.assistant-copy img[alt=\"Daywake iOS UI Proposal\"]')?.naturalWidth === 16"
+        )
+        let fallbackText = try await web.evaluateJavaScript("document.querySelector('.assistant-copy')?.textContent || ''")
+        XCTAssertTrue(decoded, "Expected decoded 16x12 JPEG from Antigravity artifact dir; transcript text: \(String(describing: fallbackText))")
+    }
+
+    @MainActor
     func testChatTranscriptSupportsNativeTextSelection() async throws {
         let prefs = isolatedTestPreferences()
         let session = EmbeddedBrowserSession(persistent: false, defaults: prefs)

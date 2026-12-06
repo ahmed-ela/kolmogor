@@ -168,14 +168,25 @@ actor ProviderCLIChats {
         records[record.task.id] = record
     }
 
+    private static func artifactDirectory(provider: ProviderCLI, session: String) -> String? {
+        guard provider == .antigravity, UUID(uuidString: session) != nil,
+              !session.contains("/"), !session.contains("\\"), !session.contains("..") else { return nil }
+        return FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".gemini/antigravity-cli/brain/" + session, isDirectory: true).path
+    }
+
     func load() throws -> [AgentTask] {
         if !FileManager.default.fileExists(atPath: root.path) { return [] }
         let orphaned = try restartStore?.pending() ?? []
         let files = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
         for file in files where file.pathExtension == "json" && UUID(uuidString: file.deletingPathExtension().lastPathComponent) != nil {
             var row = try JSONDecoder().decode(Record.self, from: Data(contentsOf: file))
-            guard row.task.id == file.deletingPathExtension().lastPathComponent, ProviderCLI(modelID: row.task.model) != nil,
+            guard row.task.id == file.deletingPathExtension().lastPathComponent,
+                  let provider = ProviderCLI(modelID: row.task.model),
                   active[row.task.id] == nil else { continue }
+            if row.task.artifactDirectory == nil {
+                row.task.artifactDirectory = Self.artifactDirectory(provider: provider, session: row.session)
+            }
             if row.task.status == .running || (row.task.status == .waiting && row.task.restartInterruptedTurnID == nil) {
                 if row.task.status == .running, let turn = row.task.entries.last(where: { $0.kind == .user })?.turnID,
                    orphaned.contains(where: { $0.cliProcessGroup != nil && $0.threadID == row.task.runtimeThreadID
@@ -535,6 +546,10 @@ actor ProviderCLIChats {
         task.restartInterruptedTurnID = nil
         task.restartRequiresReceipt = nil
         task.model = modelID
+        if let provider = ProviderCLI(modelID: modelID),
+           let artifact = Self.artifactDirectory(provider: provider, session: session) {
+            task.artifactDirectory = artifact
+        }
         task.status = .running
         task.updatedAt = .now
         task.entries.append(.init(kind: .user, title: "You", body: image == nil ? prompt : prompt + "\n[Image]", turnID: turnID))
@@ -552,6 +567,9 @@ actor ProviderCLIChats {
             checkpointIfSettled(id)
         }
         publish(.taskThreadBound(taskID: id, threadID: id))
+        if let artifact = task.artifactDirectory {
+            publish(.taskArtifactDirectoryBound(taskID: id, directory: artifact))
+        }
         publish(.taskStatusChanged(taskID: id, status: .running))
         Task { await self.run(prompt, image: image, id: id, turn: turnID, session: session, conn: conn) }
     }

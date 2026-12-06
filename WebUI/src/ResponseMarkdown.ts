@@ -16,7 +16,79 @@ function safeLink(href: string): string | null {
 }
 
 type Preview = (href: string) => string | null;
-type ImageContext = { task: string; entry: string };
+export type ImageContext = {
+  task: string;
+  entry: string;
+  roots?: readonly string[] | (() => readonly string[]);
+};
+
+const allowedImageExtension = /\.(?:png|jpe?g|webp)$/i;
+const unsafeEncodedPath = /%(?:2e|2f|5c|00)/i;
+const controlOrBadChars = /[\x00-\x1f\x7f\\?#]/;
+
+export function buildImagePreviewRoots(workspace?: string, artifactDirectory?: string): string[] {
+  const roots: string[] = [];
+  if (workspace && workspace.startsWith('/') && workspace !== '/') roots.push(workspace);
+  if (artifactDirectory && artifactDirectory.startsWith('/') && artifactDirectory !== '/') roots.push(artifactDirectory);
+  return roots;
+}
+
+function isSafeRelativeSegments(relative: string): boolean {
+  const parts = relative.split('/');
+  if (!parts.length || parts.length > 8) return false;
+  return parts.every(p =>
+    p.length > 0 && p.length <= 128 && p[0] !== '.' &&
+    !p.includes('%') && !controlOrBadChars.test(p)
+  );
+}
+
+function normalizeRoot(root: string): string | null {
+  if (!root || !root.startsWith('/') || root === '/') return null;
+  return root.endsWith('/') ? root.slice(0, -1) : root;
+}
+
+function matchesAuthorizedPreviewPath(href: string, roots?: readonly string[]): boolean {
+  if (!href || href.length > 2048 || controlOrBadChars.test(href) || unsafeEncodedPath.test(href)) return false;
+  let candidate = href;
+  if (/^file:\/\//i.test(href)) {
+    if (!/^file:\/\/\//i.test(href)) return false;
+    try {
+      candidate = decodeURIComponent(href.slice('file://'.length));
+    } catch {
+      return false;
+    }
+    if (!candidate.startsWith('/') || controlOrBadChars.test(candidate)) return false;
+  } else if (href.includes('://') || href.startsWith('//')) {
+    return false;
+  } else if (href.startsWith('/')) {
+    if (href.includes('%')) {
+      try {
+        candidate = decodeURIComponent(href);
+      } catch {
+        return false;
+      }
+      if (!candidate.startsWith('/') || controlOrBadChars.test(candidate)) return false;
+    }
+  } else if (href.includes('%')) {
+    return false;
+  }
+
+  if (!allowedImageExtension.test(candidate)) return false;
+
+  if (candidate.startsWith('/')) {
+    if (!roots || roots.length === 0) return false;
+    for (const rawRoot of roots) {
+      const root = normalizeRoot(rawRoot);
+      if (!root) continue;
+      if (candidate.startsWith(root + '/')) {
+        return isSafeRelativeSegments(candidate.slice(root.length + 1));
+      }
+    }
+    return false;
+  }
+
+  return isSafeRelativeSegments(candidate.replace(/^\.\//, ''));
+}
 
 export function previews(context?: ImageContext): Preview {
   const embedded = chatPngBudget();
@@ -26,11 +98,10 @@ export function previews(context?: ImageContext): Preview {
     let src: string;
     if (embedded(href)) src = href;
     else {
-      const parts = href.replace(/^\.\//, '').split('/');
-      if (!context || parts.length > 8 || !/\.png$/i.test(href) ||
-          !parts.every(p => /^[a-z0-9_-][a-z0-9._-]{0,127}$/i.test(p))) return null;
-      const query = new URLSearchParams({ ...context, path: href });
-      src = 'localcodex-app://ui/chat-preview?' + query;
+      if (!context) return null;
+      const roots = typeof context.roots === 'function' ? context.roots() : context.roots;
+      if (!matchesAuthorizedPreviewPath(href, roots)) return null;
+      src = `localcodex-app://ui/chat-preview?task=${encodeURIComponent(context.task)}&entry=${encodeURIComponent(context.entry)}&path=${encodeURIComponent(href)}`;
     }
     remaining--;
     return src;

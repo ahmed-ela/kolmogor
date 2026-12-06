@@ -194,6 +194,7 @@ enum AgentRuntimeEvent: Sendable {
     case tasksSnapshot([AgentTask])
     case taskUpserted(AgentTask)
     case taskThreadBound(taskID: AgentTask.ID, threadID: String)
+    case taskArtifactDirectoryBound(taskID: AgentTask.ID, directory: String)
     /// A newly observed successful user turn, never a restored history status.
     case taskCompletionObserved(taskID: AgentTask.ID, threadID: String, turnID: String)
     case timelineEntryAppended(taskID: AgentTask.ID, entry: TimelineEntry)
@@ -217,7 +218,7 @@ extension AgentRuntimeEvent {
         switch self {
         case .websiteSessionCleanupUpdated(let receipt): receipt.taskID
         case .taskUpserted(let task): task.id
-        case .taskThreadBound(let id, _), .taskCompletionObserved(let id, _, _),
+        case .taskThreadBound(let id, _), .taskArtifactDirectoryBound(let id, _), .taskCompletionObserved(let id, _, _),
              .timelineEntryAppended(let id, _), .turnDiffUpdated(let id, _, _),
              .assistantMessageDelta(let id, _, _), .assistantMessagePhaseUpdated(let id, _, _),
              .assistantMessagesDiscarded(let id), .reasoningMessageUpdated(let id, _, _),
@@ -237,6 +238,8 @@ extension AgentRuntimeEvent {
             return .taskUpserted(task.withID(transform(task.id)))
         case .taskThreadBound(let id, let threadID):
             return .taskThreadBound(taskID: transform(id), threadID: threadID)
+        case .taskArtifactDirectoryBound(let id, let directory):
+            return .taskArtifactDirectoryBound(taskID: transform(id), directory: directory)
         case .taskCompletionObserved(let id, let threadID, let turnID):
             return .taskCompletionObserved(taskID: transform(id), threadID: threadID, turnID: turnID)
         case .timelineEntryAppended(let id, let entry):
