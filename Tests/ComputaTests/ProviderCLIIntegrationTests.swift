@@ -1787,6 +1787,252 @@ final class ProviderCLIIntegrationTests: XCTestCase {
         XCTAssertTrue(report2.succeeded, report2.issues.joined(separator: ", "))
     }
 
+    /// End-to-end shipping AppState -> SelectableCodexRuntime -> ProviderCLIChats -> ACP subprocess
+    /// regression test for mid-turn updates on a warm session with an attached image, queued follow-up,
+    /// and a second update restart mid-continuation.
+    @MainActor
+    func testImagePromptAndWarmTurnAutoResumeAcrossRepeatedRestartsWithQueuedFollowUp() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("KolmogorImageRestart-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let dispatchLog = root.appendingPathComponent("dispatch.jsonl")
+        let agyPy = root.appendingPathComponent("agy.py")
+        let agyBin = root.appendingPathComponent("agy")
+        let script = #"""
+        #!/usr/bin/python3
+        import json, os, sys, threading
+        from pathlib import Path
+
+        log_path = Path(os.environ["FIXTURE_LOG"])
+        session = None
+        lock = threading.Lock()
+        active = {}
+
+        def emit(**obj):
+            with lock:
+                print(json.dumps(dict(jsonrpc="2.0", **obj)), flush=True)
+
+        def run_prompt(req_id, session_id, blocks):
+            texts = [b["text"] for b in blocks if b.get("type") == "text"]
+            has_image = any(b.get("type") == "image" for b in blocks)
+            text = texts[0] if texts else ""
+            with lock:
+                with log_path.open("a") as f:
+                    f.write(json.dumps({
+                        "session": session_id,
+                        "pid": os.getpid(),
+                        "text": text,
+                        "has_image": has_image
+                    }) + "\n")
+            cancel_ev = threading.Event()
+            with lock:
+                active[session_id] = cancel_ev
+
+            if text == "warm turn 1":
+                emit(method="session/update", params={"sessionId": session_id, "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "warm ready"}
+                }})
+                emit(id=req_id, result={"stopReason": "end_turn"})
+                return
+
+            if text == "why do we get cookies like these?":
+                emit(method="session/update", params={"sessionId": session_id, "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tool-inspect-site",
+                    "title": "Inspect site cookies",
+                    "status": "completed"
+                }})
+                cancel_ev.wait(timeout=15)
+                emit(id=req_id, result={"stopReason": "cancelled" if cancel_ev.is_set() else "end_turn"})
+                return
+
+            if text.startswith("Kolmogor reopened while this task was running."):
+                if "Run regression suite" not in text:
+                    # First continuation: complete a second tool, then wait for Restart #2.
+                    emit(method="session/update", params={"sessionId": session_id, "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "tool-regression-suite",
+                        "title": "Run regression suite",
+                        "status": "completed"
+                    }})
+                    cancel_ev.wait(timeout=15)
+                    emit(id=req_id, result={"stopReason": "cancelled" if cancel_ev.is_set() else "end_turn"})
+                    return
+                # Second continuation: finish the original image request cleanly.
+                emit(method="session/update", params={"sessionId": session_id, "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "cookie answer complete"}
+                }})
+                emit(id=req_id, result={"stopReason": "end_turn"})
+                return
+
+            if text == "also deploy after tests":
+                emit(method="session/update", params={"sessionId": session_id, "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "queued follow-up complete"}
+                }})
+                emit(id=req_id, result={"stopReason": "end_turn"})
+                return
+
+            emit(method="session/update", params={"sessionId": session_id, "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "unexpected: " + text}
+            }})
+            emit(id=req_id, result={"stopReason": "end_turn"})
+
+        for line in sys.stdin:
+            m = json.loads(line)
+            method = m.get("method")
+            p = m.get("params", {})
+            if method == "initialize":
+                emit(id=m["id"], result={
+                    "protocolVersion": 1,
+                    "agentCapabilities": {
+                        "loadSession": True,
+                        "promptCapabilities": {"image": True}
+                    }
+                })
+            elif method == "session/new":
+                session = "img-restart-sess-1"
+                emit(id=m["id"], result={"sessionId": session})
+            elif method == "session/load":
+                session = p["sessionId"]
+                emit(id=m["id"], result={})
+            elif method == "session/cancel":
+                sid = p.get("sessionId")
+                with lock:
+                    ev = active.get(sid)
+                if ev is not None:
+                    ev.set()
+            elif method == "session/prompt":
+                t = threading.Thread(target=run_prompt, args=(m["id"], p["sessionId"], p.get("prompt", [])), daemon=True)
+                t.start()
+            else:
+                emit(id=m["id"], result={})
+        """#
+        try Data(script.utf8).write(to: agyPy)
+        let wrapper = "#!/bin/sh\nFIXTURE_LOG=\(ProviderCLISetup.shellWord(dispatchLog.path)) exec /usr/bin/python3 \(ProviderCLISetup.shellWord(agyPy.path)) \"$@\"\n"
+        try Data(wrapper.utf8).write(to: agyBin)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: agyBin.path)
+
+        var config = CodexAppServerRuntime.Configuration.localQwen
+        config.codexHomePath = root.appendingPathComponent("codex-home").path
+        config.workspacePath = root.path
+        let suiteName = "ComputaTests.ImageRestart." + UUID().uuidString
+        let prefs = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { prefs.removePersistentDomain(forName: suiteName) }
+        prefs.set("fullAccess", forKey: "HeyDash.accessMode")
+        let queue = QueuedPromptStore(fileURL: root.appendingPathComponent("queues/queue.json"))
+        let taskID = UUID().uuidString.lowercased()
+        let model = ProviderCLI.antigravity.modelID
+        let oneByOnePNG = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7+8l8AAAAASUVORK5CYII="
+
+        func dispatches() throws -> [[String: Any]] {
+            guard FileManager.default.fileExists(atPath: dispatchLog.path) else { return [] }
+            return try Data(contentsOf: dispatchLog).split(separator: 10).compactMap {
+                try JSONSerialization.jsonObject(with: Data($0)) as? [String: Any]
+            }
+        }
+        func launch() -> AppState {
+            let runtime = SelectableCodexRuntime(configuration: config, providerCLISearchDirectories: [root.path, "/usr/bin"])
+            let state = AppState(tasks: [], runtime: runtime, preferences: prefs, queuedPromptStore: queue)
+            state.startRuntimeIfNeeded()
+            return state
+        }
+        func wait(_ description: @autoclosure () -> String, _ condition: () throws -> Bool) async throws {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(20))
+            while try !condition() {
+                if ContinuousClock.now >= deadline { throw AgentCLIError.protocolError("Timed out: " + description()) }
+                try await Task.sleep(for: .milliseconds(25))
+            }
+        }
+
+        // Launch 1: Turn 1 warms session; Turn 2 reuses warm session with an image + queued follow-up, then Restart #1.
+        do {
+            let state = launch()
+            do {
+                try await wait("connect #1") { if case .connected = state.connectionState { return true }; return false }
+                state.tasks.append(.init(id: taskID, title: "Cookies", summary: "", status: .draft,
+                    workspace: root.path, model: model, entries: []))
+                state.selectTask(taskID)
+                let sent1 = await state.submit(prompt: "warm turn 1", toTaskID: taskID)
+                XCTAssertTrue(sent1)
+                try await wait("turn 1 complete") {
+                    state.tasks.first(where: { $0.id == taskID })?.status == .completed
+                }
+
+                // Send Turn 2 with an attached image through the shipping composer entrypoint.
+                await state.acceptImagePrompt(
+                    prompt: "why do we get cookies like these?",
+                    dataURL: oneByOnePNG,
+                    taskID: taskID,
+                    modelID: model,
+                    requestID: UUID().uuidString
+                )
+                try await wait("turn 2 tool receipt") {
+                    state.tasks.first(where: { $0.id == taskID })?.entries.contains(where: {
+                        $0.title == "Inspect site cookies" && $0.toolEvent?.status == .succeeded
+                    }) == true
+                }
+                let queued = await state.submitOrQueue(prompt: "also deploy after tests", toTaskID: taskID)
+                XCTAssertTrue(queued)
+            } catch { _ = await state.shutdownRuntime(); throw error }
+            let report1 = await state.shutdownRuntime()
+            XCTAssertTrue(report1.succeeded, report1.issues.description)
+            XCTAssertEqual(report1.interruptedTurns.map(\.threadID), [taskID])
+        }
+
+        // Verify Turn 1 and Turn 2 shared the single warm ACP process and Turn 2 delivered the image.
+        let afterLaunch1 = try dispatches()
+        XCTAssertEqual(afterLaunch1.count, 2)
+        XCTAssertEqual(afterLaunch1[0]["pid"] as? Int, afterLaunch1[1]["pid"] as? Int, "Turn 2 should reuse warm ACP session")
+        XCTAssertEqual(afterLaunch1[1]["has_image"] as? Bool, true)
+
+        // Launch 2: auto-resumes image Turn 2, completes second tool, then Restart #2 mid-continuation!
+        do {
+            let reopened1 = launch()
+            do {
+                try await wait("relaunch #1 continuation tool receipt") {
+                    reopened1.tasks.first(where: { $0.id == taskID })?.entries.contains(where: {
+                        $0.title == "Run regression suite" && $0.toolEvent?.status == .succeeded
+                    }) == true
+                }
+                XCTAssertEqual(reopened1.queueRecoveryPhase(for: taskID), "continuing", "Auto-resumed image turn must be continuing, not stalled on queue review")
+                XCTAssertFalse(reopened1.pausedQueueTaskIDs.contains(taskID))
+            } catch { _ = await reopened1.shutdownRuntime(); throw error }
+            let report2 = await reopened1.shutdownRuntime()
+            XCTAssertTrue(report2.succeeded, report2.issues.description)
+            XCTAssertEqual(report2.interruptedTurns.map(\.threadID), [taskID])
+        }
+
+        // Launch 3: auto-resumes chained continuation, finishes original image request, and drains queued follow-up!
+        let reopened2 = launch()
+        do {
+            try await wait("relaunch #2 completion + queued follow-up") {
+                try dispatches().count >= 5
+                    && reopened2.tasks.first(where: { $0.id == taskID })?.status == .completed
+                    && reopened2.queuedPrompts[taskID]?.isEmpty != false
+            }
+            let all = try dispatches()
+            XCTAssertEqual(all.count, 5)
+            XCTAssertEqual(Set(all.compactMap { $0["session"] as? String }), ["img-restart-sess-1"])
+            XCTAssertEqual(all[0]["text"] as? String, "warm turn 1")
+            XCTAssertEqual(all[1]["text"] as? String, "why do we get cookies like these?")
+            let cont1 = try XCTUnwrap(all[2]["text"] as? String)
+            XCTAssertTrue(cont1.hasPrefix(AgentRestartStore.continuation))
+            XCTAssertTrue(cont1.contains("Inspect site cookies"))
+            let cont2 = try XCTUnwrap(all[3]["text"] as? String)
+            XCTAssertTrue(cont2.hasPrefix(AgentRestartStore.continuation))
+            XCTAssertTrue(cont2.contains("Inspect site cookies"))
+            XCTAssertTrue(cont2.contains("Run regression suite"))
+            XCTAssertEqual(all[4]["text"] as? String, "also deploy after tests")
+            XCTAssertTrue(reopened2.queuedPrompts[taskID]?.isEmpty != false)
+        } catch { _ = await reopened2.shutdownRuntime(); throw error }
+        _ = await reopened2.shutdownRuntime()
+    }
+
     private static func answer(_ events: AsyncStream<AgentRuntimeEvent>, id: String,
                                decide: @escaping @Sendable (ActionApprovalRequest) async throws -> Void) async throws -> String {
         try await withThrowingTaskGroup(of: String.self) { group in

@@ -100,6 +100,16 @@ final class EmbeddedBrowserSession {
     @ObservationIgnored private var dismissedAutofillDocuments: [UUID: UUID] = [:]
     @ObservationIgnored private var rememberedLoginUsernames: [UUID: (origin: String, username: String)] = [:]
     private var neverSaveOriginsInMemory: Set<String> = []
+    // TODO(browser-cookies): Extend per-site cookie controls with automatic cookie-banner /
+    // CMP overlay detection (e.g. IAB TCF / CCPA vendor walls) and optional quick-toggle or
+    // auto-reject actions surfaced in BrowserSiteButton / BrowserSitePanel.
+    private(set) var siteCookiePolicies: [String: BrowserCookiePolicy] = [:]
+    @ObservationIgnored private var humanCookieRuleList: WKContentRuleList?
+    @ObservationIgnored private var cookieRuleListStore: WKContentRuleListStore?
+    @ObservationIgnored private var cookieRuleListTempDirectory: URL?
+    @ObservationIgnored private var cookieRuleCompilationTask: Task<Void, Never>?
+    @ObservationIgnored private var cookieRuleCompilationGeneration: UInt64 = 0
+    private static let maxStoredCookiePolicies = 512
 
     var savedLoginsVault: BrowserSavedLogins? {
         savedLoginsVaultOverrideForTesting ?? workspaceProfileID.map(BrowserSavedLogins.forProfile)
@@ -108,6 +118,11 @@ final class EmbeddedBrowserSession {
     private var neverSaveOriginsKey: String? {
         guard let profile = workspaceProfileID ?? profileID else { return nil }
         return "Computa.BrowserSavedLogins.NeverSave.v1." + profile.uuidString
+    }
+
+    private var siteCookiePoliciesKey: String? {
+        guard let profile = workspaceProfileID ?? profileID else { return nil }
+        return "Computa.EmbeddedBrowser.SiteCookiePolicies.v1." + profile.uuidString
     }
 
     func isNeverSaveOrigin(_ origin: String) -> Bool {
@@ -244,6 +259,122 @@ final class EmbeddedBrowserSession {
         return records.filter { site.includesDataGroup($0.displayName) }.map { record in
             record.displayName + ": " + Set(record.dataTypes.compactMap { types[$0] }).sorted().joined(separator: ", ")
         }.sorted()
+    }
+
+    func cookiePolicy(for host: String) -> BrowserCookiePolicy {
+        guard let normalized = BrowserCookieRules.normalizedHost(host) else { return .defaultPolicy }
+        return siteCookiePolicies[normalized] ?? .defaultPolicy
+    }
+
+    func setCookiePolicy(_ policy: BrowserCookiePolicy, for site: BrowserSiteDocument) {
+        guard !isShutdown, siteDocument(tabID: site.tabID) == site,
+              let host = BrowserCookieRules.normalizedHost(site.host) else { return }
+        if policy == .defaultPolicy {
+            siteCookiePolicies.removeValue(forKey: host)
+        } else {
+            if siteCookiePolicies[host] == nil, siteCookiePolicies.count >= Self.maxStoredCookiePolicies,
+               let evicted = siteCookiePolicies.keys.min() {
+                siteCookiePolicies.removeValue(forKey: evicted)
+            }
+            siteCookiePolicies[host] = policy
+        }
+        persistSiteCookiePolicies()
+        scheduleHumanCookieRuleListCompilation()
+    }
+
+    func clearSiteData(for site: BrowserSiteDocument) async -> Bool {
+        guard !isShutdown, siteDocument(tabID: site.tabID) == site, let entry = entries[site.tabID] else { return false }
+        let types = Set(BrowserSiteDocument.dataTypes.keys)
+        let records = await entry.view.configuration.websiteDataStore.dataRecords(ofTypes: types)
+        guard !Task.isCancelled, !isShutdown, siteDocument(tabID: site.tabID) == site else { return false }
+        let matching = records.filter { site.includesDataGroup($0.displayName) }
+        guard !matching.isEmpty else { return false }
+        await entry.view.configuration.websiteDataStore.removeData(ofTypes: types, for: matching)
+        return true
+    }
+
+    func waitForHumanCookieRuleListCompilation() async {
+        await cookieRuleCompilationTask?.value
+    }
+
+    var hasCompiledHumanCookieRuleList: Bool { humanCookieRuleList != nil }
+
+    func hasHumanCookieRuleListInstalled(tabID: UUID) -> Bool {
+        entries[tabID]?.hasHumanCookieRuleList == true
+    }
+
+    private func loadSiteCookiePolicies() {
+        guard let key = siteCookiePoliciesKey,
+              let saved = defaults.dictionary(forKey: key) as? [String: String] else { return }
+        var loaded: [String: BrowserCookiePolicy] = [:]
+        for (rawHost, rawPolicy) in saved.sorted(by: { $0.key < $1.key }) {
+            guard loaded.count < Self.maxStoredCookiePolicies,
+                  let host = BrowserCookieRules.normalizedHost(rawHost),
+                  let policy = BrowserCookiePolicy(rawValue: rawPolicy),
+                  policy != .defaultPolicy else { continue }
+            loaded[host] = policy
+        }
+        siteCookiePolicies = loaded
+    }
+
+    private func persistSiteCookiePolicies() {
+        guard let key = siteCookiePoliciesKey else { return }
+        if siteCookiePolicies.isEmpty {
+            defaults.removeObject(forKey: key)
+        } else {
+            defaults.set(siteCookiePolicies.mapValues(\.rawValue), forKey: key)
+        }
+    }
+
+    private func resolvedCookieRuleListStore() -> WKContentRuleListStore? {
+        if let existing = cookieRuleListStore { return existing }
+        if persistent {
+            let store = WKContentRuleListStore.default()
+            cookieRuleListStore = store
+            return store
+        }
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("KolmogorCookieRules-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        cookieRuleListTempDirectory = tempDir
+        let store = WKContentRuleListStore(url: tempDir)
+        cookieRuleListStore = store
+        return store
+    }
+
+    private func scheduleHumanCookieRuleListCompilation() {
+        guard !isShutdown, let store = resolvedCookieRuleListStore() else { return }
+        cookieRuleCompilationGeneration &+= 1
+        let generation = cookieRuleCompilationGeneration
+        let encoded = BrowserCookieRules.encodedRuleList(policies: siteCookiePolicies)
+        cookieRuleCompilationTask?.cancel()
+        cookieRuleCompilationTask = Task { @MainActor [weak self] in
+            let compiled = try? await store.compileContentRuleList(
+                forIdentifier: BrowserCookieRules.ruleListIdentifier,
+                encodedContentRuleList: encoded
+            )
+            guard let self, !Task.isCancelled, !self.isShutdown,
+                  self.cookieRuleCompilationGeneration == generation else { return }
+            self.humanCookieRuleList = compiled
+            self.applyHumanCookieRuleListToOpenTabs()
+        }
+    }
+
+    private func applyHumanCookieRuleList(to entry: Entry) {
+        let controller = entry.view.configuration.userContentController
+        controller.removeAllContentRuleLists()
+        if entry.appliesHumanCookiePolicy, let list = humanCookieRuleList {
+            controller.add(list)
+            entry.hasHumanCookieRuleList = true
+        } else {
+            entry.hasHumanCookieRuleList = false
+        }
+    }
+
+    private func applyHumanCookieRuleListToOpenTabs() {
+        for entry in entries.values {
+            applyHumanCookieRuleList(to: entry)
+        }
     }
 
     fileprivate func receivedLoginMonitorMessage(_ message: WKScriptMessage) {
@@ -639,6 +770,13 @@ final class EmbeddedBrowserSession {
         var isRegularBrowserTab: Bool { !isModelOwned && tab.kimiProfileID == nil }
         var isDesktopHumanRecoverySource: Bool { isRegularBrowserTab && !isToolOwned && !tab.requestsMobileSite }
         var isAvailableToBrowserTools: Bool { isRegularBrowserTab && tab.setupProvider == nil && tab.cliSignInRoute == nil }
+        var suppressesHumanCookiePolicy = false
+        var hasHumanCookieRuleList = false
+        /// Never apply human cookie-blocking rules to model inference tabs, tool tabs,
+        /// dedicated provider sign-in flows, or Kimi profile tabs.
+        var appliesHumanCookiePolicy: Bool {
+            isAvailableToBrowserTools && !isToolOwned && !suppressesHumanCookiePolicy
+        }
         var pageFit: EmbeddedBrowserPageFit = .manual
         var isHumanPresented: Bool {
             !isModelOwned && !isToolOwned && toolRenderLeases.isEmpty &&
@@ -754,7 +892,8 @@ final class EmbeddedBrowserSession {
         var humanCheckpointURL: URL?
 
         init(tab: EmbeddedBrowserTab, view: WKWebView, delegate: EmbeddedBrowserDelegate, isModelOwned: Bool, isToolOwned: Bool = false,
-             popupOpenerTabID: UUID? = nil, usesIsolatedChatGPTProfile: Bool = false, ownsLoginMonitor: Bool = false) {
+             popupOpenerTabID: UUID? = nil, usesIsolatedChatGPTProfile: Bool = false, ownsLoginMonitor: Bool = false,
+             suppressesHumanCookiePolicy: Bool = false) {
             self.tab = tab
             self.view = view
             self.defaultSchedulingPolicy = view.configuration.preferences.inactiveSchedulingPolicy
@@ -764,6 +903,7 @@ final class EmbeddedBrowserSession {
             self.usesIsolatedChatGPTProfile = usesIsolatedChatGPTProfile
             self.popupOpenerTabID = popupOpenerTabID
             self.ownsLoginMonitor = ownsLoginMonitor
+            self.suppressesHumanCookiePolicy = suppressesHumanCookiePolicy
         }
     }
 
@@ -807,6 +947,8 @@ final class EmbeddedBrowserSession {
             }
         }
         source.activate()
+        loadSiteCookiePolicies()
+        scheduleHumanCookieRuleListCompilation()
     }
 
     /// Resolve once for both WebKit and saved checkpoints, even if preferences
@@ -911,9 +1053,10 @@ final class EmbeddedBrowserSession {
             selectTab(tab.id)
             return
         }
-        let id = try createTab()
+        let id = try createTab(url: nil, select: true, modelOwned: false, suppressHumanCookiePolicy: true)
         guard let tab = humanTab(id: id) else { throw Failure.tabClosed }
         tab.setupProvider = provider
+        if let entry = entries[id] { applyHumanCookieRuleList(to: entry) }
         onWorkspacePageChanged?()
         tab.isWebInspectorAvailable = false
         do { try navigate(tabID: id, to: provider.startURL) }
@@ -933,9 +1076,10 @@ final class EmbeddedBrowserSession {
         guard url.scheme?.lowercased() == "https" else { throw EmbeddedBrowserURLPolicy.Rejection.unsupportedScheme }
         if let existing = cliSignInTab(for: route) { closeTab(existing.id) }
         let store = ephemeral ? WKWebsiteDataStore.nonPersistent() : nil
-        let id = try createTab(url: nil, select: true, modelOwned: false, ephemeralSignInStore: store)
+        let id = try createTab(url: nil, select: true, modelOwned: false, ephemeralSignInStore: store, suppressHumanCookiePolicy: true)
         guard let tab = humanTab(id: id) else { throw Failure.tabClosed }
         tab.cliSignInRoute = route
+        if let entry = entries[id] { applyHumanCookieRuleList(to: entry) }
         tab.cliSignInName = name
         tab.cliSignInLaunchURL = url
         tab.isWebInspectorAvailable = false
@@ -1306,7 +1450,7 @@ final class EmbeddedBrowserSession {
     }
 
     private func createTab(url: URL? = nil, select: Bool, modelOwned: Bool, toolOwned: Bool = false,
-                           requestsMobileSite: Bool = false, workspaceID: UUID = UUID(), isolatedChatGPTStore: WKWebsiteDataStore? = nil, ephemeralSignInStore: WKWebsiteDataStore? = nil, kimiProfile: KimiProfile? = nil, waking: EmbeddedBrowserTab? = nil, linkSourcePage: UUID? = nil) throws -> UUID {
+                           requestsMobileSite: Bool = false, workspaceID: UUID = UUID(), isolatedChatGPTStore: WKWebsiteDataStore? = nil, ephemeralSignInStore: WKWebsiteDataStore? = nil, kimiProfile: KimiProfile? = nil, waking: EmbeddedBrowserTab? = nil, linkSourcePage: UUID? = nil, suppressHumanCookiePolicy: Bool = false) throws -> UUID {
         do {
             guard !isShutdown else { throw Failure.sessionClosed }
             guard !(modelOwned || toolOwned) || occupiedAgentSlots < maximumAgentTabs else { throw Failure.tabLimit(maximumAgentTabs) }
@@ -1338,7 +1482,7 @@ final class EmbeddedBrowserSession {
             let entry = try registerTab(configuration: configuration, select: select, modelOwned: modelOwned, toolOwned: toolOwned,
                                         usesIsolatedChatGPTProfile: isolatedChatGPTStore != nil, kimiProfileID: kimiProfile?.id,
                                         requestsMobileSite: requestsMobileSite, workspaceID: workspaceID, waking: waking,
-                                        linkSourcePage: linkSourcePage)
+                                        linkSourcePage: linkSourcePage, suppressHumanCookiePolicy: suppressHumanCookiePolicy)
             if toolOwned { mountModelView(entry) }
             // Empty tabs intentionally do not load a homepage or trigger any network request.
             if let url {
@@ -1353,7 +1497,7 @@ final class EmbeddedBrowserSession {
 
     private func registerTab(configuration: WKWebViewConfiguration, select: Bool, modelOwned: Bool, toolOwned: Bool = false,
                              popupOpenerTabID: UUID? = nil, usesIsolatedChatGPTProfile: Bool = false,
-                             kimiProfileID: UUID? = nil, requestsMobileSite: Bool = false, workspaceID: UUID = UUID(), waking: EmbeddedBrowserTab? = nil, linkSourcePage: UUID? = nil) throws -> Entry {
+                             kimiProfileID: UUID? = nil, requestsMobileSite: Bool = false, workspaceID: UUID = UUID(), waking: EmbeddedBrowserTab? = nil, linkSourcePage: UUID? = nil, suppressHumanCookiePolicy: Bool = false) throws -> Entry {
         guard !isShutdown else { throw Failure.sessionClosed }
         guard exclusiveCookieMaintenance == nil else { throw Failure.cookieMaintenancePending }
         if popupOpenerTabID != nil, entries.values.lazy.filter(\.countsAgainstPopupLimit).count >= maximumPopups {
@@ -1404,8 +1548,9 @@ final class EmbeddedBrowserSession {
         view.allowsBackForwardNavigationGestures = true
         let entry = Entry(tab: tab, view: view, delegate: delegate, isModelOwned: modelOwned, isToolOwned: toolOwned,
                           popupOpenerTabID: popupOpenerTabID, usesIsolatedChatGPTProfile: usesIsolatedChatGPTProfile,
-                          ownsLoginMonitor: ownsLoginMonitor)
+                          ownsLoginMonitor: ownsLoginMonitor, suppressesHumanCookiePolicy: suppressHumanCookiePolicy)
         entries[tab.id] = entry
+        applyHumanCookieRuleList(to: entry)
         (view as? EmbeddedModelWebView)?.nativeWidthChanged = { [weak entry] in
             guard let entry, entry.pageFit != .manual else { return }
             entry.pageFit.cancelMeasurement()
@@ -1472,13 +1617,15 @@ final class EmbeddedBrowserSession {
             // Registration adds the same browser identity; never load again.
             let popup = try registerTab(configuration: configuration, select: true, modelOwned: false,
                                         popupOpenerTabID: tabID, kimiProfileID: opener.tab.kimiProfileID,
-                                        requestsMobileSite: opener.tab.requestsMobileSite)
+                                        requestsMobileSite: opener.tab.requestsMobileSite,
+                                        suppressHumanCookiePolicy: opener.suppressesHumanCookiePolicy || opener.tab.setupProvider != nil || opener.tab.cliSignInRoute != nil)
             if case .signIn = opener.popupPinNavigation { popup.popupPinNavigation = .signIn }
             popup.popupPinNavigation.request(request)
             popup.tab.setupProvider = opener.tab.setupProvider
             popup.tab.cliSignInRoute = opener.tab.cliSignInRoute
             popup.tab.cliSignInName = opener.tab.cliSignInName
             popup.tab.cliSignInLaunchURL = opener.tab.cliSignInLaunchURL
+            applyHumanCookieRuleList(to: popup)
             opener.openedPopup = true
             opener.tab.error = nil
             if popup.tab.setupProvider != nil || popup.tab.cliSignInRoute != nil { popup.tab.isWebInspectorAvailable = false }
@@ -4346,6 +4493,14 @@ final class EmbeddedBrowserSession {
         cancelModelNativeFocusDiagnostic()
         #endif
         isShutdown = true
+        cookieRuleCompilationTask?.cancel()
+        cookieRuleCompilationTask = nil
+        humanCookieRuleList = nil
+        cookieRuleListStore = nil
+        if let tempDir = cookieRuleListTempDirectory {
+            cookieRuleListTempDirectory = nil
+            try? FileManager.default.removeItem(at: tempDir)
+        }
         autofillPromptTabID = nil
         pendingLoginSave = nil
         pendingHumanFocusTabID = nil

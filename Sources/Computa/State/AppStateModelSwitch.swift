@@ -172,7 +172,8 @@ extension AppState {
     /// visible timeline intact.
     func prepareCrossProviderModelSwitch(
         taskIndex index: Int,
-        userText: String
+        userText: String,
+        hasImage: Bool = false
     ) throws -> PreparedCrossProviderHandoff {
         let task = tasks[index]
         let taskID = task.id
@@ -236,7 +237,7 @@ extension AppState {
             localID: newBackendID,
             supersededThreadIDs: superseded,
             priorEntries: priorEntries,
-            firstUserDisplayBody: userText,
+            firstUserDisplayBody: hasImage ? userText + "\n[Image]" : userText,
             firstUserWireDigest: ModelSwitchHandoff.digest(wirePrompt),
             pendingSourceThreadID: existingRecord?.pendingSourceThreadID ?? previousThreadID ?? taskID,
             previousRecordID: existingRecord?.pendingSourceThreadID == nil ? existingRecord?.localID : existingRecord?.previousRecordID,

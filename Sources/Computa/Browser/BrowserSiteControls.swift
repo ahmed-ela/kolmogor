@@ -68,6 +68,135 @@ struct BrowserSiteDocument: Equatable {
     ]
 }
 
+// TODO(browser-cookies): In a future enhancement, detect cookie-consent / CMP overlays
+// (e.g. IAB TCF / CCPA vendor walls such as monkeytype.com's consent dialog) and surface
+// an unobtrusive indicator or auto-reject / quick per-site cookie toggle in this leading
+// URL-bar site menu.
+enum BrowserCookiePolicy: String, CaseIterable, Sendable, Equatable, Identifiable {
+    case blockThirdParty = "block_third_party"
+    case blockAll = "block_all"
+    case allowAll = "allow_all"
+
+    static let defaultPolicy: Self = .blockThirdParty
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .blockThirdParty: return "Block third-party"
+        case .blockAll: return "Block all cookies"
+        case .allowAll: return "Allow all cookies"
+        }
+    }
+
+    var shortStatus: String {
+        switch self {
+        case .blockThirdParty: return "Third-party blocked"
+        case .blockAll: return "All cookies blocked"
+        case .allowAll: return "All cookies allowed"
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .blockThirdParty:
+            return "Blocks cross-site tracking cookies while keeping sign-ins and site preferences working."
+        case .blockAll:
+            return "Blocks HTTP cookies for this site. Sign-ins and consent choices may not persist."
+        case .allowAll:
+            return "Allows both first-party and third-party cookies while visiting this site."
+        }
+    }
+}
+
+enum BrowserCookieRules {
+    static let ruleListIdentifier = "com.ahmedelamin.Kolmogor.HumanCookiePolicy.v1"
+
+    static func normalizedHost(_ raw: String) -> String? {
+        var host = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        while host.hasSuffix(".") { host.removeLast() }
+        guard !host.isEmpty, host.count <= 255 else { return nil }
+        let forbidden = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "/?#@\\"))
+            .union(.controlCharacters)
+        guard host.rangeOfCharacter(from: forbidden) == nil else { return nil }
+        return host
+    }
+
+    /// WebKit's WKContentRuleList DFA compiler rejects regex `|` disjunctions.
+    /// Every pattern matches a normalized HTTP(S) top-document URL terminated by `:` or `/`.
+    static func topURLPatterns(for rawHost: String) -> [String] {
+        guard let host = normalizedHost(rawHost) else { return [] }
+        let isIPv6 = host.contains(":")
+        let bareHost: String
+        if isIPv6, host.hasPrefix("["), host.hasSuffix("]"), host.count > 2 {
+            bareHost = String(host.dropFirst().dropLast())
+        } else {
+            bareHost = host
+        }
+        let escaped = escapeRegex(bareHost)
+        if isIPv6 {
+            return ["^https?://\\[\(escaped)\\][:/]"]
+        }
+        return ["^https?://\(escaped)[:/]"]
+    }
+
+    static func encodedRuleList(policies: [String: BrowserCookiePolicy]) -> String {
+        var allowAllHosts: [String] = []
+        var blockAllHosts: [String] = []
+        for (rawHost, policy) in policies {
+            guard let host = normalizedHost(rawHost) else { continue }
+            switch policy {
+            case .blockThirdParty: break
+            case .allowAll: allowAllHosts.append(host)
+            case .blockAll: blockAllHosts.append(host)
+            }
+        }
+        allowAllHosts.sort()
+        blockAllHosts.sort()
+
+        var rules: [[String: Any]] = []
+        var thirdPartyTrigger: [String: Any] = [
+            "url-filter": ".*",
+            "load-type": ["third-party"]
+        ]
+        let allowPatterns = allowAllHosts.flatMap(topURLPatterns(for:))
+        if !allowPatterns.isEmpty {
+            thirdPartyTrigger["unless-top-url"] = allowPatterns
+        }
+        rules.append([
+            "trigger": thirdPartyTrigger,
+            "action": ["type": "block-cookies"]
+        ])
+
+        let blockPatterns = blockAllHosts.flatMap(topURLPatterns(for:))
+        if !blockPatterns.isEmpty {
+            rules.append([
+                "trigger": [
+                    "url-filter": ".*",
+                    "if-top-url": blockPatterns
+                ],
+                "action": ["type": "block-cookies"]
+            ])
+        }
+
+        guard let data = try? JSONSerialization.data(withJSONObject: rules, options: [.sortedKeys]),
+              let encoded = String(data: data, encoding: .utf8) else {
+            return "[{\"action\":{\"type\":\"block-cookies\"},\"trigger\":{\"load-type\":[\"third-party\"],\"url-filter\":\".*\"}}]"
+        }
+        return encoded
+    }
+
+    private static func escapeRegex(_ literal: String) -> String {
+        let special: Set<Character> = ["\\", ".", "+", "*", "?", "^", "$", "(", ")", "[", "]", "{", "}", "|"]
+        var escaped = ""
+        escaped.reserveCapacity(literal.count + 8)
+        for ch in literal {
+            if special.contains(ch) { escaped.append("\\") }
+            escaped.append(ch)
+        }
+        return escaped
+    }
+}
+
 /// The slot stays fixed so a mouse entering the pill doesn't move the URL.
 struct BrowserSiteButton: View {
     let session: EmbeddedBrowserSession
@@ -79,16 +208,18 @@ struct BrowserSiteButton: View {
 
     var body: some View {
         if allowed(), let site = session.siteDocument(tabID: tab.id) {
+            let cookiePolicy = session.cookiePolicy(for: site.host)
+            let hasCustomCookiePolicy = cookiePolicy != .defaultPolicy
             Button { if allowed() { open.toggle() } } label: {
                 Image(systemName: "slider.horizontal.3")
                     .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .opacity(hovered || focused || open ? 1 : 0)
+                    .foregroundStyle(hasCustomCookiePolicy ? .primary : .secondary)
+                    .opacity(hovered || focused || open || hasCustomCookiePolicy ? 1 : 0)
                     .frame(width: 20, height: 24).contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .focused($focused)
-            .help("Site information and settings")
+            .help("Site information and settings — \(cookiePolicy.shortStatus)")
             .accessibilityLabel("Site information for " + site.authority)
             .accessibilityIdentifier("browser-site-info")
             .popover(isPresented: $open) {
@@ -108,8 +239,12 @@ struct BrowserSitePanel: View {
     enum Section { case connection, data, settings }
     @State var section: Section?
     @State private var records: [String]?
+    @State private var cookiePolicyChanged = false
+    @State private var isClearingData = false
+    @State private var clearStatusMessage: String?
 
     var body: some View {
+        let cookiePolicy = session.cookiePolicy(for: site.host)
         VStack(alignment: .leading, spacing: 12) {
             Text(site.authority).font(.headline).lineLimit(2)
             Divider()
@@ -123,12 +258,61 @@ struct BrowserSitePanel: View {
                     Text(tab.siteConnection.detail)
                 case .data:
                     Text("Cookies and site data").bold()
-                    if let records {
-                        Text(records.isEmpty ? "WebKit reports no stored site data for this domain." : records.joined(separator: "\n"))
+                    Picker("Cookies", selection: Binding(
+                        get: { session.cookiePolicy(for: site.host) },
+                        set: { newPolicy in
+                            guard allowed(), newPolicy != session.cookiePolicy(for: site.host) else { return }
+                            session.setCookiePolicy(newPolicy, for: site)
+                            cookiePolicyChanged = true
+                            clearStatusMessage = nil
+                        }
+                    )) {
+                        ForEach(BrowserCookiePolicy.allCases) { policy in
+                            Text(policy.label).tag(policy)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    Text(cookiePolicy.detail).font(.caption).foregroundStyle(.secondary)
+                    if cookiePolicyChanged {
+                        Button("Reload page to apply") {
+                            guard allowed() else { return }
+                            session.reload(tabID: site.tabID)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    }
+                    Divider()
+                    if let loadedRecords = records {
+                        Text(loadedRecords.isEmpty ? "WebKit reports no stored site data for this domain." : loadedRecords.joined(separator: "\n"))
                         Text("WebKit groups storage by domain; a group can include subdomains.").font(.caption).foregroundStyle(.secondary)
+                        HStack(spacing: 8) {
+                            Button(isClearingData ? "Clearing…" : "Clear cookies and site data") {
+                                guard allowed(), !isClearingData else { return }
+                                isClearingData = true
+                                clearStatusMessage = nil
+                                Task {
+                                    let cleared = await session.clearSiteData(for: site)
+                                    let refreshed = await session.siteDataSummary(for: site)
+                                    isClearingData = false
+                                    if let refreshed { self.records = refreshed }
+                                    clearStatusMessage = cleared ? "Cleared stored site data." : "No stored site data to clear."
+                                }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(isClearingData || loadedRecords.isEmpty)
+                        }
+                        if let clearStatusMessage {
+                            Text(clearStatusMessage).font(.caption).foregroundStyle(.secondary)
+                        }
                     } else { ProgressView().controlSize(.small) }
                 case .settings:
                     Text("Site settings").bold()
+                    LabeledContent("Cookies", value: cookiePolicy.shortStatus)
+                    Button("Manage cookies and site data") { self.section = .data }
+                        .buttonStyle(.link)
+                        .font(.caption)
+                    Divider()
                     LabeledContent("Camera and microphone", value: "Blocked")
                     Text("Kolmogor does not allow websites to use these devices.").font(.caption).foregroundStyle(.secondary)
                     if tab.siteConnection == .secure, let origin = BrowserSavedLogins.origin(for: site.url) {
@@ -142,7 +326,7 @@ struct BrowserSitePanel: View {
                 }
             } else {
                 row(tab.siteConnection.rawValue, tab.siteConnection == .secure ? "lock" : "info.circle", .connection)
-                row("Cookies and site data", "externaldrive", .data)
+                row("Cookies and site data", "externaldrive", .data, subtitle: cookiePolicy.shortStatus)
                 row("Site settings", "slider.horizontal.3", .settings)
             }
         }
@@ -150,16 +334,27 @@ struct BrowserSitePanel: View {
         .fixedSize(horizontal: false, vertical: true)
         .task(id: section) {
             records = nil
+            clearStatusMessage = nil
             guard section == .data, allowed() else { return }
             let summary = await session.siteDataSummary(for: site)
             if !Task.isCancelled { records = summary }
         }
     }
 
-    private func row(_ title: String, _ symbol: String, _ target: Section) -> some View {
+    private func row(_ title: String, _ symbol: String, _ target: Section, subtitle: String? = nil) -> some View {
         Button { section = target } label: {
-            HStack { Image(systemName: symbol).frame(width: 19); Text(title); Spacer(); Image(systemName: "chevron.right").foregroundStyle(.secondary) }
-                .contentShape(Rectangle())
+            HStack {
+                Image(systemName: symbol).frame(width: 19)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                    if let subtitle {
+                        Text(subtitle).font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                Spacer()
+                Image(systemName: "chevron.right").foregroundStyle(.secondary)
+            }
+            .contentShape(Rectangle())
         }
     }
 }

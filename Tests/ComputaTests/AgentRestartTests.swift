@@ -323,6 +323,116 @@ final class AgentRestartTests: XCTestCase {
         XCTAssertTrue(submissions.allSatisfy { $0.prompt == AgentRestartStore.continuation && $0.authority == "original scoped request" })
         XCTAssertTrue(try store.pending().isEmpty)
     }
+
+    func testColdStartupResumesImageTurnReceiptsIncludingLegacyPre07710Digest() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let receipts = AgentRestartStore(directory: root.appendingPathComponent("receipts"))
+        let queues = QueuedPromptStore(fileURL: root.appendingPathComponent("queues.json"))
+
+        let promptText = "why do we get cookies like these?"
+        let persistedBody = promptText + "\n[Image]"
+
+        let currentID = UUID().uuidString.lowercased()
+        let legacyID = UUID().uuidString.lowercased()
+        let mismatchID = UUID().uuidString.lowercased()
+
+        func makeTask(id: String, body: String) -> AgentTask {
+            var task = AgentTask(
+                id: id, runtimeThreadID: id, title: "Image turn", summary: promptText,
+                status: .waiting, workspace: "/synthetic", model: "cli/antigravity/model/gemini-4-neon",
+                entries: [
+                    .init(kind: .user, title: "You", body: body, turnID: "turn-img"),
+                    .init(kind: .system, title: "Paused for restart", body: "Kolmogor closed during this turn.", turnID: "turn-img")
+                ]
+            )
+            task.restartInterruptedTurnID = "turn-img"
+            return task
+        }
+
+        let currentTask = makeTask(id: currentID, body: persistedBody)
+        let legacyTask = makeTask(id: legacyID, body: persistedBody)
+        let mismatchTask = makeTask(id: mismatchID, body: "completely different prompt\n[Image]")
+
+        // 0.77.10+ receipt hashes the exact persisted user entry body (including "\n[Image]").
+        try receipts.save(.init(
+            threadID: currentID, turnID: "turn-img", model: currentTask.model,
+            accessMode: .fullAccess, requestDigest: AgentRestartStore.digest(persistedBody)
+        ))
+        // Legacy <= 0.77.9 receipt hashed displayPrompt without "\n[Image]".
+        try receipts.save(.init(
+            threadID: legacyID.uppercased(), turnID: "turn-img", model: legacyTask.model,
+            accessMode: .fullAccess, requestDigest: AgentRestartStore.digest(promptText)
+        ))
+        // Different prompt must stay rejected even with image suffix compatibility.
+        try receipts.save(.init(
+            threadID: mismatchID, turnID: "turn-img", model: mismatchTask.model,
+            accessMode: .fullAccess, requestDigest: AgentRestartStore.digest(promptText)
+        ))
+
+        try queues.save([
+            currentID: .init(prompts: [.init(id: UUID().uuidString, text: "follow-up 1")], paused: false, updatedAtMs: 1),
+            legacyID: .init(prompts: [.init(id: UUID().uuidString, text: "follow-up 2")], paused: false, updatedAtMs: 1),
+            mismatchID: .init(prompts: [.init(id: UUID().uuidString, text: "follow-up 3")], paused: false, updatedAtMs: 1)
+        ])
+
+        let runtime = RestartTestRuntime(store: receipts, rows: [currentTask, legacyTask, mismatchTask])
+        let prefs = isolatedTestPreferences()
+        prefs.set("fullAccess", forKey: "HeyDash.accessMode")
+        let state = AppState(tasks: [], runtime: runtime, preferences: prefs, queuedPromptStore: queues)
+        await state.startRuntime()
+
+        let submissions = await runtime.submissions
+        XCTAssertEqual(Set(submissions.map(\.id)), [currentID, legacyID])
+        XCTAssertEqual(submissions.count, 2)
+        XCTAssertTrue(submissions.allSatisfy { $0.authority == persistedBody })
+        XCTAssertFalse(state.pausedQueueTaskIDs.contains(currentID), "Current image receipt must rearm follow-up queue")
+        XCTAssertFalse(state.pausedQueueTaskIDs.contains(legacyID), "Legacy <= 0.77.9 image receipt must rearm follow-up queue")
+        XCTAssertTrue(state.pausedQueueTaskIDs.contains(mismatchID), "Mismatched request digest must remain paused for review")
+        XCTAssertEqual(state.queueRecoveryPhase(for: currentID), "continuing")
+        XCTAssertEqual(state.queueRecoveryPhase(for: legacyID), "continuing")
+        XCTAssertEqual(state.queueRecoveryPhase(for: mismatchID), "review")
+        _ = await state.shutdownRuntime()
+    }
+
+    func testColdStartupExposesSafeManualContinueWhenAccessEscalationBlocksAutoResume() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let receipts = AgentRestartStore(directory: root)
+
+        let id = UUID().uuidString.lowercased()
+        var task = AgentTask(
+            id: id, runtimeThreadID: id, title: "Escalated access", summary: "run check",
+            status: .waiting, workspace: "/synthetic", model: "model",
+            entries: [
+                .init(kind: .user, title: "You", body: "run check", turnID: "turn-1"),
+                .init(kind: .system, title: "Paused for restart", body: "Kolmogor closed during this turn.", turnID: "turn-1")
+            ]
+        )
+        task.restartInterruptedTurnID = "turn-1"
+        try receipts.save(.init(
+            threadID: id, turnID: "turn-1", model: task.model,
+            accessMode: .askEveryTime, requestDigest: AgentRestartStore.digest("run check")
+        ))
+
+        let runtime = RestartTestRuntime(store: receipts, rows: [task])
+        let prefs = isolatedTestPreferences()
+        prefs.set("fullAccess", forKey: "HeyDash.accessMode")
+        let state = AppState(tasks: [], runtime: runtime, preferences: prefs)
+        await state.startRuntime()
+
+        let autoSubmissions = await runtime.submissions
+        XCTAssertTrue(autoSubmissions.isEmpty, "Must never silently escalate an askEveryTime turn into fullAccess")
+        XCTAssertEqual(state.manualRestartTurnID(for: id), "turn-1", "Blocked access escalation must still offer manual Continue")
+
+        let resumed = await state.continueInterruptedRequest(taskID: id, turnID: "turn-1")
+        XCTAssertTrue(resumed)
+        let manualSubmissions = await runtime.submissions
+        XCTAssertEqual(manualSubmissions.count, 1)
+        XCTAssertEqual(manualSubmissions.first?.accessMode, .askEveryTime, "Manual continuation must preserve askEveryTime")
+        XCTAssertEqual(manualSubmissions.first?.authority, "run check")
+        _ = await state.shutdownRuntime()
+    }
 }
 
 actor RestartTestRuntime: AgentRuntimeClient {
@@ -330,7 +440,7 @@ actor RestartTestRuntime: AgentRuntimeClient {
     nonisolated let restartStore: AgentRestartStore?
     nonisolated let firstMessageStore: FirstMessageStore?
     let rows: [AgentTask]
-    var submissions: [(id: String, prompt: String, authority: String?)] = []
+    var submissions: [(id: String, prompt: String, authority: String?, accessMode: AccessMode?)] = []
 
     init(store: AgentRestartStore, rows: [AgentTask], first: FirstMessageStore? = nil) {
         self.restartStore = store; self.rows = rows; self.firstMessageStore = first
@@ -338,10 +448,10 @@ actor RestartTestRuntime: AgentRuntimeClient {
     func loadTasks() async throws -> [AgentTask] { rows }
     nonisolated func events() -> AsyncStream<AgentRuntimeEvent> { AsyncStream { $0.finish() } }
     func submit(prompt: String, toTaskID id: String, modelID: String) async throws {
-        submissions.append((id, prompt, AgentRestartStore.originalRequest))
+        submissions.append((id, prompt, AgentRestartStore.originalRequest, nil))
     }
     func submit(prompt: String, toTaskID id: String, modelID: String, accessMode: AccessMode) async throws {
-        try await submit(prompt: prompt, toTaskID: id, modelID: modelID)
+        submissions.append((id, prompt, AgentRestartStore.originalRequest, accessMode))
     }
     func interrupt(taskID: String) async throws {}
     func resolveApproval(requestID: String, approved: Bool) async throws {}
