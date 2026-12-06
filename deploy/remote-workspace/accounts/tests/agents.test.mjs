@@ -25,6 +25,13 @@ import {
   queueBannerMessage,
   sanitizeSyncedQueueForWire,
 } from '../web/queue.js';
+import {
+  formatWorkedFor,
+  activityLabel,
+  agentWorkingPreview,
+  normalizeActivityItems,
+  shouldShowActivityDisclosure,
+} from '../web/activity.js';
 
 const origin = 'https://accounts.example.invalid';
 const host = new URL(origin).host;
@@ -696,10 +703,11 @@ test('mobile queue helpers normalize, append, edit, reorder, remove, and render 
   assert.equal(queueItemStatusLabel(edited[0]), 'Queued');
   assert.equal(queueItemStatusLabel(edited[1]), 'Delivery uncertain');
 
-  // Banners prioritize held > uncertain > failed > paused > mac-working
+  // Banners prioritize held > uncertain > failed > paused > working
   assert.match(queueBannerMessage({ items: edited, paused: true, queueHeld: true }), /Server queue is paused/i);
   assert.match(queueBannerMessage({ items: edited, paused: true }), /Delivery is uncertain/i);
-  assert.match(queueBannerMessage({ items: [items[0]], paused: false, working: true, workingSource: 'mac' }), /Synced with Mac/i);
+  assert.match(queueBannerMessage({ items: [items[0]], paused: false, working: true, workingSource: 'mac' }), /Follow-ups will run automatically/i);
+  assert.match(queueBannerMessage({ items: [items[0]], paused: false, working: true, workingSource: 'phone' }), /Follow-ups will run automatically/i);
 
   // Remove and wire sanitization
   const afterRemove = removeQueueItem(reordered, 'q2');
@@ -832,4 +840,189 @@ test('mobile queue endpoints resolve client_alias, broadcast live queue_updated 
   assert.match(html.body, /id="queue-toggle-pause"/);
   assert.match(html.body, /id="resume-queue"/);
   assert.match(html.body, /id="queue-disclosure"/);
+});
+
+test('thinking time and activity disclosure formatters match Desktop semantics', () => {
+  assert.equal(formatWorkedFor(0), '0s');
+  assert.equal(formatWorkedFor(14.9), '14s');
+  assert.equal(formatWorkedFor(83), '1m 23s');
+  assert.equal(formatWorkedFor(3665), '1h 1m');
+
+  const now = 1_796_550_025_000;
+  assert.equal(activityLabel({ state: 'working', startedAt: now - 14_000 }, now), 'Working for 14s');
+  assert.equal(activityLabel({ state: 'working', startedAt: null }, now), 'Working…');
+  assert.equal(activityLabel({ state: 'completed', workedForSeconds: 83.2 }, now), 'Worked for 1m 23s');
+  assert.equal(agentWorkingPreview({ working: true, workingStartedAt: now - 9_000 }, now), 'Working for 9s');
+  assert.equal(agentWorkingPreview({ working: true, workingStartedAt: null }, now), 'Working…');
+
+  const items = normalizeActivityItems([
+    { id: 'r1', kind: 'reasoning', title: 'Thinking', body: 'Checking queue sync' },
+    { id: 't1', kind: 'tool', title: 'Ran tests', body: 'node --test', status: 'succeeded' },
+    { kind: 'invalid', title: 'skip' },
+  ]);
+  assert.equal(items.length, 2);
+  assert.equal(items[1].status, 'succeeded');
+  assert.equal(shouldShowActivityDisclosure({ state: 'working' }), true);
+  assert.equal(shouldShowActivityDisclosure({ state: 'completed', workedForSeconds: 4.5 }), true);
+  assert.equal(shouldShowActivityDisclosure({ state: 'completed', activity: [] }), false);
+});
+
+test('live thinking time, activity items, and unified synced queue drain work identically across Mac and Phone', async (t) => {
+  let releaseFirstTurn;
+  const firstTurnGate = new Promise((resolve) => { releaseFirstTurn = resolve; });
+  let brokerTurnIndex = 0;
+
+  const { api, signIn, openSSE } = await fixture(t, {
+    onBrokerChat: async (_ws, payload, append) => {
+      brokerTurnIndex += 1;
+      const idx = brokerTurnIndex;
+      if (idx === 1) {
+        await firstTurnGate;
+      }
+      append(`Reply #${idx}: ${payload.prompt}`);
+      return {
+        status: 'completed',
+        thread: payload.thread || randomUUID(),
+        reply: `Reply #${idx}: ${payload.prompt}`,
+        model: payload.model || 'gpt-5.4',
+      };
+    },
+  });
+
+  const cookie = await signIn('parity-user');
+  const sse = openSSE(cookie);
+  await sse.ready;
+  t.after(() => sse.close());
+
+  // 1. Create an agent and mirror a live Mac turn with startedAt + reasoning/tool activity + workedForSeconds
+  const created = await api(cookie, '/api/agents', {
+    method: 'POST',
+    jsonBody: { name: 'Parity Agent', clientId: 'mac-1' },
+  });
+  assert.equal(created.status, 201);
+  const agentId = created.json.agent.id;
+  const chatId = created.json.agent.activeChatId;
+  const macReq = randomUUID();
+  const macStartedAt = Date.now() - 12_000;
+
+  const mStart = await api(cookie, `/api/agents/${agentId}/chats/${chatId}/turns/mirror`, {
+    method: 'POST',
+    jsonBody: {
+      request: macReq,
+      prompt: 'Check status',
+      state: 'working',
+      model: 'gpt-5.4',
+      source: 'mac',
+      startedAt: macStartedAt,
+      clientId: 'mac-1',
+    },
+  });
+  assert.equal(mStart.status, 200);
+
+  const startEv = await sse.waitFor((e) => e.event === 'sync' && e.data.kind === 'turn_started' && e.data.request === macReq);
+  assert.equal(startEv.data.payload.startedAt, macStartedAt);
+
+  // Agents list exposes workingStartedAt while Mac turn is working
+  const listWorking = await api(cookie, '/api/agents');
+  const workingAgent = listWorking.json.agents.find((a) => a.id === agentId);
+  assert.equal(workingAgent.activeChat.working, true);
+  assert.equal(workingAgent.activeChat.workingStartedAt, macStartedAt);
+
+  // Mac mirrors live reasoning + tool activity while working
+  const mAct = await api(cookie, `/api/agents/${agentId}/chats/${chatId}/turns/${macReq}/mirror`, {
+    method: 'PATCH',
+    jsonBody: {
+      state: 'working',
+      startedAt: macStartedAt,
+      activity: [
+        { id: 'r1', kind: 'reasoning', title: 'Thinking', body: 'Inspecting deployment' },
+        { id: 't1', kind: 'tool', title: 'kubectl get pods', body: 'kolmogor-control', status: 'running' },
+      ],
+      clientId: 'mac-1',
+    },
+  });
+  assert.equal(mAct.status, 200);
+  const deltaEv = await sse.waitFor(
+    (e) => e.event === 'sync' && e.data.kind === 'turn_delta' && e.data.request === macReq && Array.isArray(e.data.payload.activity),
+  );
+  assert.equal(deltaEv.data.payload.activity.length, 2);
+  assert.equal(deltaEv.data.payload.activity[0].body, 'Inspecting deployment');
+
+  // Mac settles turn with workedForSeconds + final activity
+  const mEnd = await api(cookie, `/api/agents/${agentId}/chats/${chatId}/turns/${macReq}/mirror`, {
+    method: 'PATCH',
+    jsonBody: {
+      state: 'completed',
+      reply: 'All pods healthy.',
+      workedForSeconds: 18.4,
+      activity: [
+        { id: 'r1', kind: 'reasoning', title: 'Thinking', body: 'Inspecting deployment' },
+        { id: 't1', kind: 'tool', title: 'kubectl get pods', body: 'kolmogor-control', status: 'succeeded' },
+      ],
+      clientId: 'mac-1',
+    },
+  });
+  assert.equal(mEnd.status, 200);
+  const settleEv = await sse.waitFor((e) => e.event === 'sync' && e.data.kind === 'turn_settled' && e.data.request === macReq);
+  assert.equal(settleEv.data.payload.workedForSeconds, 18.4);
+  assert.equal(settleEv.data.payload.activity[1].status, 'succeeded');
+
+  // Conversation read persists startedAt, workedForSeconds, and activity
+  const convAfterMac = await api(cookie, `/api/agents/${agentId}/chats/${chatId}`);
+  const macTurn = convAfterMac.json.chat.turns.find((x) => x.request === macReq);
+  assert.equal(macTurn.startedAt, macStartedAt);
+  assert.equal(macTurn.workedForSeconds, 18.4);
+  assert.equal(macTurn.activity.length, 2);
+
+  // 2. Phone starts a server turn; while it runs, add/edit in the unified syncedQueue and verify server auto-drains it next!
+  const phoneReq1 = randomUUID();
+  const send1 = await api(cookie, `/api/agents/${agentId}/messages`, {
+    method: 'POST',
+    jsonBody: { request: phoneReq1, prompt: 'First phone turn', model: 'gpt-5.4', source: 'phone', queue: true },
+  });
+  assert.equal(send1.status, 202);
+  const phoneStartEv = await sse.waitFor((e) => e.event === 'sync' && e.data.kind === 'turn_started' && e.data.request === phoneReq1);
+  assert.ok(typeof phoneStartEv.data.payload.startedAt === 'number' && phoneStartEv.data.payload.startedAt > 0);
+
+  // Queue two items in the unified syncedQueue while phone turn #1 is running
+  const qPush = await api(cookie, `/api/agents/${agentId}/chats/${chatId}/queue`, {
+    method: 'POST',
+    jsonBody: {
+      paused: false,
+      items: [
+        { id: 'u1', text: 'Queued follow-up one', status: 'queued', model: 'gpt-5.4' },
+        { id: 'u2', text: 'Queued follow-up two', status: 'queued', model: 'gpt-5.4' },
+      ],
+    },
+  });
+  assert.equal(qPush.status, 200);
+
+  // Edit item #1 from Desktop/Mobile before turn #1 finishes
+  const qEdit = await api(cookie, `/api/agents/${agentId}/chats/${chatId}/queue`, {
+    method: 'POST',
+    jsonBody: {
+      paused: false,
+      items: [
+        { id: 'u1', text: 'Edited follow-up one', status: 'queued', model: 'gpt-5.4' },
+      ],
+    },
+  });
+  assert.equal(qEdit.status, 200);
+
+  // Release turn #1 -> server settles turn #1 with workedForSeconds, pops 'u1', broadcasts empty queue_updated, and runs 'Edited follow-up one'!
+  releaseFirstTurn();
+  const phone1Settled = await sse.waitFor((e) => e.event === 'sync' && e.data.kind === 'turn_settled' && e.data.request === phoneReq1);
+  assert.equal(phone1Settled.data.payload.state, 'completed');
+  assert.ok(typeof phone1Settled.data.payload.workedForSeconds === 'number' && phone1Settled.data.payload.workedForSeconds >= 0);
+
+  const drainedQueueEv = await sse.waitFor(
+    (e) => e.event === 'sync' && e.data.kind === 'queue_updated' && e.data.originClientId === 'server-queue-drain' && e.data.payload.items.length === 0,
+  );
+  assert.equal(drainedQueueEv.data.payload.items.length, 0);
+
+  const followUpSettled = await sse.waitFor(
+    (e) => e.event === 'sync' && e.data.kind === 'turn_settled' && e.data.payload.prompt === 'Edited follow-up one',
+  );
+  assert.equal(followUpSettled.data.payload.state, 'completed');
+  assert.match(followUpSettled.data.payload.reply, /Edited follow-up one/);
 });

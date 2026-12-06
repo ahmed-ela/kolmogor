@@ -95,7 +95,7 @@ export class WorkspaceChats {
     for (const [table, columns] of [
       ['workspace_prompt_queue', [['browser_profile', 'TEXT'], ['primary_google_email', 'TEXT']]],
       ['workspace_chats', [['model', 'TEXT'], ['thread_provider', 'TEXT'], ['profile', 'TEXT'], ['browser_profile', 'TEXT'], ['source_owner', 'TEXT'], ['source_thread', 'TEXT'], ['source_updated', 'REAL'], ['native_tool_thread', 'INTEGER NOT NULL DEFAULT 0']]],
-      ['workspace_turns', [['requested_model', 'TEXT'], ['model', 'TEXT'], ['provider_email', 'TEXT'], ['browser_profile', 'TEXT'], ['source', "TEXT NOT NULL DEFAULT 'server'"], ['updated_at', 'INTEGER NOT NULL DEFAULT 0']]],
+      ['workspace_turns', [['requested_model', 'TEXT'], ['model', 'TEXT'], ['provider_email', 'TEXT'], ['browser_profile', 'TEXT'], ['source', "TEXT NOT NULL DEFAULT 'server'"], ['updated_at', 'INTEGER NOT NULL DEFAULT 0'], ['started_at', 'INTEGER'], ['worked_for_seconds', 'REAL'], ['activity_json', 'TEXT']]],
     ]) {
       const existing = new Set(db.prepare(`PRAGMA table_info(${table})`).all().map((row) => row.name));
       for (const [column, type] of columns)
@@ -506,11 +506,24 @@ export class WorkspaceChats {
     if (!chat) throw new ChatError(404, 'Chat not found.');
     const rows = this.db
       .prepare(
-        "SELECT seq,request,prompt,reply,CASE WHEN state='interrupted' AND pause_requested=1 AND error IS NULL THEN 'paused' ELSE state END AS state,pause_requested AS pauseRequested,error,requested_model AS requestedModel,model,source,updated_at AS updatedAt FROM workspace_turns WHERE owner=? AND chat=? AND seq<? ORDER BY seq DESC LIMIT ?",
+        "SELECT seq,request,prompt,reply,CASE WHEN state='interrupted' AND pause_requested=1 AND error IS NULL THEN 'paused' ELSE state END AS state,pause_requested AS pauseRequested,error,requested_model AS requestedModel,model,source,updated_at AS updatedAt,started_at AS startedAt,worked_for_seconds AS workedForSeconds,activity_json AS activityJson FROM workspace_turns WHERE owner=? AND chat=? AND seq<? ORDER BY seq DESC LIMIT ?",
       )
       .all(owner, id, before, pageSize + 1);
     const turns = rows.slice(0, pageSize).reverse();
-    for (const turn of turns) turn.actions = this.actions.list(owner,id,turn.request);
+    for (const turn of turns) {
+      turn.actions = this.actions.list(owner,id,turn.request);
+      turn.startedAt = typeof turn.startedAt === 'number' && Number.isFinite(turn.startedAt) && turn.startedAt > 0 ? turn.startedAt : null;
+      turn.workedForSeconds = typeof turn.workedForSeconds === 'number' && Number.isFinite(turn.workedForSeconds) && turn.workedForSeconds >= 0 ? turn.workedForSeconds : null;
+      let activity = [];
+      if (typeof turn.activityJson === 'string' && turn.activityJson) {
+        try {
+          const parsed = JSON.parse(turn.activityJson);
+          if (Array.isArray(parsed)) activity = parsed;
+        } catch {}
+      }
+      turn.activity = activity;
+      delete turn.activityJson;
+    }
     const queue = this.db.prepare(`SELECT request,prompt,model FROM workspace_prompt_queue
       WHERE owner=? AND chat=? ORDER BY position`).all(owner,id);
     return { ...chat, queueHeld:Boolean(chat.queueHeld), queue, turns, next: rows.length > pageSize ? turns[0].seq : null };
@@ -648,18 +661,19 @@ export class WorkspaceChats {
         ) ORDER BY q.position LIMIT 1`).get(owner);
       if (!next) return;
       const browserProfile = next.browser_profile ?? next.profile ?? primaryProfile;
+      const startedAt = Date.now();
       let turnSeq = null;
       this.db.exec('BEGIN IMMEDIATE');
       try {
-        const info = this.db.prepare(`INSERT INTO workspace_turns(owner,chat,request,fingerprint,prompt,requested_model,browser_profile,state)
-          VALUES(?,?,?,?,?,?,?,'working')`).run(owner,next.id,next.request,next.fingerprint,next.prompt,next.model,browserProfile);
+        const info = this.db.prepare(`INSERT INTO workspace_turns(owner,chat,request,fingerprint,prompt,requested_model,browser_profile,state,started_at,updated_at)
+          VALUES(?,?,?,?,?,?,?,'working',?,?)`).run(owner,next.id,next.request,next.fingerprint,next.prompt,next.model,browserProfile,startedAt,startedAt);
         turnSeq = Number(info.lastInsertRowid);
         this.db.prepare('DELETE FROM workspace_prompt_queue WHERE position=?').run(next.position);
         this.db.exec('COMMIT');
       } catch (error) { this.db.exec('ROLLBACK'); throw error; }
       const meta = this.turnMeta.get(next.request) || {};
-      this.hooks.onTurnStarted?.(owner, next.id, { request: next.request, seq: turnSeq, prompt: next.prompt, model: next.model, source: meta.source || 'server', clientId: meta.clientId || null });
-      void this.finish(owner,next,next.request,next.prompt,next.model,next.expected_email,browserProfile,next.primary_google_email)
+      this.hooks.onTurnStarted?.(owner, next.id, { request: next.request, seq: turnSeq, prompt: next.prompt, model: next.model, source: meta.source || 'server', clientId: meta.clientId || null, startedAt });
+      void this.finish(owner,next,next.request,next.prompt,next.model,next.expected_email,browserProfile,next.primary_google_email,startedAt)
         .then(() => this.drain(owner))
         .catch(() => console.error('Workspace chat queue could not advance'));
     }
@@ -679,7 +693,7 @@ export class WorkspaceChats {
     return {received:true};
   }
 
-  async finish(owner, chat, request, prompt, model, expectedEmail, browserProfile, primaryGoogleEmail) {
+  async finish(owner, chat, request, prompt, model, expectedEmail, browserProfile, primaryGoogleEmail, startedAt = Date.now()) {
     const live = new LiveReply();
     live.request = request;
     live.controller = new AbortController();
@@ -688,7 +702,7 @@ export class WorkspaceChats {
     const append = delta => {
       if (!signal.aborted) {
         live.append(delta);
-        this.hooks.onTurnDelta?.(owner, chat.id, { request, delta, text: live.text, source: meta.source || 'server', clientId: meta.clientId || null });
+        this.hooks.onTurnDelta?.(owner, chat.id, { request, delta, text: live.text, source: meta.source || 'server', clientId: meta.clientId || null, startedAt });
       }
     };
     this.live.set(chat.id, live);
@@ -838,15 +852,16 @@ export class WorkspaceChats {
       try {
         const stopped = ['paused','completed','action'].includes(result?.status);
         const error = stopped ? null : 'Pause requested. The worker did not confirm it stopped.';
-        this.db.prepare("UPDATE workspace_turns SET state='interrupted',error=? WHERE owner=? AND chat=? AND request=? AND state='working'")
-          .run(error,owner,chat.id,request);
+        const elapsed = Math.max(0, (Date.now() - startedAt) / 1000);
+        this.db.prepare("UPDATE workspace_turns SET state='interrupted',error=?,worked_for_seconds=? WHERE owner=? AND chat=? AND request=? AND state='working'")
+          .run(error,elapsed,owner,chat.id,request);
         this.db.prepare('UPDATE workspace_chats SET provider_thread=NULL,thread_provider=NULL,model=coalesce(?,model) WHERE owner=? AND id=?')
           .run(model ?? null,owner,chat.id);
         this.holdPending(owner,chat.id);
         this.db.exec('COMMIT');
       } catch (err) { this.db.exec('ROLLBACK'); throw err; }
       finally { this.live.delete(chat.id); live.finish(); }
-      this.hooks.onTurnSettled?.(owner, chat.id, { request, prompt, reply: live.text || null, error: ['paused','completed','action'].includes(result?.status) ? null : 'Pause requested. The worker did not confirm it stopped.', state: ['paused','completed','action'].includes(result?.status) ? 'paused' : 'interrupted', model: null, requestedModel: model ?? null, source: meta.source || 'server', clientId: meta.clientId || null });
+      this.hooks.onTurnSettled?.(owner, chat.id, { request, prompt, reply: live.text || null, error: ['paused','completed','action'].includes(result?.status) ? null : 'Pause requested. The worker did not confirm it stopped.', state: ['paused','completed','action'].includes(result?.status) ? 'paused' : 'interrupted', model: null, requestedModel: model ?? null, source: meta.source || 'server', clientId: meta.clientId || null, startedAt, workedForSeconds: Math.max(0, (Date.now() - startedAt) / 1000) });
       this.turnMeta.delete(request);
       return;
     }
@@ -887,13 +902,14 @@ export class WorkspaceChats {
       : confirmedFailure
         ? messages[result.status]
         : 'The worker did not confirm a reply. Your message was saved and was not sent again.';
+    const workedForSeconds = Math.max(0, (Date.now() - startedAt) / 1000);
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const changed = this.db
         .prepare(
-          "UPDATE workspace_turns SET reply=?,state=?,error=?,model=?,provider_email=? WHERE owner=? AND request=? AND state='working'",
+          "UPDATE workspace_turns SET reply=?,state=?,error=?,model=?,provider_email=?,worked_for_seconds=? WHERE owner=? AND request=? AND state='working'",
         )
-        .run(valid ? result.reply : null, state, error, valid ? result.model ?? null : null, valid ? result.account ?? null : null, owner, request).changes;
+        .run(valid ? result.reply : null, state, error, valid ? result.model ?? null : null, valid ? result.account ?? null : null, workedForSeconds, owner, request).changes;
       if (changed && thread && (valid || !(switching || rebuild)))
         this.db
           .prepare('UPDATE workspace_chats SET native_tool_thread=1,provider_thread=?,thread_provider=?,model=coalesce(?,model) WHERE owner=? AND id=?')
@@ -907,7 +923,7 @@ export class WorkspaceChats {
       this.live.delete(chat.id);
       live.finish();
     }
-    this.hooks.onTurnSettled?.(owner, chat.id, { request, prompt, reply: valid ? result.reply : null, error, state, model: valid ? result.model ?? null : null, requestedModel: model ?? null, source: meta.source || 'server', clientId: meta.clientId || null });
+    this.hooks.onTurnSettled?.(owner, chat.id, { request, prompt, reply: valid ? result.reply : null, error, state, model: valid ? result.model ?? null : null, requestedModel: model ?? null, source: meta.source || 'server', clientId: meta.clientId || null, startedAt, workedForSeconds });
     this.turnMeta.delete(request);
   }
 

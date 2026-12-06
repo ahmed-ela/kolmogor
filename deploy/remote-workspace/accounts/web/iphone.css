@@ -123,4 +123,9 @@
   .queue-disclosure, .queue-icon-btn { min-height: 36px; min-width: 36px; width: 36px; height: 36px; color: var(--muted-foreground); }
   .queue-banner, .queue-row-status { color: var(--muted-foreground); }
   .queue-edit-input { background: var(--background); border-color: var(--input); color: var(--foreground); }
+  .turn-activity, .turn-activity > summary, .turn-activity-chevron, .turn-activity-placeholder, .activity-item-copy { color: var(--muted-foreground); }
+  .turn-activity.is-streaming .turn-activity-label, .activity-item-head { color: var(--foreground); }
+  .turn-activity-body { border-inline-start-color: var(--border); }
+  .activity-item-status { background: var(--muted); color: var(--muted-foreground); }
+  .activity-item-status.is-running { background: var(--secondary); color: var(--foreground); }
 }

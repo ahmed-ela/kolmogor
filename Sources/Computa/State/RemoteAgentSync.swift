@@ -4,6 +4,14 @@ import OSLog
 
 // MARK: - Wire DTOs (accounts.kolmogor.com /api/agents)
 
+struct RemoteSyncedActivityItem: Codable, Equatable, Sendable {
+    let id: String
+    let kind: String
+    let title: String
+    let body: String
+    var status: String? = nil
+}
+
 struct RemoteSyncedTurn: Codable, Equatable, Sendable {
     let seq: Int?
     let request: String
@@ -16,6 +24,9 @@ struct RemoteSyncedTurn: Codable, Equatable, Sendable {
     let source: String?
     let updatedAt: Int64?
     let liveReply: String?
+    var startedAt: Int64? = nil
+    var workedForSeconds: Double? = nil
+    var activity: [RemoteSyncedActivityItem]? = nil
 }
 
 struct RemoteSyncedConversationSummary: Codable, Equatable, Sendable {
@@ -34,6 +45,7 @@ struct RemoteSyncedConversationSummary: Codable, Equatable, Sendable {
     let turns: [RemoteSyncedTurn]?
     var next: Int? = nil
     var queuedCount: Int? = nil
+    var workingStartedAt: Int64? = nil
 }
 
 struct RemoteSyncedQueueItem: Codable, Equatable, Sendable {
@@ -145,6 +157,9 @@ struct RemoteMirrorTurnStartPayload: Encodable, Sendable {
     let instructions: String?
     let updatedAt: Int64
     let clientId: String
+    var startedAt: Int64? = nil
+    var workedForSeconds: Double? = nil
+    var activity: [RemoteSyncedActivityItem]? = nil
 }
 
 struct RemoteMirrorTurnUpdatePayload: Encodable, Sendable {
@@ -154,6 +169,9 @@ struct RemoteMirrorTurnUpdatePayload: Encodable, Sendable {
     let state: String
     let model: String?
     let clientId: String
+    var startedAt: Int64? = nil
+    var workedForSeconds: Double? = nil
+    var activity: [RemoteSyncedActivityItem]? = nil
 }
 
 struct RemoteBackfillTurnItem: Encodable, Sendable {
@@ -164,6 +182,9 @@ struct RemoteBackfillTurnItem: Encodable, Sendable {
     let state: String
     let model: String?
     let updatedAt: Int64?
+    var startedAt: Int64? = nil
+    var workedForSeconds: Double? = nil
+    var activity: [RemoteSyncedActivityItem]? = nil
 }
 
 struct RemoteBackfillPayload: Encodable, Sendable {
@@ -195,9 +216,37 @@ struct RemoteAgentSyncEvent: Equatable, Sendable {
         case agentUpserted(RemoteSyncedAgent)
         case agentDeleted(agentId: String, chatIds: [String])
         case agentStartedFresh(agent: RemoteSyncedAgent, previousChatId: String?, activeChatId: String)
-        case turnStarted(seq: Int?, request: String, prompt: String, reply: String?, model: String?, source: String?)
-        case turnDelta(request: String, delta: String, text: String, source: String?)
-        case turnSettled(seq: Int?, request: String, prompt: String, reply: String?, error: String?, state: String, model: String?, source: String?)
+        case turnStarted(
+            seq: Int?,
+            request: String,
+            prompt: String,
+            reply: String?,
+            model: String?,
+            source: String?,
+            startedAt: Int64? = nil,
+            activity: [RemoteSyncedActivityItem]? = nil
+        )
+        case turnDelta(
+            request: String,
+            delta: String,
+            text: String,
+            source: String?,
+            startedAt: Int64? = nil,
+            activity: [RemoteSyncedActivityItem]? = nil
+        )
+        case turnSettled(
+            seq: Int?,
+            request: String,
+            prompt: String,
+            reply: String?,
+            error: String?,
+            state: String,
+            model: String?,
+            source: String?,
+            startedAt: Int64? = nil,
+            workedForSeconds: Double? = nil,
+            activity: [RemoteSyncedActivityItem]? = nil
+        )
         case chatUpdated(agentId: String?, chatId: String?)
         case queueUpdated(
             chatId: String?,
@@ -558,6 +607,9 @@ final class LiveRemoteAgentSyncTransport: RemoteAgentSyncTransport, @unchecked S
             let source: String?
             let delta: String?
             let text: String?
+            let startedAt: Int64?
+            let workedForSeconds: Double?
+            let activity: [RemoteSyncedActivityItem]?
             let queueKey: String?
             let paused: Bool?
             let updatedAtMs: Int64?
@@ -601,7 +653,9 @@ final class LiveRemoteAgentSyncTransport: RemoteAgentSyncTransport, @unchecked S
                         prompt: p?.prompt ?? "",
                         reply: p?.reply,
                         model: p?.model ?? p?.requestedModel,
-                        source: p?.source
+                        source: p?.source,
+                        startedAt: p?.startedAt,
+                        activity: p?.activity
                     )
                 } else {
                     payload = .unknown
@@ -612,7 +666,9 @@ final class LiveRemoteAgentSyncTransport: RemoteAgentSyncTransport, @unchecked S
                         request: req,
                         delta: p?.delta ?? "",
                         text: p?.text ?? "",
-                        source: p?.source
+                        source: p?.source,
+                        startedAt: p?.startedAt,
+                        activity: p?.activity
                     )
                 } else {
                     payload = .unknown
@@ -627,7 +683,10 @@ final class LiveRemoteAgentSyncTransport: RemoteAgentSyncTransport, @unchecked S
                         error: p?.error,
                         state: p?.state ?? "completed",
                         model: p?.model ?? p?.requestedModel,
-                        source: p?.source
+                        source: p?.source,
+                        startedAt: p?.startedAt,
+                        workedForSeconds: p?.workedForSeconds,
+                        activity: p?.activity
                     )
                 } else {
                     payload = .unknown

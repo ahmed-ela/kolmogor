@@ -8,6 +8,10 @@ const maxInstructionsBytes = 4096;
 const maxAvatarBytes = 262_144;
 const maxMirrorFieldBytes = 262_144;
 const maxMirrorErrorBytes = 2048;
+const maxActivityItems = 30;
+const maxActivityTitleBytes = 240;
+const maxActivityBodyBytes = 2048;
+const maxActivityJSONBytes = 24 * 1024;
 const maxMirrorPayloadBytes = 512 * 1024;
 const maxBackfillPayloadBytes = 4 * 1024 * 1024;
 const maxBackfillTurns = 200;
@@ -76,6 +80,47 @@ function sanitizeTitle(value, fallback = 'New conversation') {
   if (typeof value !== 'string') return fallback;
   const clean = Array.from(value.trim().replace(/\s+/gu, ' ')).slice(0, 120).join('');
   return clean || fallback;
+}
+
+function normalizeWorkedForSeconds(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return null;
+  return Math.min(value, 30 * 24 * 60 * 60);
+}
+
+function sanitizeActivity(raw) {
+  if (!Array.isArray(raw)) return null;
+  const out = [];
+  let usedBytes = 2;
+  const seen = new Set();
+  for (const item of raw) {
+    if (out.length >= maxActivityItems) break;
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const kind = item.kind === 'tool' ? 'tool' : item.kind === 'reasoning' ? 'reasoning' : null;
+    if (!kind) continue;
+    const id = typeof item.id === 'string' && item.id.trim() ? item.id.trim().slice(0, 128) : `${kind}-${out.length}`;
+    if (seen.has(id)) continue;
+    const title = truncateUTF8(typeof item.title === 'string' ? item.title.trim() : kind === 'reasoning' ? 'Thinking' : 'Tool', maxActivityTitleBytes, '…');
+    const body = truncateUTF8(typeof item.body === 'string' ? item.body.trim() : '', maxActivityBodyBytes);
+    if (!title && !body) continue;
+    const status = typeof item.status === 'string' && ['running', 'succeeded', 'failed', 'pending'].includes(item.status) ? item.status : undefined;
+    const entry = { id, kind, title, body, ...(status ? { status } : {}) };
+    const encodedSize = Buffer.byteLength(JSON.stringify(entry)) + 1;
+    if (usedBytes + encodedSize > maxActivityJSONBytes) break;
+    usedBytes += encodedSize;
+    seen.add(id);
+    out.push(entry);
+  }
+  return out;
+}
+
+function parseActivityJSON(raw) {
+  if (typeof raw !== 'string' || !raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
 }
 
 function truncateUTF8(value, maxBytes, suffix = '\n…[truncated]') {
@@ -419,6 +464,9 @@ export class WorkspaceAgents {
         [
           ['source', "TEXT NOT NULL DEFAULT 'server'"],
           ['updated_at', 'INTEGER NOT NULL DEFAULT 0'],
+          ['started_at', 'INTEGER'],
+          ['worked_for_seconds', 'REAL'],
+          ['activity_json', 'TEXT'],
         ],
       ],
     ]) {
@@ -509,8 +557,10 @@ export class WorkspaceAgents {
       onTurnStarted: (owner, chatId, info) => {
         const agentId = this.agentIdForChat(owner, chatId);
         const now = Date.now();
-        this.db.prepare('UPDATE workspace_turns SET source=?, updated_at=? WHERE owner=? AND request=?').run(
+        const startedAt = normalizeTimestamp(info.startedAt, now);
+        this.db.prepare('UPDATE workspace_turns SET source=?, started_at=coalesce(started_at, ?), updated_at=? WHERE owner=? AND request=?').run(
           info.source || 'server',
+          startedAt,
           now,
           owner,
           info.request,
@@ -533,6 +583,7 @@ export class WorkspaceAgents {
             requestedModel: info.model ?? null,
             state: 'working',
             source: info.source || 'server',
+            startedAt,
             updatedAt: now,
           },
         });
@@ -550,15 +601,18 @@ export class WorkspaceAgents {
             delta: info.delta ?? '',
             text: info.text ?? '',
             source: info.source || 'server',
+            ...(info.startedAt ? { startedAt: info.startedAt } : {}),
+            ...(Array.isArray(info.activity) ? { activity: info.activity } : {}),
           },
         });
       },
       onTurnSettled: (owner, chatId, info) => {
         const agentId = this.agentIdForChat(owner, chatId);
         const now = Date.now();
+        const worked = normalizeWorkedForSeconds(info.workedForSeconds);
         this.db
-          .prepare('UPDATE workspace_turns SET updated_at=? WHERE owner=? AND request=?')
-          .run(now, owner, info.request);
+          .prepare('UPDATE workspace_turns SET updated_at=?, worked_for_seconds=coalesce(worked_for_seconds, ?) WHERE owner=? AND request=?')
+          .run(now, worked, owner, info.request);
         if (agentId) {
           this.db
             .prepare('UPDATE workspace_agents SET updated_at=? WHERE owner=? AND id=?')
@@ -568,10 +622,19 @@ export class WorkspaceAgents {
           .prepare(
             `SELECT seq, request, prompt, reply,
                     CASE WHEN state='interrupted' AND pause_requested=1 AND error IS NULL THEN 'paused' ELSE state END AS state,
-                    pause_requested AS pauseRequested, error, requested_model AS requestedModel, model, source, updated_at AS updatedAt
+                    pause_requested AS pauseRequested, error, requested_model AS requestedModel, model, source,
+                    updated_at AS updatedAt, started_at AS startedAt, worked_for_seconds AS workedForSeconds, activity_json AS activityJson
              FROM workspace_turns WHERE owner=? AND chat=? AND request=?`,
           )
           .get(owner, chatId, info.request);
+        const finalState = turnRow?.state ?? info.state ?? 'completed';
+        const finalSource = turnRow?.source ?? info.source ?? 'server';
+        const finalStartedAt = typeof turnRow?.startedAt === 'number' && turnRow.startedAt > 0 ? turnRow.startedAt : normalizeTimestamp(info.startedAt, now);
+        const finalWorked =
+          normalizeWorkedForSeconds(turnRow?.workedForSeconds) ??
+          worked ??
+          (finalStartedAt ? Math.max(0, (now - finalStartedAt) / 1000) : null);
+        const finalActivity = parseActivityJSON(turnRow?.activityJson);
         this.hub.publish(owner, 'turn_settled', {
           agentId,
           chatId,
@@ -583,13 +646,19 @@ export class WorkspaceAgents {
             prompt: turnRow?.prompt ?? info.prompt ?? '',
             reply: turnRow?.reply ?? info.reply ?? null,
             error: turnRow?.error ?? info.error ?? null,
-            state: turnRow?.state ?? info.state ?? 'completed',
+            state: finalState,
             model: turnRow?.model ?? info.model ?? null,
             requestedModel: turnRow?.requestedModel ?? info.requestedModel ?? null,
-            source: turnRow?.source ?? info.source ?? 'server',
+            source: finalSource,
+            startedAt: finalStartedAt,
+            workedForSeconds: finalWorked,
+            activity: finalActivity,
             updatedAt: now,
           },
         });
+        if (finalSource !== 'mac' && agentId) {
+          this.advanceSyncedQueueAfterServerTurn(owner, agentId, chatId, finalState, turnRow?.model ?? turnRow?.requestedModel ?? null);
+        }
       },
       onQueueUpdated: (owner, queueKey, queue, meta = {}) => {
         if (meta.suppressBroadcast) return;
@@ -667,6 +736,71 @@ export class WorkspaceAgents {
     return { key: primaryKey, ...primary };
   }
 
+  advanceSyncedQueueAfterServerTurn(owner, agentId, chatId, settledState, fallbackModel = null) {
+    try {
+      const chatRow = this.resolveChat(owner, chatId);
+      if (!chatRow) return;
+      const synced = this.readSyncedQueueForChat(owner, chatRow);
+      if (!synced.items.length) return;
+      if (settledState !== 'completed') {
+        if (!synced.paused) {
+          this.syncAgentQueue(owner, agentId, chatRow.id, { paused: true, items: synced.items }, 'server-queue-hold');
+        }
+        return;
+      }
+      if (synced.paused) return;
+      // Do not drain if a server prompt-queue item or another working turn is already active.
+      const workingNow = this.db
+        .prepare("SELECT 1 FROM workspace_turns WHERE owner=? AND chat=? AND state='working' LIMIT 1")
+        .get(owner, chatRow.id);
+      if (workingNow) return;
+      const pendingServer = this.db
+        .prepare('SELECT 1 FROM workspace_prompt_queue WHERE owner=? AND chat=? LIMIT 1')
+        .get(owner, chatRow.id);
+      if (pendingServer) return;
+
+      const first = synced.items[0];
+      if (!first || first.status !== 'queued' || first.deliveryUncertain) {
+        this.syncAgentQueue(owner, agentId, chatRow.id, { paused: true, items: synced.items }, 'server-queue-hold');
+        return;
+      }
+      const remaining = synced.items.slice(1);
+      this.syncAgentQueue(owner, agentId, chatRow.id, { paused: false, items: remaining }, 'server-queue-drain');
+      try {
+        const modelToUse = first.model || fallbackModel || chatRow.model || undefined;
+        const browserMode = chatRow.browserProfile === 'primary' && chatRow.profile !== 'primary' ? 'primary' : 'model';
+        this.chats.send(
+          owner,
+          chatRow.id,
+          randomUUID(),
+          first.text,
+          modelToUse,
+          chatRow.profile ?? primaryProfile,
+          browserMode,
+          undefined,
+          true,
+          { source: 'phone', clientId: 'server-queue-drain' },
+        );
+      } catch (err) {
+        const failedFirst = {
+          ...first,
+          status: 'failed',
+          error: truncateUTF8(err?.message || 'Could not start queued message.', 512, '…'),
+          deliveryUncertain: false,
+        };
+        this.syncAgentQueue(
+          owner,
+          agentId,
+          chatRow.id,
+          { paused: true, items: [failedFirst, ...remaining] },
+          'server-queue-hold',
+        );
+      }
+    } catch {
+      // Best-effort queue advancement after server turn settlement.
+    }
+  }
+
   agentIdForChat(owner, chatId) {
     const row = this.db
       .prepare('SELECT agent_id FROM workspace_chats WHERE owner=? AND (id=? OR client_alias=?)')
@@ -696,7 +830,8 @@ export class WorkspaceAgents {
       .prepare(
         `SELECT seq, request, prompt, reply,
                 CASE WHEN state='interrupted' AND pause_requested=1 AND error IS NULL THEN 'paused' ELSE state END AS state,
-                pause_requested AS pauseRequested, error, requested_model AS requestedModel, model, source, updated_at AS updatedAt
+                pause_requested AS pauseRequested, error, requested_model AS requestedModel, model, source,
+                updated_at AS updatedAt, started_at AS startedAt, worked_for_seconds AS workedForSeconds, activity_json AS activityJson
          FROM workspace_turns
          WHERE owner=? AND chat=? AND seq<?
          ORDER BY seq DESC
@@ -706,6 +841,10 @@ export class WorkspaceAgents {
     const turns = rows.slice(0, limit).reverse();
     for (const turn of turns) {
       turn.actions = this.chats.actions.list(owner, chatId, turn.request);
+      turn.startedAt = typeof turn.startedAt === 'number' && turn.startedAt > 0 ? turn.startedAt : null;
+      turn.workedForSeconds = normalizeWorkedForSeconds(turn.workedForSeconds);
+      turn.activity = parseActivityJSON(turn.activityJson);
+      delete turn.activityJson;
       if (turn.state === 'working') {
         const live = this.chats.live.get(chatId);
         if (live && live.request === turn.request && live.text) {
@@ -755,7 +894,7 @@ export class WorkspaceAgents {
         .get(owner, activeRow.id);
       const workingTurn = this.db
         .prepare(
-          `SELECT request, source FROM workspace_turns WHERE owner=? AND chat=? AND state='working' ORDER BY seq DESC LIMIT 1`,
+          `SELECT request, source, started_at AS startedAt FROM workspace_turns WHERE owner=? AND chat=? AND state='working' ORDER BY seq DESC LIMIT 1`,
         )
         .get(owner, activeRow.id);
       const turnsPage = includeTurns ? this.loadTurns(owner, activeRow.id, 30) : null;
@@ -777,6 +916,7 @@ export class WorkspaceAgents {
         working: Boolean(workingTurn),
         workingRequest: workingTurn?.request ?? null,
         workingSource: workingTurn?.source ?? null,
+        workingStartedAt: typeof workingTurn?.startedAt === 'number' && workingTurn.startedAt > 0 ? workingTurn.startedAt : null,
         lastPrompt: latestTurn?.prompt ?? null,
         lastReply: latestTurn?.reply ?? null,
         ...(includeTurns ? { turns: turnsPage.turns, next: turnsPage.next } : {}),
@@ -1422,6 +1562,10 @@ export class WorkspaceAgents {
     const source = payload.source === 'phone' ? 'phone' : 'mac';
     const now = Date.now();
     const updatedAt = normalizeTimestamp(payload.updatedAt, now);
+    const startedAt = normalizeTimestamp(payload.startedAt, updatedAt);
+    const workedForSeconds = normalizeWorkedForSeconds(payload.workedForSeconds);
+    const activity = sanitizeActivity(payload.activity);
+    const activityJson = activity ? JSON.stringify(activity) : null;
 
     // Ensure agent + chat exist so mirroring works even on first message before explicit upsert completes.
     let agentRow = this.db.prepare('SELECT id, deleted, active_chat_id FROM workspace_agents WHERE owner=? AND id=?').get(owner, agentId);
@@ -1502,10 +1646,10 @@ export class WorkspaceAgents {
       if (!existingTurn) {
         const info = this.db
           .prepare(
-            `INSERT INTO workspace_turns(owner, chat, request, fingerprint, prompt, reply, error, state, requested_model, model, browser_profile, source, updated_at)
-             VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            `INSERT INTO workspace_turns(owner, chat, request, fingerprint, prompt, reply, error, state, requested_model, model, browser_profile, source, updated_at, started_at, worked_for_seconds, activity_json)
+             VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           )
-          .run(owner, canonicalChatId, request, fingerprint, payload.prompt, reply, errorText, state, model, model, primaryProfile, source, now);
+          .run(owner, canonicalChatId, request, fingerprint, payload.prompt, reply, errorText, state, model, model, primaryProfile, source, now, startedAt, workedForSeconds, activityJson);
         seq = Number(info.lastInsertRowid);
         wasCreated = true;
       } else {
@@ -1513,10 +1657,14 @@ export class WorkspaceAgents {
         this.db
           .prepare(
             `UPDATE workspace_turns
-             SET reply=coalesce(?, reply), error=?, state=?, model=coalesce(?, model), updated_at=?
+             SET reply=coalesce(?, reply), error=?, state=?, model=coalesce(?, model),
+                 started_at=coalesce(started_at, ?),
+                 worked_for_seconds=coalesce(?, worked_for_seconds),
+                 activity_json=coalesce(?, activity_json),
+                 updated_at=?
              WHERE owner=? AND request=?`,
           )
-          .run(reply, errorText, state, model, now, owner, request);
+          .run(reply, errorText, state, model, startedAt, workedForSeconds, activityJson, now, owner, request);
       }
       this.db.exec('COMMIT');
     } catch (err) {
@@ -1550,6 +1698,8 @@ export class WorkspaceAgents {
           requestedModel: model,
           state: 'working',
           source,
+          startedAt,
+          ...(activity ? { activity } : {}),
           updatedAt: now,
         },
       });
@@ -1578,6 +1728,9 @@ export class WorkspaceAgents {
         model,
         requestedModel: model,
         source,
+        startedAt,
+        workedForSeconds,
+        activity: activity ?? [],
         updatedAt: now,
       },
     });
@@ -1593,7 +1746,7 @@ export class WorkspaceAgents {
     const chatRow = this.resolveChat(owner, chatInput);
     const canonicalChatId = chatRow ? chatRow.id : chatInput;
     const turn = this.db
-      .prepare('SELECT seq, chat, prompt, reply, error, state, model, requested_model AS requestedModel, source FROM workspace_turns WHERE owner=? AND chat=? AND request=?')
+      .prepare('SELECT seq, chat, prompt, reply, error, state, model, requested_model AS requestedModel, source, started_at AS startedAt, worked_for_seconds AS workedForSeconds, activity_json AS activityJson FROM workspace_turns WHERE owner=? AND chat=? AND request=?')
       .get(owner, canonicalChatId, request);
     if (!turn) throw new ChatError(404, 'Mirrored turn not found.');
 
@@ -1621,6 +1774,13 @@ export class WorkspaceAgents {
           : turn.error;
     const model = payload.model !== undefined ? sanitizeModel(payload.model) : turn.model;
     const now = Date.now();
+    const startedAt =
+      typeof turn.startedAt === 'number' && turn.startedAt > 0
+        ? turn.startedAt
+        : normalizeTimestamp(payload.startedAt, now);
+    const incomingActivity = payload.activity !== undefined ? sanitizeActivity(payload.activity) : null;
+    const nextActivity = incomingActivity ?? parseActivityJSON(turn.activityJson);
+    const nextActivityJson = incomingActivity !== null ? JSON.stringify(incomingActivity) : turn.activityJson ?? null;
     const key = owner + ':' + canonicalChatId;
 
     if (state === 'working') {
@@ -1648,8 +1808,8 @@ export class WorkspaceAgents {
         try { live.append(delta); } catch { /* preview cap */ }
       }
       this.db
-        .prepare('UPDATE workspace_turns SET error=NULL, updated_at=? WHERE owner=? AND request=?')
-        .run(now, owner, request);
+        .prepare('UPDATE workspace_turns SET error=NULL, started_at=coalesce(started_at, ?), activity_json=?, updated_at=? WHERE owner=? AND request=?')
+        .run(startedAt, nextActivityJson, now, owner, request);
       const syncSeq = this.hub.publish(owner, 'turn_delta', {
         agentId,
         chatId: canonicalChatId,
@@ -1661,22 +1821,32 @@ export class WorkspaceAgents {
           delta: emittedDelta,
           text: reply ?? live.text,
           source: turn.source || 'mac',
+          startedAt,
+          ...(incomingActivity !== null ? { activity: incomingActivity } : {}),
         },
       });
       return { ok: true, agentId, chatId: canonicalChatId, request, syncSeq };
     }
 
     const finalReply = reply !== undefined ? reply : (this.chats.live.get(canonicalChatId)?.text || turn.reply || null);
+    const workedForSeconds =
+      normalizeWorkedForSeconds(payload.workedForSeconds) ??
+      normalizeWorkedForSeconds(turn.workedForSeconds) ??
+      (startedAt ? Math.max(0, (now - startedAt) / 1000) : null);
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const nextAct = this.nextChatActivity(owner);
       this.db
         .prepare(
           `UPDATE workspace_turns
-           SET reply=?, error=?, state=?, model=coalesce(?, model), updated_at=?
+           SET reply=?, error=?, state=?, model=coalesce(?, model),
+               started_at=coalesce(started_at, ?),
+               worked_for_seconds=?,
+               activity_json=?,
+               updated_at=?
            WHERE owner=? AND chat=? AND request=?`,
         )
-        .run(finalReply, errorText, state, model, now, owner, canonicalChatId, request);
+        .run(finalReply, errorText, state, model, startedAt, workedForSeconds, nextActivityJson, now, owner, canonicalChatId, request);
       this.db
         .prepare('UPDATE workspace_chats SET provider_thread=NULL, thread_provider=NULL, updated=? WHERE owner=? AND id=?')
         .run(nextAct, owner, canonicalChatId);
@@ -1711,6 +1881,9 @@ export class WorkspaceAgents {
         model: model ?? turn.model ?? null,
         requestedModel: turn.requestedModel ?? null,
         source: turn.source || 'mac',
+        startedAt,
+        workedForSeconds,
+        activity: nextActivity,
         updatedAt: now,
       },
     });
@@ -1749,10 +1922,14 @@ export class WorkspaceAgents {
           : 'interrupted';
       const model = sanitizeModel(raw.model) ?? null;
       const updatedAt = normalizeTimestamp(raw.updatedAt, now);
+      const startedAt = raw.startedAt !== undefined ? normalizeTimestamp(raw.startedAt, updatedAt) : null;
+      const workedForSeconds = normalizeWorkedForSeconds(raw.workedForSeconds);
+      const activity = sanitizeActivity(raw.activity);
+      const activityJson = activity && activity.length ? JSON.stringify(activity) : null;
       const fingerprint = createHash('sha256')
         .update(JSON.stringify(['backfill', agentId, canonicalChatId, request]))
         .digest('hex');
-      cleaned.push({ request, prompt, reply, error, state, model, updatedAt, fingerprint });
+      cleaned.push({ request, prompt, reply, error, state, model, updatedAt, startedAt, workedForSeconds, activityJson, fingerprint });
     }
 
     let inserted = 0;
@@ -1802,11 +1979,11 @@ export class WorkspaceAgents {
       }
 
       const insertTurn = this.db.prepare(
-        `INSERT OR IGNORE INTO workspace_turns(owner, chat, request, fingerprint, prompt, reply, error, state, requested_model, model, browser_profile, source, updated_at)
-         VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'mac', ?)`,
+        `INSERT OR IGNORE INTO workspace_turns(owner, chat, request, fingerprint, prompt, reply, error, state, requested_model, model, browser_profile, source, updated_at, started_at, worked_for_seconds, activity_json)
+         VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'mac', ?, ?, ?, ?)`,
       );
       const fillMissingReply = this.db.prepare(
-        `UPDATE workspace_turns SET reply=?, state=?, model=coalesce(?, model) WHERE owner=? AND request=?`,
+        `UPDATE workspace_turns SET reply=?, state=?, model=coalesce(?, model), worked_for_seconds=coalesce(worked_for_seconds, ?), activity_json=coalesce(activity_json, ?) WHERE owner=? AND request=?`,
       );
 
       for (const t of cleaned) {
@@ -1824,7 +2001,7 @@ export class WorkspaceAgents {
           if (exactMatch) continue;
           const emptyReplyMatch = rKey ? matches.find((m) => !(m.reply ?? '').trim() && m.state !== 'working') : null;
           if (emptyReplyMatch) {
-            fillMissingReply.run(t.reply, t.state, t.model, owner, emptyReplyMatch.request);
+            fillMissingReply.run(t.reply, t.state, t.model, t.workedForSeconds, t.activityJson, owner, emptyReplyMatch.request);
             emptyReplyMatch.reply = t.reply;
             emptyReplyMatch.state = t.state;
             updated += 1;
@@ -1844,6 +2021,9 @@ export class WorkspaceAgents {
           t.model,
           primaryProfile,
           t.updatedAt,
+          t.startedAt,
+          t.workedForSeconds,
+          t.activityJson,
         );
         if (Number(res.changes || 0) > 0) {
           inserted += 1;
