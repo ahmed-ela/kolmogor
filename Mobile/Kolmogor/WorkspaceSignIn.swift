@@ -5,6 +5,16 @@ import Security
 struct WorkspaceSignIn {
     static let origin = URL(string: "https://accounts.kolmogor.com")!
     static let scheme = "kolmogor-account"
+    static let phoneUIUserAgentToken = "KolmogorPhoneUI/1"
+
+    static func allowsMicrophoneCapture(
+        protocol scheme: String,
+        host: String,
+        port: Int,
+        isMainFrame: Bool
+    ) -> Bool {
+        isMainFrame && scheme == "https" && host == origin.host && port == 0
+    }
     private let verifier: String
 
     init() throws {

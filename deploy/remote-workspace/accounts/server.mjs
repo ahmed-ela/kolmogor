@@ -17,6 +17,7 @@ const staticFiles = new Map([
   ['/iphone.css', ['public/iphone.css', 'text/css']],
   ['/iphone-notices.txt', ['public/iphone-notices.txt', 'text/plain']],
   ['/chat.js', ['public/chat.js', 'text/javascript']],
+  ['/dictation-worklet.js', ['web/dictation-worklet.js', 'text/javascript']],
   ['/chat-licenses.txt', ['public/chat-licenses.txt', 'text/plain']],
   ['/usage.js', ['web/usage.js', 'text/javascript']],
   ['/account.js', ['web/account.js', 'text/javascript']],
@@ -105,10 +106,10 @@ export function accountServer({ origin, accounts, google, broker, admit = () => 
     res.setHeader('Referrer-Policy', 'no-referrer');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('X-Frame-Options', 'DENY');
-    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(self), geolocation=()');
     res.setHeader(
       'Content-Security-Policy',
-      "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' " +
+      "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; script-src 'self'; worker-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' " +
         origin.replace(/^http/, 'ws')
     );
     if (!local) res.setHeader('Strict-Transport-Security', 'max-age=31536000');

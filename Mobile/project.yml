@@ -26,6 +26,7 @@ targets:
           - CFBundleURLName: com.ahmedelamin.Kolmogor.workspace
             CFBundleURLSchemes: [kolmogor-account]
         ITSAppUsesNonExemptEncryption: false
+        NSMicrophoneUsageDescription: Kolmogor uses the microphone for live voice dictation into your agent messages.
         UILaunchScreen: {}
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false

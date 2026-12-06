@@ -108,4 +108,9 @@
   .agent-form input, .agent-form textarea { background: var(--background); color: var(--foreground); border-color: var(--input); }
   .history-row { background: var(--muted); }
   .history-row.active { outline-color: var(--ring); }
+  .mic-button { color: var(--muted-foreground); border-radius: var(--radius); }
+  .mic-button.recording { background: #e53935; color: #fff; }
+  .dictation-bar { background: var(--muted); border-color: var(--border); color: var(--foreground); border-radius: calc(var(--radius) + 4px); }
+  .dictation-label { color: var(--muted-foreground); }
+  .dictation-cancel { min-height: 36px; min-width: 36px; width: 36px; height: 36px; }
 }
