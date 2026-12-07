@@ -25,7 +25,7 @@ export function workspaceBroker(path) {
     });
     signal?.addEventListener('abort',interrupt,{once:true});
     return new Promise((resolve, reject) => {
-      const maxBytes = action === 'chat' ? 10 * 1024 * 1024 : ['chat-models','chat-usage','tool'].includes(action) ? 512 * 1024 : 8192;
+      const maxBytes = action === 'chat' ? 10 * 1024 * 1024 : action === 'tool' ? 2 * 1024 * 1024 : ['chat-models','chat-usage'].includes(action) ? 512 * 1024 : 8192;
       let response = Buffer.alloc(0);
       let handling;
       const fail = () => {

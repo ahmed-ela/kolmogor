@@ -89,7 +89,7 @@ function transferredHistory(db, owner, chat) {
     const effectivePrompt = prompt && imgNote ? `${prompt}\n${imgNote}` : (prompt || imgNote);
     const row = {prompt:effectivePrompt,reply:reply ?? '',...(pause_requested && {paused:true})};
     const bytes = Buffer.byteLength(JSON.stringify(row)) + 1;
-    if (turns.length === 64 || size + bytes > 32768) {
+    if (turns.length === 64 || size + bytes > 131072) {
       partial = true;
       if (!turns.length) turns.push({...row,prompt:row.prompt.slice(-1900),reply:row.reply.slice(-1900)});
       break;
@@ -959,18 +959,47 @@ export class WorkspaceChats {
     }
   }
 
-  pause(owner, chat, request) {
-    const row = this.db.prepare('SELECT state,pause_requested FROM workspace_turns WHERE owner=? AND chat=? AND request=?').get(owner,chat,request);
-    if (!row) throw new ChatError(404,'Chat turn not found.');
-    if (row.state !== 'working' || row.pause_requested) return {received:true};
-    const live = this.live.get(chat);
-    if (!live || live.request !== request) throw new ChatError(409,'The worker is no longer connected.');
+  pause(owner, chat, request, meta = {}) {
+    const canonicalChat = this.hooks.resolveChatId?.(owner, chat) ?? chat;
+    const row = this.db
+      .prepare('SELECT state,pause_requested,source FROM workspace_turns WHERE owner=? AND chat=? AND request=?')
+      .get(owner, canonicalChat, request);
+    if (!row) throw new ChatError(404, 'Chat turn not found.');
+    if (row.state !== 'working') return { received: true };
+    const source = row.source || 'server';
+    if (source === 'mac') {
+      const live = this.live.get(canonicalChat);
+      if (!row.pause_requested) {
+        const partial = live?.request === request && live.text ? live.text : null;
+        this.db
+          .prepare("UPDATE workspace_turns SET pause_requested=1,reply=coalesce(?,reply) WHERE owner=? AND chat=? AND request=? AND state='working'")
+          .run(partial, owner, canonicalChat, request);
+        this.holdPending(owner, canonicalChat);
+        if (live?.request === request) live.changed();
+      }
+      this.hooks.onTurnPauseRequested?.(owner, canonicalChat, {
+        request,
+        source: 'mac',
+        clientId: meta?.clientId ?? null,
+      });
+      return { received: true };
+    }
+    if (row.pause_requested) return { received: true };
+    const live = this.live.get(canonicalChat);
+    if (!live || live.request !== request || !live.controller)
+      throw new ChatError(409, 'The worker is no longer connected.');
     // Keep the working slot until the worker exits or an already-dispatched action settles.
-    this.db.prepare("UPDATE workspace_turns SET pause_requested=1,reply=? WHERE owner=? AND chat=? AND request=? AND state='working'")
-      .run(live.text || null,owner,chat,request);
+    this.db
+      .prepare("UPDATE workspace_turns SET pause_requested=1,reply=? WHERE owner=? AND chat=? AND request=? AND state='working'")
+      .run(live.text || null, owner, canonicalChat, request);
     live.controller.abort();
     live.changed();
-    return {received:true};
+    this.hooks.onTurnPauseRequested?.(owner, canonicalChat, {
+      request,
+      source,
+      clientId: meta?.clientId ?? null,
+    });
+    return { received: true };
   }
 
   async finish(owner, chat, request, prompt, model, expectedEmail, browserProfile, primaryGoogleEmail, startedAt = Date.now()) {
@@ -1037,7 +1066,7 @@ export class WorkspaceChats {
           FROM workspace_actions a JOIN workspace_turns t ON a.owner=t.owner AND a.request=t.request
           WHERE t.owner=? AND t.chat=? AND COALESCE(t.browser_profile,?)=?
             AND (? OR json_extract(a.action,'$.url')='https://github.com/login')
-            AND ((a.state='sign_in_required' AND json_extract(a.action,'$.tool')='browser_read')
+            AND ((a.state='sign_in_required' AND json_extract(a.action,'$.tool') IN ('browser_read','browser_open','browser_navigate'))
               OR (a.state='completed' AND json_extract(a.action,'$.tool') IN ('browser_choose_account','browser_resume_sms','browser_resend_sms','browser_choose_method','browser_enter_identifier')))
           ORDER BY t.seq DESC,a.rowid DESC LIMIT 1`).get(owner,chat.id,chat.profile ?? primaryProfile,browserProfile,Number(anySite));
         if (/^[0-9a-f]{32}$/i.test(prior?.tab || ''))
@@ -1052,6 +1081,29 @@ export class WorkspaceChats {
       const methodSteps = new Set();
       let visualObservation, identifierSubmitted=false;
       let offeredChoice, resumedSms = false, resentSms = false;
+      const serverActivity = [];
+      const describeAction = (act) => {
+        const tool = String(act?.tool || 'tool');
+        const title = tool.replaceAll('_', ' ');
+        const body = act?.command || act?.url || act?.query || act?.label || act?.text || act?.direction || '';
+        return { title: title.slice(0, 120), body: String(body).slice(0, 600) };
+      };
+      const pushActivity = () => {
+        const bounded = serverActivity.slice(-30);
+        try {
+          this.db.prepare("UPDATE workspace_turns SET activity_json=? WHERE owner=? AND chat=? AND request=? AND state='working'")
+            .run(JSON.stringify(bounded), owner, chat.id, request);
+        } catch {}
+        this.hooks.onTurnDelta?.(owner, chat.id, {
+          request,
+          delta: '',
+          text: live.text,
+          source: meta.source || 'server',
+          clientId: meta.clientId || null,
+          startedAt,
+          activity: bounded,
+        });
+      };
       const handleAction = async (result, actionSignal = signal) => {
         actionSignal.throwIfAborted();
         const actualAccount = typeof result.account === 'string' ? result.account.trim().toLowerCase() : undefined;
@@ -1094,21 +1146,40 @@ export class WorkspaceChats {
         if (result.action.tool === 'browser_choose_method') methodSteps.add(result.action.ref.split('.')[0]);
         if (result.action.tool === 'browser_resume_sms') resumedSms = true;
         if (result.action.tool === 'browser_resend_sms') resentSms = true;
+        const actSummary = describeAction(result.action);
+        const actEntry = { id: `srv-${serverActivity.length + 1}`, kind: 'tool', title: actSummary.title, body: actSummary.body, status: 'running' };
+        serverActivity.push(actEntry);
+        pushActivity();
         const outcome = await this.actions.perform(owner, chat.id, request, result.action, () => live.changed(), profileWorkspace,actionSignal,{...browser,visualExpires});
-        if (actionSignal.aborted) return {stop:{status:'paused'}};
-        if (outcome.stopped) { return {stop:{status:'action_stopped', explanation:outcome.stopped}}; }
+        if (actionSignal.aborted) {
+          actEntry.status = 'failed';
+          pushActivity();
+          return {stop:{status:'paused'}};
+        }
+        if (outcome.stopped) {
+          actEntry.status = 'failed';
+          pushActivity();
+          return {stop:{status:'action_stopped', explanation:outcome.stopped}};
+        }
         const receipt = outcome.receipt;
+        actEntry.status = receipt.ok ? 'succeeded' : 'failed';
+        pushActivity();
         let image;
         if (result.action.tool === 'browser_screenshot' && receipt.ok) {
           if (!/^[a-f0-9]{64}$/.test(receipt.ref) || typeof receipt.image !== 'string' ||
-              receipt.image.length > 56000 || !/^\/9j\/[A-Za-z0-9+/]*={0,2}$/.test(receipt.image))
+              receipt.image.length > 500000 || !/^\/9j\/[A-Za-z0-9+/]*={0,2}$/.test(receipt.image))
             throw Error('Invalid screenshot receipt');
           image = receipt.image;
-          visualObservation = {tab:result.action.tab,url:result.action.url,ref:receipt.ref,expires:Date.now()+120000};
+          let obsUrl = result.action.url;
+          try {
+            const parsed = JSON.parse(receipt.output);
+            if (typeof parsed?.url === 'string' && parsed.url) obsUrl = parsed.url;
+          } catch {}
+          visualObservation = {tab:result.action.tab,url:obsUrl,ref:receipt.ref,expires:Date.now()+120000};
         }
-        if (result.action.tool === 'browser_read' && receipt.ok)
+        if (['browser_read','browser_open','browser_navigate'].includes(result.action.tool) && receipt.ok)
           offeredChoice = receipt.accountChoice || receipt.signInChoice;
-        const outputLimit = ['terminal', 'dev_terminal', 'macos_terminal'].includes(result.action.tool) ? 64_000 : 16_000;
+        const outputLimit = ['terminal', 'dev_terminal', 'macos_terminal'].includes(result.action.tool) ? 128_000 : 48_000;
         const output = Buffer.from(receipt.output).subarray(0, outputLimit).toString('utf8');
         const freshInventory = otherBrowserUsed && (result.action.tool === 'browser_tabs' ||
           (result.action.tool === 'browser_read' && !receipt.ok && !receipt.signInRequired));
@@ -1125,13 +1196,13 @@ export class WorkspaceChats {
         const historyObj = includeHistory ? JSON.parse(transferredHistory(this.db, owner, chat.id)) : null;
         const buildCtx = () => JSON.stringify({ ...(agentInstructions && { agentInstructions }), ...(historyObj ?? {}) });
         let ctx = buildCtx();
-        if (Buffer.byteLength(ctx) > 32000 && historyObj) {
-          while (historyObj.turns.length > 1 && Buffer.byteLength(ctx) > 32000) {
+        if (Buffer.byteLength(ctx) > 128000 && historyObj) {
+          while (historyObj.turns.length > 1 && Buffer.byteLength(ctx) > 128000) {
             historyObj.turns.shift();
             historyObj.partial = true;
             ctx = buildCtx();
           }
-          if (Buffer.byteLength(ctx) > 32000) ctx = JSON.stringify({ agentInstructions });
+          if (Buffer.byteLength(ctx) > 128000) ctx = JSON.stringify({ agentInstructions });
         }
         return ctx;
       };
@@ -1161,7 +1232,8 @@ export class WorkspaceChats {
         if (stop) { result = stop; break; }
         result = await this.run(profileWorkspace, {...(turnExpectedEmail && { expectedEmail: turnExpectedEmail }),thread:previousThread,toolResult,model,...tools}, append,signal);
       }
-    } catch {
+    } catch (err) {
+      if (!signal.aborted) console.error('Workspace chat turn error', err?.name || 'Error', err?.message || '');
       result = null;
     }
     if (signal.aborted) {
@@ -1320,8 +1392,11 @@ export async function chatRoute({ chats, workspace, req, res, url, json, authori
   if (req.method === 'POST' && resume && chatID.test(resume[1]) && chatID.test(resume[2]))
     return json(200,chats.resumeQueue(workspace,resume[1],resume[2]));
   const pause = /^\/api\/chats\/([a-f0-9-]+)\/turns\/([a-f0-9-]+)\/pause$/.exec(url.pathname);
-  if (req.method === 'POST' && pause && chatID.test(pause[1]) && chatID.test(pause[2]))
-    return json(200,chats.pause(workspace,pause[1],pause[2]));
+  if (req.method === 'POST' && pause && chatID.test(pause[1]) && chatID.test(pause[2])) {
+    const rawClient = typeof req.headers['x-kolmogor-client-id'] === 'string' ? req.headers['x-kolmogor-client-id'].trim() : '';
+    const clientId = rawClient && /^[A-Za-z0-9._:-]{1,96}$/.test(rawClient) ? rawClient : null;
+    return json(200, chats.pause(workspace, pause[1], pause[2], { clientId }));
+  }
   const stream = /^\/api\/chats\/([a-f0-9-]+)\/turns\/([a-f0-9-]+)\/events$/.exec(url.pathname);
   if (req.method === 'GET' && stream && chatID.test(stream[1]) && chatID.test(stream[2]))
     return serveReply(res, chats.stream(workspace, stream[1], stream[2]), authorized);

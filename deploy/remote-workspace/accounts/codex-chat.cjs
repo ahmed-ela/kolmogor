@@ -72,7 +72,7 @@ async function reply({ thread, prompt, context, image, images, tools, model, ope
   }
   let resolvedModel, catalogResult, plan, account, rerouted = false;
   let finalFailure;
-  let session, turn, item, answer, bytes = 0, completed = false, failed = false;
+  let session, turn, item, answer, bytes = 0, completed = false, failed = false, confirmedTool = false;
   try {
     send({ id: 1, method: 'initialize', params: {clientInfo: {name:'kolmogor_workspace',version:'1'}} });
     for await (const line of createInterface({input:proc.stdout, crlfDelay:Infinity})) {
@@ -155,8 +155,9 @@ async function reply({ thread, prompt, context, image, images, tools, model, ope
       }
       if (p.turnId !== turn) continue;
       if (tools && event.method==='item/completed' && p.item?.type==='mcpToolCall' &&
-          p.item.server==='kolmogor' && p.item.status==='completed' && Array.isArray(p.item.result?.content))
-        tools.confirm(p.item.tool,p.item.result.content);
+          p.item.server==='kolmogor' && p.item.status==='completed' && Array.isArray(p.item.result?.content)) {
+        if (tools.confirm(p.item.tool,p.item.result.content)) confirmedTool = true;
+      }
       if (event.method === 'error' && p.willRetry === false) {
         finalFailure = failureStatus(p.error) ?? finalFailure;
         continue;
@@ -182,6 +183,8 @@ async function reply({ thread, prompt, context, image, images, tools, model, ope
     }
     const code = await closed;
     if (code === 0 && catalogResult) return catalogResult;
+    if (code === 0 && completed && !failed && confirmedTool)
+      return {status:'action', thread:session, ...(account && {account}), ...(resolvedModel ? {model:resolvedModel} : {}), ...(rerouted && {rerouted})};
     if (code === 0 && completed && !failed && typeof answer === 'string' &&
         answer.trim() && Buffer.byteLength(answer) <= maxText)
       return {status:'completed', thread:session, reply:answer, ...(account && {account}), ...(resolvedModel ? {model:resolvedModel} : {}), ...(rerouted && {rerouted})};

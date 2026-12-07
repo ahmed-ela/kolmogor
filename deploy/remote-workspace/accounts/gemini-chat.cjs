@@ -142,18 +142,23 @@ async function reply({ thread, prompt, context, image, images, tools, model }, p
               continue;
             }
           }
-          if ((u.sessionUpdate === 'tool_call' || u.sessionUpdate === 'tool_call_update') && !names.has(u.name))
-            throw Error('Unexpected tool');
-          if (u.sessionUpdate==='tool_call' && typeof u.toolCallId==='string' && names.has(u.name)) {
-            const {toolSummary,...args}=u.rawInput ?? {};
-            proposedCalls.set(u.toolCallId,{name:u.name,args});
-          }
-          if (!acknowledgedTool && u.sessionUpdate === 'tool_call_update' && u.status === 'completed' &&
-              tools && names.has(u.name)) {
-            const call=proposedCalls.get(u.toolCallId);
-            if (call?.name===u.name && tools.confirm(u.name.slice('mcp_kolmogor_'.length),undefined,call.args)) {
-              acknowledgedTool=true;
-              send({method:'session/cancel',params:{sessionId:session}});
+          if (u.sessionUpdate === 'tool_call' || u.sessionUpdate === 'tool_call_update') {
+            const resolvedName = u.name || proposedCalls.get(u.toolCallId)?.name;
+            if (!names.has(resolvedName)) throw Error('Unexpected tool');
+            if (u.sessionUpdate === 'tool_call' && typeof u.toolCallId === 'string') {
+              const raw = u.rawInput ?? {};
+              const args = {};
+              for (const [k, v] of Object.entries(raw)) {
+                if (k !== 'toolSummary' && v !== undefined) args[k] = v;
+              }
+              proposedCalls.set(u.toolCallId, { name: resolvedName, args });
+            }
+            if (!acknowledgedTool && u.sessionUpdate === 'tool_call_update' && u.status === 'completed' && tools) {
+              const call = proposedCalls.get(u.toolCallId);
+              if (call?.name === resolvedName && tools.confirm(resolvedName.slice('mcp_kolmogor_'.length), undefined, call.args)) {
+                acknowledgedTool = true;
+                send({ method: 'session/cancel', params: { sessionId: session } });
+              }
             }
           }
           if (

@@ -478,7 +478,7 @@ export function openChats(account) {
     const hasImages = readyImages.length > 0;
     const hasContent = hasText || hasImages;
     const uploadingImages = imageUploadOps > 0 || pendingImages.some((item) => item.uploading);
-    const canPause = phone && working && workingSource !== 'mac' && Boolean(workingRequest) && !hasContent && !uploadingImages;
+    const canPause = working && Boolean(workingRequest) && !hasContent && !uploadingImages;
     const hasSyncedQueue = syncedQueue.items.length > 0;
     const willQueueToSynced =
       !viewingArchived &&
@@ -1983,7 +1983,15 @@ export function openChats(account) {
                             ? 'macOS dev VM'
                             : a.tool === 'macos_status'
                               ? 'macOS dev VM status'
-                              : a.tool.replaceAll('_', ' ');
+                              : a.tool === 'browser_navigate'
+                                ? 'Navigate tab'
+                                : a.tool === 'browser_scroll'
+                                  ? 'Scroll page'
+                                  : a.tool === 'browser_wait'
+                                    ? 'Wait for page'
+                                    : a.tool === 'browser_close'
+                                      ? 'Close tab'
+                                      : a.tool.replaceAll('_', ' ');
         title.textContent = toolName + ' · ' + (item.state === 'pending' ? 'Approval needed' : item.state);
         details.textContent =
           a.tool === 'browser_choose_method'
@@ -2010,10 +2018,11 @@ export function openChats(account) {
                             .join('\n') || 'List workspace browser tabs';
         card.append(title, details);
         const selectedAccount = ['browser_choose_account', 'browser_resume_sms', 'browser_resend_sms'].includes(a.tool) && item.state === 'completed';
-        if (selectedAccount || (a.tool === 'browser_read' && item.state === 'sign_in_required')) {
+        const signInBrowserTool = ['browser_read', 'browser_open', 'browser_navigate'].includes(a.tool) && Boolean(a.tab);
+        if (selectedAccount || (signInBrowserTool && item.state === 'sign_in_required')) {
           if (!selectedAccount) title.textContent = 'Browser · Sign-in needed';
           signIns.set(JSON.stringify([a.tab, a.url]), { item, card });
-        } else if (a.tool === 'browser_read' && item.state === 'failed') {
+        } else if (signInBrowserTool && item.state === 'failed') {
           const button = document.createElement('button'), chat = selectedChatId;
           button.type = 'button';
           button.className = 'btn';
@@ -2385,6 +2394,25 @@ export function openChats(account) {
       return;
     }
 
+    if (kind === 'turn_pause_requested' && agentId && chatId) {
+      const existingAgent = agentsMap.get(agentId);
+      if (existingAgent?.activeChat?.id === chatId && existingAgent.activeChat.workingRequest === request) {
+        existingAgent.activeChat.workingPauseRequested = true;
+      }
+      if (selectedAgentId === agentId && selectedChatId === chatId) {
+        const match = [...rows.values()].find((r) => r.request === request);
+        if (match && match.state === 'working') {
+          match.pauseRequested = 1;
+          if (workingRequest === request) {
+            pauseRequested = true;
+            $('chat-status').textContent = 'Pausing…';
+          }
+          controls();
+        }
+      }
+      return;
+    }
+
     if (kind === 'turn_settled' && agentId && chatId) {
       const existingAgent = agentsMap.get(agentId);
       if (existingAgent) {
@@ -2574,14 +2602,20 @@ export function openChats(account) {
   sendButton.addEventListener('click', async (event) => {
     if (sendButton.type !== 'button') return;
     event.preventDefault();
-    const chat = selectedChatId, request = workingRequest;
+    const agent = selectedAgentId, chat = selectedChatId, request = workingRequest;
     if (!chat || !request || sendButton.disabled) return;
     pausePosting = request;
     controls();
     try {
-      await api('/' + chat + '/turns/' + request + '/pause', {});
+      if (agent) {
+        await agentApi('/' + agent + '/chats/' + chat + '/turns/' + request + '/pause', { method: 'POST', data: {} });
+      } else {
+        await api('/' + chat + '/turns/' + request + '/pause', {});
+      }
       if (selectedChatId === chat && workingRequest === request) {
         pauseRequested = true;
+        const match = [...rows.values()].find((r) => r.request === request);
+        if (match) match.pauseRequested = 1;
         $('chat-status').textContent = 'Pausing…';
         requestRefresh();
       }

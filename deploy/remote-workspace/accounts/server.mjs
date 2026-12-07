@@ -75,11 +75,12 @@ export function accountServer({ origin, accounts, google, broker, admit = () => 
   }
   function signInTarget(owner,chat,request,id) {
     const item = chats.actions.list(owner,chat,request).find(row => row.id === id);
-    const redirected = item?.action.tool === 'browser_read' && ['failed','sign_in_required'].includes(item.state);
+    const redirected = ['browser_read','browser_open','browser_navigate'].includes(item?.action.tool) && ['failed','sign_in_required'].includes(item.state);
     const chosen = ['browser_choose_account','browser_resume_sms','browser_resend_sms'].includes(item?.action.tool) && item.state === 'completed';
     if (!redirected && !chosen) return;
     const profile = chats.browserForTurn(owner,chat,request);
     const {tab,url} = item.action;
+    if (!tab || !url) return;
     return {profile,workspace:chats.profiles.namespace(owner,profile),tab,url};
   }
   // Only the node loopback accepts connections. Cloudflare overwrites CF-Connecting-IP

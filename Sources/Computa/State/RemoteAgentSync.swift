@@ -184,6 +184,7 @@ struct RemoteMirrorTurnUpdatePayload: Encodable, Sendable {
     var startedAt: Int64? = nil
     var workedForSeconds: Double? = nil
     var activity: [RemoteSyncedActivityItem]? = nil
+    var pauseRequested: Bool? = nil
 }
 
 struct RemoteBackfillTurnItem: Encodable, Sendable {
@@ -248,6 +249,10 @@ struct RemoteAgentSyncEvent: Equatable, Sendable {
             startedAt: Int64? = nil,
             activity: [RemoteSyncedActivityItem]? = nil
         )
+        case turnPauseRequested(
+            request: String,
+            source: String?
+        )
         case turnSettled(
             seq: Int?,
             request: String,
@@ -298,6 +303,7 @@ protocol RemoteAgentSyncTransport: Sendable {
     func rebindChat(agentID: String, chatID: String, aliasID: String) async throws
     func mirrorTurnStart(agentID: String, chatID: String, payload: RemoteMirrorTurnStartPayload) async throws
     func mirrorTurnUpdate(agentID: String, chatID: String, requestID: String, payload: RemoteMirrorTurnUpdatePayload) async throws
+    func pauseTurn(agentID: String?, chatID: String, requestID: String) async throws
     func backfillTurns(agentID: String, chatID: String, payload: RemoteBackfillPayload) async throws
     func uploadChatImage(data: Data, mimeType: String, filename: String, width: Int?, height: Int?) async throws -> RemoteSyncedTurnImage?
     func downloadChatImage(imageID: String) async throws -> (data: Data, mimeType: String)?
@@ -321,6 +327,8 @@ extension RemoteAgentSyncTransport {
     func downloadChatImage(imageID: String) async throws -> (data: Data, mimeType: String)? {
         nil
     }
+
+    func pauseTurn(agentID _: String?, chatID _: String, requestID _: String) async throws {}
 }
 
 // MARK: - Live HTTP + WebSocket Transport
@@ -557,6 +565,23 @@ final class LiveRemoteAgentSyncTransport: RemoteAgentSyncTransport, @unchecked S
         )
     }
 
+    func pauseTurn(agentID: String?, chatID: String, requestID: String) async throws {
+        struct Body: Encodable {
+            let clientId: String
+        }
+        let path: String
+        if let agentID, !agentID.isEmpty {
+            path = "api/agents/\(agentID.lowercased())/chats/\(chatID.lowercased())/turns/\(requestID.lowercased())/pause"
+        } else {
+            path = "api/chats/\(chatID.lowercased())/turns/\(requestID.lowercased())/pause"
+        }
+        _ = try await performRaw(
+            method: "POST",
+            path: path,
+            body: Body(clientId: clientID)
+        )
+    }
+
     func backfillTurns(agentID: String, chatID: String, payload: RemoteBackfillPayload) async throws {
         _ = try await performRaw(
             method: "POST",
@@ -725,6 +750,15 @@ final class LiveRemoteAgentSyncTransport: RemoteAgentSyncTransport, @unchecked S
                         source: p?.source,
                         startedAt: p?.startedAt,
                         activity: p?.activity
+                    )
+                } else {
+                    payload = .unknown
+                }
+            case "turn_pause_requested":
+                if let req = p?.request ?? raw.request {
+                    payload = .turnPauseRequested(
+                        request: req,
+                        source: p?.source
                     )
                 } else {
                     payload = .unknown

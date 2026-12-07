@@ -58,6 +58,7 @@ final class RemoteAgentSyncTests: XCTestCase {
         private var _rebindCalls: [(agentID: String, chatID: String, aliasID: String)] = []
         private var _mirrorStarts: [MirrorStartCall] = []
         private var _mirrorUpdates: [MirrorUpdateCall] = []
+        private var _pauseTurnCalls: [(agentID: String?, chatID: String, requestID: String)] = []
         private var _backfills: [(agentID: String, chatID: String, turnCount: Int, archived: Bool, payloads: [RemoteBackfillTurnItem])] = []
         private var _frameHandler: (@Sendable (RemoteAgentSyncFrame) -> Void)?
         private var _closeHandler: (@Sendable (RemoteAgentSyncError?) -> Void)?
@@ -80,6 +81,7 @@ final class RemoteAgentSyncTests: XCTestCase {
         var rebindCalls: [(agentID: String, chatID: String, aliasID: String)] { lock.withLock { _rebindCalls } }
         var mirrorStarts: [MirrorStartCall] { lock.withLock { _mirrorStarts } }
         var mirrorUpdates: [MirrorUpdateCall] { lock.withLock { _mirrorUpdates } }
+        var pauseTurnCalls: [(agentID: String?, chatID: String, requestID: String)] { lock.withLock { _pauseTurnCalls } }
         var backfills: [(agentID: String, chatID: String, turnCount: Int, archived: Bool, payloads: [RemoteBackfillTurnItem])] {
             lock.withLock { _backfills }
         }
@@ -164,6 +166,12 @@ final class RemoteAgentSyncTests: XCTestCase {
                     workedForSeconds: payload.workedForSeconds,
                     activity: payload.activity
                 ))
+            }
+        }
+
+        func pauseTurn(agentID: String?, chatID: String, requestID: String) async throws {
+            lock.withLock {
+                _pauseTurnCalls.append((agentID?.lowercased(), chatID.lowercased(), requestID.lowercased()))
             }
         }
 
@@ -661,11 +669,14 @@ final class RemoteAgentSyncTests: XCTestCase {
         private let stream = AsyncStream<AgentRuntimeEvent>.makeStream()
         private let history: WorkspaceHistory
         private let savedByID: [String: AgentTask]
+        private var _interruptedTaskIDs: [AgentTask.ID] = []
 
         init(history: WorkspaceHistory, savedByID: [String: AgentTask]) {
             self.history = history
             self.savedByID = savedByID
         }
+
+        var interruptedTaskIDs: [AgentTask.ID] { _interruptedTaskIDs }
 
         nonisolated func events() -> AsyncStream<AgentRuntimeEvent> { stream.stream }
         func loadTasks() async throws -> [AgentTask] { history.tasks }
@@ -677,7 +688,9 @@ final class RemoteAgentSyncTests: XCTestCase {
             return task
         }
         func submit(prompt _: String, toTaskID _: AgentTask.ID, modelID _: String) async throws {}
-        func interrupt(taskID _: AgentTask.ID) async throws {}
+        func interrupt(taskID: AgentTask.ID) async throws {
+            _interruptedTaskIDs.append(taskID)
+        }
         func resolveApproval(requestID _: String, approved _: Bool) async throws {}
         func shutdown() async -> RuntimeShutdownReport {
             stream.continuation.finish()
@@ -1520,5 +1533,119 @@ final class RemoteAgentSyncTests: XCTestCase {
             payload: .agentUpserted(mobileAgent)
         )))
         XCTAssertEqual(state.tasks.first?.model, alternateLocal.id)
+    }
+
+    @MainActor
+    func testBidirectionalCrossDevicePause() async throws {
+        let agentID = UUID().uuidString.lowercased()
+        let chatID = UUID().uuidString.lowercased()
+        let phoneReqID = UUID().uuidString.lowercased()
+        let macReqID = UUID().uuidString.lowercased()
+        let nowMs = Int64(Date.now.timeIntervalSince1970 * 1000)
+
+        let transport = MockAgentSyncTransport()
+        let localTask = AgentTask(
+            id: chatID,
+            runtimeThreadID: chatID,
+            title: "random",
+            summary: "Check medical bill",
+            status: .completed,
+            updatedAt: .now,
+            workspace: "/tmp/test",
+            model: "gpt-5.4",
+            thinkingEffort: nil,
+            entries: []
+        )
+        let runtime = HistoryBackfillRuntime(
+            history: WorkspaceHistory(tasks: [localTask], savedChats: []),
+            savedByID: [:]
+        )
+        let state = AppState(
+            tasks: [localTask],
+            runtime: runtime,
+            preferences: makePreferences(),
+            agentSyncTransport: transport,
+            syncedAgentLocalStore: makeTempStore(),
+            workspaceAccount: makeTestAccountController()
+        )
+        state.workspaceTabs.open(.agent(chatID))
+        state.workspaceTabs.setAgent(SavedWorkspace.Agent(id: UUID(uuidString: agentID)!, name: "random"), for: localTask)
+
+        // 1. Frame decoding for turn_pause_requested
+        let rawFrame = """
+        {"type":"event","seq":55,"kind":"turn_pause_requested","agentId":"\(agentID)","chatId":"\(chatID)","request":"\(macReqID)","originClientId":"web-phone-1","payload":{"request":"\(macReqID)","source":"mac","pauseRequested":true}}
+        """
+        let decoded = LiveRemoteAgentSyncTransport.decodeFrame(from: rawFrame)
+        guard case .event(let ev) = decoded,
+              case .turnPauseRequested(let decReq, let decSource) = ev.payload else {
+            return XCTFail("Expected turn_pause_requested event frame")
+        }
+        XCTAssertEqual(decReq, macReqID)
+        XCTAssertEqual(decSource, "mac")
+
+        // 2. Mac pauses a Phone/Server-initiated turn -> calls transport.pauseTurn (not runtime.interrupt)
+        state.handleRemoteSyncFrame(.event(RemoteAgentSyncEvent(
+            seq: 50,
+            kind: "turn_started",
+            agentId: agentID,
+            chatId: chatID,
+            request: phoneReqID,
+            originClientId: "web-phone-1",
+            payload: .turnStarted(
+                seq: 1,
+                request: phoneReqID,
+                prompt: "When is my medical bill due",
+                reply: nil,
+                model: "gpt-5.4",
+                source: "phone",
+                startedAt: nowMs,
+                activity: nil,
+                images: nil
+            )
+        )))
+        XCTAssertEqual(state.tasks.first?.status, .running)
+        let pausedRemote = await state.interrupt(taskID: chatID)
+        XCTAssertTrue(pausedRemote)
+        XCTAssertEqual(transport.pauseTurnCalls.count, 1)
+        XCTAssertEqual(transport.pauseTurnCalls.first?.agentID, agentID)
+        XCTAssertEqual(transport.pauseTurnCalls.first?.chatID, chatID)
+        XCTAssertEqual(transport.pauseTurnCalls.first?.requestID, phoneReqID)
+        let interruptedAfterRemote = await runtime.interruptedTaskIDs
+        XCTAssertTrue(interruptedAfterRemote.isEmpty)
+
+        // Settling clears interruptingTaskIDs and running state
+        state.handleRemoteSyncFrame(.event(RemoteAgentSyncEvent(
+            seq: 51,
+            kind: "turn_settled",
+            agentId: agentID,
+            chatId: chatID,
+            request: phoneReqID,
+            originClientId: nil,
+            payload: .turnSettled(
+                seq: 1,
+                request: phoneReqID,
+                prompt: "When is my medical bill due",
+                reply: nil,
+                error: nil,
+                state: "paused",
+                model: "gpt-5.4",
+                source: "phone",
+                startedAt: nowMs,
+                workedForSeconds: 1.5,
+                activity: nil,
+                images: nil
+            )
+        )))
+        XCTAssertFalse(state.interruptingTaskIDs.contains(chatID))
+        XCTAssertEqual(state.tasks.first?.status, .waiting)
+
+        // 3. Mobile pauses a Mac-initiated local turn -> receiving turn_pause_requested triggers runtime.interrupt
+        state.tasks[0].status = .running
+        state.activeTurnTaskIDs.insert(chatID)
+        state.mirrorLocalTurnStarted(taskID: chatID, requestID: macReqID, prompt: "Local task", model: "gpt-5.4")
+        state.handleRemoteSyncFrame(.event(ev))
+        try await Task.sleep(for: .milliseconds(80))
+        let interruptedAfterMac = await runtime.interruptedTaskIDs
+        XCTAssertEqual(interruptedAfterMac, [chatID])
     }
 }

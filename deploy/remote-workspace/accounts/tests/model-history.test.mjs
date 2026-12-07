@@ -28,10 +28,10 @@ test('switching engines transfers bounded completed history and only resumes a m
   await setImmediate();
   assert.equal(calls[4].thread,null);
   assert.deepEqual(JSON.parse(calls[4].context).turns.map(t=>t.reply), ['one','two','three']);
-  db.prepare("UPDATE workspace_turns SET reply=? WHERE prompt='four'").run('🤖'.repeat(24000));
+  db.prepare("UPDATE workspace_turns SET reply=? WHERE prompt='four'").run('🤖'.repeat(40000));
   store.send('alice',id,randomUUID(),'five',gemini);
   await setImmediate();
-  assert.ok(Buffer.byteLength(calls[5].context)<=32768);
+  assert.ok(Buffer.byteLength(calls[5].context)<=131072);
   assert.equal(JSON.parse(calls[5].context).partial,true);
   db.close();
 });

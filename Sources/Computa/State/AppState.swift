@@ -27,6 +27,10 @@ private struct ActiveTurnTiming {
 struct RemoteActiveTurnTiming: Equatable, Sendable {
     let userEntryID: TimelineEntry.ID
     let startedAt: Date
+    var agentID: String? = nil
+    var chatID: String? = nil
+    var requestID: String? = nil
+    var source: String? = nil
 }
 
 @MainActor
@@ -2331,14 +2335,52 @@ final class AppState {
         return apiProviders.first { $0.id == identity.providerID }?.models.first { $0.id == identity.modelID }?.supportsImages == true
     }
 
-    /// Stop is a human UI action for a running task. The App Server owns the
-    /// resulting status; keep it running here until its turn event arrives.
+    /// Stop is a human UI action for a running task. The App Server (or remote
+    /// workspace for synced server/mobile turns) owns the resulting status; keep
+    /// it running here until its turn event arrives.
     @discardableResult
     func interrupt(taskID: AgentTask.ID) async -> Bool {
-        guard let runtime,
-              tasks.contains(where: { $0.id == taskID && $0.status == .running }),
+        guard let task = tasks.first(where: { $0.id == taskID && $0.status == .running }),
               !interruptingTaskIDs.contains(taskID)
         else { return false }
+
+        let isLocalTurn = activeTurnTaskIDs.contains(taskID)
+        if !isLocalTurn, let remoteTarget = remotePauseTarget(for: task), let transport = agentSyncTransport {
+            interruptingTaskIDs.insert(taskID)
+            pauseQueue(taskID: taskID)
+            let activityGroupID = activeActivityGroupID(for: taskID)
+            do {
+                try await transport.pauseTurn(
+                    agentID: remoteTarget.agentID,
+                    chatID: remoteTarget.chatID,
+                    requestID: remoteTarget.requestID
+                )
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .seconds(2))
+                    guard let self, !self.isShuttingDown,
+                          self.interruptingTaskIDs.contains(taskID),
+                          let agentID = remoteTarget.agentID else { return }
+                    await self.hydrateRemoteConversation(agentID: agentID, chatID: remoteTarget.chatID)
+                }
+                return true
+            } catch {
+                interruptingTaskIDs.remove(taskID)
+                guard let index = tasks.firstIndex(where: { $0.id == taskID }) else { return false }
+                let failure = TimelineEntry(
+                    kind: .system,
+                    title: "Could not stop task",
+                    body: error.localizedDescription,
+                    activityGroupID: activityGroupID
+                )
+                tasks[index].entries.append(failure)
+                if selectedTaskID == taskID {
+                    selectedEntryID = failure.id
+                }
+                return false
+            }
+        }
+
+        guard let runtime else { return false }
 
         interruptingTaskIDs.insert(taskID)
         pauseQueue(taskID: taskID)
@@ -3466,7 +3508,7 @@ final class AppState {
                    !interruptingTaskIDs.contains(taskID), queuedPrompts[taskID]?.isEmpty == false {
                     queueReviewTokens[taskID] = UUID().uuidString
                 }
-                interruptingTaskIDs.remove(taskID)
+                let wasPaused = interruptingTaskIDs.remove(taskID) != nil
                 pendingApprovals.removeAll { $0.taskID == taskID }
                 retireWebsiteModelSelections()
                 automaticApprovalAttemptedRequests = automaticApprovalAttemptedRequests.filter {
@@ -3482,7 +3524,7 @@ final class AppState {
                     // scopes when the turn finishes, including interrupted work.
                     requestReviewRefresh(taskID: taskID)
                 }
-                mirrorLocalTurnFinished(taskID: taskID, status: status)
+                mirrorLocalTurnFinished(taskID: taskID, status: status, wasPaused: wasPaused)
             }
 
         case .contextUsageUpdated(let taskID, let usage):

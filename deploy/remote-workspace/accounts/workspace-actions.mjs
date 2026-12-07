@@ -3,35 +3,69 @@ import { validRecipient } from './imessage.mjs';
 import { isContactsTool, validContactsAction } from './apple-contacts.mjs';
 
 const names = new Map([
-  ['connections', []], ['terminal', ['command']], ['dev_terminal', ['command']], ['deploy_status', []],
-  ['macos_terminal', ['command']], ['macos_status', []], ['browser_tabs', []],
-  ['imessage_send', ['recipient','text']], ['imessage_status', []],
-  ['browser_open', ['url']], ['browser_read', ['tab','url']],
-  ['browser_enter_identifier', ['tab','url','ref']],
-  ['browser_choose_account', ['tab','url','ref']], ['browser_choose_method', ['tab','url','ref']],
-  ['browser_resume_sms', ['tab','url','ref']], ['browser_resend_sms', ['tab','url','ref']],
-  ['browser_screenshot', ['tab','url']],
-  ['browser_click_at', ['tab','url','ref','x','y']],
-  ['browser_press_at', ['tab','url','ref','x','y','key']],
-  ['browser_click', ['tab', 'url', 'ref', 'label']],
-  ['browser_fill', ['tab', 'url', 'ref', 'label', 'text']],
-  ['browser_press', ['tab', 'url', 'ref', 'label', 'key']],
+  ['connections', { required: [] }],
+  ['terminal', { required: ['command'] }],
+  ['dev_terminal', { required: ['command'] }],
+  ['deploy_status', { required: [] }],
+  ['macos_terminal', { required: ['command'] }],
+  ['macos_status', { required: [] }],
+  ['browser_tabs', { required: [] }],
+  ['imessage_send', { required: ['recipient', 'text'] }],
+  ['imessage_status', { required: [] }],
+  ['browser_open', { required: ['url'] }],
+  ['browser_navigate', { required: ['tab', 'url'] }],
+  ['browser_read', { required: ['tab', 'url'], optional: ['query', 'view', 'offset'] }],
+  ['browser_scroll', { required: ['tab', 'url', 'direction'], optional: ['amount'] }],
+  ['browser_wait', { required: ['tab', 'url'], optional: ['text', 'timeout_ms'] }],
+  ['browser_close', { required: ['tab'] }],
+  ['browser_enter_identifier', { required: ['tab', 'url', 'ref'] }],
+  ['browser_choose_account', { required: ['tab', 'url', 'ref'] }],
+  ['browser_choose_method', { required: ['tab', 'url', 'ref'] }],
+  ['browser_resume_sms', { required: ['tab', 'url', 'ref'] }],
+  ['browser_resend_sms', { required: ['tab', 'url', 'ref'] }],
+  ['browser_screenshot', { required: ['tab', 'url'] }],
+  ['browser_click_at', { required: ['tab', 'url', 'ref', 'x', 'y'] }],
+  ['browser_press_at', { required: ['tab', 'url', 'ref', 'x', 'y', 'key'] }],
+  ['browser_click', { required: ['tab', 'url', 'ref', 'label'] }],
+  ['browser_fill', { required: ['tab', 'url', 'ref', 'label', 'text'] }],
+  ['browser_press', { required: ['tab', 'url', 'ref', 'label', 'key'] }],
 ]);
+
+const intFields = new Set(['x', 'y', 'offset', 'amount', 'timeout_ms']);
 
 function valid(action) {
   if (!action || !Object.hasOwn(action, 'tool')) return false;
   if (isContactsTool(action.tool)) return validContactsAction(action);
-  if (!names.has(action.tool)) return false;
-  const fields = names.get(action.tool);
-  if (Object.keys(action).length !== fields.length + 1) return false;
+  const spec = names.get(action.tool);
+  if (!spec) return false;
+  const required = spec.required;
+  const allowed = new Set(['tool', ...required, ...(spec.optional || [])]);
+  const keys = Object.keys(action);
+  if (!required.every(key => Object.hasOwn(action, key))) return false;
+  if (!keys.every(key => allowed.has(key))) return false;
   if (action.tool === 'imessage_send' && (!validRecipient(action.recipient) ||
       typeof action.text !== 'string' || !action.text.trim())) return false;
   if (action.tool === 'browser_click_at' || action.tool === 'browser_press_at') {
-    if (![action.x,action.y].every(n=>Number.isInteger(n) && n>=0 && n<4096) ||
+    if (![action.x, action.y].every(n => Number.isInteger(n) && n >= 0 && n < 4096) ||
         !/^[a-f0-9]{64}$/.test(action.ref)) return false;
   }
-  return fields.filter(key => key!=='x' && key!=='y').every(key => Object.hasOwn(action, key) && typeof action[key] === 'string' &&
-    (key === 'label' || key === 'text' || action[key].trim()) &&
+  if (action.tool === 'browser_read') {
+    if (Object.hasOwn(action, 'view') && !['overview', 'content', 'all', 'links'].includes(action.view)) return false;
+    if (Object.hasOwn(action, 'offset') && (!Number.isInteger(action.offset) || action.offset < 0 || action.offset > 1_000_000)) return false;
+  }
+  if (action.tool === 'browser_scroll') {
+    if (!['up', 'down', 'top', 'bottom'].includes(action.direction)) return false;
+    if (Object.hasOwn(action, 'amount') && (!Number.isInteger(action.amount) || action.amount < 1 || action.amount > 20000)) return false;
+  }
+  if (action.tool === 'browser_wait') {
+    if (Object.hasOwn(action, 'timeout_ms') && (!Number.isInteger(action.timeout_ms) || action.timeout_ms < 200 || action.timeout_ms > 30000)) return false;
+  }
+  if (action.tool === 'browser_press' || action.tool === 'browser_press_at') {
+    if (!['Enter', 'Escape', 'Space', 'Tab', 'Backspace', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(action.key)) return false;
+  }
+  return keys.filter(key => key !== 'tool' && !intFields.has(key)).every(key =>
+    typeof action[key] === 'string' &&
+    (key === 'label' || key === 'text' || key === 'query' || action[key].trim()) &&
     !/[\u0000-\u0008\u000b-\u001f\u007f\u202a-\u202e\u2066-\u2069]/u.test(action[key]) &&
     Buffer.byteLength(action[key]) <= (key === 'command' ? 65536 : 4096));
 }
@@ -83,7 +117,10 @@ export class WorkspaceActions {
 
   async perform(owner, chat, request, action, notify, profileWorkspace = owner, signal, browser = {}) {
     signal?.throwIfAborted();
-    if (!valid(action)) throw Error('Invalid workspace action');
+    if (!valid(action)) {
+      const toolLabel = typeof action?.tool === 'string' ? action.tool : 'workspace action';
+      return { receipt: { ok: false, output: `Invalid arguments for ${toolLabel}. Check the tool schema and try again.` } };
+    }
     const id = randomUUID();
     const restricted = this.mode(owner) === 'restricted';
     this.db.prepare('INSERT INTO workspace_actions(id,owner,request,action,state) VALUES(?,?,?,?,?)')
@@ -126,7 +163,7 @@ export class WorkspaceActions {
       }
       const ownerScoped = ['terminal','dev_terminal','deploy_status','macos_terminal','macos_status','imessage_send','imessage_status'].includes(action.tool) || isContactsTool(action.tool);
       const target = action.tool.startsWith('browser_') ? browser.workspace ?? profileWorkspace : ownerScoped ? owner : profileWorkspace;
-      const canChoose = ['browser_read','browser_choose_account'].includes(action.tool) && browser.googleEmail;
+      const canChoose = ['browser_open','browser_navigate','browser_read','browser_choose_account'].includes(action.tool) && browser.googleEmail;
       if (action.tool==='browser_resend_sms') {
         const now=Date.now();
         const reserved=browser.resendRequested && this.db.prepare(`INSERT INTO github_sms_resends VALUES(?,?)
@@ -137,19 +174,35 @@ export class WorkspaceActions {
         }
       }
       const result = await this.dispatch(target,{...action,...(canChoose && {verifiedGoogleEmail:browser.googleEmail}),
-        ...(['browser_read','browser_enter_identifier'].includes(action.tool) && browser.outlookEmail && {requestedOutlookEmail:browser.outlookEmail}),
+        ...(['browser_open','browser_navigate','browser_read','browser_enter_identifier'].includes(action.tool) && browser.outlookEmail && {requestedOutlookEmail:browser.outlookEmail}),
         ...(action.tool==='browser_read' && browser.resendRequested && {offerSmsResend:true})}, signal);
       if (signal?.aborted) {
         update('cancelled');
         return {stopped:'Action cancelled.'};
       }
       if (!result || typeof result.ok !== 'boolean' || typeof result.output !== 'string') throw Error('Invalid action receipt');
-      const signInRequired = action.tool === 'browser_read' && result.signInRequired === true;
+      const signInRequired = ['browser_read','browser_open','browser_navigate'].includes(action.tool) && result.signInRequired === true;
+      if (signInRequired && !action.tab && typeof result.tab === 'string' && /^[0-9a-f]{32}$/i.test(result.tab)) {
+        this.db.prepare('UPDATE workspace_actions SET action=? WHERE id=?').run(JSON.stringify({ ...action, tab: result.tab }), id);
+      }
       update(signInRequired ? 'sign_in_required' : result.ok ? 'completed' : 'failed');
       return {receipt: result};
-    } catch {
-      update(signal?.aborted ? 'cancelled' : 'unconfirmed');
-      return {stopped: signal?.aborted ? 'Action cancelled.' : 'Kolmogor could not confirm the outcome of this action. Check the workspace before trying again.'};
+    } catch (err) {
+      console.error('Workspace action dispatch failed', action.tool, err?.name || 'Error', err?.message || '');
+      if (signal?.aborted) {
+        update('cancelled');
+        return {stopped:'Action cancelled.'};
+      }
+      // Keep hard stop ONLY for unconfirmed external message sends so we never auto-retry a duplicate iMessage.
+      if (action.tool === 'imessage_send') {
+        update('unconfirmed');
+        return {stopped:'Kolmogor could not confirm whether the iMessage was sent. Check Messages before trying again.'};
+      }
+      update('failed');
+      const detail = typeof err?.message === 'string' && err.message.trim()
+        ? err.message.trim().slice(0, 240)
+        : 'Workspace service failed before returning a receipt.';
+      return {receipt:{ok:false,output:`Action ${action.tool} failed: ${detail}`}};
     } finally {
       notify();
     }
