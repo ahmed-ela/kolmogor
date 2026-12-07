@@ -5,56 +5,125 @@ class AuthorizationPage extends Error {}
 const verificationPath = /(?:^|\/)(?:two[-_]factor|2fa|mfa|verified[-_]device|device[-_]verification)(?:\/|$)|\/(?:signin|login|auth)\/(?:v\d+\/)?challenge(?:\/|$)/i;
 
 function webURL(raw) {
-  const url = new URL(raw);
+  let url;
+  try { url = new URL(raw); }
+  catch { throw Error('Choose a valid http or https URL.'); }
   const host = url.hostname.replace(/\.$/, '').toLowerCase();
   if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password ||
       url.port || !host.includes('.') || isIP(host) || host.startsWith('[') ||
       /(^|\.)(localhost|local|internal|kolmogor\.com)$/.test(host)) throw Error('Choose an ordinary website in workspace Chrome.');
+  const queryAndHash = url.search + url.hash;
+  const authPath = /(?:^|[/_.-])(?:auth|login|signin|sso|cas|saml|oidc)(?:$|[/_.-])/i.test(url.pathname);
+  const hasOAuthToken = /(?:[?&#])(?:access_token|id_token|refresh_token)=/i.test(queryAndHash);
+  const hasOAuthCode = /(?:[?&#])code=/i.test(queryAndHash) && (/(?:[?&#])state=/i.test(queryAndHash) || authPath);
+  const hasSsoTicket = /(?:[?&#])ticket=/i.test(queryAndHash) && authPath;
   if (['myaccount.google.com','accounts.google.com','auth.openai.com','login.microsoftonline.com','appleid.apple.com'].includes(host) ||
       verificationPath.test(url.pathname) ||
       (host === 'chatgpt.com' && url.pathname === '/codex/device') ||
       /(?:^|[/_.-])(?:oauth2?|authorize|callback|deviceauth)(?:$|[/_.-])/i.test(url.pathname) ||
-      /(?:[?&#])(?:access_token|id_token|refresh_token|ticket|code)=/i.test(url.search + url.hash))
+      hasOAuthToken || hasOAuthCode || hasSsoTicket)
     throw new AuthorizationPage('Account sign-in needs your attention in workspace Chrome.');
   return url.href;
 }
 
-const roles = new Set(['link','button','textbox','searchbox','checkbox','radio','combobox','menuitem','tab','option','switch']);
-function label(node) { return String(node.name?.value || '').slice(0,160); }
+const roles = new Set([
+  'link','button','textbox','searchbox','checkbox','radio','combobox',
+  'menuitem','menuitemcheckbox','menuitemradio','tab','option','switch',
+  'row','gridcell','treeitem','spinbutton','slider',
+]);
+function cleanText(raw, limit = 160) {
+  return String(raw || '')
+    .replace(/[\u0000-\u0008\u000b-\u001f\u007f\u202a-\u202e\u2066-\u2069]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, limit);
+}
+function label(node) { return cleanText(node.name?.value || '', 160); }
+
+function redirectMatchesObserved(authURL, observedURL) {
+  try {
+    const auth = new URL(authURL), obs = new URL(observedURL);
+    for (const key of ['continue', 'redirect_uri', 'return_to', 'next', 'r', 'url']) {
+      for (const val of auth.searchParams.getAll(key)) {
+        if (!URL.canParse(val)) continue;
+        const dest = new URL(val);
+        if (dest.origin === obs.origin) return true;
+        if (dest.hostname.endsWith('.google.com') && obs.hostname.endsWith('.google.com')) return true;
+      }
+    }
+  } catch {}
+  return false;
+}
 
 // Chrome keeps target IDs when a tab or popup is reused. Only hand off an
 // uninterrupted chain of private pages reached from the recorded public URL.
 async function continuesSignIn(item, observedURL, fromOpener) {
   const {entries,currentIndex} = await item.cdp.send('Page.getNavigationHistory');
   if (!entries[currentIndex]) return false;
+  let observedOrigin = null;
+  try { observedOrigin = new URL(observedURL).origin; } catch {}
   for (let i = currentIndex; i >= 0; i--) {
-    const url = entries[i].url;
+    const entry = entries[i];
+    const url = entry.url;
+    if (entry.userTypedURL) {
+      if (entry.userTypedURL === observedURL) return true;
+      try {
+        if (observedOrigin && new URL(entry.userTypedURL).origin === observedOrigin) return true;
+      } catch {}
+    }
     try { webURL(url); }
     catch (error) {
-      if (error instanceof AuthorizationPage) continue;
-      return fromOpener && i === 0 && i < currentIndex && url === 'about:blank';
+      if (error instanceof AuthorizationPage) {
+        if (i === currentIndex && redirectMatchesObserved(url, observedURL)) continue;
+        continue;
+      }
+      if (url === 'about:blank' && i === 0 && i < currentIndex) {
+        if (fromOpener) return true;
+        if (redirectMatchesObserved(entries[currentIndex].url, observedURL)) return true;
+      }
+      return false;
     }
-    return i < currentIndex && url === observedURL;
+    if (i < currentIndex) {
+      if (url === observedURL) return true;
+      try {
+        if (observedOrigin && new URL(url).origin === observedOrigin) return true;
+      } catch {}
+    }
+    return false;
   }
-  // A new popup may have no public history of its own.
-  return fromOpener;
+  // A new popup or direct 302-redirect tab may have no public history entry of its own.
+  return fromOpener || redirectMatchesObserved(entries[currentIndex].url, observedURL);
 }
+
+const googleFirstPartyHosts = new Set([
+  'mail.google.com','calendar.google.com','drive.google.com','docs.google.com',
+  'sheets.google.com','slides.google.com','contacts.google.com','photos.google.com',
+  'meet.google.com','keep.google.com','tasks.google.com','voice.google.com','www.google.com',
+]);
 
 // Only the broker supplies the verified Google identity for this Chrome profile.
 // The model receives an action bound to a document, never the private URL or account list.
 async function googleAccountChoice(item, action, email) {
   if (!email) return;
-  const reading = action.tool === 'browser_read';
+  const reading = action.tool === 'browser_read' || action.tool === 'browser_open' || action.tool === 'browser_navigate';
   const source = new URL(webURL(action.url));
   const chooser = new URL(item.page.url());
-  if (source.protocol !== 'https:' || chooser.origin !== 'https://accounts.google.com' ||
-      chooser.pathname !== '/v3/signin/accountchooser') return;
+  if (source.protocol !== 'https:' || chooser.origin !== 'https://accounts.google.com') return;
+  const isChooserPath = chooser.pathname === '/v3/signin/accountchooser' || chooser.pathname === '/AccountChooser';
+  if (!isChooserPath) return;
   const params = chooser.searchParams;
   const callbacks = params.getAll('redirect_uri'), scopes = params.getAll('scope');
-  if (callbacks.length !== 1 || !URL.canParse(callbacks[0]) || scopes.length !== 1 ||
-      new URL(callbacks[0]).origin !== source.origin || params.getAll('access_type').includes('offline') ||
-      params.getAll('continue').some(next => !URL.canParse(next) || new URL(next).origin !== chooser.origin) ||
-      !scopes[0].trim() || !scopes[0].trim().split(/\s+/).every(s => ['openid','email','profile'].includes(s))) return;
+  const continues = params.getAll('continue');
+  const validOAuth =
+    callbacks.length === 1 && URL.canParse(callbacks[0]) && scopes.length === 1 &&
+    new URL(callbacks[0]).origin === source.origin && !params.getAll('access_type').includes('offline') &&
+    continues.every(next => URL.canParse(next) && new URL(next).origin === chooser.origin) &&
+    Boolean(scopes[0].trim()) && scopes[0].trim().split(/\s+/).every(s => ['openid','email','profile'].includes(s));
+  const validFirstParty =
+    googleFirstPartyHosts.has(source.hostname.toLowerCase()) &&
+    continues.length === 1 && URL.canParse(continues[0]) &&
+    (new URL(continues[0]).origin === source.origin || googleFirstPartyHosts.has(new URL(continues[0]).hostname.toLowerCase()));
+  if (!validOAuth && !validFirstParty) return;
   const getFrame = async () => (await item.cdp.send('Page.getFrameTree')).frameTree.frame;
   const frame = await getFrame();
   const ref = item.id + '.' + frame.loaderId;
@@ -68,21 +137,22 @@ async function googleAccountChoice(item, action, email) {
     if (location.href !== url || window.top !== window.self || window.kolmogorAccountChosen) return false;
     const visible = el => el.checkVisibility({checkOpacity:true,checkVisibilityCSS:true});
     if ([...document.querySelectorAll('input:not([type=hidden])')].some(visible)) return false;
-    const rows = [...document.querySelectorAll('[data-identifier][role=link]')].filter(el =>
+    const rows = [...document.querySelectorAll('[data-identifier][role=link],[data-identifier][role=button],li [data-identifier]')].filter(el =>
       el.dataset.identifier.toLowerCase() === email.toLowerCase() && visible(el) &&
       !el.closest('[inert],[aria-disabled=true]') && !el.matches(':disabled'));
-    if (rows.length !== 1) return false;
+    const unique = [...new Set(rows.map(el => el.closest('[role=link],[role=button],li') || el))];
+    if (unique.length !== 1) return false;
     if (click) { window.kolmogorAccountChosen = true; rows[0].click(); }
     return true;
   }
   const checked = await item.cdp.send('Runtime.callFunctionOn',{executionContextId,
     functionDeclaration:choose.toString(), arguments:[{value:chooser.href},{value:email},{value:!reading}],returnByValue:true});
-  if (checked.exceptionDetails && !reading) throw Error('Account selection outcome unconfirmed');
+  if (checked.exceptionDetails && !reading) return {ok:false,output:'Account selection could not be confirmed. Read the tab again.'};
   if (checked.result.value !== true) return;
-  if (!reading) return {ok:true,output:'Selected the verified Google account. The signed-in website identity is unverified.'};
+  if (!reading) return {ok:true,output:'Selected the verified Google account. Read the tab to continue.'};
   const accountChoice = {tool:'browser_choose_account',tab:action.tab,url:action.url,ref};
   return {ok:true,accountChoice,output:JSON.stringify({nextAction:accountChoice,
-    message:'A verified account choice is available.'})};
+    message:'A verified Google account choice is available.'})};
 }
 
 // Focus is the only interaction with the provider's field. Its value stays on GitHub.
@@ -476,21 +546,32 @@ function prepareInput(tool, expectedURL, receipt, key, point) {
   const rect = target.getBoundingClientRect();
   const x = point?.x ?? (Math.max(0,rect.left) + Math.min(innerWidth,rect.right)) / 2;
   const y = point?.y ?? (Math.max(0,rect.top) + Math.min(innerHeight,rect.bottom)) / 2;
-  if (mouse && !target.contains(target.getRootNode().elementFromPoint(x,y))) return;
+  const hitEl = mouse ? target.getRootNode().elementFromPoint(x,y) : null;
+  const interactiveAncestor = hitEl?.closest?.('[role="button"],button,a[href],[role="menuitem"],[role="option"],[role="tab"],[role="gridcell"],[role="row"],[role="checkbox"],[role="radio"],[role="switch"],[role="combobox"]');
+  if (mouse && hitEl && !target.contains(hitEl) && !hitEl.contains(target) && interactiveAncestor !== target) return;
   const events = mouse ? ['pointerdown','mousedown','pointerup','mouseup','click'] : ['keydown','keyup'];
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 2000);
   const finish = () => {clearTimeout(timer); controller.abort();};
   window[receipt + 'Stop'] = finish;
+  let reported = false;
   for (const type of events) window.addEventListener(type, event => {
     if (!event.isTrusted || (mouse ? event.button !== 0 : event.key !== (key === 'Space' ? ' ' : key))) return;
-    if (!available() || !event.composedPath().includes(target) ||
-        (!mouse && target.getRootNode().activeElement !== target)) {
-      event.preventDefault();
-      event.stopImmediatePropagation();
+    const path = event.composedPath();
+    const hitsTarget = path.includes(target) || (mouse && hitEl && path.includes(hitEl));
+    if (type === 'pointerdown' || type === 'mousedown' || type === 'keydown') {
+      if (!available() || !hitsTarget || (!mouse && target.getRootNode().activeElement !== target)) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        return;
+      }
+      if (!reported) { reported = true; window[receipt]('observed'); }
       return;
     }
-    if (type === (mouse ? 'click' : 'keydown')) window[receipt]('observed');
+    if (type === 'click' && !reported && hitsTarget) {
+      reported = true;
+      window[receipt]('observed');
+    }
   }, {capture:true,signal:controller.signal});
   return {x,y};
 }
@@ -509,10 +590,10 @@ function guardReplacementDocument(name) {
 
 async function nativeInput(page, cdp, frame, objectId, executionContextId, action, point = null) {
   const mouse = action.tool === 'browser_click' || action.tool === 'browser_click_at';
-  if (!mouse && !['Enter','Escape','Space','ArrowUp','ArrowDown','ArrowLeft','ArrowRight'].includes(action.key)) return {ok:false,output:'Unsupported key.'};
+  if (!mouse && !['Enter','Escape','Space','Tab','Backspace','ArrowUp','ArrowDown','ArrowLeft','ArrowRight'].includes(action.key)) return {ok:false,output:'Unsupported key.'};
   const name = 'kolmogorInput' + require('node:crypto').randomBytes(12).toString('hex');
   let received = false, navigationGuard;
-  const expires = Date.now() + 1500;
+  const expires = Date.now() + 2500;
   const observed = event => {
     if (event.name === name && event.executionContextId === executionContextId && event.payload === 'observed') received = true;
   };
@@ -525,17 +606,22 @@ async function nativeInput(page, cdp, frame, objectId, executionContextId, actio
     });
     await cdp.send('Runtime.addBinding',{name,executionContextId});
     const ready = await cdp.send('Runtime.callFunctionOn',{objectId,functionDeclaration:prepareInput.toString(),
-      arguments:[action.tool,action.url,name,action.key || '',point].map(value=>({value})),returnByValue:true});
-    const position = ready.result.value;
-    if (ready.exceptionDetails || !position) return {ok:false,output:'The observed control is unavailable, covered, or lost focus.'};
+      arguments:[action.tool,frame.url,name,action.key || '',point].map(value=>({value})),returnByValue:true});
+    const position = ready.result?.value;
+    if (ready.exceptionDetails || !position) return {ok:false,output:'The observed control is unavailable, covered, or lost focus. Read the page again.'};
     const current = (await cdp.send('Page.getFrameTree')).frameTree.frame;
-    if (Date.now() > expires - 500 || current.loaderId !== frame.loaderId || current.url !== action.url) return {ok:false,output:'The page changed. Read it again.'};
+    if (Date.now() > expires - 500 || current.loaderId !== frame.loaderId) return {ok:false,output:'The page changed. Read it again.'};
     if (mouse) await page.mouse.click(position.x,position.y);
     else await page.keyboard.press(action.key);
     // Flush earlier binding notifications even when the action navigated.
-    await cdp.send('Page.getFrameTree');
-    if (!received) throw Error('Input outcome unconfirmed');
-    return {ok:true,output:'Chrome delivered the input to the observed control. The result is unverified.'};
+    const after = (await cdp.send('Page.getFrameTree').catch(()=>null))?.frameTree?.frame;
+    if (!received) {
+      if (after && (after.loaderId !== frame.loaderId || after.url !== frame.url)) {
+        return {ok:true,output:'Chrome delivered the input and the page navigated.'};
+      }
+      return {ok:false,output:'The input did not reach the observed control (it may have moved, been covered, or the page updated). Read the page again.'};
+    }
+    return {ok:true,output:'Chrome delivered the input to the observed control.'};
   } finally {
     if (navigationGuard) {
       await cdp.send('Page.removeScriptToEvaluateOnNewDocument',navigationGuard).catch(()=>{});
@@ -557,16 +643,16 @@ async function visualAction(page, cdp, frame, action) {
   const failure = output => ({ok:false,output});
   const expired = () => failure('The visual observation changed. Get a fresh screenshot.');
   const blocked = () => failure('Visual control is unavailable on this page. Use browser_read for controls or a sign-in handoff.');
-  if (frame.url !== action.url || /(?:^|[/_.-])(?:log[-_]?in|sign[-_]?in|auth|passkey|password|verify|verification|challenge|recovery)(?:$|[/_.-])/i.test(new URL(frame.url).pathname))
+  if (/(?:^|[/_.-])(?:log[-_]?in|sign[-_]?in|auth|passkey|password|verify|verification|challenge|recovery)(?:$|[/_.-])/i.test(new URL(frame.url).pathname))
     return blocked();
   const {executionContextId} = await cdp.send('Page.createIsolatedWorld',{frameId:frame.id,worldName:'Kolmogor workspace actions'});
   // Search the browser's DOM, including shadow trees. Never return field values.
-  const privateControls = 'input[type="password"],input[autocomplete~="one-time-code"],input[autocomplete~="current-password"],input[autocomplete~="new-password"],iframe,frame,object,embed';
+  const privateControls = 'input[type="password"],input[autocomplete~="one-time-code"],input[autocomplete~="current-password"],input[autocomplete~="new-password"]';
   let navigated = false;
-  const invalidate = () => {navigated = true;};
+  const invalidate = f => { if (f === page.mainFrame()) navigated = true; };
   page.on('framenavigated',invalidate);
   async function state() {
-    if (navigated || page.frames().length !== 1 || page.url()!==frame.url) return;
+    if (navigated || page.url()!==frame.url) return;
     const now = (await cdp.send('Page.getFrameTree')).frameTree.frame;
     if (now.id!==frame.id || now.loaderId!==frame.loaderId || now.url!==frame.url) return;
     await cdp.send('DOM.getDocument',{depth:0});
@@ -574,8 +660,8 @@ async function visualAction(page, cdp, frame, action) {
     await cdp.send('DOM.discardSearchResults',{searchId});
     if (resultCount) return;
     const viewport = await cdp.send('Runtime.callFunctionOn',{executionContextId,returnByValue:true,
-      functionDeclaration:'function(){return visualViewport?.scale===1 ? [innerWidth,innerHeight,scrollX,scrollY] : null;}'});
-    const v=viewport.result.value;
+      functionDeclaration:'function(){return visualViewport?.scale===1 ? [innerWidth,innerHeight,Math.round(scrollX),Math.round(scrollY)] : null;}'});
+    const v=viewport.result?.value;
     if (v && v[0]>0 && v[0]<=4096 && v[1]>0 && v[1]<=4096) return v;
   }
   try {
@@ -583,34 +669,29 @@ async function visualAction(page, cdp, frame, action) {
     if (!before) return blocked();
     const [width,height] = before;
     const {x,y}=action;
-    let target;
-    if (action.tool!=='browser_screenshot') {
-      if (![x,y].every(Number.isInteger) || x<0 || x>=width || y<0 || y>=height) return failure('Point outside the observed viewport.');
-      const hit=await cdp.send('DOM.getNodeForLocation',{x,y});
-      if (hit.frameId!==frame.id || !hit.backendNodeId) return expired();
-      // A glyph can hit a DOM Text node. Hold its owning element through the
-      // second capture; replacing even a pixel-identical element invalidates input.
-      const {result}=await cdp.send('Runtime.callFunctionOn',{executionContextId,
-        functionDeclaration:'function(x,y){return document.elementFromPoint(x,y);}',arguments:[{value:x},{value:y}]});
-      target=result.objectId;
-      if (!target) return expired();
-    }
-    let pixels;
-    for (const quality of [60,28,10]) {
-      // Redact editable controls. Chrome's own address bar, prompts, and other
-      // tabs are outside the viewport. The screenshot has one pixel per CSS pixel.
-      pixels = await page.screenshot({type:'jpeg',quality,scale:'css',timeout:3500,
-        mask:[page.locator('input,textarea,select,[contenteditable]:not([contenteditable="false"])')],maskColor:'#404040'});
-      if (pixels.length<=42000) break;
-    }
-    if (pixels.length>42000) return failure('This viewport is too detailed for image delivery. Use the page reader.');
-    const after = await state();
-    if (navigated || !after || before.some((n,i)=>n!==after[i])) return expired();
     const ref = require('node:crypto').createHash('sha256')
-      .update(JSON.stringify([action.tab,frame.url,frame.loaderId,...after])).update(pixels).digest('hex');
-    if (action.tool === 'browser_screenshot') return {ok:true,ref,image:pixels.toString('base64'),
-      output:JSON.stringify({tab:action.tab,url:action.url,ref,width,height,origin:'top-left'})};
+      .update(JSON.stringify([action.tab,frame.url,frame.loaderId,...before])).digest('hex');
+    if (action.tool === 'browser_screenshot') {
+      let pixels;
+      for (const quality of [70,50,32,18]) {
+        pixels = await page.screenshot({type:'jpeg',quality,scale:'css',timeout:12000,
+          mask:[page.locator('input[type="password"],input[autocomplete~="one-time-code"],input[autocomplete~="current-password"],input[autocomplete~="new-password"]')],maskColor:'#404040'});
+        if (pixels.length<=350000) break;
+      }
+      if (!pixels || pixels.length>350000) return failure('This viewport is too detailed for image delivery. Use browser_read.');
+      const after = await state();
+      if (navigated || !after || before.some((n,i)=>n!==after[i])) return expired();
+      return {ok:true,ref,image:pixels.toString('base64'),
+        output:JSON.stringify({tab:action.tab,url:frame.url,ref,width,height,origin:'top-left'})};
+    }
     if (ref!==action.ref) return expired();
+    if (![x,y].every(Number.isInteger) || x<0 || x>=width || y<0 || y>=height) return failure('Point outside the observed viewport.');
+    const hit=await cdp.send('DOM.getNodeForLocation',{x,y});
+    if (hit.frameId!==frame.id || !hit.backendNodeId) return expired();
+    const {result}=await cdp.send('Runtime.callFunctionOn',{executionContextId,
+      functionDeclaration:'function(x,y){return document.elementFromPoint(x,y);}',arguments:[{value:x},{value:y}]});
+    const target=result?.objectId;
+    if (!target) return expired();
     return await nativeInput(page,cdp,frame,target,executionContextId,action,{x,y});
   } finally {page.off('framenavigated',invalidate);}
 }
@@ -622,35 +703,111 @@ async function browserAction(context, action) {
     const {targetInfo} = await cdp.send('Target.getTargetInfo');
     return {page,cdp,id:targetInfo.targetId,opener:targetInfo.openerId};
   };
+  async function openOrNavigate(page, rawUrl) {
+    let requestedUrl;
+    try { requestedUrl = webURL(rawUrl); }
+    catch (err) { return result(false, err.message); }
+    try {
+      await page.goto(requestedUrl, { waitUntil: 'domcontentloaded', timeout: 25000 });
+    } catch (err) {
+      const currentAfter = page.url();
+      if (!currentAfter || currentAfter === 'about:blank') {
+        return result(false, 'Could not load ' + requestedUrl + ': ' + cleanText(err?.message || 'navigation failed', 200));
+      }
+    }
+    const item = await target(page);
+    const landedRaw = page.url();
+    try {
+      const landedUrl = webURL(landedRaw);
+      const title = cleanText(await page.title().catch(() => ''), 120);
+      return result(true, { tab: item.id, url: landedUrl, title });
+    } catch (err) {
+      if (err instanceof AuthorizationPage) {
+        const readAction = { ...action, tool: 'browser_read', tab: item.id, url: requestedUrl };
+        const idChoice = await microsoftIdentifier(item, readAction, action.requestedOutlookEmail).catch(() => null);
+        if (idChoice) return { ...idChoice, output: JSON.stringify({ tab: item.id, url: requestedUrl, ...(JSON.parse(idChoice.output)) }) };
+        const gChoice = await googleAccountChoice(item, readAction, action.verifiedGoogleEmail).catch(() => null);
+        if (gChoice) return { ...gChoice, output: JSON.stringify({ tab: item.id, url: requestedUrl, ...(JSON.parse(gChoice.output)) }) };
+        let host = '';
+        try { host = new URL(landedRaw).hostname; } catch {}
+        return {
+          ok: false,
+          signInRequired: true,
+          tab: item.id,
+          output: JSON.stringify({
+            tab: item.id,
+            url: requestedUrl,
+            signInRequired: true,
+            ...(host ? { host } : {}),
+            message: 'Opened tab redirected to sign-in' + (host ? ' on ' + host : '') + '. Continue sign-in opens the original tab in chat, or call browser_read on this tab once signed in.',
+          }),
+        };
+      }
+      return result(false, err?.message || 'Navigation landed on an unsupported page.');
+    }
+  }
   if (action.tool === 'browser_open') {
-    const url = webURL(action.url);
     const page = await context.newPage();
-    // A timeout or redirect after navigation may still have opened the tab. Never replay it.
-    await page.goto(url,{waitUntil:'commit',timeout:12000});
-    return result(true,{tab:(await target(page)).id,url:webURL(page.url())});
+    return await openOrNavigate(page, action.url);
+  }
+  if (action.tool === 'browser_close') {
+    const pages = context.pages();
+    for (const page of pages) {
+      try {
+        const item = await target(page);
+        if (item.id === action.tab) {
+          if (pages.length <= 1) {
+            await page.goto('about:blank', { waitUntil: 'commit', timeout: 5000 }).catch(() => {});
+            return result(true, 'Cleared the last remaining browser tab.');
+          }
+          await page.close();
+          return result(true, 'Closed browser tab.');
+        }
+      } catch {}
+    }
+    return result(false, 'Tab unavailable.');
   }
   const tabs = [];
   let selected;
   const signIns = [];
   const savedLogin = ['inspect_saved_login','prepare_saved_login','submit_saved_login'].includes(action.tool);
-  const checkSignIn = savedLogin || ['browser_read','focus_sign_in','inspect_sign_in','browser_choose_method','browser_choose_account','browser_enter_identifier','browser_resume_sms','browser_resend_sms'].includes(action.tool);
+  const checkSignIn = savedLogin || ['browser_read','browser_navigate','focus_sign_in','inspect_sign_in','browser_choose_method','browser_choose_account','browser_enter_identifier','browser_resume_sms','browser_resend_sms'].includes(action.tool);
   for (const page of context.pages()) {
-    try { webURL(page.url()); }
-    catch (error) {
-      if (checkSignIn && error instanceof AuthorizationPage) {
-        const item = await target(page);
-        if (item.id === action.tab || item.opener === action.tab) signIns.push(item);
+    let item;
+    try {
+      const pageUrl = page.url();
+      try {
+        webURL(pageUrl);
+      } catch (error) {
+        if (error instanceof AuthorizationPage) {
+          item = await target(page);
+          if (action.tool === 'browser_tabs') {
+            let host = '';
+            try { host = new URL(pageUrl).hostname; } catch {}
+            tabs.push({ tab: item.id, signInRequired: true, ...(host ? { host } : {}) });
+          } else if (checkSignIn && (item.id === action.tab || item.opener === action.tab)) {
+            signIns.push(item);
+          }
+        }
+        continue;
       }
+      item = await target(page);
+      if (action.tool === 'browser_tabs') {
+        tabs.push({ tab: item.id, url: pageUrl, title: cleanText(await page.title().catch(() => ''), 120) });
+        if (tabs.length >= 60) break;
+      } else if (item.id === action.tab) {
+        selected = item;
+      }
+    } catch {
       continue;
     }
-    const item = await target(page);
-    if (action.tool === 'browser_tabs') {
-      tabs.push({tab:item.id,url:page.url(),title:(await page.title()).slice(0,100)});
-      if (tabs.length >= 40) break;
-    }
-    else if (item.id === action.tab) selected = item;
   }
-  if (action.tool === 'browser_tabs') return result(true,tabs);
+  if (action.tool === 'browser_tabs') return result(true, tabs);
+  if (action.tool === 'browser_navigate') {
+    const navItem = selected || signIns.find(s => s.id === action.tab);
+    if (!navItem) return result(false, 'Tab unavailable.');
+    return await openOrNavigate(navItem.page, action.url);
+  }
   // A popup can outlive its opener. Only link it while the observed opener still has the same URL.
   const matching = [];
   for (const item of signIns) {
@@ -717,34 +874,156 @@ async function browserAction(context, action) {
   if (action.tool === 'browser_choose_account') return result(false,'The account chooser changed. The previous reference has expired.');
   if (!selected) return result(false,'Tab unavailable.');
   const {page,cdp} = selected;
-  const url = webURL(page.url());
+  let url;
+  try { url = webURL(page.url()); }
+  catch (err) {
+    if (err instanceof AuthorizationPage) return signInHandoff(selected, action);
+    return result(false, err?.message || 'Tab is on an unsupported page.');
+  }
   const {frameTree:{frame}} = await cdp.send('Page.getFrameTree');
-  if (new URL(frame.url).origin !== new URL(url).origin || action.url !== url) return result(false,'The page changed.');
+  if (new URL(frame.url).origin !== new URL(url).origin) return result(false,'The page is navigating. Read it again.');
+  if (action.tool === 'browser_scroll') {
+    const direction = action.direction;
+    const amount = Number.isInteger(action.amount) ? action.amount : 600;
+    const info = await page.evaluate(({direction, amount}) => {
+      const canScroll = el => el && (el.scrollHeight > el.clientHeight + 20) && ['auto','scroll','overlay'].includes(getComputedStyle(el).overflowY);
+      let target = document.scrollingElement || document.documentElement;
+      if (!target || target.scrollHeight <= target.clientHeight + 20) {
+        const candidates = [...document.querySelectorAll('main,[role="main"],div,section')].filter(canScroll)
+          .sort((a,b) => (b.clientWidth * b.clientHeight) - (a.clientWidth * a.clientHeight));
+        if (candidates[0]) target = candidates[0];
+      }
+      if (direction === 'top') target.scrollTop = 0;
+      else if (direction === 'bottom') target.scrollTop = target.scrollHeight;
+      else if (direction === 'up') target.scrollTop = Math.max(0, target.scrollTop - amount);
+      else target.scrollTop = Math.min(target.scrollHeight, target.scrollTop + amount);
+      return { scrollY: Math.round(target.scrollTop), scrollHeight: Math.round(target.scrollHeight), clientHeight: Math.round(target.clientHeight) };
+    }, { direction, amount });
+    return result(true, { tab: action.tab, url, ...info });
+  }
+  if (action.tool === 'browser_wait') {
+    const timeoutMs = Number.isInteger(action.timeout_ms) ? Math.min(30000, Math.max(200, action.timeout_ms)) : 10000;
+    if (typeof action.text === 'string' && action.text.trim()) {
+      const needle = action.text.trim().toLowerCase();
+      try {
+        await page.waitForFunction(
+          n => (document.body?.innerText || '').toLowerCase().includes(n),
+          needle,
+          { timeout: timeoutMs },
+        );
+        return result(true, { tab: action.tab, url: page.url(), found: true, title: cleanText(await page.title().catch(() => ''), 120) });
+      } catch {
+        return result(false, 'Timed out waiting for text "' + cleanText(action.text, 80) + '" on ' + url);
+      }
+    }
+    await page.waitForLoadState('domcontentloaded', { timeout: Math.min(timeoutMs, 10000) }).catch(() => {});
+    await new Promise(resolve => setTimeout(resolve, Math.min(1500, timeoutMs)));
+    return result(true, { tab: action.tab, url: page.url(), title: cleanText(await page.title().catch(() => ''), 120) });
+  }
   if (['browser_screenshot','browser_click_at','browser_press_at'].includes(action.tool))
     return visualAction(page,cdp,frame,action);
   if (action.tool === 'browser_read') {
+    const view = ['overview','content','all','links'].includes(action.view) ? action.view : 'overview';
+    const query = typeof action.query === 'string' ? action.query.trim().toLowerCase() : '';
+    const offset = Number.isInteger(action.offset) && action.offset >= 0 ? action.offset : 0;
     const {nodes} = await cdp.send('Accessibility.getFullAXTree',{frameId:frame.id});
-    const document = nodes.find(node => !node.ignored && node.role?.value === 'RootWebArea');
-    const title = document ? label(document) : '';
-    const controls = [], headings = [], text = [];
-    let size = 0;
+    const docNode = nodes.find(node => !node.ignored && node.role?.value === 'RootWebArea');
+    const title = docNode ? label(docNode) : cleanText(await page.title().catch(() => ''), 160);
+    const allHeadings = [], allControls = [], textParts = [];
     for (const node of nodes) {
       if (node.ignored) continue;
       const role = node.role?.value, name = label(node);
-      if (role === 'heading' && name && headings.length < 16) headings.push(name);
-      if (roles.has(role) && node.backendDOMNodeId && controls.length < 32)
-        controls.push({role,label:name,ref:frame.loaderId + '.' + node.backendDOMNodeId});
-      else if (role === 'StaticText' && name && size < 1800) { text.push(name); size += name.length; }
+      if (role === 'heading' && name) allHeadings.push(name);
+      if (roles.has(role) && node.backendDOMNodeId) {
+        if (view === 'links' && role !== 'link') continue;
+        const props = node.properties || [];
+        const getProp = pName => props.find(p => p.name === pName)?.value?.value;
+        const isSecret = role === 'textbox' && (getProp('invalid') === 'password' || /password|passcode|otp|one-time/i.test(name));
+        const val = !isSecret && node.value?.value !== undefined ? cleanText(node.value.value, 120) : '';
+        const href = role === 'link' ? cleanText(getProp('url') || '', 240) : '';
+        const stateParts = [];
+        if (getProp('checked') === 'true' || getProp('checked') === true) stateParts.push('checked');
+        if (getProp('selected') === true) stateParts.push('selected');
+        if (getProp('expanded') === true) stateParts.push('expanded');
+        if (getProp('disabled') === true) stateParts.push('disabled');
+        const entry = {
+          role,
+          label: name,
+          ref: frame.loaderId + '.' + node.backendDOMNodeId,
+          ...(val ? { value: val } : {}),
+          ...(href && /^https?:\/\//i.test(href) ? { href } : {}),
+          ...(stateParts.length ? { state: stateParts.join(',') } : {}),
+        };
+        if (!query || `${role} ${name} ${val} ${href}`.toLowerCase().includes(query)) {
+          allControls.push(entry);
+        }
+      } else if (role === 'StaticText' && name) {
+        textParts.push(name);
+      }
     }
-    return result(true,{tab:action.tab,url,title,headings,text:text.join(' ').slice(0,1800),controls});
+    // Also collect ordinary visible text from child frames (e.g. email viewers / portals) when reading text.
+    if (view !== 'links' && page.frames().length > 1) {
+      for (const child of page.frames()) {
+        if (child === page.mainFrame()) continue;
+        try {
+          const childUrl = child.url();
+          if (childUrl && childUrl !== 'about:blank' && childUrl !== 'about:srcdoc') webURL(childUrl);
+          const snippet = await child.evaluate(() => {
+            if (document.querySelector('input[type="password"],input[autocomplete~="one-time-code"]')) return '';
+            return (document.body?.innerText || '').trim().slice(0, 8000);
+          }).catch(() => '');
+          if (snippet) textParts.push(cleanText(snippet, 8000));
+        } catch {}
+      }
+    }
+    const fullText = textParts.join(' ');
+    const headings = (query ? allHeadings.filter(h => h.toLowerCase().includes(query)) : allHeadings).slice(0, 64);
+    const controlPageSize = view === 'content' ? 40 : 200;
+    const controls = allControls.slice(offset, offset + controlPageSize);
+    const textLimit = view === 'content' ? 32000 : view === 'links' ? 0 : 12000;
+    let textOut = '';
+    if (textLimit > 0) {
+      if (query) {
+        const lowerFull = fullText.toLowerCase();
+        const snippets = [];
+        let pos = 0;
+        while (snippets.length < 25 && pos < lowerFull.length) {
+          const idx = lowerFull.indexOf(query, pos);
+          if (idx < 0) break;
+          const start = Math.max(0, idx - 160);
+          const end = Math.min(fullText.length, idx + query.length + 240);
+          snippets.push(fullText.slice(start, end));
+          pos = end;
+        }
+        textOut = snippets.length ? snippets.join(' … ').slice(0, textLimit) : fullText.slice(0, Math.min(2000, textLimit));
+      } else {
+        const textOffset = view === 'content' ? offset : 0;
+        textOut = fullText.slice(textOffset, textOffset + textLimit);
+      }
+    }
+    const payload = {
+      tab: action.tab,
+      url,
+      ...(action.url && action.url !== url ? { previousUrl: action.url } : {}),
+      title,
+      view,
+      ...(query ? { query } : {}),
+      headings,
+      ...(textLimit > 0 ? { text: textOut, totalTextLength: fullText.length, hasMoreText: (view === 'content' ? offset : 0) + textOut.length < fullText.length } : {}),
+      controls,
+      totalControls: allControls.length,
+      offset,
+      hasMoreControls: offset + controls.length < allControls.length,
+    };
+    return result(true, payload);
   }
   const [document,number] = String(action.ref).split('.');
-  if (document !== frame.loaderId || !/^[1-9]\d{0,9}$/.test(number)) return result(false,'The page changed. Read it again.');
+  if (document !== frame.loaderId || !/^[1-9]\d{0,9}$/.test(number)) return result(false,'The page changed (now at ' + url + '). Read it again.');
   const backendNodeId = Number(number);
   const {nodes} = await cdp.send('Accessibility.getPartialAXTree',{backendNodeId,fetchRelatives:false});
   const node = nodes.find(n=>n.backendDOMNodeId===backendNodeId);
-  if (!node || node.ignored || !roles.has(node.role?.value) || label(node)!==action.label)
-    return result(false,'The control changed.');
+  if (!node || node.ignored || !roles.has(node.role?.value) || label(node)!==cleanText(action.label, 160))
+    return result(false,'The control changed. Read the page again.');
   const {executionContextId} = await cdp.send('Page.createIsolatedWorld',{frameId:frame.id,worldName:'Kolmogor workspace actions'});
   const {object} = await cdp.send('DOM.resolveNode',{backendNodeId,executionContextId});
   if (action.tool === 'browser_click' || action.tool === 'browser_press')
@@ -754,21 +1033,43 @@ async function browserAction(context, action) {
     if (this.ownerDocument!==document || location.href!==expectedURL || !this.isConnected || !this.getClientRects().length ||
         this.matches(':disabled,[aria-disabled=true],[autocomplete~="one-time-code"],[autocomplete~="current-password"],[autocomplete~="new-password"]') ||
         this.closest('[inert]')) return 'Control unavailable';
+    if (this instanceof HTMLSelectElement) {
+      const opt = [...this.options].find(o => o.value === value || o.text.trim().toLowerCase() === value.trim().toLowerCase());
+      if (!opt) return 'Option not found in select';
+      this.focus();
+      this.value = opt.value;
+      this.dispatchEvent(new Event('input',{bubbles:true}));
+      this.dispatchEvent(new Event('change',{bubbles:true}));
+      return 'dispatched';
+    }
+    const inputTypes = ['text','email','url','tel','number','search','date','time','datetime-local','month','week'];
     const proto = this instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype :
-      this instanceof HTMLInputElement && ['text','email','url','tel','number','search'].includes(this.type) ? HTMLInputElement.prototype : null;
+      this instanceof HTMLInputElement && inputTypes.includes(this.type) ? HTMLInputElement.prototype : null;
     if (this.readOnly || (!proto && !this.isContentEditable)) return 'Field unavailable';
     this.focus();
-    if (proto) Object.getOwnPropertyDescriptor(proto,'value').set.call(this,value);
-    else this.textContent = value;
-    this.dispatchEvent(new Event('input',{bubbles:true}));
-    this.dispatchEvent(new Event('change',{bubbles:true}));
+    if (proto) {
+      Object.getOwnPropertyDescriptor(proto,'value').set.call(this,value);
+      this.dispatchEvent(new Event('input',{bubbles:true}));
+      this.dispatchEvent(new Event('change',{bubbles:true}));
+    } else {
+      const sel = window.getSelection();
+      const range = document.createRange();
+      range.selectNodeContents(this);
+      sel?.removeAllRanges();
+      sel?.addRange(range);
+      let inserted = false;
+      try { inserted = document.execCommand('insertText', false, value); } catch {}
+      if (!inserted) this.textContent = value;
+      this.dispatchEvent(new InputEvent('input',{bubbles:true,data:value,inputType:'insertText'}));
+      this.dispatchEvent(new Event('change',{bubbles:true}));
+    }
     return 'dispatched';
   }
   const observed = await cdp.send('Runtime.callFunctionOn',{objectId:object.objectId,functionDeclaration:fill.toString(),
-    arguments:[{value:action.text},{value:url}],returnByValue:true});
-  if (observed.exceptionDetails) throw Error('Action outcome unconfirmed');
-  if (observed.result.value !== 'dispatched') return result(false,observed.result.value);
-  return result(true,'Action dispatched to the observed control. The result is unverified.');
+    arguments:[{value:action.text},{value:frame.url}],returnByValue:true});
+  if (observed.exceptionDetails) return result(false,'Could not fill the control. Read the page again.');
+  if (observed.result?.value !== 'dispatched') return result(false,observed.result?.value || 'Control unavailable');
+  return result(true,'Filled the observed control.');
 }
 
 // The emulation belongs to this CDP session. Closing the human viewer
@@ -883,6 +1184,11 @@ if (!process.argv[1] && process.execArgv.includes('-e')) {
     const browser = await pw.chromium.connectOverCDP('http://127.0.0.1:9222');
     try { console.log(JSON.stringify(await browserAction(browser.contexts()[0],action))); }
     finally { await browser.close(); }
-  })().catch(() => {process.exitCode=1;});
+  })().catch(err => {
+    const msg = typeof err?.message === 'string' && err.message.trim()
+      ? err.message.replace(/[\r\n\u0000-\u001f]+/g, ' ').trim().slice(0, 240)
+      : 'Unexpected browser action error.';
+    console.log(JSON.stringify({ ok: false, output: msg }));
+  });
 }
 

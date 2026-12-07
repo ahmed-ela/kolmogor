@@ -23,15 +23,35 @@ function definitions({imessage, contacts, devRunner, macosRunner}) {
   }
   add('browser_tabs', {}, 'Tabs in workspace Chrome.');
   add('browser_open', {url:str}, 'Open a website in workspace Chrome.');
-  add('browser_read', {tab:str,url:str}, 'Current page, control references and available sign-in actions.');
+  add('browser_navigate', {tab:str,url:str}, 'Navigate an existing workspace Chrome tab to a new URL.');
+  add('browser_read', {
+    tab:str,
+    url:str,
+    query:str,
+    view:{type:'string',enum:['overview','content','all','links']},
+    offset:{type:'integer',minimum:0},
+  }, 'Read the current page, controls, headings, text, and available sign-in actions. Use query to search large pages (like Gmail/Calendar), view="content" for full readable text, and offset to paginate.', ['tab','url']);
   add('browser_click', target, 'Use the Chrome mouse to click an observed control.');
-  add('browser_fill', {...target,text:str}, 'Fill an observed editable control.');
-  add('browser_press', {...target,key:{enum:['Enter','Escape','Space','ArrowUp','ArrowDown','ArrowLeft','ArrowRight'],type:'string'}}, 'Use the Chrome keyboard on an observed control.');
+  add('browser_fill', {...target,text:str}, 'Fill an observed editable control (input, textarea, select, date/time, or contenteditable).');
+  add('browser_press', {...target,key:{enum:['Enter','Escape','Space','Tab','Backspace','ArrowUp','ArrowDown','ArrowLeft','ArrowRight'],type:'string'}}, 'Use the Chrome keyboard on an observed control.');
+  add('browser_scroll', {
+    tab:str,
+    url:str,
+    direction:{type:'string',enum:['up','down','top','bottom']},
+    amount:{type:'integer',minimum:1,maximum:20000},
+  }, 'Scroll the page or main scrollable pane to reveal more content or controls.', ['tab','url','direction']);
+  add('browser_wait', {
+    tab:str,
+    url:str,
+    text:str,
+    timeout_ms:{type:'integer',minimum:200,maximum:30000},
+  }, 'Wait for a page to finish loading or for specific visible text to appear.', ['tab','url']);
+  add('browser_close', {tab:str}, 'Close a workspace Chrome tab.');
   const coordinate = {type:'integer',minimum:0,maximum:4095};
   const point = {...ref,x:coordinate,y:coordinate};
   add('browser_screenshot',{tab:str,url:str},'See the current ordinary page as an image when a page read misses visual controls. Coordinates are viewport pixels from the top left.');
   add('browser_click_at',point,'Click a visible point from the last screenshot in this turn. Refresh the screenshot after an action.');
-  add('browser_press_at',{...point,key:{type:'string',enum:['Enter','Escape','Space','ArrowUp','ArrowDown','ArrowLeft','ArrowRight']}},'Press a navigation key on the focusable visual target at this screenshot point.');
+  add('browser_press_at',{...point,key:{type:'string',enum:['Enter','Escape','Space','Tab','Backspace','ArrowUp','ArrowDown','ArrowLeft','ArrowRight']}},'Press a navigation key on the focusable visual target at this screenshot point.');
   for (const name of ['browser_choose_account','browser_enter_identifier','browser_choose_method','browser_resume_sms','browser_resend_sms'])
     add(name, ref, 'Sign-in action offered by the current browser read.');
   if (imessage) {
@@ -70,7 +90,7 @@ async function serve(dir) {
               return field.type==='integer' ? Number.isSafeInteger(value) && value>=field.minimum && (field.maximum===undefined || value<=field.maximum) :
                 typeof value==='string' && (!field.enum || field.enum.includes(value));
             }) ||
-            Buffer.byteLength(JSON.stringify(args))>24576) {
+            Buffer.byteLength(JSON.stringify(args))>131072) {
           error={code:-32602,message:'Invalid tool arguments.'}; break;
         }
         try {

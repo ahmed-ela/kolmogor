@@ -371,7 +371,7 @@ def chat_reply(ns, turn, on_delta, peer=None):
     if "prompt" in turn and (not isinstance(prompt, str) or not prompt.strip() or len(prompt.encode()) > 262144):
         raise ValueError("Invalid chat message.")
     context = turn.get("context")
-    if "context" in turn and (not isinstance(context, str) or len(context.encode()) > 32768 or thread is not None):
+    if "context" in turn and (not isinstance(context, str) or len(context.encode()) > 131072 or thread is not None):
         raise ValueError("Invalid chat context.")
     if "toolResult" in turn:
         receipt = turn["toolResult"]
@@ -418,7 +418,7 @@ def chat_reply(ns, turn, on_delta, peer=None):
         if "image" in receipt:
             image = receipt.pop("image")
             if (receipt["tool"] != "browser_screenshot" or not receipt["ok"] or
-                    not isinstance(image, str) or len(image) > 56000 or not re.fullmatch(r"/9j/[A-Za-z0-9+/]*={0,2}", image)):
+                    not isinstance(image, str) or len(image) > 500000 or not re.fullmatch(r"/9j/[A-Za-z0-9+/]*={0,2}", image)):
                 raise ValueError("Invalid screenshot receipt.")
             turn["image"] = image
         turn["prompt"] = json.dumps({"toolResult": receipt}, ensure_ascii=False)
@@ -666,8 +666,10 @@ class Handler(socketserver.StreamRequestHandler):
         except ValueError as exc:
             # Only known, user-safe messages may cross this boundary.
             message = str(exc) if type(exc) is ValueError and str(exc) in SAFE_ERRORS else "Invalid workspace request."
+            print(f"[broker] ValueError ({msg.get('action') if 'msg' in locals() and isinstance(msg, dict) else 'unknown'}): {exc}", file=sys.stderr, flush=True)
             self.wfile.write(json.dumps({"error": message}).encode() + b"\n")
-        except (OSError, subprocess.SubprocessError, TypeError, AttributeError):
+        except (OSError, subprocess.SubprocessError, TypeError, AttributeError) as exc:
+            print(f"[broker] {type(exc).__name__} ({msg.get('action') if 'msg' in locals() and isinstance(msg, dict) else 'unknown'}): {exc}", file=sys.stderr, flush=True)
             self.wfile.write(b'{"error":"The workspace service is unavailable."}\n')
 
 

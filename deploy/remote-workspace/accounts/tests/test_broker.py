@@ -296,3 +296,45 @@ class BrokerTests(unittest.TestCase):
             self.assertTrue(fake_wait.kill.called)
         finally:
             a.close()
+
+    def test_browser_tools_allow_navigation_and_return_structured_failure_on_timeout_or_exit(self):
+        ns = "kolmogor-ws-u-" + "5" * 40
+        for tool_name, payload in (
+            ("browser_navigate", {"tool": "browser_navigate", "tab": "A" * 32, "url": "https://calendar.google.com"}),
+            ("browser_scroll", {"tool": "browser_scroll", "tab": "A" * 32, "url": "https://mail.google.com", "direction": "down"}),
+            ("browser_wait", {"tool": "browser_wait", "tab": "A" * 32, "url": "https://mail.google.com", "text": "medical"}),
+            ("browser_close", {"tool": "browser_close", "tab": "A" * 32}),
+        ):
+            ok_proc = MagicMock(returncode=0, stdout=broker.json.dumps({"ok": True, "output": f"{tool_name}-ok"}), stderr="")
+            with patch.object(broker.tool_runner.subprocess, "run", return_value=ok_proc):
+                res = broker.tool_runner.execute(
+                    ns, payload, kubectl=broker.kubectl, run=broker.run, container=broker.container, status=lambda: {"providers": {}}
+                )
+            self.assertEqual(res, {"ok": True, "output": f"{tool_name}-ok"})
+
+        # Timeout returns structured {ok: False, output: ...} instead of raising CalledProcessError/TimeoutExpired.
+        with patch.object(broker.tool_runner.subprocess, "run", side_effect=broker.subprocess.TimeoutExpired(cmd=["kubectl"], timeout=90)):
+            res = broker.tool_runner.execute(
+                ns,
+                {"tool": "browser_open", "url": "https://mail.google.com"},
+                kubectl=broker.kubectl,
+                run=broker.run,
+                container=broker.container,
+                status=lambda: {"providers": {}},
+            )
+        self.assertEqual(res["ok"], False)
+        self.assertIn("timed out", res["output"])
+
+        # Non-zero exit without JSON stdout also returns structured failure receipt.
+        fail_proc = MagicMock(returncode=1, stdout="", stderr="CDP connection refused\n")
+        with patch.object(broker.tool_runner.subprocess, "run", return_value=fail_proc):
+            res = broker.tool_runner.execute(
+                ns,
+                {"tool": "browser_read", "tab": "A" * 32, "url": "https://mail.google.com"},
+                kubectl=broker.kubectl,
+                run=broker.run,
+                container=broker.container,
+                status=lambda: {"providers": {}},
+            )
+        self.assertEqual(res["ok"], False)
+        self.assertIn("CDP connection refused", res["output"])

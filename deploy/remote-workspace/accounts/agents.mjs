@@ -521,6 +521,26 @@ export class WorkspaceAgents {
       onBeforeDrain: (owner) => {
         this.retireStaleMacMirrors(owner);
       },
+      resolveChatId: (owner, rawChatId) => {
+        const chatRow = this.resolveChat(owner, rawChatId);
+        return chatRow?.id ?? rawChatId;
+      },
+      onTurnPauseRequested: (owner, chatId, info) => {
+        const agentId = this.agentIdForChat(owner, chatId);
+        const now = Date.now();
+        this.hub.publish(owner, 'turn_pause_requested', {
+          agentId,
+          chatId,
+          request: info.request,
+          originClientId: info.clientId ?? null,
+          payload: {
+            request: info.request,
+            source: info.source || 'server',
+            pauseRequested: true,
+            updatedAt: now,
+          },
+        });
+      },
       getInstructions: (owner, chatId) => {
         const row = this.db
           .prepare(
@@ -915,7 +935,7 @@ export class WorkspaceAgents {
         .get(owner, activeRow.id);
       const workingTurn = this.db
         .prepare(
-          `SELECT request, source, started_at AS startedAt FROM workspace_turns WHERE owner=? AND chat=? AND state='working' ORDER BY seq DESC LIMIT 1`,
+          `SELECT request, source, pause_requested AS pauseRequested, started_at AS startedAt FROM workspace_turns WHERE owner=? AND chat=? AND state='working' ORDER BY seq DESC LIMIT 1`,
         )
         .get(owner, activeRow.id);
       const turnsPage = includeTurns ? this.loadTurns(owner, activeRow.id, 30) : null;
@@ -937,6 +957,7 @@ export class WorkspaceAgents {
         working: Boolean(workingTurn),
         workingRequest: workingTurn?.request ?? null,
         workingSource: workingTurn?.source ?? null,
+        workingPauseRequested: Boolean(workingTurn?.pauseRequested),
         workingStartedAt: typeof workingTurn?.startedAt === 'number' && workingTurn.startedAt > 0 ? workingTurn.startedAt : null,
         lastPrompt: latestTurn?.prompt ?? null,
         lastReply: latestTurn?.reply ?? null,
@@ -1858,7 +1879,7 @@ export class WorkspaceAgents {
     const chatRow = this.resolveChat(owner, chatInput);
     const canonicalChatId = chatRow ? chatRow.id : chatInput;
     const turn = this.db
-      .prepare('SELECT seq, chat, prompt, reply, error, state, model, requested_model AS requestedModel, source, started_at AS startedAt, worked_for_seconds AS workedForSeconds, activity_json AS activityJson FROM workspace_turns WHERE owner=? AND chat=? AND request=?')
+      .prepare('SELECT seq, chat, prompt, reply, error, state, pause_requested AS pauseRequested, model, requested_model AS requestedModel, source, started_at AS startedAt, worked_for_seconds AS workedForSeconds, activity_json AS activityJson FROM workspace_turns WHERE owner=? AND chat=? AND request=?')
       .get(owner, canonicalChatId, request);
     if (!turn) throw new ChatError(404, 'Mirrored turn not found.');
 
@@ -1941,6 +1962,7 @@ export class WorkspaceAgents {
     }
 
     const finalReply = reply !== undefined ? reply : (this.chats.live.get(canonicalChatId)?.text || turn.reply || null);
+    const effectivePauseRequested = Boolean(turn.pauseRequested || payload.pauseRequested === true);
     const workedForSeconds =
       normalizeWorkedForSeconds(payload.workedForSeconds) ??
       normalizeWorkedForSeconds(turn.workedForSeconds) ??
@@ -1951,14 +1973,14 @@ export class WorkspaceAgents {
       this.db
         .prepare(
           `UPDATE workspace_turns
-           SET reply=?, error=?, state=?, model=coalesce(?, model),
+           SET reply=?, error=?, state=?, pause_requested=?, model=coalesce(?, model),
                started_at=coalesce(started_at, ?),
                worked_for_seconds=?,
                activity_json=?,
                updated_at=?
            WHERE owner=? AND chat=? AND request=?`,
         )
-        .run(finalReply, errorText, state, model, startedAt, workedForSeconds, nextActivityJson, now, owner, canonicalChatId, request);
+        .run(finalReply, errorText, state, effectivePauseRequested ? 1 : 0, model, startedAt, workedForSeconds, nextActivityJson, now, owner, canonicalChatId, request);
       this.db
         .prepare('UPDATE workspace_chats SET provider_thread=NULL, thread_provider=NULL, updated=? WHERE owner=? AND id=?')
         .run(nextAct, owner, canonicalChatId);
@@ -1979,6 +2001,7 @@ export class WorkspaceAgents {
     }
 
     const turnImages = this.chats.imagesForTurn(owner, request);
+    const publishedState = state === 'interrupted' && effectivePauseRequested && !errorText ? 'paused' : state;
     const syncSeq = this.hub.publish(owner, 'turn_settled', {
       agentId,
       chatId: canonicalChatId,
@@ -1991,7 +2014,8 @@ export class WorkspaceAgents {
         ...(turnImages.length ? { images: turnImages } : {}),
         reply: finalReply,
         error: errorText,
-        state,
+        state: publishedState,
+        pauseRequested: effectivePauseRequested,
         model: model ?? turn.model ?? null,
         requestedModel: turn.requestedModel ?? null,
         source: turn.source || 'mac',
@@ -2003,6 +2027,16 @@ export class WorkspaceAgents {
     });
     this.chats.drain(owner);
     return { ok: true, agentId, chatId: canonicalChatId, request, syncSeq };
+  }
+
+  pauseTurn(owner, rawAgentId, rawChatId, rawRequest, clientId = null) {
+    const agentId = normalizeUUID(rawAgentId);
+    const request = normalizeUUID(rawRequest);
+    if (!agentId || !request) throw new ChatError(404, 'Chat turn not found.');
+    const chat = this.resolveChat(owner, rawChatId);
+    if (!chat || (chat.agentId && chat.agentId !== agentId)) throw new ChatError(404, 'Conversation not found.');
+    const result = this.chats.pause(owner, chat.id, request, { clientId });
+    return { ...result, agentId, chatId: chat.id, request, syncSeq: this.hub.latestSeq(owner) };
   }
 
   backfillTurns(owner, rawAgentId, rawChatId, payload, clientId = null) {
@@ -2246,6 +2280,14 @@ export async function agentRoute({ agents, workspace, req, res, url, json, autho
     const data = await readJSON(req, maxMirrorPayloadBytes, 'Mirrored turn too large.', 'Invalid mirrored turn.');
     const clientId = normalizeClientID(data.clientId) ?? headerClientId;
     return json(200, agents.mirrorTurnUpdate(workspace, mirrorPatch[1], mirrorPatch[2], mirrorPatch[3], data, clientId));
+  }
+
+  const pauseTurn = /^\/api\/agents\/([a-f0-9-]+)\/chats\/([a-f0-9-]+)\/turns\/([a-f0-9-]+)\/pause$/i.exec(url.pathname);
+  if (pauseTurn) {
+    if (req.method !== 'POST') throw new ChatError(405, 'Unsupported agent action.');
+    const data = await readJSON(req, 4096, 'Pause payload too large.', 'Invalid pause payload.');
+    const clientId = normalizeClientID(data.clientId) ?? headerClientId;
+    return json(200, agents.pauseTurn(workspace, pauseTurn[1], pauseTurn[2], pauseTurn[3], clientId));
   }
 
   const mirrorStart = /^\/api\/agents\/([a-f0-9-]+)\/chats\/([a-f0-9-]+)\/turns\/mirror$/i.exec(url.pathname);

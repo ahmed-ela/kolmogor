@@ -217,11 +217,32 @@ def execute(ns, action, *, kubectl, run, container, status, peer=None):
     if tool == 'connections' and set(action) == {'tool'}:
         return {'ok':True,'output':json.dumps(status()['providers'])}
     if tool not in (
-        'browser_tabs', 'browser_open', 'browser_read', 'browser_click', 'browser_fill', 'browser_press',
+        'browser_tabs', 'browser_open', 'browser_navigate', 'browser_read', 'browser_click',
+        'browser_fill', 'browser_press', 'browser_scroll', 'browser_wait', 'browser_close',
         'browser_screenshot', 'browser_click_at', 'browser_press_at', 'browser_choose_account',
         'browser_enter_identifier', 'browser_choose_method', 'browser_resume_sms', 'browser_resend_sms',
     ):
         raise ValueError('Unknown workspace tool.')
-    result = run(container(ns,'chrome','node','-e',BROWSER_RUNNER,interactive=True),data=json.dumps(action),timeout=25)
-    return json.loads(result.stdout)
+    timeout = 90 if tool in ('browser_open', 'browser_navigate', 'browser_wait') else 60
+    cmd = container(ns, 'chrome', 'node', '-e', BROWSER_RUNNER, interactive=True)
+    try:
+        proc = subprocess.run(cmd, input=json.dumps(action), text=True, capture_output=True, check=False, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return {'ok': False, 'output': f"Browser action '{tool}' timed out after {timeout}s. Read the tab to check its current state."}
+    stdout = (proc.stdout or '').strip()
+    if stdout:
+        try:
+            parsed = json.loads(stdout.splitlines()[-1])
+            if isinstance(parsed, dict) and isinstance(parsed.get('ok'), bool) and isinstance(parsed.get('output'), str):
+                return parsed
+        except ValueError:
+            pass
+    stderr_snippet = (proc.stderr or '').strip().splitlines()[-1][:240] if (proc.stderr or '').strip() else ''
+    if stderr_snippet:
+        import sys
+        print(f"[tool_runner] {tool} exit={proc.returncode}: {stderr_snippet}", file=sys.stderr, flush=True)
+    return {
+        'ok': False,
+        'output': f"Browser action '{tool}' failed (exit {proc.returncode})" + (f": {stderr_snippet}" if stderr_snippet else ". Check the tab or retry."),
+    }
 
