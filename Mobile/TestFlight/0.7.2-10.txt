@@ -1,0 +1,1 @@
+Tap anywhere on the Up next bar to show or hide queued messages. Pause and Start queued still work independently.
