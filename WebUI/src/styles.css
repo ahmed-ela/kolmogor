@@ -393,13 +393,17 @@ pre { max-height: 240px; margin: 0; padding: 12px; overflow: auto; border: 1px s
 .queue-header { display: flex; min-height: 38px; align-items: center; justify-content: space-between; gap: 12px; padding: 7px 9px 7px 13px; border-bottom: 1px solid var(--border); }
 .queue-header > div { display: flex; flex: 1; min-width: 0; align-items: center; gap: 7px; }
 .prompt-queue:not(:has(.queue-warning)) .queue-header:has(.queue-disclosure[aria-expanded="false"]) { border-bottom-color: transparent; }
-.queue-disclosure { display: grid; place-items: center; flex: none; width: 28px; height: 26px; padding: 0; border: 0; border-radius: 5px; background: transparent; color: var(--text-secondary); }
-.queue-disclosure:is(:hover, :focus-visible) { background: var(--surface-hover); color: var(--text); }
-.queue-disclosure:focus-visible { outline: 2px solid var(--focus); }
+.queue-header { position: relative; isolation: isolate; }
+.queue-disclosure { display: grid; place-items: center; flex: none; width: 28px; height: 26px; padding: 0; border: 0; background: transparent; color: var(--text-secondary); cursor: pointer; }
+/* Extend the native button's hit area to the header without nesting controls. */
+.queue-disclosure::after { content: ""; position: absolute; inset: 0; }
+.queue-header:has(.queue-disclosure:is(:hover, :focus-visible)) { background: var(--surface-hover); }
+.queue-disclosure:focus-visible { outline: none; }
+.queue-disclosure:focus-visible::after { outline: 2px solid var(--focus); outline-offset: -2px; }
 .queue-disclosure[aria-expanded="true"] .icon { transform: rotate(90deg); }
 .queue-header strong { font-size: 11px; font-weight: 500; }
 .queue-header > div > span { color: var(--text-tertiary); font-size: 10px; font-variant-numeric: tabular-nums; }
-.queue-resume-button, .queue-review-button { flex: 0 0 auto; }
+.queue-resume-button, .queue-review-button { flex: 0 0 auto; position: relative; z-index: 1; }
 .queue-warning { display: flex; align-items: flex-start; gap: 7px; padding: 8px 12px; border-bottom: 1px solid color-mix(in srgb, var(--orange) 22%, var(--border)); background: color-mix(in srgb, var(--orange) 7%, transparent); color: var(--orange); font-size: 10px; line-height: 1.5; }
 .queue-warning > .icon { margin-top: 1px; }
 .queue-list { max-height: 228px; overflow-y: auto; }
