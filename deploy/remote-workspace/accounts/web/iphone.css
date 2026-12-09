@@ -122,6 +122,8 @@
   .dictation-label { color: var(--muted-foreground); }
   .dictation-cancel { min-height: 36px; min-width: 36px; width: 36px; height: 36px; }
   .prompt-queue > .queue-header, .prompt-queue > .queue-banner, .prompt-queue > .queue-list { background: var(--muted); border-color: var(--border); }
+  .queue-header .queue-disclosure { position: static; overflow: visible; }
+  .prompt-queue > .queue-header:has(.queue-disclosure:is(:hover, :focus-visible)) { background: var(--accent); }
   .queue-count, .queue-pill { background: var(--secondary); color: var(--foreground); }
   .queue-action-btn, .queue-mini-btn { min-height: 36px; background: var(--background); border-color: var(--border); color: var(--foreground); }
   .queue-disclosure, .queue-icon-btn { min-height: 36px; min-width: 36px; width: 36px; height: 36px; color: var(--muted-foreground); }

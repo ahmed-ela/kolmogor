@@ -239,6 +239,8 @@ a, .text-button { color: var(--accent); }
   display: grid;
 }
 .queue-header {
+  position: relative;
+  isolation: isolate;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -275,6 +277,8 @@ a, .text-button { color: var(--accent); }
   gap: 6px;
 }
 .queue-action-btn {
+  position: relative;
+  z-index: 1;
   min-height: 34px;
   min-width: auto;
   padding: 4px 10px;
@@ -292,6 +296,10 @@ a, .text-button { color: var(--accent); }
   color: var(--secondary);
 }
 .queue-disclosure svg { width: 17px; height: 17px; }
+.queue-header .queue-disclosure { position: static; cursor: pointer; }
+.queue-disclosure::after { content: ""; position: absolute; inset: 0; border-radius: inherit; }
+.prompt-queue > .queue-header:has(.queue-disclosure:is(:hover, :focus-visible)) { background: var(--tint); }
+.queue-disclosure:focus-visible::after { outline: 2px solid var(--accent); outline-offset: -2px; }
 .queue-banner {
   padding: 6px 12px;
   font-size: .82rem;
