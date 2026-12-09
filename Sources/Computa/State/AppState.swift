@@ -1659,10 +1659,12 @@ final class AppState {
 
     func selectSidebarChat(_ id: String) {
         guard !approvalGateBlocksInteraction, presentedSheet == nil, !isShuttingDown else { return }
-        if let owner = workspaceWindows.owner(of: .agent(id)), owner !== workspaceTabs {
-            windowHosting.bringForward(owner)
-            workspaceWindows.withWindow(owner) { selectTask(id) }
-            return
+        let destination = workspaceTabs
+        let tab = WorkspaceTabID.agent(id)
+        if let owner = workspaceWindows.owner(of: tab), owner !== destination {
+            // The sidebar selects here. Keep one owner for the tab, but don't
+            // reinterpret the click as a request to focus its previous window.
+            guard transferTabs([tab], from: owner, to: destination) else { return }
         }
         if tasks.contains(where: { $0.id == id }) { selectTask(id); return }
         if waitingForWorkspaceHistory && workspaceTabs.order.contains(.agent(id)) {

@@ -944,6 +944,22 @@ final class WorkspaceWindowTests: XCTestCase {
         XCTAssertTrue(other.order.isEmpty)
     }
 
+    func testAgentSidebarClickUsesOriginatingWindowWhenAnotherWindowOwnsTab() throws {
+        let prefs = isolatedTestPreferences()
+        let session = EmbeddedBrowserSession(persistent: false, defaults: prefs)
+        defer { session.shutdown() }
+        let agent = AgentTask(id: "agent", title: "Agent", summary: "", status: .completed, workspace: "", model: "local")
+        let state = AppState(tasks: [agent], preferences: prefs, browserSession: session)
+        let owner = state.workspaceWindows.primary
+        state.selectTask(agent.id)
+        let clicked = state.workspaceWindows.createTemporary()
+        // The bridge scopes the click even if the global focused window is stale.
+        state.workspaceWindows.withWindow(clicked) { state.selectSidebarChat(agent.id) }
+        XCTAssertEqual(clicked.selectedTaskID, agent.id)
+        XCTAssertTrue(state.workspaceWindows.owner(of: .agent(agent.id)) === clicked)
+        XCTAssertFalse(owner.order.contains(.agent(agent.id)))
+    }
+
     func testAgentSelectionAndActivityPreserveManualRailOrderAcrossRelaunch() throws {
         let prefs = isolatedTestPreferences()
         let session = EmbeddedBrowserSession(persistent: false, defaults: prefs)
