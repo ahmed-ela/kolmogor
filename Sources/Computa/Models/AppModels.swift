@@ -258,10 +258,13 @@ struct QueuedPrompt: Identifiable, Equatable, Codable, Sendable {
     var error: String?
     /// Nil remains conservative for older snapshots and uncertain acknowledgements.
     var deliveryUncertain: Bool?
+    /// Optional remote model identifier captured when queued from another device.
+    var model: String? = nil
 
-    init(id: String = UUID().uuidString, text: String) {
+    init(id: String = UUID().uuidString, text: String, model: String? = nil) {
         self.id = id
         self.text = text
+        self.model = model
     }
 }
 

@@ -670,6 +670,7 @@ final class RemoteAgentSyncTests: XCTestCase {
         private let history: WorkspaceHistory
         private let savedByID: [String: AgentTask]
         private var _interruptedTaskIDs: [AgentTask.ID] = []
+        private var _submissions: [(prompt: String, taskID: AgentTask.ID, modelID: String)] = []
 
         init(history: WorkspaceHistory, savedByID: [String: AgentTask]) {
             self.history = history
@@ -677,6 +678,7 @@ final class RemoteAgentSyncTests: XCTestCase {
         }
 
         var interruptedTaskIDs: [AgentTask.ID] { _interruptedTaskIDs }
+        var submissions: [(prompt: String, taskID: AgentTask.ID, modelID: String)] { _submissions }
 
         nonisolated func events() -> AsyncStream<AgentRuntimeEvent> { stream.stream }
         func loadTasks() async throws -> [AgentTask] { history.tasks }
@@ -687,7 +689,9 @@ final class RemoteAgentSyncTests: XCTestCase {
             }
             return task
         }
-        func submit(prompt _: String, toTaskID _: AgentTask.ID, modelID _: String) async throws {}
+        func submit(prompt: String, toTaskID taskID: AgentTask.ID, modelID: String) async throws {
+            _submissions.append((prompt: prompt, taskID: taskID, modelID: modelID))
+        }
         func interrupt(taskID: AgentTask.ID) async throws {
             _interruptedTaskIDs.append(taskID)
         }
@@ -1647,5 +1651,263 @@ final class RemoteAgentSyncTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(80))
         let interruptedAfterMac = await runtime.interruptedTaskIDs
         XCTAssertEqual(interruptedAfterMac, [chatID])
+    }
+
+    @MainActor
+    func testMacMirrorStreamsTailActivityPastThirtyToolsHeartbeatsAndIgnoresStaleServerRetire() async throws {
+        let agentID = UUID().uuidString.lowercased()
+        let chatID = UUID().uuidString.lowercased()
+        let macReqID = UUID().uuidString.lowercased()
+        let nowMs = Int64(Date.now.timeIntervalSince1970 * 1000)
+
+        let transport = MockAgentSyncTransport()
+        let task = AgentTask(
+            id: chatID,
+            runtimeThreadID: chatID,
+            title: "Long turn",
+            summary: "Run 35 tools",
+            status: .running,
+            updatedAt: .now,
+            workspace: "/tmp/test",
+            model: LocalModelCatalog.defaultModelID,
+            entries: [TimelineEntry(id: "user-1", kind: .user, title: "You", body: "Run 35 tools")]
+        )
+        let state = AppState(
+            tasks: [task],
+            runtime: nil,
+            preferences: makePreferences(),
+            agentSyncTransport: transport,
+            syncedAgentLocalStore: makeTempStore(),
+            workspaceAccount: makeTestAccountController()
+        )
+        state.remoteMirrorHeartbeatInterval = .milliseconds(60)
+        state.workspaceTabs.open(.agent(chatID))
+        state.workspaceTabs.setAgent(SavedWorkspace.Agent(id: try XCTUnwrap(UUID(uuidString: agentID)), name: "Long turn"), for: task)
+
+        state.activeTurnTaskIDs.insert(chatID)
+        state.mirrorLocalTurnStarted(taskID: chatID, requestID: macReqID, prompt: "Run 35 tools", model: task.model)
+
+        // 1. Add 35 tool calls; buildSyncedActivityItems must track the LAST 30 so tool #35 streams cleanly
+        for i in 1...35 {
+            state.tasks[0].entries.append(TimelineEntry(
+                id: "tool-\(i)",
+                kind: .tool,
+                title: "Command \(i)",
+                body: "cmd \(i)",
+                toolEvent: ToolEvent(name: "commandExecution", summary: "cmd \(i)", status: .succeeded, input: "echo \(i)", output: nil)
+            ))
+        }
+        state.mirrorLocalTurnActivity(taskID: chatID)
+        try await Task.sleep(for: .milliseconds(320))
+        let activityUpdates = transport.mirrorUpdates.compactMap(\.activity)
+        let latestActivity = try XCTUnwrap(activityUpdates.last)
+        XCTAssertEqual(latestActivity.count, 30)
+        XCTAssertEqual(latestActivity.first?.id, "tool-6")
+        XCTAssertEqual(latestActivity.last?.id, "tool-35")
+
+        // 2. Periodic heartbeat fires during quiet periods
+        let updatesBeforeHeartbeat = transport.mirrorUpdates.count
+        try await Task.sleep(for: .milliseconds(140))
+        XCTAssertGreaterThan(transport.mirrorUpdates.count, updatesBeforeHeartbeat)
+
+        // 3. Server stale-mirror retirement (turn_settled interrupted) must NOT pollute active Mac turn or mark context handoff, and must push revival heartbeat
+        let updatesBeforeStale = transport.mirrorUpdates.count
+        state.handleRemoteSyncFrame(.event(RemoteAgentSyncEvent(
+            seq: 88,
+            kind: "turn_settled",
+            agentId: agentID,
+            chatId: chatID,
+            request: macReqID,
+            originClientId: nil,
+            payload: .turnSettled(
+                seq: 1,
+                request: macReqID,
+                prompt: "Run 35 tools",
+                reply: nil,
+                error: "Mac disconnected before finishing this reply.",
+                state: "interrupted",
+                model: nil,
+                source: "mac",
+                startedAt: nowMs,
+                workedForSeconds: 180,
+                activity: nil,
+                images: nil
+            )
+        )))
+        try await Task.sleep(for: .milliseconds(60))
+        XCTAssertEqual(state.tasks[0].status, .running)
+        XCTAssertFalse(state.tasks[0].entries.contains { $0.body.contains("Mac disconnected") })
+        XCTAssertFalse(state.remoteSyncNeedsContextHandoff.contains(chatID))
+        XCTAssertGreaterThan(transport.mirrorUpdates.count, updatesBeforeStale)
+        XCTAssertEqual(transport.mirrorUpdates.last?.state, "working")
+
+        // Clean up heartbeat task
+        state.mirrorLocalTurnFinished(taskID: chatID, status: .completed)
+    }
+
+    @MainActor
+    func testRemoteMidTurnModelSwitchAndQueueStaySerializedAndApplySwitchedModelOnDrain() async throws {
+        let agentID = UUID().uuidString.lowercased()
+        let chatID = UUID().uuidString.lowercased()
+        let nowMs = Int64(Date.now.timeIntervalSince1970 * 1000)
+
+        let transport = MockAgentSyncTransport()
+        let initialModel = LocalModelCatalog.defaultModelID
+        let task = AgentTask(
+            id: chatID,
+            runtimeThreadID: chatID,
+            title: "Busy chat",
+            summary: "Turn 1",
+            status: .running,
+            updatedAt: .now,
+            workspace: "/tmp/test",
+            model: initialModel,
+            entries: [TimelineEntry(kind: .user, title: "You", body: "Turn 1")]
+        )
+        let runtime = HistoryBackfillRuntime(
+            history: WorkspaceHistory(tasks: [task]),
+            savedByID: [:]
+        )
+        let state = AppState(
+            tasks: [task],
+            runtime: runtime,
+            preferences: makePreferences(),
+            agentSyncTransport: transport,
+            syncedAgentLocalStore: makeTempStore(),
+            workspaceAccount: makeTestAccountController()
+        )
+        state.connectionState = .connected(provider: runtime.providerName)
+        state.workspaceTabs.open(.agent(chatID))
+        state.workspaceTabs.setAgent(SavedWorkspace.Agent(id: try XCTUnwrap(UUID(uuidString: agentID)), name: "Busy chat"), for: task)
+
+        let alternateModel = try XCTUnwrap(
+            state.modelOptions.first { $0.id == "lmstudio-community/Qwen3.5-9B-MLX-4bit" }
+        )
+
+        // 1. While Mac turn 1 is actively running, Mobile switches model AND queues a follow-up with the new model
+        state.activeTurnTaskIDs.insert(chatID)
+        let switchedAgent = RemoteSyncedAgent(
+            id: agentID,
+            name: "Busy chat",
+            instructions: "",
+            avatarDataUrl: nil,
+            activeChatId: chatID,
+            activeChatAlias: nil,
+            model: alternateModel.id,
+            deleted: false,
+            createdAt: nowMs,
+            updatedAt: nowMs + 1000,
+            activeChat: RemoteSyncedConversationSummary(
+                id: chatID,
+                aliasId: nil,
+                title: "Busy chat",
+                model: alternateModel.id,
+                updated: 2,
+                createdAt: nowMs,
+                turnCount: 1,
+                working: true,
+                workingRequest: UUID().uuidString.lowercased(),
+                workingSource: "mac",
+                lastPrompt: "Turn 1",
+                lastReply: nil,
+                turns: nil,
+                next: nil,
+                queuedCount: 0,
+                workingStartedAt: nowMs
+            ),
+            history: []
+        )
+        state.handleRemoteSyncFrame(.event(RemoteAgentSyncEvent(
+            seq: 90,
+            kind: "agent_upserted",
+            agentId: agentID,
+            chatId: chatID,
+            request: nil,
+            originClientId: "web-phone-1",
+            payload: .agentUpserted(switchedAgent)
+        )))
+        // Current running turn must keep initialModel until it completes
+        XCTAssertEqual(state.tasks[0].model, initialModel)
+
+        state.handleRemoteSyncFrame(.event(RemoteAgentSyncEvent(
+            seq: 91,
+            kind: "queue_updated",
+            agentId: agentID,
+            chatId: chatID,
+            request: nil,
+            originClientId: "web-phone-1",
+            payload: .queueUpdated(
+                chatId: chatID,
+                queueKey: chatID,
+                paused: false,
+                updatedAtMs: nowMs + 2000,
+                items: [RemoteSyncedQueueItem(
+                    id: "q-mobile-switch",
+                    text: "Run on switched model",
+                    status: "queued",
+                    error: nil,
+                    deliveryUncertain: false,
+                    model: alternateModel.id
+                )]
+            )
+        )))
+        XCTAssertEqual(state.queuedPrompts[chatID]?.first?.model, alternateModel.id)
+        let submissionsWhileBusy = await runtime.submissions
+        XCTAssertTrue(submissionsWhileBusy.isEmpty, "Queued message must wait until Mac turn 1 finishes")
+
+        // 2. Mac turn 1 completes -> Mac drains the queued message on alternateModel!
+        state.apply(.taskStatusChanged(taskID: chatID, status: .completed))
+        try await Task.sleep(for: .milliseconds(120))
+        let submissionsAfterDone = await runtime.submissions
+        XCTAssertEqual(submissionsAfterDone.count, 1)
+        XCTAssertEqual(submissionsAfterDone.first?.modelID, alternateModel.id)
+        XCTAssertTrue(submissionsAfterDone.first?.prompt.contains("Run on switched model") == true)
+        XCTAssertEqual(state.tasks[0].model, alternateModel.id)
+
+        // 3. agent_upserted with activeChat.working == true marks an idle local task as running even if turn_started was missed
+        state.apply(.taskStatusChanged(taskID: chatID, status: .completed))
+        XCTAssertFalse(state.isBusy(taskID: chatID))
+        let remoteWorkingAgent = RemoteSyncedAgent(
+            id: agentID,
+            name: "Busy chat",
+            instructions: "",
+            avatarDataUrl: nil,
+            activeChatId: chatID,
+            activeChatAlias: nil,
+            model: initialModel,
+            deleted: false,
+            createdAt: nowMs,
+            updatedAt: nowMs + 3000,
+            activeChat: RemoteSyncedConversationSummary(
+                id: chatID,
+                aliasId: nil,
+                title: "Busy chat",
+                model: initialModel,
+                updated: 3,
+                createdAt: nowMs,
+                turnCount: 2,
+                working: true,
+                workingRequest: UUID().uuidString.lowercased(),
+                workingSource: "phone",
+                lastPrompt: "Phone turn",
+                lastReply: nil,
+                turns: nil,
+                next: nil,
+                queuedCount: 0,
+                workingStartedAt: nowMs + 3000
+            ),
+            history: []
+        )
+        state.handleRemoteSyncFrame(.event(RemoteAgentSyncEvent(
+            seq: 92,
+            kind: "agent_upserted",
+            agentId: agentID,
+            chatId: chatID,
+            request: nil,
+            originClientId: "web-phone-1",
+            payload: .agentUpserted(remoteWorkingAgent)
+        )))
+        XCTAssertTrue(state.isBusy(taskID: chatID))
+        XCTAssertFalse(state.canChangeModel(for: chatID))
     }
 }

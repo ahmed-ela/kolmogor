@@ -10,10 +10,12 @@ extension AppState {
         let prompt: String
         var model: String
         var startedAt: Date = .now
+        var createdAt: ContinuousClock.Instant = .now
         var latestReply: String = ""
         var lastActivitySignature: String = ""
         var lastStreamPush: ContinuousClock.Instant?
         var pendingDeltaTask: Task<Void, Never>?
+        var heartbeatTask: Task<Void, Never>?
     }
 
     static let remoteSyncLog = Logger(subsystem: "com.ahmedelamin.LocalCodex", category: "RemoteAgentSync")
@@ -93,8 +95,12 @@ extension AppState {
         syncedRemoteProfileAgentIDs.removeAll()
         for task in remoteSyncOutboundTasks.values { task.cancel() }
         remoteSyncOutboundTasks.removeAll()
-        for active in activeMirroredTurns.values { active.pendingDeltaTask?.cancel() }
+        for active in activeMirroredTurns.values {
+            active.pendingDeltaTask?.cancel()
+            active.heartbeatTask?.cancel()
+        }
         activeMirroredTurns.removeAll()
+        pendingRemoteModelByTask.removeAll()
     }
 
     /// Called once local disk/runtime history finishes loading (after `loadWorkspaceHistory`),
@@ -624,21 +630,32 @@ extension AppState {
         }
         workspaceTabs.setAgent(profile, for: tasks[targetIndex])
 
+        if remote.activeChat?.working == true,
+           !activeTurnTaskIDs.contains(localTaskID) {
+            tasks[targetIndex].status = .running
+            if let workingReq = remote.activeChat?.workingRequest,
+               remoteActiveTurnTimings[localTaskID] == nil {
+                let startedDate = remote.activeChat?.workingStartedAt.map { Date(timeIntervalSince1970: Double($0) / 1000.0) } ?? Date.now
+                remoteActiveTurnTimings[localTaskID] = RemoteActiveTurnTiming(
+                    userEntryID: "remote-user-\(workingReq.lowercased())",
+                    startedAt: startedDate,
+                    agentID: remote.id,
+                    chatID: chatID,
+                    requestID: workingReq,
+                    source: remote.activeChat?.workingSource
+                )
+            }
+        }
+
         if let remoteModel = remote.activeChat?.model ?? remote.model,
-           !remoteModel.isEmpty,
-           canChangeModel(for: localTaskID),
-           let resolved = resolvedLocalModelSelection(from: remoteModel) {
-            let nextEffort = resolved.thinkingEffort
-                ?? (tasks[targetIndex].model == resolved.modelID ? tasks[targetIndex].thinkingEffort : nil)
-            if tasks[targetIndex].model != resolved.modelID || tasks[targetIndex].thinkingEffort != nextEffort {
-                if tasks[targetIndex].runtimeThreadID != nil, boundModelByTask[localTaskID] == nil {
-                    boundModelByTask[localTaskID] = tasks[targetIndex].model
-                }
-                tasks[targetIndex].model = resolved.modelID
-                tasks[targetIndex].thinkingEffort = nextEffort
-                rememberThreadSelection(tasks[targetIndex])
-                contextUsageByTask.removeValue(forKey: localTaskID)
-                compactionStateByTask.removeValue(forKey: localTaskID)
+           !remoteModel.isEmpty {
+            if canChangeModel(for: localTaskID) {
+                pendingRemoteModelByTask.removeValue(forKey: localTaskID)
+                _ = applyRemoteModelSelectionIfValid(remoteModel, taskID: localTaskID)
+            } else if let resolved = resolvedLocalModelSelection(from: remoteModel),
+                      resolved.modelID != tasks[targetIndex].model
+                        || (resolved.thinkingEffort != nil && resolved.thinkingEffort != tasks[targetIndex].thinkingEffort) {
+                pendingRemoteModelByTask[localTaskID] = remoteModel
             }
         }
 
@@ -675,19 +692,6 @@ extension AppState {
 
         if includeTurns, let turns = remote.activeChat?.turns, !turns.isEmpty {
             mergeRemoteTurns(turns, intoTaskAt: targetIndex, agentID: remote.id, chatID: chatID)
-        } else if remote.activeChat?.working == true,
-                  let workingReq = remote.activeChat?.workingRequest,
-                  !activeTurnTaskIDs.contains(localTaskID),
-                  remoteActiveTurnTimings[localTaskID] == nil {
-            let startedDate = remote.activeChat?.workingStartedAt.map { Date(timeIntervalSince1970: Double($0) / 1000.0) } ?? Date.now
-            remoteActiveTurnTimings[localTaskID] = RemoteActiveTurnTiming(
-                userEntryID: "remote-user-\(workingReq.lowercased())",
-                startedAt: startedDate,
-                agentID: remote.id,
-                chatID: chatID,
-                requestID: workingReq,
-                source: remote.activeChat?.workingSource
-            )
         }
         saveWorkspace()
     }
@@ -1203,6 +1207,15 @@ extension AppState {
         }
         guard let index = findLocalTask(agentID: agentID, chatID: chatID) else { return }
         let taskID = tasks[index].id
+        if activeTurnTaskIDs.contains(taskID),
+           let active = activeMirroredTurns[taskID],
+           active.requestID.lowercased() == requestID.lowercased(),
+           state == "interrupted" {
+            // Our local Mac turn is still running; ignore a server-side stale-mirror
+            // retirement and immediately re-heartbeat so the server restores working state.
+            pushMirrorHeartbeat(taskID: taskID, bypassSuppression: true)
+            return
+        }
         replyAnchor.removeValue(forKey: taskID)
         let remoteTiming = remoteActiveTurnTimings.removeValue(forKey: taskID)
         let userID = "remote-user-\(requestID.lowercased())"
@@ -1293,6 +1306,9 @@ extension AppState {
             case "completed": tasks[index].status = .completed
             case "failed": tasks[index].status = .failed
             default: tasks[index].status = .waiting
+            }
+            if queuedPrompts[taskID, default: []].isEmpty {
+                applyPendingRemoteModelIfEligible(taskID: taskID)
             }
         }
         tasks[index].updatedAt = .now
@@ -1527,13 +1543,28 @@ extension AppState {
         let startedAtMs = Int64(startedAt.timeIntervalSince1970 * 1000)
         let syncedModel = remoteModelID(for: model, thinkingEffort: task.thinkingEffort)
         activeMirroredTurns[taskID]?.pendingDeltaTask?.cancel()
+        activeMirroredTurns[taskID]?.heartbeatTask?.cancel()
+        let heartbeatInterval = remoteMirrorHeartbeatInterval
+        let heartbeatTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: heartbeatInterval)
+                guard let self, !Task.isCancelled, !self.isShuttingDown,
+                      let active = self.activeMirroredTurns[taskID],
+                      active.requestID == normalizedRequest else { return }
+                let lastActive = active.lastStreamPush ?? active.createdAt
+                guard (ContinuousClock.now - lastActive) >= heartbeatInterval else { continue }
+                self.pushMirrorHeartbeat(taskID: taskID)
+            }
+        }
         activeMirroredTurns[taskID] = ActiveMirroredTurn(
             agentID: identity.agentID,
             chatID: identity.chatID,
             requestID: normalizedRequest,
             prompt: prompt,
             model: syncedModel,
-            startedAt: startedAt
+            startedAt: startedAt,
+            createdAt: .now,
+            heartbeatTask: heartbeatTask
         )
         persistRemoteSyncCache()
         if !syncedRemoteProfileAgentIDs.contains(identity.agentID) {
@@ -1629,15 +1660,73 @@ extension AppState {
         }
     }
 
+    func pushMirrorHeartbeat(taskID: AgentTask.ID, bypassSuppression: Bool = false) {
+        guard (bypassSuppression || !isApplyingRemoteSync), let transport = agentSyncTransport, !isShuttingDown,
+              var active = activeMirroredTurns[taskID] else { return }
+        active.lastStreamPush = .now
+        activeMirroredTurns[taskID] = active
+        let payload = RemoteMirrorTurnUpdatePayload(
+            delta: nil,
+            reply: nil,
+            error: nil,
+            state: "working",
+            model: active.model,
+            clientId: transport.clientID,
+            startedAt: Int64(active.startedAt.timeIntervalSince1970 * 1000)
+        )
+        enqueueOutboundSync(key: "turn:\(active.chatID)") {
+            _ = try? await transport.mirrorTurnUpdate(
+                agentID: active.agentID,
+                chatID: active.chatID,
+                requestID: active.requestID,
+                payload: payload
+            )
+        }
+    }
+
+    @discardableResult
+    func applyRemoteModelSelectionIfValid(_ remoteModel: String, taskID: AgentTask.ID) -> Bool {
+        guard !remoteModel.isEmpty,
+              let index = tasks.firstIndex(where: { $0.id == taskID }),
+              let resolved = resolvedLocalModelSelection(from: remoteModel) else { return false }
+        let nextEffort = resolved.thinkingEffort
+            ?? (tasks[index].model == resolved.modelID ? tasks[index].thinkingEffort : nil)
+        if tasks[index].model != resolved.modelID || tasks[index].thinkingEffort != nextEffort {
+            if tasks[index].runtimeThreadID != nil, boundModelByTask[taskID] == nil {
+                boundModelByTask[taskID] = tasks[index].model
+            }
+            tasks[index].model = resolved.modelID
+            tasks[index].thinkingEffort = nextEffort
+            rememberThreadSelection(tasks[index])
+            contextUsageByTask.removeValue(forKey: taskID)
+            compactionStateByTask.removeValue(forKey: taskID)
+        }
+        return true
+    }
+
+    func applyPendingRemoteModelIfEligible(taskID: AgentTask.ID) {
+        guard canChangeModel(for: taskID),
+              let pending = pendingRemoteModelByTask.removeValue(forKey: taskID) else { return }
+        if applyRemoteModelSelectionIfValid(pending, taskID: taskID) {
+            saveWorkspace()
+        }
+    }
+
     private func buildSyncedActivityItems(from entries: [TimelineEntry]) -> [RemoteSyncedActivityItem] {
-        var out: [RemoteSyncedActivityItem] = []
-        out.reserveCapacity(min(entries.count, 30))
+        var qualifying: [TimelineEntry] = []
+        qualifying.reserveCapacity(entries.count)
         for entry in entries where entry.kind == .reasoning || entry.kind == .tool {
-            if out.count >= 30 { break }
             let trimmedBody = entry.body.trimmingCharacters(in: .whitespacesAndNewlines)
             if entry.kind == .reasoning && (trimmedBody.isEmpty || trimmedBody == "Reasoning completed.") {
                 continue
             }
+            qualifying.append(entry)
+        }
+        let recent = qualifying.suffix(30)
+        var out: [RemoteSyncedActivityItem] = []
+        out.reserveCapacity(recent.count)
+        for entry in recent {
+            let trimmedBody = entry.body.trimmingCharacters(in: .whitespacesAndNewlines)
             let title: String
             let body: String
             let status: String?
@@ -1827,6 +1916,7 @@ extension AppState {
         guard !isApplyingRemoteSync, let transport = agentSyncTransport, !isShuttingDown,
               let active = activeMirroredTurns.removeValue(forKey: taskID) else { return }
         active.pendingDeltaTask?.cancel()
+        active.heartbeatTask?.cancel()
 
         let task = tasks.first(where: { $0.id == taskID })
         let finalReply: String? = {

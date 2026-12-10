@@ -1121,3 +1121,172 @@ test('Mac-mirrored working turns in other chats do not block mobile drain, and s
   const staleAgent = listRes.json.agents.find((ag) => ag.id === a4.id);
   assert.equal(staleAgent.activeChat.working, false);
 });
+
+test('mid-turn model switch is preserved across turn completion and honored by auto-drained queued follow-ups', async (t) => {
+  let releaseFirst;
+  const firstGate = new Promise((resolve) => { releaseFirst = resolve; });
+  const receivedTurns = [];
+
+  const { api, signIn, openSSE } = await fixture(t, {
+    onBrokerChat: async (_ws, payload) => {
+      receivedTurns.push({ prompt: payload.prompt, model: payload.model });
+      if (receivedTurns.length === 1) {
+        await firstGate;
+      }
+      return {
+        status: 'completed',
+        thread: payload.thread || randomUUID(),
+        reply: `Answered (${payload.model}): ${payload.prompt}`,
+        model: payload.model,
+      };
+    },
+  });
+
+  const cookie = await signIn('mid-turn-switch-user');
+  const sse = openSSE(cookie);
+  await sse.ready;
+  t.after(() => sse.close());
+
+  const created = await api(cookie, '/api/agents', {
+    method: 'POST',
+    jsonBody: { name: 'Switch Agent', model: 'gpt-5.4' },
+  });
+  assert.equal(created.status, 201);
+  const agentId = created.json.agent.id;
+  const chatId = created.json.agent.activeChatId;
+
+  // 1. Start Turn 1 on gpt-5.4
+  const req1 = randomUUID();
+  const send1 = await api(cookie, `/api/agents/${agentId}/messages`, {
+    method: 'POST',
+    jsonBody: { request: req1, prompt: 'First turn', model: 'gpt-5.4', source: 'phone', queue: true },
+  });
+  assert.equal(send1.status, 202);
+  await sse.waitFor((e) => e.event === 'sync' && e.data.kind === 'turn_started' && e.data.request === req1);
+
+  // 2. Mid-turn, switch the agent/chat model to gemini/gemini-4-neon-xhigh
+  const patch = await api(cookie, `/api/agents/${agentId}`, {
+    method: 'PATCH',
+    jsonBody: { model: 'gemini/gemini-4-neon-xhigh', chatId },
+  });
+  assert.equal(patch.status, 200);
+  assert.equal(patch.json.agent.model, 'gemini/gemini-4-neon-xhigh');
+  assert.equal(patch.json.agent.activeChat.model, 'gemini/gemini-4-neon-xhigh');
+
+  // 3. Queue a follow-up while Turn 1 is still running (without item.model so fallback uses switched chat.model)
+  const qRes = await api(cookie, `/api/agents/${agentId}/chats/${chatId}/queue`, {
+    method: 'POST',
+    jsonBody: {
+      paused: false,
+      items: [{ id: 'q-switch-1', text: 'Follow up on Gemini', status: 'queued' }],
+    },
+  });
+  assert.equal(qRes.status, 200);
+  assert.equal(receivedTurns.length, 1, 'Queued message must not run while Turn 1 is still in flight');
+
+  // 4. Release Turn 1 -> settling Turn 1 must preserve the switched model and auto-drain follow-up on Gemini!
+  releaseFirst();
+  await sse.waitFor((e) => e.event === 'sync' && e.data.kind === 'turn_settled' && e.data.request === req1);
+  const followUpSettled = await sse.waitFor(
+    (e) => e.event === 'sync' && e.data.kind === 'turn_settled' && e.data.payload.prompt === 'Follow up on Gemini',
+  );
+  assert.equal(followUpSettled.data.payload.state, 'completed');
+  assert.equal(followUpSettled.data.payload.model, 'gemini/gemini-4-neon-xhigh');
+  assert.deepEqual(receivedTurns, [
+    { prompt: 'First turn', model: 'gpt-5.4' },
+    { prompt: 'Follow up on Gemini', model: 'gemini/gemini-4-neon-xhigh' },
+  ]);
+
+  const finalAgent = await api(cookie, `/api/agents/${agentId}`);
+  assert.equal(finalAgent.json.agent.model, 'gemini/gemini-4-neon-xhigh');
+  assert.equal(finalAgent.json.agent.activeChat.model, 'gemini/gemini-4-neon-xhigh');
+});
+
+test('Mac mirror update revives a prematurely retired turn and keeps server sends queued while heartbeats avoid delta noise', async (t) => {
+  const brokerCalls = [];
+  const { api, signIn, openSSE, accounts } = await fixture(t, {
+    onBrokerChat: async (_ws, payload) => {
+      brokerCalls.push(payload.prompt);
+      return {
+        status: 'completed',
+        thread: payload.thread || randomUUID(),
+        reply: `Server reply: ${payload.prompt}`,
+        model: payload.model || 'gpt-5.4',
+      };
+    },
+  });
+
+  const cookie = await signIn('revive-mac-user');
+  const sse = openSSE(cookie);
+  await sse.ready;
+  t.after(() => sse.close());
+
+  const created = await api(cookie, '/api/agents', {
+    method: 'POST',
+    jsonBody: { name: 'Mac Live Agent', model: 'gemini/gemini-4-neon-xhigh' },
+  });
+  const agentId = created.json.agent.id;
+  const chatId = created.json.agent.activeChatId;
+  const macReq = randomUUID();
+
+  // Seed a Mac-mirrored turn whose last update is older than staleMacMirrorMs (simulating >3 min quiet build)
+  const staleTs = Date.now() - 4 * 60_000;
+  accounts.db
+    .prepare(
+      `INSERT INTO workspace_turns(owner, chat, request, fingerprint, prompt, state, requested_model, model, source, started_at, updated_at)
+       VALUES(?, ?, ?, 'fp-revive-mac', 'Long Mac task', 'working', 'gemini/gemini-4-neon-xhigh', 'gemini/gemini-4-neon-xhigh', 'mac', ?, ?)`,
+    )
+    .run(workspaceFor('revive-mac-user'), chatId, macReq, staleTs, staleTs);
+  const retiredRead = await api(cookie, `/api/agents/${agentId}/chats/${chatId}`);
+  assert.equal(retiredRead.json.chat.turns.at(-1).state, 'interrupted');
+
+  // Mac resumes streaming -> server revives turn back to working and publishes turn_started + turn_delta
+  const revived = await api(cookie, `/api/agents/${agentId}/chats/${chatId}/turns/${macReq}/mirror`, {
+    method: 'PATCH',
+    jsonBody: {
+      state: 'working',
+      reply: 'Still running on Mac…',
+      clientId: 'mac-1',
+    },
+  });
+  assert.equal(revived.status, 200);
+  const revivedStart = await sse.waitFor(
+    (e) => e.event === 'sync' && e.data.kind === 'turn_started' && e.data.request === macReq && e.data.payload.reply === 'Still running on Mac…',
+  );
+  assert.equal(revivedStart.data.payload.state, 'working');
+
+  const convAfterRevive = await api(cookie, `/api/agents/${agentId}/chats/${chatId}`);
+  assert.equal(convAfterRevive.json.chat.turns.at(-1).state, 'working');
+  assert.equal(convAfterRevive.json.chat.turns.at(-1).error, null);
+
+  // Pure keepalive heartbeat updates updated_at without breaking working state
+  const beforeHb = accounts.db.prepare('SELECT updated_at FROM workspace_turns WHERE request=?').get(macReq).updated_at;
+  const hb = await api(cookie, `/api/agents/${agentId}/chats/${chatId}/turns/${macReq}/mirror`, {
+    method: 'PATCH',
+    jsonBody: { state: 'working', clientId: 'mac-1' },
+  });
+  assert.equal(hb.status, 200);
+  const afterHb = accounts.db.prepare('SELECT updated_at FROM workspace_turns WHERE request=?').get(macReq).updated_at;
+  assert.ok(afterHb >= beforeHb);
+
+  // A follow-up sent via /messages while revived Mac turn is working must queue, NOT run immediately
+  const followReq = randomUUID();
+  const followSend = await api(cookie, `/api/agents/${agentId}/messages`, {
+    method: 'POST',
+    jsonBody: { request: followReq, prompt: 'Wait for revived Mac turn', model: 'gpt-5.4', source: 'phone', queue: true },
+  });
+  assert.equal(followSend.status, 202);
+  assert.equal(brokerCalls.length, 0, 'Follow-up must stay queued while revived Mac turn is still working');
+
+  // Finish Mac turn -> follow-up drains now
+  const finished = await api(cookie, `/api/agents/${agentId}/chats/${chatId}/turns/${macReq}/mirror`, {
+    method: 'PATCH',
+    jsonBody: { state: 'completed', reply: 'Mac finished!', clientId: 'mac-1' },
+  });
+  assert.equal(finished.status, 200);
+  const followSettled = await sse.waitFor(
+    (e) => e.event === 'sync' && e.data.kind === 'turn_settled' && e.data.request === followReq,
+  );
+  assert.equal(followSettled.data.payload.state, 'completed');
+  assert.deepEqual(brokerCalls, ['Wait for revived Mac turn']);
+});

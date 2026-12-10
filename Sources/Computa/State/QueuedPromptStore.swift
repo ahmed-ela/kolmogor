@@ -354,6 +354,7 @@ final class RemoteWorkspaceQueueTransport: WorkspaceQueueSyncTransport, @uncheck
         let status: String
         let error: String?
         let deliveryUncertain: Bool?
+        let model: String?
     }
 
     private struct WireQueue: Codable {
@@ -392,7 +393,7 @@ final class RemoteWorkspaceQueueTransport: WorkspaceQueueSyncTransport, @uncheck
             let prompts: [QueuedPrompt] = wire.items.compactMap { item in
                 let trimmed = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !item.id.isEmpty, !trimmed.isEmpty else { return nil }
-                var prompt = QueuedPrompt(id: item.id, text: trimmed)
+                var prompt = QueuedPrompt(id: item.id, text: trimmed, model: item.model)
                 prompt.status = item.status == "failed" ? .failed : .queued
                 prompt.error = item.error
                 prompt.deliveryUncertain = item.deliveryUncertain == true ? true : (prompt.status == .failed ? false : nil)
@@ -425,7 +426,8 @@ final class RemoteWorkspaceQueueTransport: WorkspaceQueueSyncTransport, @uncheck
                     text: item.text,
                     status: "failed",
                     error: QueuedPromptStore.interruptedSendError,
-                    deliveryUncertain: true
+                    deliveryUncertain: true,
+                    model: item.model
                 )
             case .editing:
                 let failed = item.error != nil
@@ -435,7 +437,8 @@ final class RemoteWorkspaceQueueTransport: WorkspaceQueueSyncTransport, @uncheck
                     text: item.text,
                     status: failed ? "failed" : "queued",
                     error: item.error,
-                    deliveryUncertain: failed ? (item.deliveryUncertain ?? true) : false
+                    deliveryUncertain: failed ? (item.deliveryUncertain ?? true) : false,
+                    model: item.model
                 )
             case .failed:
                 hasUncertain = true
@@ -444,7 +447,8 @@ final class RemoteWorkspaceQueueTransport: WorkspaceQueueSyncTransport, @uncheck
                     text: item.text,
                     status: "failed",
                     error: item.error,
-                    deliveryUncertain: item.deliveryUncertain ?? true
+                    deliveryUncertain: item.deliveryUncertain ?? true,
+                    model: item.model
                 )
             case .queued:
                 return WireItem(
@@ -452,7 +456,8 @@ final class RemoteWorkspaceQueueTransport: WorkspaceQueueSyncTransport, @uncheck
                     text: item.text,
                     status: "queued",
                     error: nil,
-                    deliveryUncertain: false
+                    deliveryUncertain: false,
+                    model: item.model
                 )
             }
         }
