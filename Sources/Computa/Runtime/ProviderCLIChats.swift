@@ -602,6 +602,7 @@ actor ProviderCLIChats {
     ) throws {
         var task = saved?.task ?? AgentTask(id: id, runtimeThreadID: id, title: String(prompt.prefix(72)),
             summary: prompt, status: .running, workspace: directory.path, model: modelID, entries: [])
+        if let origin = RuntimeHandoffOrigin.submitting { task.handoffOrigin = origin }
         task.restartInterruptedTurnID = nil
         task.restartRequiresReceipt = nil
         task.model = modelID

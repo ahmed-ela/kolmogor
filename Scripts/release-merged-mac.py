@@ -110,6 +110,21 @@ def build_jobs():
     return str(max(4, min(8, (os.cpu_count() or 8) - 2)))
 
 
+def verify_chat_sync(scratch):
+    run("swift", "test", "--jobs", "4", "--scratch-path", scratch,
+        "--filter", "RemoteAgentSyncTests|CrossProviderModelSwitchTests")
+    # SwiftPM exits successfully for an empty filter. Require these regressions to exist in the tested binary.
+    required = {
+        "ComputaTests.RemoteAgentSyncTests/testMobileAvatarUpdateSurvivesReconcileAndMobileRemovalDeletesLocalAvatar",
+        "ComputaTests.RemoteAgentSyncTests/testRenamedRuntimeThreadResolvesItsOriginalConversationAfterRestart",
+        "ComputaTests.CrossProviderModelSwitchTests/testCrossProviderModelSwitchChainsPersistsAcrossRestartAndTombstonesOnDelete",
+    }
+    discovered = read("swift", "test", "list", "--skip-build", "--scratch-path", scratch).splitlines()
+    missing = required.difference(discovered)
+    if missing:
+        raise RuntimeError("Missing required chat sync tests: " + ", ".join(sorted(missing)))
+
+
 def package(state, tag, job):
     stage = job / "staging"
     if stage.exists():
@@ -127,6 +142,7 @@ def package(state, tag, job):
         "Website/download-worker.test.ts")
     run("bun", "install", "--frozen-lockfile", cwd="WebUI")
     run("bun", "run", "test", cwd="WebUI")
+    verify_chat_sync(state / "swift-sync-tests")
     run("bun", "run", "build", cwd="WebUI")
     run("xcodegen", "generate")
     derived = state / "DerivedData"

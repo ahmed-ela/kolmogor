@@ -256,6 +256,9 @@ extension AppState {
         var syncedChatKeys = Set<String>()
         for task in localCandidates {
             guard !Task.isCancelled, !isShuttingDown else { break }
+            let origin = runtimeHandoffOrigin(for: task)
+            if let origin, workspaceTabs.deletedRemoteAgentIDs.contains(origin.agentID)
+                || workspaceTabs.deletedAgentIDs.contains(origin.chatID) { continue }
             let profile = workspaceTabs.agent(for: task)
             // Skip completely empty unsent default drafts with no custom profile.
             if task.entries.isEmpty && profile == nil { continue }
@@ -354,11 +357,12 @@ extension AppState {
         for saved in savedChats.prefix(100) {
             guard !Task.isCancelled, !isShuttingDown else { break }
             let lowerSaved = saved.id.lowercased()
+            let handoff = runtimeHandoffOrigins[lowerSaved]
             guard !workspaceWindows.primary.deletedAgentIDs.contains(lowerSaved),
                   !syncedChatKeys.contains(lowerSaved),
-                  let chatUUID = UUID(uuidString: saved.id)?.uuidString.lowercased() else { continue }
+                  let chatUUID = handoff?.chatID ?? UUID(uuidString: saved.id)?.uuidString.lowercased() else { continue }
             let profile = workspaceTabs.agent(forKey: lowerSaved)
-            let agentID = (profile?.id.uuidString.lowercased())
+            let agentID = handoff?.agentID ?? (profile?.id.uuidString.lowercased())
                 ?? remoteSyncCache.agentIDByChatID[chatUUID]
                 ?? chatUUID
             guard !workspaceWindows.primary.deletedRemoteAgentIDs.contains(agentID) else { continue }
@@ -380,12 +384,13 @@ extension AppState {
                     avatarDataUrl: localAvatar,
                     includeAvatarField: localAvatar != nil,
                     activeChatId: chatUUID,
-                    activeChatAlias: nil,
+                    activeChatAlias: handoff == nil || chatUUID == lowerSaved ? nil : lowerSaved,
                     model: nil,
                     title: saved.title.isEmpty ? name : saved.title,
                     updatedAt: Int64(saved.updatedAt * 1000),
                     history: historyItems.isEmpty ? nil : historyItems,
-                    clientId: transport.clientID
+                    clientId: transport.clientID,
+                    handoffOrigin: handoff
                 )
                 if (try? await transport.upsertAgent(agentID: agentID, payload: payload)) != nil {
                     remoteSyncCache.agentIDByChatID[chatUUID] = agentID
@@ -408,7 +413,8 @@ extension AppState {
                         agentName: name,
                         archived: false,
                         turns: savedTurns,
-                        transport: transport
+                        transport: transport,
+                        sourceTask: loaded
                     )
                 }
             }
@@ -881,6 +887,9 @@ extension AppState {
         let lowerAgent = agentID.lowercased()
         var keys = Set(chatIds.map { $0.lowercased() })
         let owned = keys
+        for (thread, origin) in runtimeHandoffOrigins where origin.agentID == lowerAgent || owned.contains(origin.chatID) {
+            keys.insert(thread)
+        }
         for (key, canonical) in remoteSyncCache.serverChatIDByLocalKey where owned.contains(canonical.lowercased()) {
             keys.insert(key.lowercased())
         }
@@ -1419,7 +1428,20 @@ extension AppState {
 
     // MARK: - Outbound Mirroring (Mac -> Server -> Phone)
 
+    func runtimeHandoffOrigin(for task: AgentTask) -> RuntimeHandoffOrigin? {
+        task.handoffOrigin ?? task.runtimeThreadID.flatMap { runtimeHandoffOrigins[$0.lowercased()] }
+            ?? runtimeHandoffOrigins[backendTaskID(for: task.id).lowercased()]
+    }
+
     func resolveSyncIdentity(for task: AgentTask) -> (agentID: String, chatID: String, aliasID: String?) {
+        if let origin = runtimeHandoffOrigin(for: task) {
+            let alias = task.runtimeThreadID?.lowercased()
+            for key in [task.id.lowercased(), alias].compactMap({ $0 }) {
+                remoteSyncCache.serverChatIDByLocalKey[key] = origin.chatID
+                remoteSyncCache.agentIDByChatID[key] = origin.agentID
+            }
+            return (origin.agentID, origin.chatID, alias == origin.chatID ? nil : alias)
+        }
         let lowerTaskID = task.id.lowercased()
         let lowerThreadID = task.runtimeThreadID?.lowercased()
 
@@ -1585,6 +1607,7 @@ extension AppState {
             syncAgentProfileToServer(taskID: taskID, includeAvatar: true)
         }
 
+        let handoffOrigin = runtimeHandoffOrigin(for: task)
         let localImages = images ?? []
         let cleanPrompt = localImages.isEmpty
             ? cleanSyncedUserPrompt(prompt)
@@ -1638,7 +1661,8 @@ extension AppState {
                 updatedAt: updatedAtMs,
                 clientId: transport.clientID,
                 startedAt: startedAtMs,
-                imageIds: uploadedIDs.isEmpty ? nil : uploadedIDs
+                imageIds: uploadedIDs.isEmpty ? nil : uploadedIDs,
+                handoffOrigin: handoffOrigin
             )
             _ = try? await transport.mirrorTurnStart(agentID: identity.agentID, chatID: identity.chatID, payload: payload)
         }
@@ -2115,7 +2139,8 @@ extension AppState {
             title: task.title == "Untitled task" ? name : task.title,
             updatedAt: Int64(updatedSeconds * 1000),
             history: historyItems.isEmpty ? nil : historyItems,
-            clientId: agentSyncTransport?.clientID
+            clientId: agentSyncTransport?.clientID,
+            handoffOrigin: runtimeHandoffOrigin(for: task)
         )
     }
 
@@ -2232,7 +2257,8 @@ extension AppState {
                 agentName: agentName,
                 archived: archived,
                 turns: chunk,
-                clientId: transport.clientID
+                clientId: transport.clientID,
+                handoffOrigin: sourceTask.flatMap { runtimeHandoffOrigin(for: $0) }
             )
             _ = try? await transport.backfillTurns(
                 agentID: agentID,

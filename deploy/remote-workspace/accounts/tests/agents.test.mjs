@@ -1358,3 +1358,38 @@ test('background imports preserve the active chat and suppress standalone model-
   assert.equal(list.find(a=>a.id===made.id).activeChatId,made.activeChatId);
   assert.equal((await api(cookie,'/api/chats/'+synthetic)).status,200);
 });
+
+test('runtime ownership survives renamed threads, alias rotations, restart and stale imports', async t => {
+  const { accounts, signIn, api } = await fixture(t, { seedLegacy: true });
+  const cookie = await signIn('alice');
+  const [agent] = (await api(cookie, '/api/agents')).json.agents;
+  const agentID = agent.id, chatID = agent.activeChatId;
+  const origin = { agentID, chatID };
+  const row = await api(cookie, '/api/chats/' + chatID);
+  const [first, second] = [randomUUID(), randomUUID()];
+  const write = (path, method, jsonBody) => api(cookie, '/api/agents' + path, { method, jsonBody });
+  for (const aliasId of [first, second, first, second]) {
+    assert.equal((await write('/' + agentID + '/chats/' + chatID + '/rebind', 'POST', { aliasId })).status, 200);
+  }
+  new WorkspaceAgents(accounts.db, {});
+  const title = 'A completely different generated title';
+  for (const alias of [first, second]) {
+    const bogus = randomUUID();
+    assert.equal((await write('/' + bogus, 'PUT', { activeChatId: alias, name: title })).status, 409);
+    assert.equal((await write('', 'POST', { id: bogus, activeChatId: alias, name: title })).status, 409);
+    assert.equal((await write('/' + bogus + '/chats/' + alias + '/turns/backfill', 'POST', { turns: [] })).status, 409);
+  }
+  const runtime = randomUUID(), wrong = '/' + runtime + '/chats/' + runtime;
+  const handoff = { handoffOrigin: origin, title, agentName: title };
+  assert.equal((await write('', 'POST', { ...handoff, name: title })).status, 409);
+  assert.equal((await write('/' + runtime, 'PUT', { ...handoff, activeChatId: runtime })).status, 409);
+  assert.equal((await write(wrong + '/turns/mirror', 'POST', { ...handoff, request: randomUUID(), prompt: 'continued' })).status, 409);
+  assert.equal((await write(wrong + '/turns/backfill', 'POST', { ...handoff, turns: [] })).status, 409);
+  assert.equal((await write('/' + agentID, 'PUT', { ...handoff, activeChatId: chatID, activeChatAlias: second })).status, 200);
+  assert.equal((await write('/' + agentID, 'PUT', { handoffOrigin: {}, activeChatId: chatID })).status, 400);
+  assert.deepEqual((await api(cookie, '/api/agents')).json.agents.map(a => a.id), [agentID]);
+  const removed = await api(cookie, '/api/agents/' + agentID, { method: 'DELETE' });
+  assert.ok(removed.json.chatIds.includes(first) && removed.json.chatIds.includes(second));
+  assert.equal((await write('/' + runtime, 'PUT', { activeChatId: first })).status, 409);
+  assert.deepEqual((await api(cookie, '/api/chats/' + chatID)).json.turns, row.json.turns);
+});

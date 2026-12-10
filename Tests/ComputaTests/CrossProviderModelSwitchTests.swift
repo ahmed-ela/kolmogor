@@ -202,6 +202,9 @@ final class CrossProviderModelSwitchTests: XCTestCase {
         let codexSubmission = try XCTUnwrap(rawCodexSubmission)
         XCTAssertNotEqual(codexSubmission.taskID, initialTaskID, "Cross-provider switch must use a fresh backend task ID")
         XCTAssertEqual(codexSubmission.modelID, codexModel)
+        let origin = try XCTUnwrap(codexSubmission.origin)
+        XCTAssertEqual(origin.chatID, initialTaskID)
+        XCTAssertEqual(state.runtimeHandoffOrigins[codexSubmission.taskID], origin)
         XCTAssertTrue(codexSubmission.memory?.contains("Use the red fixture.") == true)
         XCTAssertFalse(codexSubmission.prompt.contains("Use the red fixture."))
         XCTAssertEqual(codexSubmission.originalRequest, "Write a regression test for bug #42")
@@ -396,6 +399,7 @@ actor SwitchRecordingRuntime: AgentRuntimeClient {
         let taskID: String
         let modelID: String
         let prompt: String
+        let origin: RuntimeHandoffOrigin?
         let originalRequest: String?
         let memory: String?
     }
@@ -439,7 +443,7 @@ actor SwitchRecordingRuntime: AgentRuntimeClient {
             taskID: taskID,
             modelID: modelID,
             prompt: prompt,
-            originalRequest: AgentRestartStore.originalRequest, memory: AgentMemorySnapshot.turnContext
+            origin: RuntimeHandoffOrigin.submitting, originalRequest: AgentRestartStore.originalRequest, memory: AgentMemorySnapshot.turnContext
         ))
     }
     func interrupt(taskID _: AgentTask.ID) async throws {}

@@ -48,6 +48,18 @@ final class AppState {
     }
     @ObservationIgnored private let permissionClient: any AutomationPermissionClient
     @ObservationIgnored private let preferences: UserDefaults
+    private static let runtimeOriginsKey = "Computa.RuntimeHandoffOrigins.v1"
+    @ObservationIgnored private(set) var runtimeHandoffOrigins: [String: RuntimeHandoffOrigin]
+
+    func rememberRuntimeHandoff(_ origin: RuntimeHandoffOrigin, threadID: String) {
+        let key = threadID.lowercased()
+        guard runtimeHandoffOrigins[key] != origin else { return }
+        runtimeHandoffOrigins[key] = origin
+        if let data = try? JSONEncoder().encode(runtimeHandoffOrigins) {
+            preferences.set(data, forKey: Self.runtimeOriginsKey)
+        }
+    }
+
     @ObservationIgnored private let unreadCompletionStore: ChatUnreadCompletionStore?
     @ObservationIgnored private var unreadCompletionStoreLoaded = true
     private var unreadCompletions: [String: ChatUnreadCompletionStore.Record] = [:]
@@ -408,6 +420,8 @@ final class AppState {
         self.runtime = runtime
         self.permissionClient = permissionClient
         self.preferences = preferences
+        runtimeHandoffOrigins = preferences.data(forKey: Self.runtimeOriginsKey)
+            .flatMap { try? JSONDecoder().decode([String: RuntimeHandoffOrigin].self, from: $0) } ?? [:]
         self.agentAvatarStore = agentAvatarStore
         self.chatImageStore = chatImageStore
         self.agentMemory = AgentMemoryStore(preferences)
@@ -1779,6 +1793,9 @@ final class AppState {
               let index = tasks.firstIndex(where: { $0.id == taskID }),
               tasks[index].runtimeThreadID == nil
                 || ChatUnreadCompletionStore.identity(tasks[index].runtimeThreadID) == stable else { return false }
+        if let origin = runtimeHandoffOrigin(for: tasks[index]) {
+            rememberRuntimeHandoff(origin, threadID: stable)
+        }
         workspaceTabs.bindAgent(draft: taskID, thread: stable)
         tasks[index].runtimeThreadID = stable
         if boundModelByTask[taskID] == nil { boundModelByTask[taskID] = tasks[index].model }
@@ -3717,6 +3734,13 @@ final class AppState {
         guard image == nil || task.model == imageModel else { return .notDelivered("The selected model changed. Review the image before sending.") }
         let isHandoff = needsCrossProviderHandoff(for: task)
         let isRemoteSyncHandoff = !isHandoff && originalEntryID == nil && needsRemoteSyncContextHandoff(for: task)
+        let handoffOrigin: RuntimeHandoffOrigin?
+        if isHandoff || isRemoteSyncHandoff {
+            let owner = resolveSyncIdentity(for: task)
+            handoffOrigin = RuntimeHandoffOrigin(agentID: owner.agentID, chatID: owner.chatID)
+        } else {
+            handoffOrigin = runtimeHandoffOrigin(for: task)
+        }
         if originalEntryID != nil, isHandoff || task.runtimeThreadID == nil {
             return .notDelivered("Cannot continue the interrupted request in a different thread.")
         }
@@ -3748,6 +3772,11 @@ final class AppState {
             let combined = instructions.isEmpty ? userText : userText + "\n\nSaved agent instructions\n" + instructions
             displayPrompt = combined
             wirePrompt = combined
+        }
+        if let handoffOrigin {
+            // Save the ownership before the provider can persist or emit a fresh thread.
+            rememberRuntimeHandoff(handoffOrigin, threadID: submitTaskID)
+            tasks[index].handoffOrigin = handoffOrigin
         }
         var entry = TimelineEntry(
             kind: .user,
@@ -3808,7 +3837,9 @@ final class AppState {
                 let memory = memories(for: task).context
                 try await AgentMemorySnapshot.$turnContext.withValue(memory) {
                     try await AgentRestartStore.$originalRequest.withValue(AgentRestartStore.originalRequest ?? ((isHandoff || isRemoteSyncHandoff) ? entry.body : nil)) {
-                        try await runtime.submit(prompt: wirePrompt, image: image, toTaskID: submitTaskID, modelID: modelID, accessMode: submissionAccess, thinkingEffort: task.thinkingEffort)
+                        try await RuntimeHandoffOrigin.$submitting.withValue(handoffOrigin) {
+                            try await runtime.submit(prompt: wirePrompt, image: image, toTaskID: submitTaskID, modelID: modelID, accessMode: submissionAccess, thinkingEffort: task.thinkingEffort)
+                        }
                     }
                 }
                 profile?.mark(.runtimeSubmitFinished)

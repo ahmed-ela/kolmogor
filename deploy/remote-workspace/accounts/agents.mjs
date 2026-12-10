@@ -487,6 +487,35 @@ export class WorkspaceAgents {
     }
 
     db.exec(`
+      CREATE TABLE IF NOT EXISTS workspace_chat_aliases (
+        owner TEXT NOT NULL, alias TEXT NOT NULL, chat TEXT NOT NULL,
+        PRIMARY KEY(owner,alias), FOREIGN KEY(owner,chat) REFERENCES workspace_chats(owner,id)
+      );
+      CREATE INDEX IF NOT EXISTS workspace_chat_aliases_chat ON workspace_chat_aliases(owner,chat);
+      -- Import only unambiguous legacy bindings. Canonical identifiers always win.
+      INSERT OR IGNORE INTO workspace_chat_aliases(owner,alias,chat)
+        SELECT c.owner,c.client_alias,MIN(c.id) FROM workspace_chats c
+        WHERE c.client_alias IS NOT NULL AND NOT EXISTS (
+          SELECT 1 FROM workspace_chats canon WHERE canon.owner=c.owner AND canon.id=c.client_alias)
+        GROUP BY c.owner,c.client_alias HAVING COUNT(*)=1;
+      CREATE TRIGGER IF NOT EXISTS workspace_chat_reserved_id BEFORE INSERT ON workspace_chats
+        WHEN EXISTS(SELECT 1 FROM workspace_chat_aliases WHERE owner=NEW.owner AND alias=NEW.id) BEGIN
+          SELECT RAISE(ABORT,'Conversation identifier is already a runtime alias');
+        END;
+      CREATE TRIGGER IF NOT EXISTS workspace_chat_alias_collision BEFORE INSERT ON workspace_chat_aliases
+        WHEN EXISTS(SELECT 1 FROM workspace_chats WHERE owner=NEW.owner AND id=NEW.alias AND id<>NEW.chat) BEGIN
+          SELECT RAISE(ABORT,'Runtime alias is already a conversation identifier');
+        END;
+      CREATE TRIGGER IF NOT EXISTS workspace_chat_alias_insert AFTER INSERT ON workspace_chats
+        WHEN NEW.client_alias IS NOT NULL AND NEW.client_alias<>NEW.id BEGIN
+          INSERT INTO workspace_chat_aliases(owner,alias,chat) VALUES(NEW.owner,NEW.client_alias,NEW.id);
+        END;
+      CREATE TRIGGER IF NOT EXISTS workspace_chat_alias_update AFTER UPDATE OF client_alias ON workspace_chats
+        WHEN NEW.client_alias IS NOT NULL AND NEW.client_alias<>NEW.id BEGIN
+          INSERT INTO workspace_chat_aliases(owner,alias,chat) VALUES(NEW.owner,NEW.client_alias,NEW.id)
+            ON CONFLICT(owner,alias) DO UPDATE SET chat=CASE WHEN chat=excluded.chat THEN chat
+              ELSE RAISE(ABORT,'Conversation alias already bound') END;
+        END;
       CREATE INDEX IF NOT EXISTS workspace_chats_agent
         ON workspace_chats(owner, agent_id, archived, updated DESC);
       CREATE INDEX IF NOT EXISTS workspace_chats_alias
@@ -906,10 +935,7 @@ export class WorkspaceAgents {
   }
 
   agentIdForChat(owner, chatId) {
-    const row = this.db
-      .prepare('SELECT agent_id FROM workspace_chats WHERE owner=? AND (id=? OR client_alias=?)')
-      .get(owner, chatId, chatId);
-    return row?.agent_id ?? null;
+    return this.resolveChat(owner, chatId)?.agentId ?? null;
   }
 
   checkChatOwner(chat, agentId) {
@@ -922,9 +948,27 @@ export class WorkspaceAgents {
     if (!id) return null;
     return this.db
       .prepare(
-        'SELECT id, agent_id AS agentId, title, model, updated, archived, client_alias AS clientAlias, created_at AS createdAt, profile, browser_profile AS browserProfile FROM workspace_chats WHERE owner=? AND (id=? OR client_alias=?)',
+        `SELECT id,agent_id AS agentId,title,model,updated,archived,client_alias AS clientAlias,
+                created_at AS createdAt,profile,browser_profile AS browserProfile
+           FROM workspace_chats WHERE owner=? AND id=COALESCE(
+             (SELECT id FROM workspace_chats WHERE owner=? AND id=?),
+             (SELECT chat FROM workspace_chat_aliases WHERE owner=? AND alias=?))`,
       )
-      .get(owner, id, id);
+      .get(owner, owner, id, owner, id);
+  }
+
+  validateHandoffOrigin(owner, payload, agentId, chatId) {
+    if (payload.handoffOrigin === undefined) return false;
+    const origin = payload.handoffOrigin;
+    const parentAgent = normalizeUUID(origin?.agentID);
+    const parentChat = normalizeUUID(origin?.chatID);
+    if (!parentAgent || !parentChat) throw new ChatError(400, 'Invalid runtime handoff origin.');
+    if (parentAgent !== agentId || parentChat !== chatId)
+      throw new ChatError(409, 'A runtime handoff must sync to its original conversation.');
+    const chat = this.resolveChat(owner, parentChat);
+    this.checkChatOwner(chat, parentAgent);
+    if (chat && chat.id !== parentChat) throw new ChatError(409, 'A runtime alias cannot be used as a parent conversation.');
+    return true;
   }
 
   nextChatActivity(owner) {
@@ -1091,6 +1135,7 @@ export class WorkspaceAgents {
   create(owner, payload, clientId = null) {
     const id = normalizeUUID(payload.id) ?? randomUUID();
     const activeChatId = normalizeUUID(payload.activeChatId) ?? randomUUID();
+    if (payload.handoffOrigin !== undefined) throw new ChatError(409, 'Runtime handoffs cannot create agents.');
     const name = sanitizeName(payload.name, 'New agent');
     const instructions = sanitizeInstructions(payload.instructions);
     const avatarDataUrl = sanitizeAvatar(payload.avatarDataUrl) ?? null;
@@ -1181,7 +1226,13 @@ export class WorkspaceAgents {
       };
     }
 
-    if (!existing) rejectRuntimeAgent(payload.name, payload.title);
+    const handoff = this.validateHandoffOrigin(owner, payload, id, requestedChatId);
+    if (handoff && requestedAlias) {
+      const bound = this.resolveChat(owner, requestedAlias);
+      if (bound && bound.id !== requestedChatId)
+        throw new ChatError(409, 'Runtime alias belongs to a different conversation.');
+    }
+    if (!existing && !handoff) rejectRuntimeAgent(payload.name, payload.title);
     const name = hasName
       ? sanitizeName(payload.name, existing?.name || 'New agent')
       : existing?.name || 'New agent';
@@ -1477,11 +1528,9 @@ export class WorkspaceAgents {
     const chatRows = this.db
       .prepare('SELECT id, client_alias AS alias FROM workspace_chats WHERE owner=? AND agent_id=?')
       .all(owner, id);
-    const chatIds = [];
-    for (const r of chatRows) {
-      chatIds.push(r.id);
-      if (r.alias) chatIds.push(r.alias);
-    }
+    const aliases = this.db.prepare(`SELECT a.alias FROM workspace_chat_aliases a JOIN workspace_chats c
+      ON c.owner=a.owner AND c.id=a.chat WHERE c.owner=? AND c.agent_id=?`).all(owner,id);
+    const chatIds = [...new Set([...chatRows.map(row => row.id), ...aliases.map(row => row.alias)])];
     const now = Date.now();
     this.db.exec('BEGIN IMMEDIATE');
     try {
@@ -1796,7 +1845,8 @@ export class WorkspaceAgents {
 
     // Ensure agent + chat exist so mirroring works even on first message before explicit upsert completes.
     let agentRow = this.db.prepare('SELECT id, deleted, active_chat_id FROM workspace_agents WHERE owner=? AND id=?').get(owner, agentId);
-    if (!agentRow) rejectRuntimeAgent(payload.agentName, payload.title, payload.prompt);
+    const handoff = this.validateHandoffOrigin(owner, payload, agentId, chatInput);
+    if (!agentRow && !handoff) rejectRuntimeAgent(payload.agentName, payload.title, payload.prompt);
     if (agentRow?.deleted) throw new ChatError(404, 'Agent was deleted.');
     let chatRow = this.resolveChat(owner, chatInput);
     this.checkChatOwner(chatRow, agentId);
@@ -2199,7 +2249,8 @@ export class WorkspaceAgents {
     const existingAgent = this.db
       .prepare('SELECT id, deleted FROM workspace_agents WHERE owner=? AND id=?')
       .get(owner, agentId);
-    if (!existingAgent) rejectRuntimeAgent(payload.agentName, payload.title, payload.turns[0]?.prompt);
+    const handoff = this.validateHandoffOrigin(owner, payload, agentId, chatInput);
+    if (!existingAgent && !handoff) rejectRuntimeAgent(payload.agentName, payload.title, payload.turns[0]?.prompt);
     if (existingAgent?.deleted) throw new ChatError(404, 'Agent was deleted.');
     let chatRow = this.resolveChat(owner, chatInput);
     this.checkChatOwner(chatRow, agentId);
