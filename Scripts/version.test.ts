@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { alphaBuild, bumpVersion, checkVersion, iosVersion, isAppVersion, isBuildNumber, nextVersion, parseVersionConfig, releaseBase, verifyIOSArchive } from "./version";
+import { alphaBuild, bumpVersion, checkVersion, iosVersion, isAppVersion, isBuildNumber, macBuild, nextVersion, parseVersionConfig, releaseBase, verifyIOSArchive } from "./version";
 
 const directories: string[] = [];
 afterEach(async () => { for (const path of directories.splice(0)) await rm(path, { recursive: true, force: true }); });
@@ -129,4 +129,38 @@ test("merged commits allocate a reproducible bounded build above the original bu
   await expect(bumpVersion(root, "build")).rejects.toThrow("automatically");
   await bumpVersion(root, "minor");
   expect(await checkVersion(root)).toEqual({ ...config, version: "0.2.0", alphaBuildAnchor: anchor });
+});
+
+test("direct installs cannot outrun a squash merge or reserve numbers on a feature branch", async () => {
+  const root = await fixture();
+  function git(...args: string[]) {
+    const result = Bun.spawnSync(["git", ...args], { cwd: root });
+    if (result.exitCode !== 0) throw new Error(result.stderr.toString());
+    return result.stdout.toString().trim();
+  }
+  git("init", "-q", "-b", "kolmogor");
+  git("config", "user.email", "test@example.com");
+  git("config", "user.name", "Release test");
+  git("config", "commit.gpgsign", "false");
+  git("add", ".");
+  git("commit", "-qm", "old release");
+  const anchor = git("rev-parse", "HEAD");
+  const config = join(root, "Config/Version.xcconfig");
+  await writeFile(config, `MARKETING_VERSION = 0.79.5\nCURRENT_PROJECT_VERSION = 848\nCOMPUTA_ALPHA_BUILD_ANCHOR = ${anchor}\n`);
+  git("commit", "-qam", "reserve through 848");
+  expect(() => macBuild(root)).toThrow("origin/kolmogor");
+  git("update-ref", "refs/remotes/origin/kolmogor", "HEAD");
+  expect(macBuild(root, true)).toBe("849");
+  git("switch", "-qc", "feature");
+  await writeFile(config, (await readFile(config, "utf8")).replace("848", "9990"));
+  git("commit", "-qam", "local override");
+  git("commit", "--allow-empty", "-qm", "second local commit");
+  expect(macBuild(root)).toBe("849");
+  expect(() => macBuild(root, true)).toThrow("merged");
+  git("switch", "-q", "kolmogor");
+  git("commit", "--allow-empty", "-qm", "one squash merge");
+  git("update-ref", "refs/remotes/origin/kolmogor", "HEAD");
+  expect(macBuild(root, true)).toBe("850");
+  git("switch", "-q", "feature");
+  expect(macBuild(root)).toBe("849");
 });

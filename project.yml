@@ -67,6 +67,19 @@ targets:
     configFiles:
       Debug: Config/Version.xcconfig
       Release: Config/Version.xcconfig
+    preBuildScripts:
+      - name: Validate public Mac build number
+        basedOnDependencyAnalysis: false
+        script: |
+          set -eu
+          if [ "$PRODUCT_BUNDLE_IDENTIFIER" = "com.ahmedelamin.LocalCodex" ]; then
+            export PATH="$PATH:/opt/homebrew/bin:$HOME/.bun/bin"
+            expected=$(bun "$SRCROOT/Scripts/version.ts" mac-build)
+            if [ "$CURRENT_PROJECT_VERSION" != "$expected" ]; then
+              echo "error: Expected public Mac build $expected, got $CURRENT_PROJECT_VERSION. Use bun Scripts/version.ts mac-build."
+              exit 1
+            fi
+          fi
     settings:
       base:
         # Local builds must never register for the public app's macOS permissions.

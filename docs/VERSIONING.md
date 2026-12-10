@@ -36,9 +36,17 @@ numeric components without leading zeros. For public alphas, the build number is
 the baseline `CURRENT_PROJECT_VERSION` plus the number of commits reachable
 from the release commit beyond `COMPUTA_ALPHA_BUILD_ANCHOR`. A squash merge
 adds one. A merge commit can introduce several commits and skip numbers.
-The same commit always yields the same build. Xcode receives that value as
+The same merged commit always yields the same build. Xcode receives that value as
 `CURRENT_PROJECT_VERSION` when building the release. It increases across
 marketing-version bumps. Builds are integers from 1 through 9999.
+
+Before a direct Mac install using the public bundle ID, fetch `origin/kolmogor`
+in a full clone. Pass `CURRENT_PROJECT_VERSION="$(bun Scripts/version.ts mac-build)"`
+to Xcode. This reads the committed version config at the common ancestor of HEAD
+and the release branch. A feature branch keeps its base build through local
+commits, so its next squash merge advances Sparkle. The Xcode distribution
+build checks the number before compilation. Only merged commits qualify for
+`alpha-tag`. The publisher rejects numbers already reached by a public alpha.
 
 Apple documents the two fields separately:
 [app version](https://developer.apple.com/documentation/bundleresources/information-property-list/cfbundleshortversionstring)

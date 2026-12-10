@@ -136,6 +136,15 @@ test("authenticated paginated discovery finds a draft beyond the first page", as
   expect(f.calls.some(call => call.includes("PATCH") || call.some(part => part.includes("releases/tags/")))).toBe(false);
 });
 
+test("publication must advance Sparkle's build across marketing versions", async () => {
+  for (const number of [3, 4]) {
+    const f = fixture();
+    f.list([[f.release()], [{ id: 122, tag_name: `v0.1.1-alpha.${number}`, draft: false }]]);
+    await expect(publishAlpha({ tag, repo, publish: true }, f.context)).rejects.toThrow("must exceed published release");
+    expect(f.calls.some(call => call.includes("PATCH") || call.includes("download"))).toBe(false);
+  }
+});
+
 test("missing and ambiguous exact tags across pages fail before downloads or mutation", async () => {
   for (const pages of [[], [[]], [[{ id: 123, tag_name: `${tag}-other` }]],
     [[{ id: 123, tag_name: tag }], [{ id: 456, tag_name: tag }]],

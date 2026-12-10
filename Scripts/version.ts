@@ -54,6 +54,28 @@ export function alphaBuild(config: AppVersion, commitsAhead: number): string {
   return build;
 }
 
+// A local branch may contain many commits that ship as a single squash merge.
+// Only committed release history can allocate numbers for the public bundle.
+export function macBuild(root: string, requireMerged = false): string {
+  function git(...args: string[]) {
+    const result = Bun.spawnSync(["git", ...args], { cwd: root });
+    if (result.exitCode !== 0) throw new Error("Cannot resolve Mac release history. Fetch origin/kolmogor and its full history.");
+    return result.stdout.toString().trim();
+  }
+  if (git("rev-parse", "--is-shallow-repository") !== "false") throw new Error("Mac distribution requires full Git history");
+  const head = git("rev-parse", "HEAD");
+  const base = git("merge-base", head, "refs/remotes/origin/kolmogor");
+  if (requireMerged && head !== base) throw new Error("Alpha tags require a commit merged into origin/kolmogor");
+  const config = parseVersionConfig(git("show", base + ":Config/Version.xcconfig"));
+  if (!config.alphaBuildAnchor) throw new Error("Missing alpha build anchor");
+  if (git("merge-base", config.alphaBuildAnchor, base) !== config.alphaBuildAnchor) {
+    throw new Error("Source is outside release history");
+  }
+  const count = git("rev-list", "--count", config.alphaBuildAnchor + ".." + base);
+  if (!/^\d+$/.test(count)) throw new Error("Cannot count release commits");
+  return alphaBuild(config, Number(count));
+}
+
 export function nextVersion(current: AppVersion, kind: Bump): AppVersion {
   if (!["major", "minor", "patch", "build"].includes(kind)) throw new Error("Choose major, minor, patch or build");
   if (!isAppVersion(current.version) || !isBuildNumber(current.build)) throw new Error("Invalid current app version");
@@ -188,7 +210,7 @@ async function writeVersionFiles(paths: string[], texts: string[], updated: stri
   }
 }
 
-const help = "Usage: bun Scripts/version.ts [ios] [show | check | bump major|minor|patch|build]\n       bun Scripts/version.ts alpha-tag\n       bun Scripts/version.ts ios verify-archive PATH";
+const help = "Usage: bun Scripts/version.ts [ios] [show | check | bump major|minor|patch|build]\n       bun Scripts/version.ts mac-build | alpha-tag\n       bun Scripts/version.ts ios verify-archive PATH";
 if (import.meta.main) {
   try {
     const args = process.argv.slice(2), root = resolve(import.meta.dir, "..");
@@ -197,14 +219,11 @@ if (import.meta.main) {
       let version: AppVersion;
       const ios = args[0] === "ios";
       if (ios) args.shift();
-      if (!ios && args.length === 1 && args[0] === "alpha-tag") {
+      if (!ios && args.length === 1 && (args[0] === "mac-build" || args[0] === "alpha-tag")) {
         const config = await checkVersion(root);
-        if (!config.alphaBuildAnchor) throw new Error("Missing alpha build anchor");
-        const git = (...args: string[]) => Bun.spawnSync(["git", ...args], { cwd: root });
-        if (git("merge-base", "--is-ancestor", config.alphaBuildAnchor, "HEAD").exitCode !== 0) throw new Error("Source is outside release history");
-        const count = git("rev-list", "--count", config.alphaBuildAnchor + "..HEAD");
-        if (count.exitCode !== 0 || !/^\d+$/.test(count.stdout.toString().trim())) throw new Error("Cannot count release commits");
-        console.log(`v${config.version}-alpha.${alphaBuild(config, Number(count.stdout.toString().trim()))}`);
+        const tag = args[0] === "alpha-tag";
+        const build = macBuild(root, tag);
+        console.log(tag ? `v${config.version}-alpha.${build}` : build);
         process.exit(0);
       }
       if (ios && args.length === 2 && args[0] === "verify-archive") version = await verifyIOSArchive(root, resolve(args[1]));
