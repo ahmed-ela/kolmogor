@@ -175,6 +175,8 @@ struct EmbeddedBrowserPane: View {
     @State private var addressEdited = false
     @State private var suppressInlineAutofill = false
     @State private var acceptedAddressInput: String?
+    @State private var acceptedChoice: ChromeProfileLibrary.AddressChoice?
+    @State private var addressRevision = 0
     @State private var addressSuggestions = ChromeProfileLibrary.Results()
     @State private var recentHistory: [ChromeProfileLibrary.Suggestion] = []
     @State private var selectedSuggestionIndex: Int?
@@ -383,19 +385,16 @@ struct EmbeddedBrowserPane: View {
             }.value
             if !Task.isCancelled { recentHistory = places }
         }
-        .task(id: addressSearchKey) {
+        .task(id: ChromeProfileLibrary.Lookup(addressSearchKey, session.historyLibrary, tab: selectedTab?.id, revision: addressRevision)) {
             guard !addressSearchKey.isEmpty else {
                 addressSuggestions = .init()
                 selectedSuggestionIndex = nil
                 return
             }
             let results = await ChromeProfileLibrary.Results.search(addressSearchKey, in: session.historyLibrary, limit: 6)
-            if !Task.isCancelled {
-                addressSuggestions = results
-                if let selected = selectedSuggestionIndex, selected >= results.entries.count {
-                    selectedSuggestionIndex = nil
-                }
-            }
+            guard !Task.isCancelled, results.query == addressSearchKey,
+                  selectedSuggestionIndex == nil, hoveredSuggestionURL == nil else { return }
+            addressSuggestions = results
         }
         .task(id: topSitesLoadKey) {
             guard showsEmptyPage, let library = session.historyLibrary else {
@@ -1172,6 +1171,9 @@ struct EmbeddedBrowserPane: View {
                             }
                         },
                         onUserEdit: { value, isDeletion in
+                            addressRevision &+= 1
+                            hoveredSuggestionURL = nil
+                            acceptedChoice = nil
                             acceptedAddressInput = nil
                             addressEdited = true
                             selectedSuggestionIndex = nil
@@ -1180,6 +1182,11 @@ struct EmbeddedBrowserPane: View {
                         },
                         onAcceptInlineCompletion: { accepted in
                             let match = inlineAddressCompletionMatch
+                            acceptedChoice = nil
+                            let items = visibleAddressSuggestions
+                            if let i = selectedSuggestionIndex, items.indices.contains(i), items[i].url.absoluteString == accepted {
+                                acceptedChoice = .init(addressTypedQuery, picking: items[i])
+                            }
                             acceptedAddressInput = match?.completed == accepted ? match?.navigationText : accepted
                             addressEdited = true
                             selectedSuggestionIndex = nil
@@ -1522,7 +1529,7 @@ struct EmbeddedBrowserPane: View {
                 let isInlineTarget = selectedSuggestionIndex == nil && inlineURL == suggestion.url
                 let hovered = hoveredSuggestionURL == suggestion.url
                 HStack(spacing: 8) {
-                    Button { navigate(to: suggestion.url) } label: {
+                    Button { chooseAddress(suggestion) } label: {
                         HStack(spacing: 8) {
                             cachedSiteIcon(for: suggestion, size: 15)
                             VStack(alignment: .leading, spacing: 1) {
@@ -1558,6 +1565,21 @@ struct EmbeddedBrowserPane: View {
                             navigate(to: suggestion.url)
                         }
                     }
+                    .contextMenu {
+                        if let prefix = suggestion.preferredPrefix {
+                            Button("Forget preference") {
+                                selectedSuggestionIndex = nil
+                                hoveredSuggestionURL = nil
+                                suppressInlineAutofill = true
+                                addressSuggestions = .init()
+                                address = addressTypedQuery
+                                Task {
+                                    await session.historyLibrary?.forgetFromAddressBar(prefix)
+                                    addressRevision &+= 1
+                                }
+                            }
+                        }
+                    }
                     .accessibilityLabel(suggestion.label(for: addressTypedQuery))
                     .accessibilityAddTraits((selected || isInlineTarget) ? .isSelected : [])
                     if !suggestion.bookmark, hovered || selected {
@@ -1590,6 +1612,13 @@ struct EmbeddedBrowserPane: View {
                     if inside { hoveredSuggestionURL = suggestion.url }
                     else if hoveredSuggestionURL == suggestion.url { hoveredSuggestionURL = nil }
                 }
+            }
+            if addressEdited, !addressTypedQuery.isEmpty,
+               let search = try? EmbeddedBrowserURLPolicy.searchURL(for: addressTypedQuery) {
+                Button { navigate(to: search) } label: {
+                    Label("Search Google for “\(addressTypedQuery)”", systemImage: "magnifyingglass")
+                        .lineLimit(1).padding(8).frame(maxWidth: .infinity, alignment: .leading)
+                }.buttonStyle(.plain)
             }
         }
         .padding(6)
@@ -1704,6 +1733,8 @@ struct EmbeddedBrowserPane: View {
     }
 
     private func clearAddressSuggestions() {
+        acceptedChoice = nil
+        addressRevision &+= 1
         acceptedAddressInput = nil
         addressEdited = false
         addressTypedQuery = ""
@@ -1714,6 +1745,7 @@ struct EmbeddedBrowserPane: View {
     }
 
     private func moveSuggestionSelection(_ delta: Int) -> Bool {
+        acceptedChoice = nil
         acceptedAddressInput = nil
         let items = visibleAddressSuggestions
         let count = items.count
@@ -1736,14 +1768,17 @@ struct EmbeddedBrowserPane: View {
         addressSuggestions.entries.removeAll { $0.url == url }
         recentHistory.removeAll { $0.url == url }
         topSites.removeAll { $0.url == url }
-        if let selected = selectedSuggestionIndex, selected >= visibleAddressSuggestions.count {
-            selectedSuggestionIndex = nil
-        }
+        addressRevision &+= 1
+        selectedSuggestionIndex = nil
+        hoveredSuggestionURL = nil
+        address = addressTypedQuery
+        suppressInlineAutofill = true
         guard let library = session.historyLibrary else { return }
         Task { @MainActor in
             await Task.detached(priority: .utility) {
                 try? library.remove(url: url)
             }.value
+            addressRevision &+= 1
             topSitesRevision &+= 1
         }
     }
@@ -1879,29 +1914,33 @@ struct EmbeddedBrowserPane: View {
     private func submitAddress(_ rawInput: String) {
         guard !isInteractionBlocked else { return }
         if let index = selectedSuggestionIndex, visibleAddressSuggestions.indices.contains(index) {
-            navigate(to: visibleAddressSuggestions[index].url)
+            chooseAddress(visibleAddressSuggestions[index])
             return
         }
         let input: String
-        if let match = inlineAddressCompletionMatch, rawInput == match.completed || rawInput == addressTypedQuery {
+        if let match = inlineAddressCompletionMatch, rawInput == match.completed {
             input = match.navigationText
         } else {
             input = rawInput == addressTypedQuery ? acceptedAddressInput ?? rawInput : rawInput
         }
         do {
             let url = try EmbeddedBrowserURLPolicy.normalize(input)
-            navigate(to: url)
+            navigate(to: url, choice: rawInput == addressTypedQuery ? acceptedChoice : nil)
         } catch { addressError = error.localizedDescription }
     }
 
-    private func navigate(to url: URL) {
+    private func chooseAddress(_ row: ChromeProfileLibrary.Suggestion) {
+        navigate(to: row.url, choice: .init(addressTypedQuery, picking: row))
+    }
+
+    private func navigate(to url: URL, choice: ChromeProfileLibrary.AddressChoice? = nil) {
         guard !isInteractionBlocked else { return }
         do {
             if let id = selectedTab?.id {
-                try session.navigate(tabID: id, to: url, fromAddressBar: true)
+                try session.navigate(tabID: id, to: url, fromAddressBar: true, choice: choice)
             } else {
                 let id = try session.createTab(url: nil)
-                try session.navigate(tabID: id, to: url, fromAddressBar: true)
+                try session.navigate(tabID: id, to: url, fromAddressBar: true, choice: choice)
             }
             addressError = nil
             address = url.absoluteString
@@ -2620,7 +2659,8 @@ struct EmbeddedBrowserAddressField: NSViewRepresentable {
             let editor = sender.currentEditor() as? NSTextView
             if editor?.hasMarkedText() == true { return }
             let value = sender.stringValue
-            let isDeletion = pendingDeletion || value.count < lastTypedPrefix.count
+            let isDeletion = pendingDeletion ||
+                (editor as? BrowserAddressEditor)?.isPasting == true
             pendingDeletion = false
             activeInlineCompletion = nil
             lastTypedPrefix = value
@@ -2701,6 +2741,9 @@ struct EmbeddedBrowserAddressField: NSViewRepresentable {
 
     func makeNSView(context: Context) -> Field {
         let field = Field()
+        field.cell = BrowserAddressCell(textCell: "")
+        field.isEditable = true
+        field.isSelectable = true
         field.isBordered = false
         field.drawsBackground = false
         field.focusRingType = .none
@@ -2759,7 +2802,10 @@ struct EmbeddedBrowserAddressField: NSViewRepresentable {
             let preview = BrowserAddressPreview.text(text)
             if field.stringValue != preview { field.stringValue = preview }
         }
+        BrowserAddressCell.withdrawStaleCompletion(in: field, typed: typedPrefix, candidate: inlineCompletion,
+                                                   active: &context.coordinator.activeInlineCompletion)
         if let completion = inlineCompletion,
+           BrowserAddressCell.canDisplay(completion, in: field),
            !typedPrefix.isEmpty,
            completion.hasPrefix(typedPrefix),
            completion.count > typedPrefix.count,

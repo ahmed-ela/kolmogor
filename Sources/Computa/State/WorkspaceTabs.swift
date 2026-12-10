@@ -974,12 +974,13 @@ extension AppState {
     }
 
     @discardableResult
-    func newWorkspaceBrowserTab(url: URL = EmbeddedBrowserURLPolicy.newTabURL, besideChat: Bool = false) -> UUID? {
+    func newWorkspaceBrowserTab(url: URL = EmbeddedBrowserURLPolicy.newTabURL, besideChat: Bool = false,
+                                fromAddressBar: Bool = false, choice: ChromeProfileLibrary.AddressChoice? = nil) -> UUID? {
         guard !workspaceTabs.isClosed, !approvalGateBlocksInteraction, presentedSheet == nil else { return nil }
         let tabs = workspaceTabs
         let alreadySplit = tabs.browserSidePaneOpen && !tabs.isBrowserExpanded && !tabs.showsPrimaryBrowser
         do {
-            let id = try browserSession.createTab(url: url)
+            let id = try browserSession.createTab(url: url, fromAddressBar: fromAddressBar, choice: choice)
             guard let page = browserSession.humanTab(id: id) else { return nil }
             if besideChat && workspaceLayout.allowsBrowserSidePane {
                 browserSession.selectTab(page.id)

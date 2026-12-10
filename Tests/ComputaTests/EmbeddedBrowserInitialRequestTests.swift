@@ -1,5 +1,6 @@
 import AppKit
 import Network
+import SQLite3
 import WebKit
 import XCTest
 @testable import Computa
@@ -9,6 +10,72 @@ import XCTest
 /// cross-site cookie policy, TLS fingerprint, or server-side risk decisions.
 @MainActor
 final class EmbeddedBrowserInitialRequestTests: XCTestCase {
+
+    func testAddressVisitRequiresSuccessfulHumanNavigationAndCannotLeakToReplacement() async throws {
+        let ok = try InitialRequestHTTPFixture(finalStatus: 200)
+        let failure = try InitialRequestHTTPFixture(finalStatus: 429)
+        defer { ok.stop(); failure.stop() }
+        let origin = try await ok.start()
+        let good = origin.appendingPathComponent("human/final")
+        let redirected = origin.appendingPathComponent("human/start")
+        let bad = try await failure.start().appendingPathComponent("human/final")
+        let prefs = isolatedTestPreferences()
+        let session = try makePersistentBrowserTestSession(profileID: UUID(), defaults: prefs)
+        defer { session.shutdown() }
+        let library = try XCTUnwrap(session.historyLibrary)
+        let id = try session.createTab()
+        let web = try XCTUnwrap(session.webView(for: id))
+        func wait(_ url: URL) async throws {
+            try await InitialRequestLoadBoundary(view: web, finalURL: url).wait()
+            try await Task.sleep(for: .milliseconds(80))
+            await session.flushHistoryWrites()
+        }
+        func typedCount() throws -> Int {
+            var db: OpaquePointer?
+            guard sqlite3_open_v2(library.database.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else {
+                sqlite3_close(db)
+                throw ChromeProfileLibrary.Failure.database
+            }
+            defer { sqlite3_close(db) }
+            var row: OpaquePointer?
+            defer { sqlite3_finalize(row) }
+            guard sqlite3_prepare_v2(db, "SELECT SUM(typed_count) FROM places", -1, &row, nil) == SQLITE_OK,
+                  sqlite3_step(row) == SQLITE_ROW else { throw ChromeProfileLibrary.Failure.database }
+            return Int(sqlite3_column_int(row, 0))
+        }
+        try session.navigate(tabID: id, to: bad, fromAddressBar: true)
+        try await wait(bad)
+        XCTAssertTrue(try library.matches("human").isEmpty)
+        try session.navigate(tabID: id, to: good, automated: true)
+        try await wait(good)
+        XCTAssertTrue(try library.matches("human").isEmpty)
+        try session.navigate(tabID: id, to: redirected, fromAddressBar: true)
+        try await wait(good)
+        XCTAssertEqual(try typedCount(), 0)
+        try session.navigate(tabID: id, to: redirected, fromAddressBar: true)
+        try session.navigate(tabID: id, to: good)
+        try await wait(good)
+        XCTAssertEqual(try typedCount(), 0)
+        try session.navigate(tabID: id, to: good, fromAddressBar: true)
+        try await wait(good)
+        XCTAssertEqual(try typedCount(), 1)
+        let another = try session.createTab(url: good, fromAddressBar: true)
+        let newWeb = try XCTUnwrap(session.webView(for: another))
+        try await InitialRequestLoadBoundary(view: newWeb, finalURL: good).wait()
+        try await Task.sleep(for: .milliseconds(80))
+        await session.flushHistoryWrites()
+        XCTAssertEqual(try typedCount(), 2)
+        let transient = EmbeddedBrowserSession(persistent: false, defaults: isolatedTestPreferences(),
+                                               placesDatabaseURL: library.database)
+        defer { transient.shutdown() }
+        let privateID = try transient.createTab(url: good, fromAddressBar: true)
+        let privateWeb = try XCTUnwrap(transient.webView(for: privateID))
+        try await InitialRequestLoadBoundary(view: privateWeb, finalURL: good).wait()
+        await transient.flushHistoryWrites()
+        XCTAssertNil(transient.historyLibrary)
+        XCTAssertEqual(try typedCount(), 2)
+    }
+
     func testHumanThenModelShareInitialCookieAndIdentityAcrossOneRedirect() async throws {
         try await compareFactories(order: ["human", "model"], finalStatus: 200)
     }

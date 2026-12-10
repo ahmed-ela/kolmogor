@@ -26,17 +26,74 @@ struct ChromeProfileLibrary: Sendable {
         let title: String
         let bookmark: Bool
         var searchTerm: String? = nil
+        var source: HistorySource?
+        var preferredPrefix: String?
         var id: URL { url }
         func displayTitle(for prefix: String) -> String {
             if let searchTerm, !prefix.isEmpty, searchTerm.localizedCaseInsensitiveContains(prefix) { return searchTerm }
             return title
         }
         func label(for prefix: String) -> String {
+            if preferredPrefix == prefix.lowercased() { return url.absoluteString }
             let display = displayTitle(for: prefix)
             return url.host.map { display + " · " + $0 } ?? display
         }
         var label: String { label(for: "") }
     }
+    struct HistorySource: Equatable, Sendable {
+        let database: URL
+        let revision: Int64
+    }
+
+    /// Only an explicit row choice carries provenance from a profile's history read.
+    /// A URL alone, including an accepted default completion, cannot teach a shortcut.
+    struct AddressChoice: Equatable, Sendable {
+        let prefix: String
+        let url: URL
+        let source: HistorySource
+
+        init?(_ input: String, picking row: Suggestion) {
+            guard let source = row.source, row.searchTerm == nil,
+                  let prefix = ChromeProfileLibrary.eligiblePrefix(input, for: row.url) else { return nil }
+            self.prefix = prefix
+            self.url = row.url
+            self.source = source
+        }
+    }
+
+    private static let preferenceLifetime: Double = 14 * 86_400
+    private static let privateComponents: Set<String> = [
+        "account", "accounts", "auth", "authentication", "login", "signin", "sign-in", "log-in", "logout",
+        "oauth", "oauth2", "saml", "sso", "authorize", "callback", "redirect", "token", "session", "sessions",
+        "reset", "password", "passkey", "passwords", "verify", "verification", "mfa", "challenge", "invite",
+        "recovery", "secret", "secrets", "credentials", "apikey", "api-key", "keys", "payment", "billing",
+        "search", "checkout", "magic-link", "access_token", "auth_challenge", "accountchooser", "servicelogin"
+    ]
+
+    private static func eligiblePrefix(_ input: String, for url: URL) -> String? {
+        guard (2...32).contains(input.utf8.count), input.utf8.allSatisfy({
+            (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || $0 == 45
+        }), url.scheme == "https", url.user == nil, url.password == nil, url.port == nil,
+           url.query == nil, url.fragment == nil, let host = url.host?.lowercased(),
+           host.contains("."), host.hasPrefix(input.lowercased()), host.count > input.count,
+           !host.contains("xn--"), !host.hasSuffix(".local"), !host.hasSuffix(".localhost"),
+           host.last?.isLetter == true, recordableURL(url) != nil else { return nil }
+        let address = String(url.absoluteString.dropFirst(8))
+        let parts = address.split(separator: "/", omittingEmptySubsequences: false)
+        guard address.utf8.count <= 512, parts.first?.lowercased() == host, !address.contains("//"),
+              host.split(separator: ".", omittingEmptySubsequences: false).allSatisfy({
+                  !$0.isEmpty && $0.first != "-" && $0.last != "-" && !$0.contains("_")
+                    && !privateComponents.contains(String($0))
+              }),
+              address.utf8.allSatisfy({ (65...90).contains($0) || (97...122).contains($0) ||
+                  (48...57).contains($0) || [45,46,47,95,126].contains($0) }),
+              parts.dropFirst().allSatisfy({ part in
+                  part != "." && part != ".." && !privateComponents.contains(part.lowercased()) &&
+                  part.count <= 64 && part.range(of: #"[A-Za-z0-9_]{32,}"#, options: .regularExpression) == nil
+              }) else { return nil }
+        return input.lowercased()
+    }
+
     struct Counts: Equatable {
         var history = 0
         var bookmarks = 0
@@ -354,7 +411,7 @@ struct ChromeProfileLibrary: Sendable {
     }
 
     /// Record a committed human browser visit with frecency metadata (`visit_count`, `typed_count`, `last_visit_at`).
-    func recordVisit(url: URL, title: String? = nil, typed: Bool = false, at now: Date = Date(), maxHistoryRows: Int = ChromeProfileLibrary.maxHistoryRows) throws {
+    func recordVisit(url: URL, title: String? = nil, typed: Bool = false, choice: AddressChoice? = nil, at now: Date = Date(), maxHistoryRows: Int = ChromeProfileLibrary.maxHistoryRows) throws {
         guard let safe = Self.recordableURL(url) else { return }
         try FileManager.default.createDirectory(at: database.deletingLastPathComponent(), withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
@@ -380,8 +437,94 @@ struct ChromeProfileLibrary: Sendable {
         try save.bindInt64(typed ? 1 : 0, 4)
         try save.bindDouble(unix, 5)
         try save.write()
+        if let choice, typed, choice.url == safe {
+            // A malformed optional index must not disable normal visit recording.
+            try target.execute("SAVEPOINT learn_choice")
+            do { try remember(choice, at: unix, in: target) }
+            catch { try target.execute("ROLLBACK TO learn_choice") }
+            try target.execute("RELEASE learn_choice")
+        }
         try Self.pruneHistoryIfNeeded(in: target, maxHistoryRows: max(1, maxHistoryRows))
         try target.execute("COMMIT")
+    }
+
+    // Readers of pre-upgrade profiles never create a table or change the file.
+    private static func revision(in db: Connection) throws -> Int64 {
+        let exists = try db.statement("SELECT 1 FROM sqlite_master WHERE type='table' AND name='address_revision'")
+        guard try exists.next() else { return 0 }
+        let row = try db.statement("SELECT revision FROM address_revision WHERE id=1")
+        guard try row.next() else { throw Failure.database }
+        return sqlite3_column_int64(row.handle, 0)
+    }
+
+    private static func invalidateChoices(in db: Connection) throws {
+        try db.execute("""
+            CREATE TABLE IF NOT EXISTS address_revision(id INTEGER PRIMARY KEY, revision INTEGER NOT NULL);
+            INSERT INTO address_revision VALUES(1,1) ON CONFLICT(id) DO UPDATE SET revision=revision+1
+            """)
+    }
+
+    private static func hasChoices(_ db: Connection) throws -> Bool {
+        try db.statement("SELECT 1 FROM sqlite_master WHERE type='table' AND name='address_choices'").next()
+    }
+
+    private func remember(_ choice: AddressChoice, at now: Double, in db: Connection) throws {
+        guard choice.source.database == database, try Self.revision(in: db) == choice.source.revision else { return }
+        try db.execute("""
+            CREATE TABLE IF NOT EXISTS address_choices(
+                prefix TEXT PRIMARY KEY, url TEXT NOT NULL, previous REAL, latest REAL NOT NULL
+            )
+            """)
+        let cutoff = now - Self.preferenceLifetime
+        let expire = try db.statement("DELETE FROM address_choices WHERE latest < ? OR latest > ?")
+        try expire.bindDouble(cutoff, 1)
+        try expire.bindDouble(now, 2)
+        try expire.write()
+        let pick = try db.statement("""
+            INSERT INTO address_choices(prefix,url,latest) SELECT ?,url,? FROM places WHERE url=? AND term=''
+            ON CONFLICT(prefix) DO UPDATE SET
+                previous=CASE WHEN url=excluded.url THEN latest END,
+                url=excluded.url, latest=excluded.latest
+            """)
+        try pick.bind(choice.prefix, 1)
+        try pick.bindDouble(now, 2)
+        try pick.bind(choice.url.absoluteString, 3)
+        try pick.write()
+        try db.execute("""
+            DELETE FROM address_choices WHERE prefix IN (
+                SELECT prefix FROM address_choices ORDER BY latest DESC, rowid DESC LIMIT -1 OFFSET 1000
+            )
+            """)
+    }
+
+    func forgetPreference(for prefix: String) throws {
+        guard FileManager.default.fileExists(atPath: database.path) else { return }
+        let db = try Connection(database, readOnly: false)
+        try db.execute("BEGIN IMMEDIATE")
+        defer { try? db.execute("ROLLBACK") }
+        try Self.invalidateChoices(in: db)
+        if try Self.hasChoices(db) {
+            let forget = try db.statement("DELETE FROM address_choices WHERE prefix=?")
+            try forget.bind(prefix.lowercased(), 1)
+            try forget.write()
+        }
+        try db.execute("COMMIT")
+    }
+
+    private func preferred(_ prefix: String, now: Double, source: HistorySource, in db: Connection) throws -> Suggestion? {
+        guard (2...32).contains(prefix.utf8.count), try Self.hasChoices(db) else { return nil }
+        let row = try db.statement("""
+            SELECT p.url, COALESCE(NULLIF(p.bookmark,''),NULLIF(p.title,''),p.url), p.bookmark IS NOT NULL
+            FROM address_choices c JOIN places p ON p.url=c.url
+            WHERE c.prefix=? AND c.previous>=? AND c.latest>=c.previous AND c.latest<=?
+              AND p.visit_count>0 AND p.term=''
+            """)
+        try row.bind(prefix, 1)
+        try row.bindDouble(now - Self.preferenceLifetime, 2)
+        try row.bindDouble(now, 3)
+        guard try row.next(), let url = Self.safeURL(row.text(0)), Self.eligiblePrefix(prefix, for: url) == prefix else { return nil }
+        return Suggestion(url: url, title: row.text(1), bookmark: sqlite3_column_int(row.handle, 2) != 0,
+                          source: source, preferredPrefix: prefix)
     }
 
     /// Update the stored title for an already-recorded visit (e.g., when a SPA sets `document.title` post-load).
@@ -407,6 +550,12 @@ struct ChromeProfileLibrary: Sendable {
         try target.execute("BEGIN IMMEDIATE")
         defer { try? target.execute("ROLLBACK") }
         try Self.ensureSchema(in: target)
+        try Self.invalidateChoices(in: target)
+        if try Self.hasChoices(target) {
+            let forget = try target.statement("DELETE FROM address_choices WHERE url=?")
+            try forget.bind(safe.absoluteString, 1)
+            try forget.write()
+        }
         let deleteHistory = try target.statement("DELETE FROM places WHERE url = ? AND bookmark IS NULL")
         try deleteHistory.bind(safe.absoluteString, 1)
         try deleteHistory.write()
@@ -423,6 +572,8 @@ struct ChromeProfileLibrary: Sendable {
         try target.execute("BEGIN IMMEDIATE")
         defer { try? target.execute("ROLLBACK") }
         try Self.ensureSchema(in: target)
+        try Self.invalidateChoices(in: target)
+        try target.execute("DROP TABLE IF EXISTS address_choices")
         try target.execute("DELETE FROM places WHERE bookmark IS NULL")
         try target.execute("UPDATE places SET term = '', visited = 0, visit_count = 0, typed_count = 0, last_visit_at = 0 WHERE bookmark IS NOT NULL")
         try target.execute("COMMIT")
@@ -442,6 +593,10 @@ struct ChromeProfileLibrary: Sendable {
             """)
         try prune.bindInt64(Int64(maxHistoryRows), 1)
         try prune.write()
+        if try Self.hasChoices(target) {
+            try target.execute("DELETE FROM address_choices WHERE url NOT IN (SELECT url FROM places)")
+            if sqlite3_changes(target.handle) > 0 { try Self.invalidateChoices(in: target) }
+        }
     }
 
     static func frecencyScore(visitCount: Int, typedCount: Int, lastVisitAt: Double, visitedChrome: Int64, bookmark: Bool, now: Double) -> Double {
@@ -511,8 +666,20 @@ struct ChromeProfileLibrary: Sendable {
             ? lowerQuery.dropFirst(lowerQuery.hasPrefix("https://") ? 8 : 7).contains("/")
             : lowerQuery.contains("/")
 
+        // An exact destination or host always wins, even if a longer sibling ranks higher.
+        if suggestions.contains(where: { row in
+            let address = strippedDisplayURL(row.url)
+            let host = row.url.host?.lowercased() ?? ""
+            let origin = (row.url.scheme ?? "") + "://" + host
+            return host == lowerQuery || host + "/" == lowerQuery || address == query || row.url.absoluteString == query
+                || origin == lowerQuery || origin + "/" == lowerQuery
+        }) { return nil }
         for suggestion in suggestions {
             let url = suggestion.url
+            if suggestion.preferredPrefix == lowerQuery, eligiblePrefix(query, for: url) != nil {
+                let shown = strippedDisplayURL(url)
+                return InlineMatch(completed: query + shown.dropFirst(query.count), suggestion: suggestion, isSearch: false)
+            }
             if let term = suggestion.searchTerm, let range = term.range(of: query, options: [.anchored, .caseInsensitive]),
                range.upperBound < term.endIndex {
                 return InlineMatch(completed: query + term[range.upperBound...], suggestion: suggestion, isSearch: true)
@@ -564,7 +731,9 @@ struct ChromeProfileLibrary: Sendable {
             guard seen.insert(suggestion.url).inserted else { return nil }
             let haystack = (suggestion.url.absoluteString + " " + suggestion.title + " " + (suggestion.searchTerm ?? "")).lowercased()
             guard haystack.contains(lowerQuery) else { return nil }
-            return (suggestion, max(matchTier(queryLower: lowerQuery, url: suggestion.url, title: suggestion.title),
+            var cached = suggestion
+            cached.preferredPrefix = nil
+            return (cached, max(matchTier(queryLower: lowerQuery, url: suggestion.url, title: suggestion.title),
                                     suggestion.searchTerm?.lowercased().hasPrefix(lowerQuery) == true ? 2 : 0))
         }
         return filtered
@@ -584,6 +753,10 @@ struct ChromeProfileLibrary: Sendable {
         let visitCol = columns.contains("visit_count") ? "visit_count" : "0"
         let typedCol = columns.contains("typed_count") ? "typed_count" : "0"
         let lastVisitCol = columns.contains("last_visit_at") ? "last_visit_at" : "0.0"
+        try db.execute("BEGIN")
+        defer { try? db.execute("ROLLBACK") }
+        let source = (try? Self.revision(in: db)).map { HistorySource(database: database, revision: $0) }
+        let winner = source.flatMap { try? preferred(query.lowercased(), now: now.timeIntervalSince1970, source: $0, in: db) }
         let rows = try db.statement("""
             SELECT url,COALESCE(NULLIF(bookmark,''),NULLIF(title,''),url),bookmark IS NOT NULL,visited,\(visitCol),\(typedCol),\(lastVisitCol),term FROM places
             WHERE instr(lower(url || ' ' || COALESCE(bookmark,'') || ' ' || title || ' ' || term),lower(?)) > 0
@@ -614,7 +787,7 @@ struct ChromeProfileLibrary: Sendable {
             let lastVisitAt = sqlite3_column_double(rows.handle, 6)
             let storedTerm = Self.usableTerm(rows.text(7))
             let term = storedTerm != nil && !EmbeddedBrowserURLPolicy.isSignInAddress(url) ? storedTerm : nil
-            let suggestion = Suggestion(url: url, title: title, bookmark: isBookmark, searchTerm: term)
+            let suggestion = Suggestion(url: url, title: title, bookmark: isBookmark, searchTerm: term, source: source)
             let tier = max(Self.matchTier(queryLower: lowerQuery, url: url, title: title),
                            term?.lowercased().hasPrefix(lowerQuery) == true ? 2 : 0)
             let score = Self.frecencyScore(visitCount: visitCount, typedCount: typedCount,
@@ -630,7 +803,10 @@ struct ChromeProfileLibrary: Sendable {
         }
         var shownTerms = Set<String>()
         var result: [Suggestion] = []
+        if let winner { result.append(winner) }
         for row in ranked {
+            if result.count >= limit { break }
+            if row.suggestion.url == winner?.url { continue }
             if let term = row.suggestion.searchTerm?.lowercased(), term.hasPrefix(lowerQuery),
                !shownTerms.insert(term).inserted { continue }
             result.append(row.suggestion)
@@ -714,6 +890,9 @@ struct ChromeProfileLibrary: Sendable {
     func recentPlaces(limit: Int = 6) throws -> [Suggestion] {
         guard limit > 0, FileManager.default.fileExists(atPath: database.path) else { return [] }
         let db = try Connection(database, readOnly: true)
+        try db.execute("BEGIN")
+        defer { try? db.execute("ROLLBACK") }
+        let source = (try? Self.revision(in: db)).map { HistorySource(database: database, revision: $0) }
         let columns = try Self.tableColumns("places", in: db)
         let lastVisitCol = columns.contains("last_visit_at") ? "last_visit_at" : "0.0"
         let visitCol = columns.contains("visit_count") ? "visit_count" : "0"
@@ -728,9 +907,28 @@ struct ChromeProfileLibrary: Sendable {
         while try rows.next(), result.count < limit {
             guard let url = Self.safeURL(rows.text(0)),
                   !EmbeddedBrowserURLPolicy.isSignInAddress(url) else { continue }
-            result.append(.init(url: url, title: rows.text(1), bookmark: sqlite3_column_int(rows.handle, 2) != 0))
+            result.append(.init(url: url, title: rows.text(1), bookmark: sqlite3_column_int(rows.handle, 2) != 0,
+                                source: source))
         }
         return result
+    }
+
+    struct Lookup: Hashable {
+        let text: String
+        let database: URL?
+        let tab: UUID?
+        let revision: Int
+
+        init(_ text: String, _ library: ChromeProfileLibrary?, tab: UUID? = nil, revision: Int) {
+            self.text = text
+            self.database = library?.database
+            self.tab = tab
+            self.revision = revision
+        }
+    }
+
+    func forgetFromAddressBar(_ prefix: String) async {
+        await Task.detached(priority: .userInitiated) { try? forgetPreference(for: prefix) }.value
     }
 
     struct Results: Equatable {
@@ -758,7 +956,7 @@ struct ChromeProfileLibrary: Sendable {
                 sqlite3_close(raw); throw Failure.database
             }
             handle = raw
-            sqlite3_busy_timeout(raw, 1500)
+            sqlite3_busy_timeout(raw, readOnly ? 80 : 1500)
             guard ChromeDatabaseSnapshot.harden(raw) else { throw Failure.database }
             if !readOnly && tuneJournal {
                 _ = chmod(path, 0o600)

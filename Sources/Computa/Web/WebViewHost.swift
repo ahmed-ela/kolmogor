@@ -98,9 +98,11 @@ struct WebWorkspaceView: View {
         let query = text.trimmingCharacters(in: .whitespacesAndNewlines)
         switch destination {
         case .browser:
-            guard let url = query.isEmpty ? EmbeddedBrowserURLPolicy.newTabURL : try? EmbeddedBrowserURLPolicy.searchURL(for: query) else { return }
+            let url: URL
+            do { url = query.isEmpty ? EmbeddedBrowserURLPolicy.newTabURL : try EmbeddedBrowserURLPolicy.normalize(query) }
+            catch { launcherError = error.localizedDescription; return }
             launcherPresented = false
-            state.newWorkspaceBrowserTab(url: url)
+            state.newWorkspaceBrowserTab(url: url, fromAddressBar: !query.isEmpty)
         case .agent:
             if state.isReviewPresented { state.toggleReview() }
             do {
@@ -336,10 +338,12 @@ struct WebWorkspaceView: View {
                 WorkspaceTabLauncher(library: state.browserSession.historyLibrary,
                                      error: launcherError, protectFocus: { field, active in
                     if let selectedPageID { state.browserSession.protectCommandField(field, on: selectedPageID, active: active) }
-                }, launch: launch, openPage: { url in
+                }, launch: launch, openPage: { url, choice in
                     guard launcherPresented, launcherAllowed else { return }
                     launcherPresented = false
-                    state.workspaceWindows.withWindow(windowTabs) { _ = state.newWorkspaceBrowserTab(url: url) }
+                    state.workspaceWindows.withWindow(windowTabs) {
+                        _ = state.newWorkspaceBrowserTab(url: url, fromAddressBar: true, choice: choice)
+                    }
                 }, cancel: { launcherPresented = false })
             }
 

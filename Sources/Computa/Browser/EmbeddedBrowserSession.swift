@@ -980,7 +980,12 @@ final class EmbeddedBrowserSession {
         var shouldMountInBackground: Bool { needsBackgroundRendering && (presentationHost == nil || !toolRenderLeases.isEmpty) }
         var observations: [NSKeyValueObservation] = []
         var faviconRequestedGeneration: UUID?
-        var pendingTypedNavigationURL: URL?
+        // This handle follows exactly one main-frame load in this tab. A page
+        // transition, automation request, error or duplicate callback cannot reuse it.
+        var addressLoad: (navigation: WKNavigation, url: URL, choice: ChromeProfileLibrary.AddressChoice?)?
+        var successfulResponse: URL?
+        var failedResponse = false
+        var automatedNavigation: WKNavigation?
         var lastRecordedHistoryURL: URL?
         var navigation: WKNavigation?
         var convertedNavigationToDownload = false
@@ -1618,8 +1623,11 @@ final class EmbeddedBrowserSession {
     }
 
     @discardableResult
-    func createTab(url: URL? = nil, select: Bool = true, requestsMobileSite: Bool = false) throws -> UUID {
-        try createTab(url: url, select: select, modelOwned: false, requestsMobileSite: requestsMobileSite)
+    func createTab(url: URL? = nil, select: Bool = true, requestsMobileSite: Bool = false,
+                   fromAddressBar: Bool = false, choice: ChromeProfileLibrary.AddressChoice? = nil) throws -> UUID {
+        let id = try createTab(url: url, select: select, modelOwned: false, requestsMobileSite: requestsMobileSite)
+        if fromAddressBar, let url, let entry = entries[id] { markAddressLoad(entry, url: url, choice: choice) }
+        return id
     }
 
     private func createTab(url: URL? = nil, select: Bool, modelOwned: Bool, toolOwned: Bool = false,
@@ -1991,11 +1999,10 @@ final class EmbeddedBrowserSession {
         }
     }
 
-    func navigate(tabID: UUID, to url: URL, fromAddressBar: Bool = false) throws {
+    func navigate(tabID: UUID, to url: URL, fromAddressBar: Bool = false,
+                  choice: ChromeProfileLibrary.AddressChoice? = nil, automated: Bool = false) throws {
         let entry = try entry(tabID)
-        if fromAddressBar {
-            entry.pendingTypedNavigationURL = url
-        }
+        entry.addressLoad = nil
         if fromAddressBar, entry.tab.isPopup, entry.tab.setupProvider == nil {
             try EmbeddedBrowserURLPolicy.validate(url)
             // Explicitly leaving a sign-in flow starts an independent human navigation in the same tab.
@@ -2003,6 +2010,14 @@ final class EmbeddedBrowserSession {
             updatePopupAddress(nil, for: entry)
         }
         try navigate(entry, to: url, initialRequest: false)
+        if automated { entry.automatedNavigation = entry.navigation }
+        else if fromAddressBar { markAddressLoad(entry, url: url, choice: choice) }
+    }
+
+    private func markAddressLoad(_ entry: Entry, url: URL, choice: ChromeProfileLibrary.AddressChoice?) {
+        guard persistent, entry.isRestorable, entry.toolRenderLeases.isEmpty,
+              let navigation = entry.navigation else { return }
+        entry.addressLoad = (navigation, url, choice)
     }
 
     private func navigate(_ entry: Entry, to url: URL, initialRequest: Bool) throws {
@@ -2083,6 +2098,7 @@ final class EmbeddedBrowserSession {
 
     func stop(tabID: UUID) {
         guard let entry = entries[tabID] else { return }
+        entry.addressLoad = nil
         entry.pendingCacheAdmission = nil
         entry.delegate.cancelCacheAdmission()
         revokeResponseCompletion(entry)
@@ -4799,6 +4815,12 @@ final class EmbeddedBrowserSession {
 
     fileprivate func recordMainResponse(_ response: URLResponse, view: WKWebView, tabID: UUID) {
         guard let entry = entries[tabID], entry.view === view, let http = response as? HTTPURLResponse else { return }
+        if (200...299).contains(http.statusCode), http.statusCode != 204, http.statusCode != 205 {
+            entry.successfulResponse = http.url
+        } else {
+            entry.failedResponse = true
+            entry.addressLoad = nil
+        }
         if entry.tab.isPopup { entry.popupPinNavigation.receive(http) }
         defer { entry.readOnlyGET = nil }
         let readOnlyTypes = ["text/plain", "image/png", "image/jpeg", "image/webp", "image/gif"]
@@ -4825,6 +4847,12 @@ final class EmbeddedBrowserSession {
     }
 
     private func prepareNavigation(_ entry: Entry, replacesDocument: Bool = false, claudeInitialStart: Bool = false) {
+        entry.successfulResponse = nil
+        entry.failedResponse = false
+        if !claudeInitialStart {
+            entry.addressLoad = nil
+            entry.automatedNavigation = nil
+        }
         entry.pageFit.cancelMeasurement()
         entry.applyPresentedZoom()
         entry.pendingCacheAdmission = nil
@@ -5007,6 +5035,7 @@ final class EmbeddedBrowserSession {
 
     fileprivate func markConvertedNavigationToDownload(view: WKWebView, tabID: UUID) {
         guard let entry = entries[tabID], entry.view === view else { return }
+        entry.addressLoad = nil
         entry.convertedNavigationToDownload = true
     }
 
@@ -5286,6 +5315,8 @@ final class EmbeddedBrowserSession {
         guard let entry = entries[tabID], entry.view === view else { return }
         // A native load/reload invalidates synchronously, before WebKit starts it.
         // Page-initiated full navigations advance here; pushState does not arrive here.
+        if entry.addressLoad?.navigation !== navigation { entry.addressLoad = nil }
+        if entry.automatedNavigation !== navigation { entry.automatedNavigation = nil }
         let prepared = entry.preparedDocumentNavigation && entry.navigation === navigation
         let prior = entry.tab.documentGeneration
         let exactRoot = !prepared && navigation != nil && entry.isModelOwned && entry.usesIsolatedChatGPTProfile
@@ -5313,6 +5344,9 @@ final class EmbeddedBrowserSession {
     }
 
     fileprivate func serverRedirected(_ view: WKWebView, navigation: WKNavigation?, tabID: UUID) {
+        if let entry = entries[tabID], entry.view === view, entry.addressLoad?.navigation === navigation {
+            entry.addressLoad = nil
+        }
         if let entry = entries[tabID], entry.view === view, entry.tab.isPopup, entry.navigation === navigation {
             entry.popupPinNavigation.observe(view.url)
         }
@@ -5361,18 +5395,26 @@ final class EmbeddedBrowserSession {
     }
 
     private func recordHistoryVisitIfEligible(_ entry: Entry, view: WKWebView) {
-        let pendingTyped = entry.pendingTypedNavigationURL
-        entry.pendingTypedNavigationURL = nil
-        guard persistent, !entry.isModelOwned, !entry.isToolOwned,
+        let load = entry.addressLoad
+        entry.addressLoad = nil
+        guard persistent, !entry.isModelOwned, !entry.isToolOwned, !entry.convertedNavigationToDownload,
+              !entry.failedResponse, let navigation = entry.navigation, navigation !== entry.automatedNavigation,
+              navigation === entry.humanCommittedNavigation, entry.toolRenderLeases.isEmpty,
               entry.tab.kimiProfileID == nil, entry.tab.setupProvider == nil, entry.tab.cliSignInRoute == nil,
               let url = view.url, EmbeddedBrowserURLPolicy.workspaceAddress(url) != nil,
               !EmbeddedBrowserURLPolicy.isSignInAddress(url),
               let library = persistentPlacesLibrary() else { return }
-        let wasTyped = pendingTyped != nil && pendingTyped?.host?.lowercased() == url.host?.lowercased()
+        let sameAddress = load.map { submission in
+            if submission.url == url { return true }
+            // WebKit serializes a bare origin with a trailing slash.
+            return submission.url.path.isEmpty && submission.url.absoluteString + "/" == url.absoluteString
+        } ?? false
+        let wasTyped = load?.navigation === navigation && sameAddress && entry.successfulResponse == url
+        let choice = wasTyped && entry.isRestorable && !entry.tab.hasLoginForm ? load?.choice : nil
         let title = (view.title?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? entry.tab.title
         entry.lastRecordedHistoryURL = url
         Self.historyWriteQueue.async {
-            try? library.recordVisit(url: url, title: title, typed: wasTyped)
+            try? library.recordVisit(url: url, title: title, typed: wasTyped, choice: choice)
         }
     }
 
@@ -5390,7 +5432,7 @@ final class EmbeddedBrowserSession {
             readFaviconIfNeeded(entry)
             recordHistoryVisitIfEligible(entry, view: view)
         } else {
-            entry.pendingTypedNavigationURL = nil
+            entry.addressLoad = nil
         }
         entry.navigation = nil
         if error != nil { entry.geminiRecoveryNavigationStart = nil }
