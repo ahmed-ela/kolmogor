@@ -125,6 +125,9 @@ enum PasskeySignIn: Equatable {
 }
 
 struct BrowserPasskeyNotice: View {
+    #if KOLMOGOR_CHATGPT_BROWSER
+    @Environment(\.openWindow) private var openWindow
+    #endif
     let destination: PasskeySignIn
     @State private var access = BrowserPasskeys.access
     @State private var requesting = false
@@ -144,8 +147,8 @@ struct BrowserPasskeyNotice: View {
             HStack(alignment: .top, spacing: 10) {
                 Image(systemName: "person.badge.key").foregroundStyle(.secondary)
                 VStack(alignment: .leading, spacing: 5) {
-                    Text(access.description).fontWeight(.medium)
-                    Text("To stay here, choose another sign-in method on the page. Opening \(destination.name) elsewhere starts a separate session and won’t sign you in here.")
+                    Text(heading).fontWeight(.medium)
+                    Text(explanation)
                         .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     ViewThatFits(in: .horizontal) {
                         HStack { actions }
@@ -165,8 +168,30 @@ struct BrowserPasskeyNotice: View {
         }
     }
 
+    private var heading: String {
+        #if KOLMOGOR_CHATGPT_BROWSER
+        if destination == .chatGPT && access == .missingEntitlement {
+            return "Use your phone to sign in to ChatGPT in Kolmogor."
+        }
+        #endif
+        return access.description
+    }
+
+    private var explanation: String {
+        #if KOLMOGOR_CHATGPT_BROWSER
+        if destination == .chatGPT {
+            return "Sign in again in a dedicated ChatGPT window. Its login stays separate from this tab and your agents. To stay in this tab, choose another sign-in method."
+        }
+        #endif
+        return "To stay here, choose another sign-in method on the page. Opening \(destination.name) elsewhere starts a separate session and won’t sign you in here."
+    }
+
     @ViewBuilder private var actions: some View {
-        #if KOLMOGOR_PHONE_PASSKEYS
+        #if KOLMOGOR_CHATGPT_BROWSER
+        if destination == .chatGPT {
+            Button("Use phone in Kolmogor") { openWindow(id: PhonePasskeyWindow.id) }
+        }
+        #elseif KOLMOGOR_PHONE_PASSKEYS
         if destination == .chatGPT {
             Button("Use phone in Kolmogor") { PhonePasskeyTabsRequest.open() }
                 .help("Starts a separate ChatGPT session inside Kolmogor. Your current tab stays here.")

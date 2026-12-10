@@ -1,8 +1,44 @@
-#if KOLMOGOR_PHONE_PASSKEYS
+#if KOLMOGOR_PHONE_PASSKEYS || KOLMOGOR_CHATGPT_BROWSER
 import AppKit
 import PhoneBrowser
 import SwiftUI
 
+#if KOLMOGOR_CHATGPT_BROWSER
+/// One dedicated human window. SwiftUI owns it independently of the workspace
+/// so a browser close or a restored chat cannot discard the other session.
+struct PhonePasskeyWindow: View {
+    static let id = "chatgpt-phone-passkey"
+    @State private var browser = KPBrowserView(frame: .zero)
+    @State private var origin = "Connecting…"
+    @State private var canGoBack = false
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 14) {
+                Button { browser.goBack() } label: { Image(systemName: "chevron.left") }
+                    .help("Go back").accessibilityLabel("Go back").disabled(!canGoBack)
+                Button { browser.reload() } label: { Image(systemName: "arrow.clockwise") }
+                    .help("Reload").accessibilityLabel("Reload").keyboardShortcut("r")
+                Text(origin).font(.callout).lineLimit(1).truncationMode(.middle)
+                Spacer()
+                Button("Start over") { browser.restart() }
+                    .help("Restart ChatGPT sign-in without clearing this profile")
+            }
+            .buttonStyle(.borderless).padding(.horizontal, 16).frame(height: 40)
+            Divider()
+            if origin != "chatgpt.com" {
+                Label("For a passkey, choose a phone or tablet and scan the QR code. If a redirect stops, choose Start over and select Google again.", systemImage: "iphone.gen3")
+                    .font(.callout).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 16).padding(.vertical, 8)
+                Divider()
+            }
+            PhoneBrowserHost(view: browser, origin: $origin, canGoBack: $canGoBack, active: true)
+        }
+        .frame(minWidth: 640, minHeight: 480)
+    }
+}
+#else
 @MainActor enum PhonePasskeyTabsRequest {
     static let show = Notification.Name("Kolmogor.OpenPhonePasskeyTab")
     static func open() { NotificationCenter.default.post(name: show, object: nil) }
@@ -77,6 +113,8 @@ struct PhonePasskeyTabs<Workspace: View>: View {
         showingChat = false
     }
 }
+
+#endif
 
 private struct PhoneBrowserHost: NSViewRepresentable {
     let view: KPBrowserView

@@ -1,8 +1,14 @@
-# ChatGPT phone passkey preview for macOS
+# ChatGPT phone passkeys for macOS
 
-This experiment adds a human-only Chromium tab inside the SwiftUI workspace. It uses the Chromium Embedded Framework (CEF) Alloy browser on Apple Silicon. Chromium handles the site's WebAuthn request and can offer a nearby phone or tablet. The app never receives the passkey. This does not grant the Apple web browser public key credential entitlement or enable native iCloud Keychain integration in WKWebView.
+The Mac release includes a dedicated ChatGPT window inside Kolmogor. Open **File → Open ChatGPT with Phone Passkey** or choose **Use phone in Kolmogor** on the ChatGPT sign-in notice. Select **Log in**, choose Google and follow the site’s instructions. The window has a separate persistent profile. It does not transfer cookies from WebKit or the preview, and no agent gets a handle to this window. Closing it leaves the workspace running. Use ChatGPT’s own sign-out action to end a session. It uses the Chromium Embedded Framework (CEF) Alloy browser on Apple Silicon. Chromium handles the site's WebAuthn request and can offer a nearby phone or tablet. The app never receives the passkey. This does not grant the Apple web browser public key credential entitlement or enable native iCloud Keychain integration in WKWebView.
 
-## Build and use
+## Release build
+
+The Mac merge worker verifies a pinned CEF archive, builds the sandboxed helper, tests Chromium’s URL parser and links the adapter only for distribution. The browser loads on demand. A clean job extracts the verified archive into staging, and the release signer signs libraries and helpers before the app. Only renderer and GPU helpers get the JIT entitlement. The app and disk image go through notarization.
+
+When updating Chromium, review the official CEF distribution, its security fixes, licensing, helper list and [macOS signing guidance](https://github.com/chromiumembedded/cef/blob/master/docs/code_signing.md). Update the version and SHA-256 in build.sh together. Recheck the URL tests, QR challenge, closing and reopening the window, the Google flow and the signed app before shipping. Treat changes to the nested library list as a review requirement.
+
+## Isolated test build
 
 Run `Scripts/PhonePasskeyPreview/build.sh` in the repository root with Xcode, CMake and Python 3 installed. The optional positional arguments are the CEF work directory and an empty destination directory. The script checks the pinned archive hash, compiles the sandbox helper, runs the navigation tests and verifies an ad hoc signed app. Use a new destination directory for subsequent builds. The SwiftPM build is local and has no release or update integration.
 
@@ -15,7 +21,7 @@ Switch between **Workspace** and **ChatGPT** to keep the current page loaded. Cl
 - The preview uses a separate bundle ID and a dedicated persistent CEF profile in Application Support. It leaves session-only cookies at Chromium's default lifetime. The regular app's browser and agent model providers do not share the login.
 - The preview has no agent runtime or remote sync. It uses a nonpersistent WebKit session and separate workspace preferences. Only the browser engine handles the account's login flow. The native adapter exposes navigation actions, a hostname or status and whether Back is available.
 - Top-level browsing is restricted to HTTPS on chatgpt.com, auth.openai.com and accounts.google.com. Page subresources are separate. Pop-ups and downloads are disabled. Other sign-in providers and links to outside sites may be unavailable.
-- This is a test build. Before distributing it, qualify a fresh Google account flow, set up ongoing CEF security updates, review permission and navigation handling, and sign and notarize the app and helpers for release. The current archive is pinned to CEF 156.0.34 with Chromium 156.0.8078.129. Third-party notices ship in Resources.
+- The current archive is pinned to CEF 156.0.34 with Chromium 156.0.8078.129. Third-party notices ship in Resources.
 
 ## Reproduce the QR prompt without using an account
 

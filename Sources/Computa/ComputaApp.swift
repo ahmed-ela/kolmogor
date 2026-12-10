@@ -158,6 +158,11 @@ struct WorkspaceCommands: Commands {
             Button("New Browser Tab") { open(.browser) }
                 .keyboardShortcut("t", modifiers: .command)
                 .disabled(workspaceUnavailable)
+            #if KOLMOGOR_CHATGPT_BROWSER
+            Button("Open ChatGPT with Phone Passkey") { openWindow(id: PhonePasskeyWindow.id) }
+                .keyboardShortcut("p", modifiers: [.command, .option])
+                .disabled(workspaceUnavailable)
+            #endif
         }
         CommandGroup(replacing: .saveItem) {
             if let tabWorkspace {
@@ -342,18 +347,18 @@ struct WorkspaceCommands: Commands {
     }
 }
 
-#if KOLMOGOR_PHONE_PASSKEYS
+#if KOLMOGOR_PHONE_PASSKEYS || KOLMOGOR_CHATGPT_BROWSER
 import PhoneBrowser
 
 @main
-private enum PhonePasskeyPreviewMain {
+private enum KolmogorBrowserMain {
     @MainActor static func main() {
         KPBootstrap()
         ComputaApp.main()
     }
 }
 #endif
-#if !KOLMOGOR_PHONE_PASSKEYS
+#if !KOLMOGOR_PHONE_PASSKEYS && !KOLMOGOR_CHATGPT_BROWSER
 @main
 #endif
 @MainActor
@@ -443,6 +448,14 @@ struct ComputaApp: App {
             }
             #endif
         }
+        #if KOLMOGOR_CHATGPT_BROWSER
+        Window("ChatGPT", id: PhonePasskeyWindow.id) {
+            if launchMode == .application {
+                PhonePasskeyWindow()
+            }
+        }
+        .defaultSize(width: 1_140, height: 800)
+        #endif
         #endif
     }
 }
@@ -520,7 +533,7 @@ final class ComputaAppDelegate: NSObject, NSApplicationDelegate {
         guard !replied else { return }
         replied = true
         watchdog?.cancel()
-        #if KOLMOGOR_PHONE_PASSKEYS
+        #if KOLMOGOR_PHONE_PASSKEYS || KOLMOGOR_CHATGPT_BROWSER
         KPShutdown { application.reply(toApplicationShouldTerminate: true) }
         #else
         application.reply(toApplicationShouldTerminate: true)

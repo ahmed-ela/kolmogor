@@ -201,6 +201,7 @@
 		5E6D8F8090CD9CA9E05D4F85 /* GroqInvoiceHistorySeed.swift in Sources */ = {isa = PBXBuildFile; fileRef = 42B538A452CB56CC2B94036E /* GroqInvoiceHistorySeed.swift */; };
 		5EC2215625EAECB7CA2DE70E /* BackgroundWindowRaceLiveTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9D666D0D4583769195C26ACE /* BackgroundWindowRaceLiveTests.swift */; };
 		5FA84AC061CBCD934DD97BCC /* WebsiteModelFormatCorrectionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C9110F4EC18907AC87256B10 /* WebsiteModelFormatCorrectionTests.swift */; };
+		615130F7FFDE63F51CD735F3 /* PhonePasskeyTabs.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2FB5C542C76B93438C26C3E1 /* PhonePasskeyTabs.swift */; };
 		61800663A4DDA429BF5E9AC7 /* APIRejectedRequestCaptureTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6965ACCAE56B67D03F7B37C2 /* APIRejectedRequestCaptureTests.swift */; };
 		618A5D7D8B7E9C3860889355 /* WebsiteModelFormatCorrectionStoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = EEAB1047BDCA57958273CBFC /* WebsiteModelFormatCorrectionStoreTests.swift */; };
 		61BB26C8CBDF1E4860A59569 /* BrowserSiteControls.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD698CF18FFB93F1BFCB5880 /* BrowserSiteControls.swift */; };
@@ -637,6 +638,7 @@
 		2E2DDEBE420BED12CFE786B0 /* DriverLatencyLiveTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriverLatencyLiveTests.swift; sourceTree = "<group>"; };
 		2EA8C6FC8715931326A01FEC /* BrowserDownloads.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrowserDownloads.swift; sourceTree = "<group>"; };
 		2EF5EE6C045476CF3F173BCB /* AppStateStreamingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppStateStreamingTests.swift; sourceTree = "<group>"; };
+		2FB5C542C76B93438C26C3E1 /* PhonePasskeyTabs.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhonePasskeyTabs.swift; sourceTree = "<group>"; };
 		2FCCDF461EB5D5A06631F8D0 /* ComputerSearchEvidence.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ComputerSearchEvidence.swift; sourceTree = "<group>"; };
 		2FF5C775D48A9636E8877936 /* KimiDiscoveryProgressTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KimiDiscoveryProgressTests.swift; sourceTree = "<group>"; };
 		30A42661087D9B0E6337E516 /* WebSnapshot.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WebSnapshot.swift; sourceTree = "<group>"; };
@@ -1090,6 +1092,7 @@
 				5EC3DAFCC32BD0D0E50B915D /* GeminiVerificationCookieTimeline.swift */,
 				D6A4AE599DD040A9C5272EAF /* GeminiVerificationCookieTimelineLog.swift */,
 				908CFA013317084248F3097E /* GrokPrivateModeEvidence.swift */,
+				2FB5C542C76B93438C26C3E1 /* PhonePasskeyTabs.swift */,
 				39062B89FFF8B5B608593D4F /* PopupPinNavigation.swift */,
 				B17AE95066F45AB2EA29ED7B /* SavedConversationLifecycle.swift */,
 				09B2B33914180F2F260B8BF5 /* WebsiteModeEvidence.swift */,
@@ -2296,6 +2299,7 @@
 				FF91826A0B766BFF1AB92561 /* NativeRuntimeStatusBar.swift in Sources */,
 				7A6F175663D3CF142C24C26D /* OpenCodeBrowserBridge.swift in Sources */,
 				0464B22FF40E77F750A2D591 /* OwnedChildProcess.swift in Sources */,
+				615130F7FFDE63F51CD735F3 /* PhonePasskeyTabs.swift in Sources */,
 				BAD842472E4E2FDDB234A77E /* PopupPinNavigation.swift in Sources */,
 				A8AB2BD91DDE5756CD3BA990 /* PrivateCodexCLIClient.swift in Sources */,
 				D18731D5FD53A47BDF6C1965 /* ProviderCLI.swift in Sources */,
@@ -2419,12 +2423,14 @@
 				);
 				OTHER_LDFLAGS = (
 					"$(inherited)",
+					"$(KOLMOGOR_BROWSER_LINK_FLAGS)",
 					"-ObjC",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = "$(KOLMOGOR_APP_IDENTIFIER)";
 				PRODUCT_MODULE_NAME = Computa;
 				PRODUCT_NAME = Kolmogor;
 				SDKROOT = macosx;
+				SWIFT_INCLUDE_PATHS = "$(inherited) \"$(SRCROOT)/Scripts/PhonePasskeyPreview\"";
 			};
 			name = Release;
 		};
@@ -2591,12 +2597,14 @@
 				);
 				OTHER_LDFLAGS = (
 					"$(inherited)",
+					"$(KOLMOGOR_BROWSER_LINK_FLAGS)",
 					"-ObjC",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = "$(KOLMOGOR_APP_IDENTIFIER)";
 				PRODUCT_MODULE_NAME = Computa;
 				PRODUCT_NAME = Kolmogor;
 				SDKROOT = macosx;
+				SWIFT_INCLUDE_PATHS = "$(inherited) \"$(SRCROOT)/Scripts/PhonePasskeyPreview\"";
 			};
 			name = Debug;
 		};

@@ -1,4 +1,4 @@
-"""Assemble an Apple Silicon, ad hoc local preview from a fresh SwiftPM build."""
+"""Embed the verified Chromium components before Developer ID signing, or build a local preview."""
 import argparse
 import plistlib
 import shutil
@@ -10,17 +10,38 @@ repo = Path(__file__).resolve().parents[2]
 parser = argparse.ArgumentParser()
 parser.add_argument("work", type=Path)
 parser.add_argument("destination", type=Path)
-parser.add_argument("--probe", action="store_true")
+mode = parser.add_mutually_exclusive_group()
+mode.add_argument("--probe", action="store_true")
+mode.add_argument("--release-input", action="store_true", help="Stage a freshly built Xcode product for re-signing")
 args = parser.parse_args()
 name = "Kolmogor Passkey Probe" if args.probe else "Kolmogor Passkey Preview"
 bundle_id = "com.ahmedelamin.Kolmogor." + ("PhoneProbe" if args.probe else "PhonePreview")
 app = args.destination / (name + ".app")
+if args.release_input:
+    name = "Kolmogor"
+    app = args.destination / "Kolmogor.app"
+    bundle_id = "com.ahmedelamin.LocalCodex"
+    info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
+    if (info["CFBundleIdentifier"] != bundle_id or info["CFBundleExecutable"] != name
+            or not info.get("NSBluetoothAlwaysUsageDescription")):
+        raise ValueError("Expected the public Kolmogor Xcode product with Bluetooth usage text")
+    subprocess.run(["codesign", "--verify", "--strict", "--deep", app], check=True)
+    metadata = subprocess.check_output(["codesign", "-dv", app], stderr=subprocess.STDOUT)
+    if b"Signature=adhoc" not in metadata:
+        raise ValueError("Refusing to change an installed or distribution-signed app")
 sdk = args.work / "sdk"
 products = repo / ".build/debug"
 
 
-def sign(path):
-    subprocess.run(["codesign", "--force", "--sign", "-", "--timestamp=none", path], check=True)
+def sign(path, role=None):
+    options = []
+    if args.release_input:
+        options += ["--options", "runtime"]
+        if role in ("Renderer", "GPU"):
+            options += ["--entitlements", repo / "Config/ChromiumJIT.entitlements"]
+        elif path == app:
+            options += ["--entitlements", repo / "Config/Kolmogor.entitlements"]
+    subprocess.run(["codesign", "--force", "--sign", "-", "--timestamp=none", *options, path], check=True)
 
 
 def bundle(path, label, identifier, binary, **more):
@@ -36,19 +57,23 @@ def bundle(path, label, identifier, binary, **more):
     return item
 
 
-contents = bundle(app, name, bundle_id, products / "Kolmogor",
-                  NSPrincipalClass="KPApplication", NSHighResolutionCapable=True,
-                  CFBundleIconFile="AppIcon.icns",
-                  NSBluetoothAlwaysUsageDescription="Use Bluetooth to confirm your phone is nearby during passkey sign-in.")
-resources = contents / "Resources"
-resources.mkdir()
-with tempfile.TemporaryDirectory(dir=args.work) as tmp:
-    icons = Path(tmp) / "AppIcon.iconset"
-    icons.mkdir()
-    for png in (repo / "Sources/Computa/Assets.xcassets/AppIcon.appiconset").glob("*.png"):
-        shutil.copy2(png, icons)
-    subprocess.run(["iconutil", "-c", "icns", icons, "-o", resources / "AppIcon.icns"], check=True)
-shutil.copytree(products / "Kolmogor_Computa.bundle", resources / "Kolmogor_Computa.bundle")
+if args.release_input:
+    contents = app / "Contents"
+    resources = contents / "Resources"
+else:
+    contents = bundle(app, name, bundle_id, products / "Kolmogor",
+                      NSPrincipalClass="KPApplication", NSHighResolutionCapable=True,
+                      CFBundleIconFile="AppIcon.icns",
+                      NSBluetoothAlwaysUsageDescription="Use Bluetooth to confirm your phone is nearby during passkey sign-in.")
+    resources = contents / "Resources"
+    resources.mkdir()
+    with tempfile.TemporaryDirectory(dir=args.work) as tmp:
+        icons = Path(tmp) / "AppIcon.iconset"
+        icons.mkdir()
+        for png in (repo / "Sources/Computa/Assets.xcassets/AppIcon.appiconset").glob("*.png"):
+            shutil.copy2(png, icons)
+        subprocess.run(["iconutil", "-c", "icns", icons, "-o", resources / "AppIcon.icns"], check=True)
+    shutil.copytree(products / "Kolmogor_Computa.bundle", resources / "Kolmogor_Computa.bundle")
 shutil.copy2(sdk / "CREDITS.html", resources / "Chromium-CREDITS.html")
 shutil.copy2(sdk / "LICENSE.txt", resources / "CEF-LICENSE.txt")
 frameworks = contents / "Frameworks"
@@ -62,7 +87,7 @@ for role in ("", "Alerts", "Renderer", "GPU"):
     identifier = bundle_id + ".helper" + (f".{role.lower()}" if role else "")
     helper = frameworks / (label + ".app")
     bundle(helper, label, identifier, args.work / "Helper", LSUIElement=True)
-    sign(helper)
+    sign(helper, role)
 sign(app)
 subprocess.run(["codesign", "--verify", "--deep", "--strict", "--verbose=2", app], check=True)
 print(app)

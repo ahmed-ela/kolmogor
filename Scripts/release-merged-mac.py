@@ -149,6 +149,9 @@ def package(state, tag, job):
     verify_native_regressions(state / "swift-sync-tests")
     run("bun", "run", "build", cwd="WebUI")
     run("xcodegen", "generate")
+    browser = stage / "browser"
+    run("Scripts/PhonePasskeyPreview/build.sh", "--release-components", browser, state / "browser-archives")
+    wrapper = browser / "wrapper/libcef_dll_wrapper/libcef_dll_wrapper.a"
     derived = state / "DerivedData"
     product = derived / "Build/Products/Release/Kolmogor.app"
     if product.exists():
@@ -158,13 +161,16 @@ def package(state, tag, job):
         "-xcconfig", "Config/Distribution.xcconfig",
         "-destination", "platform=macOS,arch=arm64", "-derivedDataPath", derived, "-onlyUsePackageVersionsFromResolvedFile",
         "-jobs", build_jobs(), "ARCHS=arm64", "ONLY_ACTIVE_ARCH=YES", "CODE_SIGN_STYLE=Manual", "CODE_SIGN_IDENTITY=-",
-        "DEVELOPMENT_TEAM=", "SWIFT_ACTIVE_COMPILATION_CONDITIONS=", "CURRENT_PROJECT_VERSION=" + tag.split(".")[-1],
+        "DEVELOPMENT_TEAM=", "SWIFT_ACTIVE_COMPILATION_CONDITIONS=KOLMOGOR_CHATGPT_BROWSER",
+        f'KOLMOGOR_BROWSER_LINK_FLAGS="{browser / "PhoneBrowser.o"}" "{wrapper}" -lc++ -framework IOSurface',
+        "CURRENT_PROJECT_VERSION=" + tag.split(".")[-1],
     ]
     if "-alpha." in tag:
         # Keep Release -O optimization while allowing incremental per-file rebuilds for alpha merges.
         xcodebuild_args.append("SWIFT_COMPILATION_MODE=singlefile")
     xcodebuild_args.append("build")
     run(*xcodebuild_args)
+    run(sys.executable, "Scripts/PhonePasskeyPreview/package.py", browser, product.parent, "--release-input")
     app = stage / "signed/Kolmogor.app"
     identity = os.environ["COMPUTA_SIGN_IDENTITY"]
     profile = os.environ.get("COMPUTA_BROWSER_PASSKEY_PROFILE")
@@ -263,6 +269,10 @@ def release_info(tag, has_remote_tag=True):
 
 
 def main(state, tag):
+    # Keep compiler and packaging scratch alongside the release on the build volume.
+    scratch = state / "tmp"
+    scratch.mkdir(mode=0o700, exist_ok=True)
+    os.environ["TMPDIR"] = str(scratch) + "/"
     commit = read("git", "rev-parse", "HEAD")
     if tag != read("bun", "Scripts/version.ts", "alpha-tag"):
         raise RuntimeError("Release tag differs from this checkout")

@@ -41,7 +41,11 @@ constexpr char kStart[] = "http://localhost:" KP_STR(KP_LOOPBACK_PORT) "/";
 constexpr char kProfile[] = "Kolmogor.PhonePasskeyProbe";
 #else
 constexpr char kStart[] = "https://chatgpt.com/auth/login";
+#ifdef KP_RELEASE
+constexpr char kProfile[] = "Kolmogor.ChatGPTBrowser";
+#else
 constexpr char kProfile[] = "Kolmogor.PhonePasskeyPreview";
+#endif
 #endif
 
 // Chromium parses and canonicalizes the URL. Only return a fixed, nonsecret label.
@@ -159,14 +163,23 @@ private:
 } // namespace
 
 void KPBootstrap() {
+    // Register the AppKit event adapter before SwiftUI creates its application.
+    [KPApplication sharedApplication];
+}
+
+static bool initializeBrowserIfNeeded() {
+    // Opening a workspace must never create or lock a Chromium profile.
+    static bool attempted = false;
+    if (running) return true;
+    if (attempted || ![NSApp isKindOfClass:KPApplication.class]) return false;
+    attempted = true;
     static CefScopedLibraryLoader loader;
-    if (!loader.LoadInMain()) exit(1);
-    if (![[KPApplication sharedApplication] isKindOfClass:KPApplication.class]) exit(1);
+    if (!loader.LoadInMain()) return false;
     NSURL* support = [NSFileManager.defaultManager URLsForDirectory:NSApplicationSupportDirectory
                                                         inDomains:NSUserDomainMask].firstObject;
     NSURL* root = [support URLByAppendingPathComponent:@(kProfile) isDirectory:YES];
     if (!root || ![NSFileManager.defaultManager createDirectoryAtURL:root withIntermediateDirectories:YES
-                                                         attributes:@{NSFilePosixPermissions: @0700} error:nil]) exit(1);
+                                                         attributes:@{NSFilePosixPermissions: @0700} error:nil]) return false;
     CefSettings settings;
     settings.no_sandbox = false;
     settings.command_line_args_disabled = true;
@@ -179,7 +192,7 @@ void KPBootstrap() {
     const char* executable = NSBundle.mainBundle.executablePath.fileSystemRepresentation;
     char* argv[] = {const_cast<char*>(executable), nullptr};
     if (!CefInitialize(CefMainArgs(1, argv), settings, new BrowserApplication(), nullptr))
-        exit(CefGetExitCode());
+        return false;
     views = [NSMutableSet set];
     running = true;
     // Match CEF's sample external pump. A scheduling callback alone can miss later
@@ -187,9 +200,11 @@ void KPBootstrap() {
     pumpTimer = [NSTimer timerWithTimeInterval:1.0 / 30 repeats:YES block:^(NSTimer*) { pump(); }];
     [NSRunLoop.mainRunLoop addTimer:pumpTimer forMode:NSRunLoopCommonModes];
     dispatch_async(dispatch_get_main_queue(), ^{ pump(); });
+    return true;
 }
 
 void KPShutdown(void (^completion)(void)) {
+    if (!running) { completion(); return; }
     finish = [completion copy];
     for (KPBrowserView* view in views.allObjects) [view closeBrowser];
     finishIfReady();
@@ -206,12 +221,25 @@ void KPShutdown(void (^completion)(void)) {
 }
 
 - (void)startIfNeeded {
-    if (!self.window || _browser || _closed || !running || finish) return;
+    if (!self.window || _browser || _closed || finish) return;
+#ifdef KP_RELEASE
+    self.window.restorable = NO;
+#endif
+    if (!initializeBrowserIfNeeded()) {
+        [self showLocation:@"ChatGPT couldn’t start. Quit and reopen Kolmogor to retry." back:NO];
+        return;
+    }
     CefWindowInfo info;
     info.SetAsChild(CAST_NSVIEW_TO_CEF_WINDOW_HANDLE(self),
                     CefRect(0, 0, MAX(1, self.bounds.size.width), MAX(1, self.bounds.size.height)));
     info.runtime_style = CEF_RUNTIME_STYLE_ALLOY;
-    _browser = CefBrowserHost::CreateBrowserSync(info, new PhoneClient(self), kStart,
+#ifdef KP_RELEASE
+    // A returning user should land on their chats. Start over goes to sign-in.
+    const char* entry = "https://chatgpt.com/";
+#else
+    const char* entry = kStart;
+#endif
+    _browser = CefBrowserHost::CreateBrowserSync(info, new PhoneClient(self), entry,
                                                  CefBrowserSettings(), nullptr, nullptr);
     if (!_browser) {
         [self showLocation:@"Couldn’t open ChatGPT. Close this tab and retry." back:NO];

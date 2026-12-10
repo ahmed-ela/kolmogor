@@ -89,6 +89,10 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: $(KOLMOGOR_APP_IDENTIFIER)
         PRODUCT_NAME: Kolmogor
         PRODUCT_MODULE_NAME: Computa
+        SWIFT_INCLUDE_PATHS: $(inherited) "$(SRCROOT)/Scripts/PhonePasskeyPreview"
+        OTHER_LDFLAGS:
+          - $(inherited)
+          - $(KOLMOGOR_BROWSER_LINK_FLAGS)
         DEVELOPMENT_TEAM: MSMG8CJLB3
         CODE_SIGN_STYLE: Automatic
         GENERATE_INFOPLIST_FILE: NO

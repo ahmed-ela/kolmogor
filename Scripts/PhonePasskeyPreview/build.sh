@@ -1,8 +1,14 @@
 #!/bin/bash
-# This builds a separate, ad hoc Mac app. Release builds never link CEF.
+# Build an isolated preview, or the verified components for the Mac release.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 src="$PWD/Scripts/PhonePasskeyPreview"
+release=0
+if [[ "${1:-}" == --release-components ]]; then
+  [[ $# == 3 && -z "${KP_LOOPBACK_PORT:-}" ]] || exit 2
+  release=1
+  shift
+fi
 work="${1:-$PWD/.build/phone-passkey-sdk}"
 dest="${2:-$PWD/.build/phone-preview}"
 mkdir -p "$work" "$dest" Sources/Computa/Resources/AgentRuntime
@@ -12,9 +18,14 @@ dest=$(cd "$dest" && pwd)
 sdk="$work/sdk"
 archive="$work/cef-minimal.tar.xz"
 sha=f291e1b93b4ed514fb44882061d5f68082bb6e45eedb3e99767120d859df8331
+if (( release )); then
+  # Rebuild from a checked archive, never from a previous job's extracted files.
+  archive="$dest/$sha.tar.xz"
+  [[ ! -e "$sdk" && ! -e "$work/wrapper" ]] || exit 2
+fi
 if [[ ! -f "$archive" ]]; then
   url='https://cef-builds.spotifycdn.com/cef_binary_156.0.34%2Bg69a489b%2Bchromium-156.0.8078.129_macosarm64_minimal.tar.xz'
-  curl --fail --location --proto '=https' --proto-redir '=https' "$url" -o "$archive.part"
+  curl --fail --retry 3 --location --proto '=https' --proto-redir '=https' "$url" -o "$archive.part"
   mv "$archive.part" "$archive"
 fi
 echo "$sha  $archive" | shasum -a 256 --check
@@ -30,6 +41,10 @@ flags=(-std=c++20 -DNDEBUG -DCEF_USE_SANDBOX -fno-rtti -fno-exceptions -mmacosx-
 clang++ "${flags[@]}" "$src/Helper.cc" "$lib" -framework Cocoa -framework IOSurface -o "$work/Helper"
 pack=("$work" "$dest")
 mode=site
+if (( release )); then
+  flags+=(-DKP_RELEASE)
+  mode=release
+fi
 if [[ -n "${KP_LOOPBACK_PORT:-}" ]]; then
   [[ "$KP_LOOPBACK_PORT" =~ ^[1-9][0-9]{3,4}$ ]] && (( KP_LOOPBACK_PORT >= 1024 && KP_LOOPBACK_PORT <= 65535 )) || exit 2
   flags+=("-DKP_LOOPBACK_PORT=$KP_LOOPBACK_PORT")
@@ -42,6 +57,10 @@ clang++ "${flags[@]}" -fobjc-arc "$src/NavigationTests.mm" "$lib" -framework Coc
 # Content-address the external object so SwiftPM relinks even on an incremental build.
 obj="$work/$mode-$(cat "$src/PhoneBrowser.mm" "$src/PhoneBrowser.h" | shasum -a 256 | cut -c1-20).o"
 clang++ "${flags[@]}" -fobjc-arc -c "$src/PhoneBrowser.mm" -o "$obj"
+if (( release )); then
+  mv "$obj" "$work/PhoneBrowser.o"
+  exit 0
+fi
 swift build --jobs 6 -Xswiftc -DKOLMOGOR_PHONE_PASSKEYS -Xswiftc -I -Xswiftc "$src" \
   -Xlinker "$obj" -Xlinker "$lib" -Xlinker -lc++ -Xlinker -framework -Xlinker IOSurface
 python3 "$src/package.py" "${pack[@]}"
