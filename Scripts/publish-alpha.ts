@@ -19,7 +19,7 @@ export const releaseListGraphQL =
   "query($owner: String!, $name: String!, $endCursor: String) { "
   + "repository(owner: $owner, name: $name) { "
   + "releases(first: 100, after: $endCursor, orderBy: {field: CREATED_AT, direction: DESC}) { "
-  + "pageInfo { hasNextPage endCursor } nodes { databaseId tagName } } } }";
+  + "pageInfo { hasNextPage endCursor } nodes { databaseId tagName isDraft } } } }";
 export const installerSources: Record<string, string> = {
   "Install Kolmogor.command": "Scripts/distribution/Install Kolmogor.command",
   "Installer/install-release.py": "Scripts/distribution/install-release.py",
@@ -113,7 +113,8 @@ export async function publishAlpha(options: PublishOptions, context: PublishCont
     || page.some(item => typeof item !== "object" || item === null || typeof item.tag_name !== "string"))) {
     throw new Error("Release listing is malformed");
   }
-  let matches = releasePages.flat().filter(item => item.tag_name === tag);
+  const releases = releasePages.flat();
+  let matches = releases.filter(item => item.tag_name === tag);
   if (matches.length === 0) {
     const [owner, name] = repo.split("/");
     const graphqlPages = JSON.parse(await context.run(["gh", "api", "graphql", "--paginate", "--slurp",
@@ -125,9 +126,10 @@ export async function publishAlpha(options: PublishOptions, context: PublishCont
         || typeof item.tagName !== "string"))) {
       throw new Error("Release listing is malformed");
     }
-    matches = graphqlPages.flatMap(page => page.data.repository.releases.nodes)
-      .filter((item: any) => item.tagName === tag)
-      .map((item: any) => ({ id: item.databaseId, tag_name: item.tagName }));
+    const fallback = graphqlPages.flatMap(page => page.data.repository.releases.nodes)
+      .map((item: any) => ({ id: item.databaseId, tag_name: item.tagName, draft: item.isDraft }));
+    releases.push(...fallback);
+    matches = fallback.filter(item => item.tag_name === tag);
   }
   if (matches.length !== 1 || !Number.isSafeInteger(matches[0].id) || matches[0].id <= 0) {
     throw new Error("Select exactly one existing release with a positive numeric ID for this tag");
@@ -138,6 +140,15 @@ export async function publishAlpha(options: PublishOptions, context: PublishCont
   const release = await api(releasePath);
   if (!hasReleaseIdentity(release) || release.draft !== true) {
     throw new Error("Select the same existing unpublished draft; published releases are immutable");
+  }
+  if (publish) {
+    for (const prior of releases) {
+      if (prior.draft !== false) continue;
+      const build = /^v\d+\.\d+\.\d+-alpha\.([1-9]\d*)$/.exec(prior.tag_name)?.[1];
+      if (build && Number(build) >= Number(config.build)) {
+        throw new Error(`Mac build ${config.build} must exceed published release ${prior.tag_name}`);
+      }
+    }
   }
   const stem = `Kolmogor-${metadata.version}-arm64`;
   const dmgNames = [`${stem}.dmg`, `${stem}-signed-test.dmg`];

@@ -1739,6 +1739,7 @@
 			isa = PBXNativeTarget;
 			buildConfigurationList = 6A86E3BF3B96090FCB9E9D24 /* Build configuration list for PBXNativeTarget "Kolmogor" */;
 			buildPhases = (
+				88ED6953238181522B269A2D /* Validate public Mac build number */,
 				CFDCB611BA56F82B94CF2477 /* Sources */,
 				4EA0B3415DF206737D10024C /* Resources */,
 				D232DF2D0F5F274627596D62 /* Frameworks */,
@@ -1820,6 +1821,25 @@
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXShellScriptBuildPhase section */
+		88ED6953238181522B269A2D /* Validate public Mac build number */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Validate public Mac build number";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "set -eu\nif [ \"$PRODUCT_BUNDLE_IDENTIFIER\" = \"com.ahmedelamin.LocalCodex\" ]; then\n  export PATH=\"$PATH:/opt/homebrew/bin:$HOME/.bun/bin\"\n  expected=$(bun \"$SRCROOT/Scripts/version.ts\" mac-build)\n  if [ \"$CURRENT_PROJECT_VERSION\" != \"$expected\" ]; then\n    echo \"error: Expected public Mac build $expected, got $CURRENT_PROJECT_VERSION. Use bun Scripts/version.ts mac-build.\"\n    exit 1\n  fi\nfi\n";
+		};
 		E8D3DA63F306244751E99064 /* Copy Swift Objective-C Interface Header */ = {
 			isa = PBXShellScriptBuildPhase;
 			buildActionMask = 2147483647;
