@@ -342,7 +342,20 @@ struct WorkspaceCommands: Commands {
     }
 }
 
+#if KOLMOGOR_PHONE_PASSKEYS
+import PhoneBrowser
+
 @main
+private enum PhonePasskeyPreviewMain {
+    @MainActor static func main() {
+        KPBootstrap()
+        ComputaApp.main()
+    }
+}
+#endif
+#if !KOLMOGOR_PHONE_PASSKEYS
+@main
+#endif
 @MainActor
 struct ComputaApp: App {
     @NSApplicationDelegateAdaptor(ComputaAppDelegate.self) private var appDelegate
@@ -362,12 +375,33 @@ struct ComputaApp: App {
         updates = launchMode == .application && Bundle.main.bundleIdentifier == "com.ahmedelamin.LocalCodex"
             ? ComputaUpdates() : nil
         #endif
+        #if KOLMOGOR_PHONE_PASSKEYS
+        // No agent runtime, sync, production browser profile or automation permissions in the preview.
+        let preferences = UserDefaults(suiteName: "Kolmogor.Preview.\(UUID().uuidString)")!
+        let state = AppState(tasks: [], runtime: nil, permissionClient: InertTestHostPermissions(),
+                             preferences: preferences,
+                             browserSession: EmbeddedBrowserSession(persistent: false, defaults: preferences),
+                             cookieMaintenanceOnlyLaunch: false)
+        #else
         let state = launchMode.makeState()
+        #endif
         _state = State(initialValue: state)
         appDelegate.state = state
     }
 
     var body: some Scene {
+        #if KOLMOGOR_PHONE_PASSKEYS
+        Window("Kolmogor Passkey Preview", id: "workspace") {
+            PhonePasskeyTabs { WorkspaceScene(state: state, id: nil) }
+        }
+        .defaultSize(width: 1_180, height: 800)
+        .commands {
+            CommandGroup(replacing: .newItem) {
+                Button("Open ChatGPT with Phone Passkey") { PhonePasskeyTabsRequest.open() }
+                    .keyboardShortcut("p", modifiers: [.command, .option])
+            }
+        }
+        #else
         WindowGroup("Kolmogor", id: "workspace", for: UUID.self) { $windowID in
             if launchMode == .testHost {
                 Text("Kolmogor test host — application runtime disabled")
@@ -409,6 +443,7 @@ struct ComputaApp: App {
             }
             #endif
         }
+        #endif
     }
 }
 
@@ -485,6 +520,10 @@ final class ComputaAppDelegate: NSObject, NSApplicationDelegate {
         guard !replied else { return }
         replied = true
         watchdog?.cancel()
+        #if KOLMOGOR_PHONE_PASSKEYS
+        KPShutdown { application.reply(toApplicationShouldTerminate: true) }
+        #else
         application.reply(toApplicationShouldTerminate: true)
+        #endif
     }
 }

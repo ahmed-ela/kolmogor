@@ -166,6 +166,12 @@ struct BrowserPasskeyNotice: View {
     }
 
     @ViewBuilder private var actions: some View {
+        #if KOLMOGOR_PHONE_PASSKEYS
+        if destination == .chatGPT {
+            Button("Use phone in Kolmogor") { PhonePasskeyTabsRequest.open() }
+                .help("Starts a separate ChatGPT session inside Kolmogor. Your current tab stays here.")
+        }
+        #endif
         if access == .needsPermission {
             Button("Allow Passkeys…") {
                 requesting = true
