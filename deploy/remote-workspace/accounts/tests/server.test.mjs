@@ -289,33 +289,24 @@ test('chat queue HTTP endpoints enforce auth, origin, owner isolation and full s
   assert.equal(JSON.parse((await request('/api/chats/queues', { headers: { cookie: alice } })).body).queues[chatKey].items[0].text, 'Persist across crash');
   assert.deepEqual(JSON.parse((await request('/api/chats/queues', { headers: { cookie: bob } })).body).queues, {});
 
-  // Remote chat enqueue while working + delete + resume.
-  const started = await request('/api/chats', {
-    method: 'POST',
-    headers: { origin, cookie: alice, 'content-type': 'application/json' },
-    data: JSON.stringify({ request: crypto.randomUUID(), prompt: 'Start turn' }),
-  });
-  assert.equal(started.status, 202);
-  const liveChat = JSON.parse(started.body).id;
-  assert.equal((await request('/api/chats/' + liveChat + '/queue/items', { method: 'POST', headers: { origin, cookie: bob, 'content-type': 'application/json' }, data: JSON.stringify({ prompt: 'hijack' }) })).status, 404);
-
-  const enqueued = await request('/api/chats/' + liveChat + '/queue/items', {
-    method: 'POST',
-    headers: { origin, cookie: alice, 'content-type': 'application/json' },
-    data: JSON.stringify({ id: 'web-q1', prompt: 'Queued from phone' }),
-  });
-  assert.equal(enqueued.status, 201);
-  assert.deepEqual(JSON.parse(enqueued.body).items.map((i) => i.text), ['Queued from phone']);
-
-  const readChat = JSON.parse((await request('/api/chats/' + liveChat, { headers: { cookie: alice } })).body);
-  assert.deepEqual(readChat.queue.items.map((i) => i.text), ['Queued from phone']);
-
-  const removed = await request('/api/chats/' + liveChat + '/queue/items/web-q1/delete', {
-    method: 'POST',
-    headers: { origin, cookie: alice },
-  });
-  assert.equal(removed.status, 200);
-  assert.deepEqual(JSON.parse(removed.body).items, []);
+  // The native and phone clients queue via the live chat's send endpoint.
+  const headers = {origin,cookie:alice,'content-type':'application/json'};
+  const created = await request('/api/agents',{method:'POST',headers,data:JSON.stringify({name:'Queue fixture'})});
+  assert.equal(created.status,201);
+  const agent = JSON.parse(created.body).agent;
+  const chat = '/api/chats/' + agent.activeChatId;
+  const send = (cookie,payload) => request(chat,{method:'POST',headers:{...headers,cookie},data:JSON.stringify(payload)});
+  assert.equal((await send(alice,{request:crypto.randomUUID(),prompt:'Start turn'})).status,202);
+  const item = {request:crypto.randomUUID(),prompt:'Queued from phone',queue:true};
+  assert.equal((await send(bob,item)).status,404);
+  assert.equal((await send(alice,item)).status,202);
+  const read = async () => JSON.parse((await request(chat,{headers})).body);
+  assert.deepEqual((await read()).queue.map(i => i.prompt),[item.prompt]);
+  const path = '/api/agents/' + agent.id + '/chats/' + agent.activeChatId + '/prompt-queue/' + item.request;
+  assert.equal((await request(path,{method:'DELETE',headers:{...headers,cookie:bob}})).status,404);
+  assert.deepEqual((await read()).queue.map(i => i.request),[item.request]);
+  assert.equal((await request(path,{method:'DELETE',headers})).status,200);
+  assert.deepEqual((await read()).queue,[]);
 
   replies[0].resolve({ status: 'completed', thread: crypto.randomUUID(), reply: 'done' });
 });

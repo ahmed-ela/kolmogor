@@ -1,0 +1,67 @@
+// Run after npm run build. Exercise both shipped shells without live accounts.
+import assert from 'node:assert/strict';
+import { chromium } from 'playwright-core';
+import { fileURLToPath } from 'node:url';
+
+const browser = await chromium.launch({headless:true, executablePath:process.env.CHROME_BIN ||
+  (process.platform === 'darwin' ? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' : '/usr/bin/google-chrome')});
+const file = path => fileURLToPath(new URL('../' + path,import.meta.url));
+try {
+  for (const phone of [true,false]) {
+    const page = await browser.newPage({viewport:{width:phone ? 320 : 980,height:740}});
+    page.setDefaultTimeout(5000);
+    const errors = [], writes = [];
+    let selected = 'primary';
+    page.on('pageerror',err => errors.push(err.message));
+    await page.route('**/*',async route => {
+      const req = route.request(), url = new URL(req.url()), path = url.pathname;
+      if (url.hostname !== 'settings.invalid') return route.abort();
+      if (path === '/') return route.fulfill({path:file(phone ? 'public/iphone.html' : 'web/index.html'),contentType:'text/html'});
+      if (path === '/account.js') return route.fulfill({path:file('web/account.js'),contentType:'text/javascript'});
+      if (path === '/chat.js') return route.fulfill({body:'export function openChats() {}',contentType:'text/javascript'});
+      if (path.endsWith('.css')) return route.fulfill({path:file(path === '/iphone.css' ? 'public/iphone.css' : 'web/account.css'),contentType:'text/css'});
+      let json = {};
+      if (path === '/api/me') json = {email:'owner@example.test'};
+      if (path === '/api/profiles') {
+        const codex = url.searchParams.get('provider') === 'codex';
+        json = {profiles:[{id:'primary',label:'Primary',email:codex ? 'personal@example.test' : null},
+          ...(codex ? [{id:'work',label:'work@example.test'}] : [])],selected:codex ? selected : 'primary',connectMarker:'fixture'};
+      }
+      if (path === '/api/profiles/select') {
+        const body = Object.fromEntries(new URLSearchParams(req.postData()));
+        writes.push(body);
+        selected = body.profile;
+      }
+      if (path === '/api/settings/access') json = {mode:'restricted'};
+      if (path === '/api/workspace') json = {ready:true};
+      if (path === '/api/connections') json = {ready:true,providers:url.searchParams.get('profile') === 'work'
+        ? {codex:'identity_mismatch'} : {codex:'connected',antigravity:'disconnected',chrome:'ready'}};
+      return route.fulfill({json});
+    });
+    await page.goto('https://settings.invalid/?settings=accounts');
+    const settings = page.locator('#settings'), work = settings.locator('.profile-row').filter({hasText:'work@example.test'});
+    await settings.getByText('owner@example.test',{exact:true}).waitFor();
+    await work.getByText('Different account signed in').waitFor();
+    await settings.getByText('Status unavailable').waitFor();
+    await settings.locator('#browser-list').getByText('Private browser ready').waitFor();
+    assert.equal(await settings.locator('#account-list section').count(),3);
+    assert.equal(await settings.evaluate(el=>el.scrollWidth<=el.clientWidth),true);
+    assert.deepEqual(writes,[]);
+    await work.getByRole('button',{name:/Make default/}).click();
+    await work.getByText('Default for new chats').waitFor();
+    assert.deepEqual(writes,[{profile:'work',provider:'codex'}]);
+    await work.getByRole('button',{name:/Manage/}).click();
+    await page.locator('#detail-account').getByText('work@example.test').waitFor();
+    await page.getByRole('button',{name:'Reconnect'}).waitFor();
+    assert.equal(await page.locator('#providers li').count(),1);
+    await page.getByRole('button',{name:'Back to Settings'}).click();
+    await work.getByText('Default for new chats').waitFor();
+    await page.locator('#add-account summary').click();
+    await page.getByLabel('Provider to add').selectOption('gemini');
+    await settings.getByRole('link',{name:'Continue with Google'}).waitFor();
+    assert.equal(await settings.getByLabel('Provider account email').isVisible(),false);
+    assert.deepEqual(errors,[]);
+    await page.close();
+  }
+  console.log('Account lists, scoped status, explicit defaults, navigation and add-account controls passed on phone and hosted desktop shells.');
+} finally { await browser.close(); }

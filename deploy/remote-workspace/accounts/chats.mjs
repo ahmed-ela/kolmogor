@@ -1274,14 +1274,14 @@ export class WorkspaceChats {
       Buffer.byteLength(result.reply) <= 8 * 1024 * 1024;
     const messages = {
       action_stopped: result?.explanation,
-      identity_mismatch: 'The signed-in provider account differs from the selected email. Reconnect the correct account in Connections.',
+      identity_mismatch: 'The signed-in provider account differs from the selected email. Open Settings → AI provider accounts and reconnect the correct account.',
       disconnected: 'Connect ' + (provider === 'gemini' ? 'Antigravity' : provider === 'claude' ? 'Claude' : 'Codex') + ' in this workspace and send again.',
       usage_limit: 'This OpenAI account reached its Codex usage limit. Try again after it resets, or start a chat with another account.',
       rate_limited: 'The provider is rate-limiting requests. Wait a little before trying again.',
       context_limit: 'This conversation exceeds the model’s context limit. Start a new chat with a shorter request.',
       session_budget: 'This session has reached its budget. Start a new chat to continue.',
       provider_busy: 'The provider is overloaded. Try again later.',
-      provider_auth: 'The provider rejected this account’s sign-in. Reconnect it in Connections before trying again.',
+      provider_auth: 'The provider rejected this account’s sign-in. Reconnect it in Settings → AI provider accounts before trying again.',
       provider_forbidden: 'The provider denied access to this request. Check the selected account and model.',
       tools_unavailable: 'The workspace CLI worker needs an update to use its tools.',
       failed: 'Kolmogor could not determine why the model failed to reply. Your message is saved.',
@@ -1369,15 +1369,9 @@ export async function chatRoute({ chats, workspace, req, res, url, json, authori
     if (req.method !== 'GET') throw new ChatError(405, 'Unsupported chat action.');
     return json(200, chats.listQueues(workspace));
   }
-  if (url.pathname === '/api/chats/imports') {
-    if (req.method !== 'GET') throw new ChatError(405, 'Unsupported chat action.');
-    return json(200, chats.importedSources(workspace, url.searchParams.get('sourceOwner')));
-  }
-  if (url.pathname === '/api/chats/import') {
-    if (req.method !== 'POST') throw new ChatError(405, 'Unsupported chat action.');
-    const data = await readJSON(req, maxImportBytes, 'Imported chat too large.', 'Invalid imported chat.');
-    const result = chats.importChat(workspace, data);
-    return json(result.created ? 201 : 200, result);
+  // Conversation imports were retired. Existing history remains readable.
+  if (url.pathname === '/api/chats/imports' || url.pathname === '/api/chats/import') {
+    throw new ChatError(404, 'Chat not found.');
   }
   const queueMatch = /^\/api\/chats\/([a-f0-9-]+)\/queue$/.exec(url.pathname);
   if (queueMatch && chatID.test(queueMatch[1])) {

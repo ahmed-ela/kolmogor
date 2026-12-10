@@ -27,6 +27,7 @@ const staticFiles = new Map([
 ]);
 const providers = new Set(['codex', 'claude', 'antigravity', 'chrome']);
 const minute = 60_000;
+const escapeHTML = value => String(value).replace(/[&<>"']/g,c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 function cookies(raw = '') {
   const result = new Map();
   for (const part of raw.split(';')) {
@@ -66,12 +67,14 @@ export function accountServer({ origin, accounts, google, broker, admit = () => 
     (local ? '' : '; Secure');
   const sessionCookie = (s) => cookie('session', s, 7 * 24 * 60 * 60);
   function currentUser(token) {
-    const user = accounts.user(token);
-    if (user && !admit({ sub: user.subject, email: user.email, email_verified: true })) {
+    const actor = accounts.user(token);
+    if (!actor) return;
+    const primary = accounts.primaryFor(actor.subject);
+    if (![actor,...(primary ? [primary] : [])].every(u => admit({ sub:u.subject, email:u.email, email_verified:true }))) {
       accounts.logout(token);
       return undefined;
     }
-    return user;
+    return primary ? {...primary, alternate:actor.subject} : actor;
   }
   function signInTarget(owner,chat,request,id) {
     const item = chats.actions.list(owner,chat,request).find(row => row.id === id);
@@ -143,6 +146,18 @@ export function accountServer({ origin, accounts, google, broker, admit = () => 
       }
       const marker = jar.get(prefix + 'connect');
       const linkRequested = Boolean(token && marker && marker === linkMarker(token));
+      const page = (title, markup) => {
+        // Same-origin HTML forms must retain their Origin in WebKit. Never
+        // send the callback URL as a referrer to Google or another origin.
+        res.setHeader('Referrer-Policy','same-origin');
+        res.writeHead(200, {'Content-Type':'text/html; charset=utf-8'});
+        res.end('<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>'+title+'</title><main><h1>'+title+'</h1>'+markup+'<p><a href="/">Back to workspace</a></p></main></html>');
+      };
+      const verifySignIn = (step, title, message) => {
+        const tx = accounts.begin('',step+':'+digest(token));
+        res.setHeader('Set-Cookie',cookie('login',tx.browser,600));
+        return page(title,'<p>'+message+'</p><a href="'+escapeHTML(google.url(tx))+'">Verify with Google</a>');
+      };
       const linked = (owner, identity) => {
         const profile = chats.profiles.connectGoogle(workspaceFor(owner.subject),identity);
         res.setHeader('Set-Cookie',[cookie('connect','',0),cookie('login','',0)]);
@@ -158,7 +173,7 @@ export function accountServer({ origin, accounts, google, broker, admit = () => 
         }
         const linking = url.searchParams.get('connect') === '1';
         if (linking && (challenge || !currentUser(token) || !linkRequested))
-          return fail(403,'Open Settings and tap Connect another Google account again.');
+          return fail(403,'Open Settings → Add a provider account, choose Gemini, and continue with Google again.');
         const tx = accounts.begin(challenge,linking ? digest(token) : null);
         res.setHeader('Set-Cookie', cookie('login', tx.browser, 600));
         return redirect(google.url(tx));
@@ -172,6 +187,21 @@ export function accountServer({ origin, accounts, google, broker, admit = () => 
         if (!tx || !url.searchParams.get('code'))
           return fail(401, 'Sign-in expired or was canceled. Start again in Kolmogor.');
         const claims = await google.verify(url.searchParams.get('code'), tx);
+        if (/^(primary|alternate):/.test(tx.linkSession ?? '')) {
+          const owner = currentUser(token), [step,session] = tx.linkSession.split(':');
+          if (!owner || owner.alternate || session !== digest(token)) return fail(403,'Use the original primary account session.');
+          const identity = verifiedIdentity(claims,tx);
+          if (!admit(claims)) return fail(403,'This Google account is outside the workspace pilot.');
+          if (step === 'primary') {
+            if (identity.subject !== owner.subject) return fail(409,'Verify your current primary Google account first.');
+            return verifySignIn('alternate','Verify the other Google account','Choose the alternate sign-in. No accounts are linked until you confirm.');
+          }
+          if (identity.subject === owner.subject || accounts.primaryFor(identity.subject) || accounts.alternates(identity.subject).length)
+            return fail(409,'Choose a different Google account that is not already linked.');
+          const proof = accounts.reviewSignIn(token,identity);
+          res.setHeader('Set-Cookie',cookie('login','',0));
+          return page('Review workspace access','<p>Primary workspace: <strong>'+escapeHTML(owner.email)+'</strong></p><p>Alternate sign-in: <strong>'+escapeHTML(identity.email)+'</strong></p><p>Either Google sign-in will open the primary workspace, including its chats and connections. Existing alternate sessions will be signed out. Its original workspace stays separate; unlink to access it again. No chats or connections will be moved.</p><form method="post" action="/sign-ins/confirm"><input type="hidden" name="proof" value="'+proof+'"><button>Link these sign-ins</button></form>');
+        }
         if (tx.linkSession) {
           const owner = currentUser(token);
           if (!owner || !linkRequested || tx.linkSession !== digest(token)) return fail(403,'Your original workspace session is required.');
@@ -201,8 +231,8 @@ export function accountServer({ origin, accounts, google, broker, admit = () => 
             return fail(403, 'Your original workspace session is required.');
           return linked(owner,identity);
         }
-        if (owner && owner.subject !== identity.subject)
-          return fail(409,'Use Connect another Google account in Settings to add this account.');
+        if (owner && owner.subject !== (accounts.primaryFor(identity.subject)?.subject ?? identity.subject))
+          return fail(409,'To add a Gemini account, open Settings → Add a provider account and choose Gemini.');
         if (!admit({sub:identity.subject,email:identity.email,email_verified:true}))
           return fail(403,'This Google account is outside the workspace pilot.');
         res.setHeader('Set-Cookie', sessionCookie(accounts.startSession(identity)));
@@ -213,6 +243,26 @@ export function accountServer({ origin, accounts, google, broker, admit = () => 
       const user = currentUser(token);
       if (req.method === 'GET' && path === '/api/me') return json(200, { email: user?.email ?? null });
       if (!user) return fail(401, 'Sign in to Kolmogor first.');
+      if (req.method === 'GET' && path === '/sign-ins') {
+        const rows = accounts.alternates(user.subject).filter(row => !user.alternate || user.alternate===row.subject);
+        return page('Workspace sign-ins','<p>Primary: '+escapeHTML(user.email)+'</p>'+rows.map(row =>
+          '<form method="post" action="/sign-ins/remove"><input type="hidden" name="alternate" value="'+escapeHTML(row.subject)+'"><button>Unlink '+escapeHTML(row.email)+'</button></form>').join('')+
+          (user.alternate ? '<p>Sign in with your primary account to manage other sign-ins.</p>' : '<form method="post" action="/sign-ins/start"><button>Link another sign-in</button></form>'));
+      }
+      if (post && path === '/sign-ins/start') {
+        if (user.alternate || !allowSignIn(req)) return fail(403,'Use your primary sign-in and try again later.');
+        return verifySignIn('primary','Verify your primary account','Choose '+escapeHTML(user.email)+' before adding an alternate sign-in.');
+      }
+      if (post && path === '/sign-ins/confirm') {
+        if (user.alternate || !accounts.confirmSignIn(token,(await body(req)).proof)) return fail(409,'Link expired or already in use. Start again.');
+        return redirect('/sign-ins');
+      }
+      if (post && path === '/sign-ins/remove') {
+        const alternate = (await body(req)).alternate;
+        const active = currentUser(token);
+        if (!active || active.subject !== user.subject || !alternate || (active.alternate && active.alternate !== alternate) || !accounts.unlinkSignIn(active.subject,alternate)) return fail(409,'No matching linked sign-in.');
+        return redirect(user.alternate ? '/' : '/sign-ins');
+      }
       const workspace = workspaceFor(user.subject);
       const profiles = chats.profiles;
       const connectionWorkspace = () => profiles.namespace(workspace,url.searchParams.get('profile') ?? primaryProfile);
