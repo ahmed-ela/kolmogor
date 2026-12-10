@@ -28,6 +28,8 @@ let active,
   timer,
   queue,
   pending,
+  stepVersion = 0,
+  opening = false,
   loading = false;
 async function api(path, method = 'GET', form) {
   const r = await fetch(path, { method, body: form ? new URLSearchParams(form) : undefined });
@@ -86,7 +88,9 @@ $('#copy-code')?.addEventListener('click', async () => {
 function clearStep() {
   setPairingCode('');
   closeDisplay();
+  ++stepVersion;
   active = null;
+  opening = false;
   pending = false;
   $('#instructions').hidden = true;
   $('#instructions input').value = '';
@@ -110,6 +114,10 @@ async function start(provider, action = 'start') {
   const current = epoch;
   if (active !== provider) clearStep();
   active = provider;
+  const version = ++stepVersion;
+  opening = true;
+  pending = false;
+  $('#status').textContent = '';
   setPairingCode('');
   $('#instructions').hidden = false;
   $('#instructions h2').textContent = names[provider];
@@ -118,8 +126,18 @@ async function start(provider, action = 'start') {
   $('#instructions form').hidden = true;
   $('#authorize').hidden = true;
   $('#profile-authorize').hidden = true;
-  const data = await api(scoped('/api/connections/' + provider + '/' + action), 'POST');
-  if (current !== epoch || active !== provider) return;
+  let data;
+  try {
+    data = await api(scoped('/api/connections/' + provider + '/' + action), 'POST');
+  } catch (err) {
+    if (stepVersion !== version) return;
+    queue = null;
+    clearStep();
+    report(err);
+    return;
+  }
+  if (stepVersion !== version) return;
+  opening = false;
   if (data.connected) {
     clearStep();
     return;
@@ -238,7 +256,7 @@ function renderProviders(providers) {
 async function refresh() {
   if (loading) return;
   loading = true;
-  const current = epoch;
+  const current = epoch, version = opening ? null : stepVersion;
   try {
     const allocation = await api(scoped('/api/workspace'), 'POST');
     if (epoch !== current) return;
@@ -250,6 +268,7 @@ async function refresh() {
     }
     $('#provider-health').textContent = '';
     renderProviders(state.providers);
+    if (opening || stepVersion !== version) return;
     if (active === 'codex' && !pending && state.providers.codex === 'disconnected' && !$('#authorize').hidden) {
       queue = null;
       clearStep();

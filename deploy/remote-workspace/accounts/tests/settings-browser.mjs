@@ -11,7 +11,7 @@ try {
     const page = await browser.newPage({viewport:{width:phone ? 320 : 980,height:740}});
     page.setDefaultTimeout(5000);
     const errors = [], writes = [];
-    let selected = 'primary';
+    let selected = 'primary', workState = 'identity_mismatch', attempts = 0;
     page.on('pageerror',err => errors.push(err.message));
     await page.route('**/*',async route => {
       const req = route.request(), url = new URL(req.url()), path = url.pathname;
@@ -34,8 +34,13 @@ try {
       }
       if (path === '/api/settings/access') json = {mode:'restricted'};
       if (path === '/api/workspace') json = {ready:true};
+      if (path === '/api/connections/codex/start' && url.searchParams.get('profile') === 'work') {
+        if (++attempts === 1) return route.fulfill({status:503,json:{error:'Workspace could not start.'}});
+        workState = 'pending';
+        json = {url:'https://auth.openai.com/codex/device',userCode:'DEMO-TEST',message:'Enter the device code.'};
+      }
       if (path === '/api/connections') json = {ready:true,providers:url.searchParams.get('profile') === 'work'
-        ? {codex:'identity_mismatch'} : {codex:'connected',antigravity:'disconnected',chrome:'ready'}};
+        ? {codex:workState} : {codex:'connected',antigravity:'disconnected',chrome:'ready'}};
       return route.fulfill({json});
     });
     await page.goto('https://settings.invalid/?settings=accounts');
@@ -68,6 +73,18 @@ try {
     await page.locator('#detail-account').getByText('work@example.test').waitFor();
     await page.getByRole('button',{name:'Reconnect'}).waitFor();
     assert.equal(await page.locator('#providers li').count(),1);
+    workState = 'disconnected';
+    await page.getByRole('button',{name:'Back to Settings'}).click();
+    await work.getByRole('button',{name:/Manage/}).click();
+    const connect = page.getByRole('button',{name:'Connect',exact:true});
+    await connect.click();
+    await page.locator('#status').getByText('Workspace could not start.').waitFor();
+    assert.equal(await page.locator('#instructions').isVisible(),false);
+    await connect.click();
+    await page.locator('#authorize').getByText('Open OpenAI').waitFor();
+    assert.equal(await page.locator('#status').textContent(),'');
+    if (phone) assert.equal(await page.locator('#device-code').textContent(),'DEMO-TEST');
+    assert.equal(attempts,2);
     await page.getByRole('button',{name:'Back to Settings'}).click();
     await work.locator('.profile-default').getByText('Default',{exact:true}).waitFor();
     await page.locator('#add-account summary').click();
