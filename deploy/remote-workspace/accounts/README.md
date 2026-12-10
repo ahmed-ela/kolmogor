@@ -22,7 +22,7 @@ The workspace streams Codex's answer text from its private app-server transport.
 
 When upgrading an existing workspace, apply the updated Codex pod manifest before starting the new broker. The CLI pod mounts the same account and session volume at an additional path with read-only empty configuration and rules for chat inference. Its normal interactive configuration remains available at the original path.
 
-Settings separates your workspace sign-in, AI provider accounts, and workspace browsers. Under **AI provider accounts**, choose **Manage** to check a profile’s sign-in, **Make default** to use it for new chats, or **Add a provider account** to use another subscription. These settings do not switch existing chats. The workspace model picker still groups available models by provider.
+Settings groups your workspace account, AI providers, and workspace controls into compact inset lists. Under **AI providers**, select a row to inspect or reconnect that provider, choose **Set default** when a provider has multiple accounts (applying to new chats only), or open **Add a provider account** to link another subscription. The workspace model picker still groups available models by provider.
 
 After `npm run build`, run `npm run test:settings` to exercise the phone and web Settings layouts against fixture accounts.
 

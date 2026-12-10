@@ -168,6 +168,33 @@ async function next(states) {
     ? 'All accounts are connected.'
     : 'Connection setup finished. You can connect the remaining accounts individually.';
 }
+function svgIcon(id, className) {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('aria-hidden', 'true');
+  if (className) svg.setAttribute('class', className);
+  const use = document.createElementNS(svg.namespaceURI, 'use');
+  use.setAttribute('href', '#i-' + id);
+  svg.append(use);
+  return svg;
+}
+function statusBadge(initialText = 'Checking…', tone = 'loading') {
+  const meta = document.createElement('span');
+  meta.className = 'settings-row-meta';
+  const dot = document.createElement('span');
+  dot.className = 'status-dot';
+  dot.dataset.state = tone;
+  dot.setAttribute('aria-hidden', 'true');
+  const text = document.createElement('span');
+  text.className = 'status-text';
+  text.textContent = initialText;
+  meta.append(dot, text);
+  return { meta, dot, text };
+}
+function applyStatus(target, statusKey) {
+  const info = health[statusKey] ?? { label: 'Status unavailable', tone: 'off' };
+  target.dot.dataset.state = info.tone;
+  target.text.textContent = info.label;
+}
 function renderProviders(providers) {
   const signature = JSON.stringify(Object.keys(names).map((key) => providers[key]));
   if (signature === renderedProviders) return;
@@ -175,19 +202,24 @@ function renderProviders(providers) {
   for (const [provider, name] of Object.entries(names)) {
     if (connectionProvider && provider !== loginProvider(connectionProvider)) continue;
     const row = document.createElement('li'),
-      label = document.createElement('span'),
-      sub = document.createElement('small'),
+      body = document.createElement('div'),
+      title = document.createElement('span'),
       button = document.createElement('button');
-    button.className = 'btn';
-    button.dataset.variant = 'outline';
+    body.className = 'settings-row-body';
+    title.className = 'settings-row-title';
+    title.textContent = name;
     const status = providers[provider];
-    label.textContent = name;
-    sub.textContent = health[status] ?? 'Status unavailable';
+    const badge = statusBadge();
+    applyStatus(badge, status);
+    body.append(title, badge.meta);
+    button.type = 'button';
+    button.className = 'btn settings-compact-btn';
+    button.dataset.variant = 'outline';
     button.textContent =
       provider === 'chrome'
         ? 'Open browser'
         : status === 'connected'
-          ? 'Check connection'
+          ? 'Check'
           : status === 'pending'
             ? 'Continue'
             : status === 'identity_mismatch' ? 'Reconnect' : 'Connect';
@@ -197,8 +229,7 @@ function renderProviders(providers) {
         if (provider !== 'chrome' && status === 'connected') await refresh();
         else await start(provider,status === 'identity_mismatch' ? 'switch' : 'start');
       });
-    label.append(sub);
-    row.append(label, button);
+    row.append(body, button);
     rows.push(row);
   }
   $('#providers').replaceChildren(...rows);
@@ -259,111 +290,205 @@ access.onchange = async () => {
 };
 const settingsProvider = $('#settings-provider');
 const providerNames = {codex:'OpenAI', gemini:'Gemini', claude:'Claude'};
-const health = {connected:'Connected', disconnected:'Not connected', identity_mismatch:'Different account signed in',
-  pending:'Sign-in in progress', ready:'Private browser ready'};
+const health = {
+  connected: { label: 'Connected', tone: 'ok' },
+  disconnected: { label: 'Not connected', tone: 'off' },
+  identity_mismatch: { label: 'Different account signed in', tone: 'warn' },
+  pending: { label: 'Sign-in in progress', tone: 'warn' },
+  ready: { label: 'Ready', tone: 'ok' },
+};
 let profilesRequest = 0, connectMarker;
 function manage(provider,id,label) {
   connectionProvider = provider;
   resetConnections(id);
-  $('#connections-title').textContent = providerNames[provider] ?? (provider === 'chrome' ? 'Workspace Chrome' : 'Primary connections');
-  $('#detail-account').textContent = label;
+  $('#connections-title').textContent = providerNames[provider] ?? (provider === 'chrome' ? 'Workspace browser' : 'All connections');
+  $('#detail-account').textContent = label || '';
   $('#connect').hidden = Boolean(provider);
   showSection('connections');
   $('#connections').scrollTop = 0;
 }
-function accountAction(title, description, action) {
-  const button = document.createElement('button');
-  button.type = 'button';
-  button.className = 'btn';
-  button.dataset.variant = 'outline';
-  button.textContent = title;
-  button.setAttribute('aria-label', title + ': ' + description);
-  button.onclick = () => action(button);
-  return button;
+function loadingRow(text) {
+  const row = document.createElement('div');
+  row.className = 'settings-row settings-loading';
+  row.textContent = text;
+  return row;
 }
 async function loadProfiles() {
   const request = ++profilesRequest;
   connectMarker = undefined;
   const list = $('#account-list'), browsers = $('#browser-list');
-  list.textContent = browsers.textContent = 'Loading accounts…';
+  if (!list.childElementCount) list.replaceChildren(loadingRow('Loading accounts…'));
+  if (!browsers.childElementCount) browsers.replaceChildren(loadingRow('Loading browser…'));
   const groups = await Promise.allSettled(Object.keys(providerNames).map(provider => api('/api/profiles?provider=' + provider)));
   if (request !== profilesRequest) return;
-  list.replaceChildren();
-  browsers.replaceChildren();
   // Each profile owns a separate workspace. Read status once per profile,
   // shared across its rows; never allocate a workspace just to show Settings.
   const byProfile = new Map();
-  function row(group, provider, account, isDefault) {
-    const name = account.email || (account.id === 'primary' ? 'Primary profile' : account.label);
-    const context = (providerNames[provider] ?? 'Chrome') + ' · ' + name;
-    const el = document.createElement('div'), info = document.createElement('div');
-    el.className = 'profile-row';
-    const title = document.createElement('strong'), status = document.createElement('small');
-    title.textContent = name;
-    info.append(title);
-    if (account.id === 'primary' && account.email) {
-      const source = document.createElement('small');
-      source.textContent = 'Last known email · Primary profile';
-      info.append(source);
-    }
-    if (isDefault) {
-      const badge = document.createElement('span');
-      badge.className = 'profile-default';
-      badge.textContent = 'Default for new chats';
-      info.append(badge);
-    }
-    status.textContent = 'Checking status…';
-    info.append(status);
-    const targets = byProfile.get(account.id) ?? [];
-    targets.push({key:loginProvider(provider),status});
-    byProfile.set(account.id,targets);
-    const actions = document.createElement('div');
-    actions.className = 'profile-actions';
-    actions.append(accountAction('Manage',context,() => manage(provider,account.id,name)));
-    if (provider !== 'chrome' && !isDefault) actions.append(accountAction('Make default',context,async () => {
-      const controls = list.querySelectorAll('button');
-      controls.forEach(control => { control.disabled = true; });
-      try {
-        await api('/api/profiles/select','POST',{profile:account.id,provider});
-        if (request === profilesRequest) $('#profile-status').textContent = context + ' is now the default for new chats.';
-      } catch (err) { if (request === profilesRequest) profileError(err); }
-      if (request === profilesRequest) await loadProfiles();
-    }));
-    el.append(info,actions);
-    group.append(el);
-  }
-  Object.entries(providerNames).forEach(([provider,name],index) => {
-    const group = document.createElement('section'), heading = document.createElement('h3');
-    heading.textContent = name;
-    group.append(heading);
-    list.append(group);
+  const trackStatus = (profileId, key, badge) => {
+    const targets = byProfile.get(profileId) ?? [];
+    targets.push({ key, badge });
+    byProfile.set(profileId, targets);
+  };
+  const accountNodes = [];
+  const browserNodes = [];
+  let hasMulti = false;
+  Object.entries(providerNames).forEach(([provider, providerName], index) => {
+    const group = document.createElement('section');
+    group.className = 'provider-group';
+    group.dataset.provider = provider;
+    accountNodes.push(group);
     const result = groups[index];
     if (result.status !== 'fulfilled') {
-      const message = document.createElement('p');
-      message.textContent = 'Could not load ' + name + ' accounts.';
-      group.append(message);
-      if (provider === 'gemini') browsers.textContent = 'Could not load browser profiles.';
+      const row = document.createElement('div');
+      row.className = 'settings-row';
+      const body = document.createElement('div');
+      body.className = 'settings-row-body';
+      const title = document.createElement('span');
+      title.className = 'settings-row-title';
+      title.textContent = providerName;
+      const sub = document.createElement('span');
+      sub.className = 'settings-row-sub';
+      sub.textContent = 'Could not load accounts';
+      body.append(title, sub);
+      row.append(body);
+      group.append(row);
+      if (provider === 'gemini') browserNodes.push(loadingRow('Could not load browser profiles'));
       return;
     }
     const data = result.value;
     connectMarker = data.connectMarker;
-    for (const account of data.profiles) {
-      row(group,provider,account,account.id === data.selected);
-      if (provider === 'gemini') row(browsers,'chrome',{...account,email:undefined},false);
+    const multi = data.profiles.length > 1;
+    if (multi) hasMulti = true;
+    if (!multi && data.profiles.length === 1) {
+      const account = data.profiles[0];
+      const email = account.email || (account.id !== 'primary' ? account.label : '');
+      const manageLabel = email || 'Primary profile';
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'settings-row settings-row-btn profile-row';
+      btn.setAttribute('aria-label', 'Manage ' + providerName + (email ? ' · ' + email : ''));
+      const body = document.createElement('span');
+      body.className = 'settings-row-body';
+      const title = document.createElement('span');
+      title.className = 'settings-row-title';
+      title.textContent = providerName;
+      const badge = statusBadge();
+      if (email) {
+        const sep = document.createElement('span');
+        sep.className = 'meta-sep';
+        sep.setAttribute('aria-hidden', 'true');
+        sep.textContent = '·';
+        const detail = document.createElement('span');
+        detail.className = 'meta-detail';
+        detail.textContent = email;
+        badge.meta.append(sep, detail);
+      }
+      body.append(title, badge.meta);
+      btn.append(body, svgIcon('next', 'chevron'));
+      btn.onclick = () => manage(provider, account.id, manageLabel);
+      trackStatus(account.id, loginProvider(provider), badge);
+      group.append(btn);
+    } else {
+      group.classList.add('is-multi');
+      const heading = document.createElement('h3');
+      heading.className = 'provider-group-label';
+      heading.textContent = providerName;
+      group.append(heading);
+      for (const account of data.profiles) {
+        const isDefault = account.id === data.selected;
+        const name = account.email || (account.id === 'primary' ? 'Primary' : account.label);
+        const context = providerName + ' · ' + name;
+        const wrap = document.createElement('div');
+        wrap.className = 'settings-row-wrap profile-row';
+        const main = document.createElement('button');
+        main.type = 'button';
+        main.className = 'settings-row-main';
+        main.setAttribute('aria-label', 'Manage: ' + context);
+        main.onclick = () => manage(provider, account.id, name);
+        const body = document.createElement('span');
+        body.className = 'settings-row-body';
+        const head = document.createElement('span');
+        head.className = 'settings-row-head';
+        const title = document.createElement('span');
+        title.className = 'settings-row-title';
+        title.textContent = name;
+        head.append(title);
+        if (isDefault) {
+          const pill = document.createElement('span');
+          pill.className = 'profile-default';
+          pill.textContent = 'Default';
+          head.append(pill);
+        }
+        const badge = statusBadge();
+        body.append(head, badge.meta);
+        main.append(body);
+        const actions = document.createElement('div');
+        actions.className = 'profile-actions';
+        if (!isDefault) {
+          const makeDefault = document.createElement('button');
+          makeDefault.type = 'button';
+          makeDefault.className = 'settings-pill-btn';
+          makeDefault.textContent = 'Set default';
+          makeDefault.setAttribute('aria-label', 'Make default: ' + context);
+          makeDefault.onclick = async () => {
+            const controls = list.querySelectorAll('button');
+            controls.forEach(control => { control.disabled = true; });
+            try {
+              await api('/api/profiles/select', 'POST', { profile: account.id, provider });
+              if (request === profilesRequest)
+                $('#profile-status').textContent = name + ' is now the default for new ' + providerName + ' chats.';
+            } catch (err) {
+              if (request === profilesRequest) profileError(err);
+            }
+            if (request === profilesRequest) await loadProfiles();
+          };
+          actions.append(makeDefault);
+        }
+        actions.append(svgIcon('next', 'chevron'));
+        wrap.append(main, actions);
+        trackStatus(account.id, loginProvider(provider), badge);
+        group.append(wrap);
+      }
+    }
+    if (provider === 'gemini') {
+      const multiBrowser = data.profiles.length > 1;
+      for (const account of data.profiles) {
+        const label = account.id === 'primary' ? 'Primary' : account.label;
+        const rowTitle = multiBrowser ? 'Browser · ' + label : 'Browser';
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'settings-row settings-row-btn profile-row';
+        btn.setAttribute('aria-label', 'Manage ' + rowTitle);
+        const body = document.createElement('span');
+        body.className = 'settings-row-body';
+        const title = document.createElement('span');
+        title.className = 'settings-row-title';
+        title.textContent = rowTitle;
+        const badge = statusBadge();
+        body.append(title, badge.meta);
+        btn.append(body, svgIcon('next', 'chevron'));
+        btn.onclick = () => manage('chrome', account.id, account.id === 'primary' ? 'Primary browser' : label);
+        trackStatus(account.id, 'chrome', badge);
+        browserNodes.push(btn);
+      }
     }
   });
+  list.replaceChildren(...accountNodes);
+  browsers.replaceChildren(...browserNodes);
+  const providersFootnote = $('#providers-footnote');
+  if (providersFootnote) providersFootnote.hidden = !hasMulti;
   const pendingProfiles = [...byProfile.entries()];
   async function checkNext() {
     while (request === profilesRequest && pendingProfiles.length) {
-      const [id,targets] = pendingProfiles.shift();
+      const [id, targets] = pendingProfiles.shift();
       let state;
       try { state = await api('/api/connections?profile=' + encodeURIComponent(id)); } catch { /* Unknown is not disconnected. */ }
       if (request !== profilesRequest) return;
-      for (const {key,status} of targets)
-        status.textContent = (state?.ready && health[state.providers?.[key]]) || 'Status unavailable';
+      for (const { key, badge } of targets)
+        applyStatus(badge, state?.ready ? state.providers?.[key] : undefined);
     }
   }
-  await Promise.all(Array.from({length:Math.min(3,pendingProfiles.length)},checkNext));
+  await Promise.all(Array.from({ length: Math.min(3, pendingProfiles.length) }, checkNext));
 }
 function profileError(err) {
   $('#profile-status').textContent = err.message;
@@ -374,7 +499,7 @@ settingsProvider.onchange = () => {
   $('#connect-google').hidden = !google;
   $('#provider-email').value = '';
 };
-$('#primary-setup').onclick = () => manage(undefined,'primary','Primary profile');
+$('#primary-setup').onclick = () => manage(undefined,'primary','Primary workspace');
 $('#provider-account-form').onsubmit = async event => {
   event.preventDefault();
   const button = $('#provider-account-form button'), provider = settingsProvider.value, current = epoch;
@@ -425,6 +550,8 @@ function showSection(name) {
     resetConnections(profile);
     if (name === 'settings') {
       $('#settings').scrollTop = 0;
+      $('#profile-status').textContent = '';
+      $('#access-status').textContent = '';
       void loadAccess();
       void loadProfiles().catch(profileError);
     }

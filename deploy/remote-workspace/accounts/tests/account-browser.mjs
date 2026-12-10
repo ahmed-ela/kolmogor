@@ -215,7 +215,7 @@ try {
   await back.click();
   await connections.click();
   console.log('Verified phone, landscape and desktop layouts, persistent composer, navigation and draft.');
-  await page.getByRole('button', { name: 'Set up primary connections together' }).click();
+  await page.getByRole('button', { name: 'Set up all connections' }).click();
   await page.getByRole('button', { name: 'Connect all accounts' }).click();
   await page.getByRole('heading', { name: 'Codex CLI' }).waitFor();
   assert.equal(
