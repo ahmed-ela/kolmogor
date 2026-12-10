@@ -110,11 +110,14 @@ def build_jobs():
     return str(max(4, min(8, (os.cpu_count() or 8) - 2)))
 
 
-def verify_chat_sync(scratch):
+def verify_native_regressions(scratch):
     run("swift", "test", "--jobs", "4", "--scratch-path", scratch,
-        "--filter", "RemoteAgentSyncTests|CrossProviderModelSwitchTests")
+        "--filter", "RemoteAgentSyncTests|CrossProviderModelSwitchTests|BrowserPasskeyTests|"
+                    "EmbeddedBrowserPaneStateTests.testExternalWebLinksOpenInSelectedHumanTabsOnly")
     # SwiftPM exits successfully for an empty filter. Require these regressions to exist in the tested binary.
     required = {
+        "ComputaTests.BrowserPasskeyTests/testChecksGrantBeforeTouchingBrowserCredentialManager",
+        "ComputaTests.EmbeddedBrowserPaneStateTests/testExternalWebLinksOpenInSelectedHumanTabsOnly",
         "ComputaTests.RemoteAgentSyncTests/testMobileAvatarUpdateSurvivesReconcileAndMobileRemovalDeletesLocalAvatar",
         "ComputaTests.RemoteAgentSyncTests/testRenamedRuntimeThreadResolvesItsOriginalConversationAfterRestart",
         "ComputaTests.CrossProviderModelSwitchTests/testCrossProviderModelSwitchChainsPersistsAcrossRestartAndTombstonesOnDelete",
@@ -122,7 +125,7 @@ def verify_chat_sync(scratch):
     discovered = read("swift", "test", "list", "--skip-build", "--scratch-path", scratch).splitlines()
     missing = required.difference(discovered)
     if missing:
-        raise RuntimeError("Missing required chat sync tests: " + ", ".join(sorted(missing)))
+        raise RuntimeError("Missing required native regression tests: " + ", ".join(sorted(missing)))
 
 
 def package(state, tag, job):
@@ -134,6 +137,7 @@ def package(state, tag, job):
     run("cargo", "test", "--locked", "--target-dir", state / "contracts-target",
         "-p", "computa-contracts", "--bin", "browser-tool-catalog")
     run(sys.executable, "Scripts/merge-release-worker.test.py")
+    run(sys.executable, "Scripts/sign_browser_passkeys_test.py")
     run(sys.executable, "Scripts/verify-swift-safety.test.py")
     run(sys.executable, "Scripts/verify-lifecycle-models.py")
     run(sys.executable, "Scripts/verify-swift-safety.py", "--static")
@@ -142,7 +146,7 @@ def package(state, tag, job):
         "Website/download-worker.test.ts")
     run("bun", "install", "--frozen-lockfile", cwd="WebUI")
     run("bun", "run", "test", cwd="WebUI")
-    verify_chat_sync(state / "swift-sync-tests")
+    verify_native_regressions(state / "swift-sync-tests")
     run("bun", "run", "build", cwd="WebUI")
     run("xcodegen", "generate")
     derived = state / "DerivedData"
@@ -163,8 +167,9 @@ def package(state, tag, job):
     run(*xcodebuild_args)
     app = stage / "signed/Kolmogor.app"
     identity = os.environ["COMPUTA_SIGN_IDENTITY"]
-    run("bun", "Scripts/sign-release.ts", "--app", product,
-        "--output", app, "--identity", identity)
+    profile = os.environ.get("COMPUTA_BROWSER_PASSKEY_PROFILE")
+    run("bun", "Scripts/sign-release.ts", "--app", product, "--output", app, "--identity", identity,
+        *(["--browser-passkey-profile", profile] if profile else []))
     archive = stage / "submission.zip"
     run("ditto", "-c", "-k", "--keepParent", app, archive)
     notarize(archive)

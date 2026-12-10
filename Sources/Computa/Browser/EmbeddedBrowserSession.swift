@@ -549,6 +549,21 @@ final class EmbeddedBrowserSession {
     private(set) var tabs: [EmbeddedBrowserTab] = []
     /// The human browser never exposes an inference page, including a retained
     /// session whose website cleanup could not be confirmed.
+    func passkeySignIn(for tab: EmbeddedBrowserTab) -> PasskeySignIn? {
+        guard !tab.isLoading, !tab.isBorrowedForRendering, tab.cliSignInRoute == nil,
+              tab.siteConnection == .secure, let url = tab.url, let entry = entries[tab.id],
+              entry.tab === tab, !entry.isModelOwned, !entry.isToolOwned, entry.view.url == url else { return nil }
+        func history() -> [URL] {
+            var urls = entry.view.backForwardList.backList.suffix(12).reversed().map(\.url)
+            if let openerID = entry.popupOpenerTabID, let opener = entries[openerID],
+               !opener.isModelOwned, !opener.isToolOwned, let openerURL = opener.view.url {
+                urls.append(openerURL)
+            }
+            return urls
+        }
+        return PasskeySignIn.destination(for: url, chatGPTSetup: tab.setupProvider == .chatgpt, history: history())
+    }
+
     var humanTabs: [EmbeddedBrowserTab] { tabs.filter { $0.isDormant || entries[$0.id]?.isModelOwned == false } }
     var workspaceBrowserTabs: [EmbeddedBrowserTab] {
         humanTabs.filter { $0.isDormant || entries[$0.id]?.isToolOwned == false }

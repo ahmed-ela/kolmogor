@@ -18,6 +18,11 @@ enum EmbeddedBrowserURLPolicy {
         }
     }
 
+    static func acceptsExternalWebURL(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme) else { return false }
+        return (try? validate(url)) != nil
+    }
+
     static func validate(_ url: URL) throws {
         if url.absoluteString == "about:blank" { return }
         guard let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme) else {
