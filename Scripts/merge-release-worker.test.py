@@ -148,6 +148,17 @@ class MergeQueueTests(unittest.TestCase):
 
 
 class ReleaseScriptHelpersTests(unittest.TestCase):
+    def test_release_keeps_system_tmpdir_for_swift_manifest(self):
+        with tempfile.TemporaryDirectory() as folder, \
+                patch.dict(release_mac.os.environ, {"TMPDIR": "/private/tmp"}), \
+                patch.object(release_mac, "read", side_effect=["abc", "v0.81.0-alpha.853", ""]), \
+                patch.object(release_mac, "release_info", return_value=None), \
+                patch.object(release_mac, "package", side_effect=RuntimeError("package gate")) as package:
+            with self.assertRaisesRegex(RuntimeError, "package gate"):
+                release_mac.main(Path(folder), "v0.81.0-alpha.853")
+            self.assertEqual(release_mac.os.environ["TMPDIR"], "/private/tmp")
+            package.assert_called_once_with(Path(folder), "v0.81.0-alpha.853", Path(folder) / "jobs/abc")
+
     def test_build_jobs_bounds(self):
         with patch.object(release_mac.os, "cpu_count", return_value=10):
             self.assertEqual(release_mac.build_jobs(), "8")
