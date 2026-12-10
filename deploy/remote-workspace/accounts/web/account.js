@@ -15,6 +15,7 @@ const scoped = (path) => path + '?profile=' + encodeURIComponent(profile);
 function resetConnections(id) {
   epoch++;
   profile = id;
+  $('#connections').dataset.profile = id;
   loading = false;
   renderedProviders = undefined;
   queue = null;
@@ -163,6 +164,9 @@ async function start(provider, action = 'start') {
       link.dataset.deviceCode = data.userCode;
       target.hash = 'kolmogor-copy-code';
       link.textContent = 'Copy code and open OpenAI';
+      if (navigator.userAgent.includes('KolmogorDeviceCodeShare/1')) {
+        $('#instructions p').textContent = 'Paste the device code when OpenAI asks. To copy it again without leaving OpenAI, tap Share, then Copy device code.';
+      }
     }
     link.href = target.href;
   }

@@ -8,7 +8,8 @@ const browser = await chromium.launch({headless:true, executablePath:process.env
 const file = path => fileURLToPath(new URL('../' + path,import.meta.url));
 try {
   for (const phone of [true,false]) {
-    const page = await browser.newPage({viewport:{width:phone ? 320 : 980,height:740}});
+    const page = await browser.newPage({viewport:{width:phone ? 320 : 980,height:740},
+      ...(phone && {userAgent:'KolmogorProviderSheet/1 KolmogorDeviceCodeShare/1'})});
     page.setDefaultTimeout(5000);
     const errors = [], writes = [];
     let selected = 'primary', workState = 'identity_mismatch', attempts = 0;
@@ -81,7 +82,9 @@ try {
     await page.locator('#status').getByText('Workspace could not start.').waitFor();
     assert.equal(await page.locator('#instructions').isVisible(),false);
     await connect.click();
-    await page.locator('#authorize').getByText('Open OpenAI').waitFor();
+    await page.locator('#authorize').getByText(phone ? 'Copy code and open OpenAI' : 'Open OpenAI').waitFor();
+    assert.equal(await page.locator('#connections').getAttribute('data-profile'),'work');
+    if (phone) await page.locator('#instructions p').getByText(/Share, then Copy device code/).waitFor();
     assert.equal(await page.locator('#status').textContent(),'');
     if (phone) assert.equal(await page.locator('#device-code').textContent(),'DEMO-TEST');
     assert.equal(attempts,2);
