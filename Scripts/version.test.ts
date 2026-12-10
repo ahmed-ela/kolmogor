@@ -151,6 +151,19 @@ test("direct installs cannot outrun a squash merge or reserve numbers on a featu
   expect(() => macBuild(root)).toThrow("origin/kolmogor");
   git("update-ref", "refs/remotes/origin/kolmogor", "HEAD");
   expect(macBuild(root, true)).toBe("849");
+  // Execute the real distribution phase with only system tools on PATH.
+  const project = Bun.YAML.parse(await readFile(join(import.meta.dir, "../project.yml"), "utf8")) as any;
+  const phase = project.targets.Kolmogor.preBuildScripts.find((s: any) => s.name === "Validate public Mac build number");
+  await mkdir(join(root, "Scripts"));
+  await writeFile(join(root, "Scripts/mac-build.sh"), await readFile(join(import.meta.dir, "mac-build.sh")));
+  const validate = (build: string) => Bun.spawnSync(["/bin/sh", "-c", phase.script], {
+    cwd: root, env: { PATH: "/usr/bin:/bin", SRCROOT: root, PRODUCT_BUNDLE_IDENTIFIER: "com.ahmedelamin.LocalCodex",
+      CURRENT_PROJECT_VERSION: build }
+  });
+  expect(validate("849").exitCode).toBe(0);
+  const invalid = validate("9999");
+  expect(invalid.exitCode).not.toBe(0);
+  expect(invalid.stdout.toString()).toContain("Expected public Mac build 849");
   git("switch", "-qc", "feature");
   await writeFile(config, (await readFile(config, "utf8")).replace("848", "9990"));
   git("commit", "-qam", "local override");
@@ -161,6 +174,7 @@ test("direct installs cannot outrun a squash merge or reserve numbers on a featu
   git("commit", "--allow-empty", "-qm", "one squash merge");
   git("update-ref", "refs/remotes/origin/kolmogor", "HEAD");
   expect(macBuild(root, true)).toBe("850");
+  expect(validate("850").exitCode).toBe(0);
   git("switch", "-q", "feature");
   expect(macBuild(root)).toBe("849");
 });

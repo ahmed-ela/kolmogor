@@ -57,23 +57,13 @@ export function alphaBuild(config: AppVersion, commitsAhead: number): string {
 // A local branch may contain many commits that ship as a single squash merge.
 // Only committed release history can allocate numbers for the public bundle.
 export function macBuild(root: string, requireMerged = false): string {
-  function git(...args: string[]) {
-    const result = Bun.spawnSync(["git", ...args], { cwd: root });
-    if (result.exitCode !== 0) throw new Error("Cannot resolve Mac release history. Fetch origin/kolmogor and its full history.");
-    return result.stdout.toString().trim();
-  }
-  if (git("rev-parse", "--is-shallow-repository") !== "false") throw new Error("Mac distribution requires full Git history");
-  const head = git("rev-parse", "HEAD");
-  const base = git("merge-base", head, "refs/remotes/origin/kolmogor");
-  if (requireMerged && head !== base) throw new Error("Alpha tags require a commit merged into origin/kolmogor");
-  const config = parseVersionConfig(git("show", base + ":Config/Version.xcconfig"));
-  if (!config.alphaBuildAnchor) throw new Error("Missing alpha build anchor");
-  if (git("merge-base", config.alphaBuildAnchor, base) !== config.alphaBuildAnchor) {
-    throw new Error("Source is outside release history");
-  }
-  const count = git("rev-list", "--count", config.alphaBuildAnchor + ".." + base);
-  if (!/^\d+$/.test(count)) throw new Error("Cannot count release commits");
-  return alphaBuild(config, Number(count));
+  const args = ["/bin/sh", join(import.meta.dir, "mac-build.sh")];
+  if (requireMerged) args.push("--merged");
+  const result = Bun.spawnSync(args, { cwd: root });
+  if (result.exitCode !== 0) throw new Error(result.stderr.toString().trim() || "Cannot resolve Mac release history");
+  const build = result.stdout.toString().trim();
+  if (!isBuildNumber(build)) throw new Error("Invalid Mac build number");
+  return build;
 }
 
 export function nextVersion(current: AppVersion, kind: Bump): AppVersion {
