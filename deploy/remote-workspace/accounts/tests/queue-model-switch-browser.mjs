@@ -7,6 +7,7 @@ import net from 'node:net';
 import { Duplex } from 'node:stream';
 import { chromium } from 'playwright-core';
 import { Accounts } from '../identity.mjs';
+import { ConnectionProfiles } from '../profiles.mjs';
 import { accountServer } from '../server.mjs';
 
 const reservation = net.createServer();
@@ -20,6 +21,7 @@ const accounts = new Accounts(':memory:');
 let inFlight = 0;
 let maxConcurrent = 0;
 const chatCalls = [];
+const proAccounts = new Map();
 const turn1Started = Promise.withResolvers();
 const releaseTurn1 = Promise.withResolvers();
 
@@ -37,6 +39,13 @@ const server = accountServer({
   },
   broker: {
     async call(_workspace, action, provider) {
+      const proAccount = proAccounts.get(_workspace);
+      if (provider === 'codex' && proAccount) {
+        if (action === 'chat-models') return { account:proAccount,plan:'pro',models:[{id:'gpt-6.2-astra',name:'GPT-6.2-Astra'}] };
+        if (action === 'chat-usage') return {account:proAccount,usage:{rateLimits:{primary:{
+          usedPercent: proAccount === 'available@example.com' ? 12 : 100
+        }}}};
+      }
       if (action === 'chat-models' && provider === 'gemini') {
         return { models: [{ id: 'gemini/gemini-fixture', name: 'Gemini Fixture' }] };
       }
@@ -226,6 +235,28 @@ try {
   await page.locator('#chat-queue').waitFor({ state: 'visible' });
   await page.locator('#queued-prompts').getByText('Wait for Mac to finish', { exact: true }).waitFor();
   assert.equal(chatCalls.length, 2, 'Queued message during revived Mac turn must not run concurrently on server');
+
+  const profiles = new ConnectionProfiles(accounts.db);
+  for (const email of ['available@example.com','exhausted@example.com']) {
+    const {id} = profiles.addProvider(ownerRow.owner,'codex',email);
+    proAccounts.set(profiles.namespace(ownerRow.owner,id),email);
+  }
+  await page.reload();
+  const available = picker.locator('optgroup[label="available@example.com · PRO"] option');
+  const exhausted = picker.locator('optgroup[label="exhausted@example.com · PRO"] option');
+  await available.waitFor({state:'attached'});
+  assert.match(await available.textContent(), /88% left/);
+  assert.match(await exhausted.textContent(), /0% left/);
+  assert.equal(await exhausted.isDisabled(),true);
+  const selected = await available.getAttribute('value');
+  const saved = page.waitForResponse(res => res.request().method() === 'PATCH' &&
+    res.url().endsWith('/api/agents/' + agentId) && res.status() === 200);
+  await picker.selectOption(selected);
+  await saved;
+  await page.reload();
+  await page.waitForFunction(value => document.querySelector('#chat-model')?.value === value, selected);
+  assert.equal(accounts.db.prepare('SELECT codex_profile FROM workspace_chats WHERE id=?').get(chatId).codex_profile,
+    selected.split(':')[0]);
 
   assert.deepEqual(pageErrors, [], 'No page errors during mobile model-switch queueing flow');
   console.log('Verified mobile mid-response model switch, follow-up queueing, switched-model drain, and revived Mac turn queueing.');

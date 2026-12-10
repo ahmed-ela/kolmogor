@@ -18,7 +18,7 @@ struct WorkspaceScreen: View {
         config.allowsInlineMediaPlayback = true
         config.mediaTypesRequiringUserActionForPlayback = []
         let phoneUI = idiom == .phone ? WorkspaceSignIn.phoneUIUserAgentToken : nil
-        config.applicationNameForUserAgent = [config.applicationNameForUserAgent, "KolmogorProviderSheet/1", "KolmogorSavedLogin/1", phoneUI]
+        config.applicationNameForUserAgent = [config.applicationNameForUserAgent, "KolmogorProviderSheet/1", "KolmogorDeviceCodeShare/1", "KolmogorDeviceCodeToolbar/1", "KolmogorSavedLogin/1", phoneUI]
             .compactMap { $0 }.joined(separator: " ")
         if idiom == .phone {
             let web = PhoneWorkspaceWebView(frame: .zero, configuration: config)
@@ -106,7 +106,10 @@ private struct WorkspacePage: UIViewRepresentable {
     func updateUIView(_ view: WKWebView, context: Context) { context.coordinator.page = self }
 
     @MainActor
-    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, UIGestureRecognizerDelegate {
+    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, UIGestureRecognizerDelegate, @preconcurrency SFSafariViewControllerDelegate, UIAdaptivePresentationControllerDelegate {
+        private weak var codeSheet: SFSafariViewController?
+        private var codeRequest: String?
+        private var pairingMonitor: Task<Void, Never>?
         var approving = false
         var page: WorkspacePage
         private weak var webView: WKWebView?
@@ -198,27 +201,106 @@ private struct WorkspacePage: UIViewRepresentable {
         private func presentProvider(_ requested: URL, from web: WKWebView) async {
             guard let host = web.window?.rootViewController, host.presentedViewController == nil else { return }
             var target = requested
-            if requested.fragment == "kolmogor-copy-code" {
-                guard let official = ProviderDeviceCode.destination(requested) else { return }
-                // Read only the live link the workspace rendered. The code never travels in a URL.
-                let script = """
-                    const link = document.getElementById('authorize');
-                    return link && !link.hidden && link.href === href ? link.dataset.deviceCode : null;
-                    """
-                let value = try? await web.callAsyncJavaScript(script, arguments: ["href": requested.absoluteString],
-                                                               in: nil, contentWorld: .defaultClient)
-                guard let code = value as? String, ProviderDeviceCode.valid(code),
-                      web.url?.host == WorkspaceSignIn.origin.host, host.presentedViewController == nil else {
+            let copying = requested.fragment == "kolmogor-copy-code"
+            let codePage = ProviderDeviceCode.verificationPage(requested)
+            var request: String?
+            var initialCode: String?
+            if copying || codePage != nil {
+                guard let official = codePage else { return }
+                let nonce = UUID().uuidString
+                let value = await ProviderDeviceCode.bind(in: web, url: requested, nonce: nonce)
+                guard web.url?.host == WorkspaceSignIn.origin.host, host.presentedViewController == nil else { return }
+                if let code = value {
+                    request = nonce
+                    initialCode = code
+                    if copying { ProviderDeviceCode.copy(code) }
+                } else if copying {
                     page.failed("Return to Connections and request a fresh OpenAI device code.")
                     return
                 }
-                UIPasteboard.general.setItems([["public.utf8-plain-text": code]],
-                                              options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(120)])
                 target = official
             }
-            let sheet = SFSafariViewController(url: target)
+            let configuration = SFSafariViewController.Configuration()
+            if request != nil {
+                configuration.barCollapsingEnabled = false
+                let image = UIImage(systemName: "doc.on.doc")!
+                configuration.activityButton = SFSafariViewController.ActivityButton(templateImage: image, extensionIdentifier: DeviceCodeToolbar.extensionID)
+                configuration.activityButton?.accessibilityLabel = "Copy CLI code"
+            }
+            let sheet = SFSafariViewController(url: target, configuration: configuration)
             sheet.dismissButtonStyle = .done
+            if let request {
+                codeSheet = sheet
+                codeRequest = request
+                sheet.delegate = self
+                DeviceCodeToolbar.clear()
+                DeviceCodeToolbar.write(request, to: .session)
+                if let initialCode { DeviceCodeToolbar.cache(initialCode, session: request) }
+                monitorPairing(request, in: web, sheet: sheet)
+            }
             host.present(sheet, animated: true)
+            if request != nil { sheet.presentationController?.delegate = self }
+        }
+
+        private func monitorPairing(_ session: String, in web: WKWebView, sheet: SFSafariViewController) {
+            pairingMonitor?.cancel()
+            pairingMonitor = Task { [weak self, weak sheet, weak web] in
+                var nextStatus = Date.now
+                var handled: String?
+                while !Task.isCancelled {
+                    guard let self, let sheet, let web, self.codeSheet === sheet, self.codeRequest == session else { return }
+                    if let id = DeviceCodeToolbar.read(.request), id.hasPrefix(session + "/"), id != handled {
+                        handled = id
+                        let code = await ProviderDeviceCode.current(in: web, nonce: session)
+                        guard !Task.isCancelled, self.codeRequest == session, DeviceCodeToolbar.read(.request) == id else { return }
+                        DeviceCodeToolbar.write(code.map { id + "/" + $0 } ?? "failed/" + id, to: .result)
+                    }
+                    if Date.now >= nextStatus {
+                        nextStatus = .now.addingTimeInterval(5)
+                        let connected = await ProviderDeviceCode.connected(in: web, nonce: session)
+                        guard !Task.isCancelled, self.codeRequest == session else { return }
+                        if connected {
+                            self.endPairing()
+                            sheet.dismiss(animated: true)
+                            return
+                        }
+                    }
+                    try? await Task.sleep(for: .milliseconds(400))
+                }
+            }
+        }
+
+        private func endPairing() {
+            pairingMonitor?.cancel()
+            pairingMonitor = nil
+            codeRequest = nil
+            codeSheet = nil
+            DeviceCodeToolbar.clear()
+        }
+
+        func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
+            if presentationController.presentedViewController === codeSheet { endPairing() }
+        }
+
+        func safariViewController(_ controller: SFSafariViewController, activityItemsFor URL: URL, title: String?) -> [UIActivity] {
+            guard controller === codeSheet, let request = codeRequest,
+                  ProviderDeviceCode.allowsCopy(on: URL) else { return [] }
+            return [CopyDeviceCodeActivity { [weak self, weak controller] in
+                guard let self, let controller, self.codeSheet === controller,
+                      self.codeRequest == request,
+                      let web = self.webView, web.url?.host == WorkspaceSignIn.origin.host else { return false }
+                let value = await ProviderDeviceCode.current(in: web, nonce: request)
+                guard self.codeSheet === controller, self.codeRequest == request,
+                      let code = value else { return false }
+                ProviderDeviceCode.copy(code)
+                return true
+            }]
+        }
+
+        func safariViewControllerDidFinish(_ controller: SFSafariViewController) {
+            if controller === codeSheet {
+                endPairing()
+            }
         }
 
         func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse) async -> WKNavigationResponsePolicy {
@@ -237,7 +319,99 @@ private struct WorkspacePage: UIViewRepresentable {
     }
 }
 
+@MainActor
+// UIKit exposes perform() without actor isolation. The only stored state is an immutable main-actor closure.
+private final class CopyDeviceCodeActivity: UIActivity, @unchecked Sendable {
+    private let copyCode: @MainActor () async -> Bool
+
+    init(copyCode: @escaping @MainActor () async -> Bool) { self.copyCode = copyCode }
+
+    override var activityType: UIActivity.ActivityType? { .init("com.ahmedelamin.Kolmogor.copy-device-code") }
+    override var activityTitle: String? { "Copy device code" }
+    override var activityImage: UIImage? { UIImage(systemName: "doc.on.doc") }
+    override func canPerform(withActivityItems activityItems: [Any]) -> Bool { true }
+
+    override func perform() {
+        Task { @MainActor in
+            let copied = await copyCode()
+            activityDidFinish(copied)
+            UIAccessibility.post(notification: .announcement, argument: copied ? "Device code copied" : "Could not copy the device code")
+        }
+    }
+}
+
 enum ProviderDeviceCode {
+    @MainActor static func bind(in web: WKWebView, url: URL, nonce: String) async -> String? {
+        let script = """
+            if (location.origin !== origin) return null;
+            const link = document.getElementById('authorize');
+            const panel = document.getElementById('connections');
+            const pairing = document.getElementById('pairing-code');
+            if (!panel || panel.hidden || !pairing || pairing.hidden || !link || link.hidden ||
+                link.href !== href) return null;
+            const code = document.getElementById('device-code').textContent;
+            globalThis.kolmogorDeviceCopy = {nonce, profile: panel.dataset.profile, link, panel,
+                identity: document.getElementById('identity').textContent};
+            return code;
+            """
+        let value = try? await web.callAsyncJavaScript(script, arguments: ["href": url.absoluteString, "nonce": nonce, "origin": WorkspaceSignIn.origin.absoluteString],
+                                                      in: nil, contentWorld: .defaultClient)
+        guard let code = value as? String, valid(code) else { return nil }
+        return code
+    }
+
+    @MainActor static func current(in web: WKWebView, nonce: String) async -> String? {
+        let script = """
+            if (location.origin !== origin) return null;
+            const s = globalThis.kolmogorDeviceCopy;
+            const current = () => s && s.nonce === nonce && s.panel.isConnected && !s.panel.hidden &&
+                s.panel.dataset.profile === s.profile && document.getElementById('identity').textContent === s.identity;
+            if (!current()) return null;
+            if (!s.profile) {
+                return !s.link.hidden && !document.getElementById('pairing-code').hidden
+                    ? document.getElementById('device-code').textContent : null;
+            }
+            const response = await fetch('/api/connections/codex/start?profile=' + encodeURIComponent(s.profile),
+                { method: 'POST', mode: 'cors', referrerPolicy: 'same-origin', redirect: 'error' });
+            if (!response.ok || !current()) return null;
+            const data = await response.json();
+            if (data.url !== 'https://auth.openai.com/codex/device' && data.url !== 'https://chatgpt.com/codex/device') return null;
+            return current() ? data.userCode : null;
+            """
+        let value = try? await web.callAsyncJavaScript(script, arguments: ["nonce": nonce, "origin": WorkspaceSignIn.origin.absoluteString],
+                                                      in: nil, contentWorld: .defaultClient)
+        guard let code = value as? String, valid(code) else { return nil }
+        return code
+    }
+
+    @MainActor static func connected(in web: WKWebView, nonce: String) async -> Bool {
+        let script = """
+            if (location.origin !== origin) return false;
+            const s = globalThis.kolmogorDeviceCopy;
+            if (!s || s.nonce !== nonce || !s.panel.isConnected || s.panel.hidden ||
+                s.panel.dataset.profile !== s.profile || document.getElementById('identity').textContent !== s.identity) return false;
+            s.panel.dispatchEvent(new Event('kolmogor-pairing-refresh'));
+            return s.panel.dataset.codexStatus === 'connected';
+            """
+        let value = try? await web.callAsyncJavaScript(script, arguments: ["nonce": nonce, "origin": WorkspaceSignIn.origin.absoluteString],
+                                                      in: nil, contentWorld: .defaultClient)
+        return value as? Bool == true
+    }
+
+    static func allowsCopy(on url: URL) -> Bool { DeviceCodeToolbar.allowsCopy(on: url) }
+
+    static func verificationPage(_ url: URL) -> URL? {
+        if url.fragment != nil { return destination(url) }
+        guard allowsCopy(on: url), URLComponents(url: url, resolvingAgainstBaseURL: false)?.percentEncodedPath == "/codex/device",
+              url.query == nil else { return nil }
+        return url
+    }
+
+    @MainActor static func copy(_ code: String) {
+        UIPasteboard.general.setItems([["public.utf8-plain-text": code]],
+                                     options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(120)])
+    }
+
     static func destination(_ url: URL) -> URL? {
         guard var parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
               parts.scheme == "https", ["auth.openai.com", "chatgpt.com"].contains(parts.host),

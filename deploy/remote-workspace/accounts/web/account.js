@@ -15,6 +15,8 @@ const scoped = (path) => path + '?profile=' + encodeURIComponent(profile);
 function resetConnections(id) {
   epoch++;
   profile = id;
+  $('#connections').dataset.profile = id;
+  delete $('#connections').dataset.codexStatus;
   loading = false;
   renderedProviders = undefined;
   queue = null;
@@ -28,6 +30,8 @@ let active,
   timer,
   queue,
   pending,
+  stepVersion = 0,
+  opening = false,
   loading = false;
 async function api(path, method = 'GET', form) {
   const r = await fetch(path, { method, body: form ? new URLSearchParams(form) : undefined });
@@ -86,7 +90,9 @@ $('#copy-code')?.addEventListener('click', async () => {
 function clearStep() {
   setPairingCode('');
   closeDisplay();
+  ++stepVersion;
   active = null;
+  opening = false;
   pending = false;
   $('#instructions').hidden = true;
   $('#instructions input').value = '';
@@ -110,6 +116,10 @@ async function start(provider, action = 'start') {
   const current = epoch;
   if (active !== provider) clearStep();
   active = provider;
+  const version = ++stepVersion;
+  opening = true;
+  pending = false;
+  $('#status').textContent = '';
   setPairingCode('');
   $('#instructions').hidden = false;
   $('#instructions h2').textContent = names[provider];
@@ -118,8 +128,18 @@ async function start(provider, action = 'start') {
   $('#instructions form').hidden = true;
   $('#authorize').hidden = true;
   $('#profile-authorize').hidden = true;
-  const data = await api(scoped('/api/connections/' + provider + '/' + action), 'POST');
-  if (current !== epoch || active !== provider) return;
+  let data;
+  try {
+    data = await api(scoped('/api/connections/' + provider + '/' + action), 'POST');
+  } catch (err) {
+    if (stepVersion !== version) return;
+    queue = null;
+    clearStep();
+    report(err);
+    return;
+  }
+  if (stepVersion !== version) return;
+  opening = false;
   if (data.connected) {
     clearStep();
     return;
@@ -142,9 +162,16 @@ async function start(provider, action = 'start') {
     if (hasCode) link.textContent = 'Open OpenAI';
     const target = new URL(data.url);
     if (hasCode && navigator.userAgent.includes('KolmogorProviderSheet/1') && !target.hash && !target.search) {
-      link.dataset.deviceCode = data.userCode;
-      target.hash = 'kolmogor-copy-code';
-      link.textContent = 'Copy code and open OpenAI';
+      if (navigator.userAgent.includes('KolmogorDeviceCodeToolbar/1')) {
+        $('#instructions p').textContent = 'When OpenAI asks for your device code, tap the copy icon in the sign-in toolbar, then paste into the first box.';
+      } else {
+        link.dataset.deviceCode = data.userCode;
+        target.hash = 'kolmogor-copy-code';
+        link.textContent = 'Copy code and open OpenAI';
+        if (navigator.userAgent.includes('KolmogorDeviceCodeShare/1')) {
+          $('#instructions p').textContent = 'Paste the device code when OpenAI asks. To copy it again without leaving OpenAI, tap Share, then Copy device code.';
+        }
+      }
     }
     link.href = target.href;
   }
@@ -238,7 +265,7 @@ function renderProviders(providers) {
 async function refresh() {
   if (loading) return;
   loading = true;
-  const current = epoch;
+  const current = epoch, version = opening ? null : stepVersion;
   try {
     const allocation = await api(scoped('/api/workspace'), 'POST');
     if (epoch !== current) return;
@@ -249,7 +276,9 @@ async function refresh() {
       return;
     }
     $('#provider-health').textContent = '';
+    $('#connections').dataset.codexStatus = state.providers.codex;
     renderProviders(state.providers);
+    if (opening || stepVersion !== version) return;
     if (active === 'codex' && !pending && state.providers.codex === 'disconnected' && !$('#authorize').hidden) {
       queue = null;
       clearStep();
@@ -267,6 +296,9 @@ async function refresh() {
     if (epoch === current) loading = false;
   }
 }
+$('#connections').addEventListener('kolmogor-pairing-refresh', () => {
+  if (!$('#connections').hidden) refresh().catch(report);
+});
 function checkConnections() {
   if (!document.hidden && !$('#connections').hidden)
     refresh().catch((err) => { $('#provider-health').textContent = err.message; });

@@ -123,6 +123,7 @@ struct RemoteAgentUpsertPayload: Encodable, Sendable {
     var updatedAt: Int64?
     var history: [HistoryItem]?
     var clientId: String?
+    var handoffOrigin: RuntimeHandoffOrigin? = nil
 
     struct HistoryItem: Encodable, Sendable {
         let id: String
@@ -131,7 +132,7 @@ struct RemoteAgentUpsertPayload: Encodable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case name, instructions, avatarDataUrl, activeChatId, activeChatAlias
-        case model, title, updatedAt, history, clientId
+        case model, title, updatedAt, history, clientId, handoffOrigin
     }
 
     func encode(to encoder: Encoder) throws {
@@ -152,6 +153,7 @@ struct RemoteAgentUpsertPayload: Encodable, Sendable {
         try container.encodeIfPresent(updatedAt, forKey: .updatedAt)
         try container.encodeIfPresent(history, forKey: .history)
         try container.encodeIfPresent(clientId, forKey: .clientId)
+        try container.encodeIfPresent(handoffOrigin, forKey: .handoffOrigin)
     }
 }
 
@@ -172,6 +174,7 @@ struct RemoteMirrorTurnStartPayload: Encodable, Sendable {
     var workedForSeconds: Double? = nil
     var activity: [RemoteSyncedActivityItem]? = nil
     var imageIds: [String]? = nil
+    var handoffOrigin: RuntimeHandoffOrigin? = nil
 }
 
 struct RemoteMirrorTurnUpdatePayload: Encodable, Sendable {
@@ -207,6 +210,7 @@ struct RemoteBackfillPayload: Encodable, Sendable {
     let archived: Bool?
     let turns: [RemoteBackfillTurnItem]
     let clientId: String
+    var handoffOrigin: RuntimeHandoffOrigin? = nil
 }
 
 // MARK: - Live Sync Stream Events

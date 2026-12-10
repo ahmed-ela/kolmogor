@@ -8,10 +8,15 @@
 
 /* Begin PBXBuildFile section */
 		1A1136388FD86C04BBD9F21B /* WorkspaceSignInTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BF601E0FCD9372AC1AFB6734 /* WorkspaceSignInTests.swift */; };
+		244675A315F852E0273882A5 /* DeviceCodeToolbar.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1632520C40C061DC26D7B842 /* DeviceCodeToolbar.swift */; };
 		5ECD4016843549AE8DCCDEDA /* SavedLoginDeviceFixtureTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5FD9545A6853E312905E7D30 /* SavedLoginDeviceFixtureTests.swift */; };
 		660F99C058CE4F69B7DE2CAD /* ChromeLoginApproval.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8FC77951D17E72484AA3795 /* ChromeLoginApproval.swift */; };
 		6714F0715C626C46094B04A5 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = CB7B8B8864AA46BEB8A5230F /* Assets.xcassets */; };
+		7E67A62EDF3913B86DBCB647 /* DeviceCodeAction.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = FDB6668125BE51AF7CF29323 /* DeviceCodeAction.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		8468E17C3C67D662D7A99DE7 /* CopyCodeController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1367824AA0FDF11B0B494AE7 /* CopyCodeController.swift */; };
 		B2E27FEEA3A49B120A71077F /* KolmogorApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9F7A94A4ACCE5E73D4353ABE /* KolmogorApp.swift */; };
+		D0671DA54478555706FF16FD /* DeviceCodeToolbar.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1632520C40C061DC26D7B842 /* DeviceCodeToolbar.swift */; };
+		E5D02E5061E2BB2880EB3FB7 /* PageOrigin.js in Resources */ = {isa = PBXBuildFile; fileRef = 8D8031026DB5FA76CC5E5946 /* PageOrigin.js */; };
 		E8E121F2401B3A90FA9EBB8B /* WorkspaceSignIn.swift in Sources */ = {isa = PBXBuildFile; fileRef = 010EBBE86BDB3A7C1E81D030 /* WorkspaceSignIn.swift */; };
 		EDAE25DB3B0DD15E99782066 /* WorkspaceUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7A47C9D935362A6E32D7C865 /* WorkspaceUITests.swift */; };
 /* End PBXBuildFile section */
@@ -31,27 +36,64 @@
 			remoteGlobalIDString = 76D2301953BB073D8C52EC9C;
 			remoteInfo = Kolmogor;
 		};
+		B3A1F65E02576CE430359B0F /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = C2AC7C435A1B262D525CB5D8 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = B0AFA74C262B1061DC58A781;
+			remoteInfo = DeviceCodeAction;
+		};
 /* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		F43C314FE65CD6E89323F200 /* Embed Foundation Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				7E67A62EDF3913B86DBCB647 /* DeviceCodeAction.appex in Embed Foundation Extensions */,
+			);
+			name = "Embed Foundation Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
 		010EBBE86BDB3A7C1E81D030 /* WorkspaceSignIn.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceSignIn.swift; sourceTree = "<group>"; };
+		0ED242151923968973273694 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		1367824AA0FDF11B0B494AE7 /* CopyCodeController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CopyCodeController.swift; sourceTree = "<group>"; };
+		1632520C40C061DC26D7B842 /* DeviceCodeToolbar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceCodeToolbar.swift; sourceTree = "<group>"; };
 		383603E64FEBE85C29DE1272 /* Kolmogor.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = Kolmogor.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		5835B0E9AD18784863903317 /* DeviceCode.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = DeviceCode.entitlements; sourceTree = "<group>"; };
 		5FD9545A6853E312905E7D30 /* SavedLoginDeviceFixtureTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SavedLoginDeviceFixtureTests.swift; sourceTree = "<group>"; };
+		69B273C606428815E23995AF /* DeviceCode.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = DeviceCode.entitlements; sourceTree = "<group>"; };
 		7A47C9D935362A6E32D7C865 /* WorkspaceUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceUITests.swift; sourceTree = "<group>"; };
 		8CDE43FF3DADA8D02C8ECD4E /* Version.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Version.xcconfig; sourceTree = "<group>"; };
 		8D0A17FEBC775DB852F13EDA /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		8D8031026DB5FA76CC5E5946 /* PageOrigin.js */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.javascript; path = PageOrigin.js; sourceTree = "<group>"; };
 		98A12D83879BD44A39FA644E /* KolmogorUITests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = KolmogorUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		9F7A94A4ACCE5E73D4353ABE /* KolmogorApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KolmogorApp.swift; sourceTree = "<group>"; };
 		BF601E0FCD9372AC1AFB6734 /* WorkspaceSignInTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceSignInTests.swift; sourceTree = "<group>"; };
 		C49E2EE3C3DFDFB94D9AA178 /* KolmogorTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = KolmogorTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		CB7B8B8864AA46BEB8A5230F /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		E8FC77951D17E72484AA3795 /* ChromeLoginApproval.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChromeLoginApproval.swift; sourceTree = "<group>"; };
+		FDB6668125BE51AF7CF29323 /* DeviceCodeAction.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = DeviceCodeAction.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXGroup section */
+		1D7200E6DC89F8785B2C98C4 /* DeviceCodeShared */ = {
+			isa = PBXGroup;
+			children = (
+				1632520C40C061DC26D7B842 /* DeviceCodeToolbar.swift */,
+			);
+			path = DeviceCodeShared;
+			sourceTree = "<group>";
+		};
 		5B5BDA107802C2690857C6E1 /* Products */ = {
 			isa = PBXGroup;
 			children = (
+				FDB6668125BE51AF7CF29323 /* DeviceCodeAction.appex */,
 				383603E64FEBE85C29DE1272 /* Kolmogor.app */,
 				C49E2EE3C3DFDFB94D9AA178 /* KolmogorTests.xctest */,
 				98A12D83879BD44A39FA644E /* KolmogorUITests.xctest */,
@@ -81,6 +123,7 @@
 			children = (
 				CB7B8B8864AA46BEB8A5230F /* Assets.xcassets */,
 				E8FC77951D17E72484AA3795 /* ChromeLoginApproval.swift */,
+				69B273C606428815E23995AF /* DeviceCode.entitlements */,
 				8D0A17FEBC775DB852F13EDA /* Info.plist */,
 				9F7A94A4ACCE5E73D4353ABE /* KolmogorApp.swift */,
 				010EBBE86BDB3A7C1E81D030 /* WorkspaceSignIn.swift */,
@@ -91,6 +134,8 @@
 		D79F830D181D15A85C72BFDF = {
 			isa = PBXGroup;
 			children = (
+				FCDE1B8979FA2F2DBBE29BBA /* DeviceCodeAction */,
+				1D7200E6DC89F8785B2C98C4 /* DeviceCodeShared */,
 				A2E643015BA825B0994E1755 /* Kolmogor */,
 				EA11E605EFAE8AC3A797B0A0 /* Mobile */,
 				82EA71C46F532D3EF791CC73 /* Tests */,
@@ -108,6 +153,17 @@
 			path = .;
 			sourceTree = "<group>";
 		};
+		FCDE1B8979FA2F2DBBE29BBA /* DeviceCodeAction */ = {
+			isa = PBXGroup;
+			children = (
+				1367824AA0FDF11B0B494AE7 /* CopyCodeController.swift */,
+				5835B0E9AD18784863903317 /* DeviceCode.entitlements */,
+				0ED242151923968973273694 /* Info.plist */,
+				8D8031026DB5FA76CC5E5946 /* PageOrigin.js */,
+			);
+			path = DeviceCodeAction;
+			sourceTree = "<group>";
+		};
 /* End PBXGroup section */
 
 /* Begin PBXNativeTarget section */
@@ -117,10 +173,12 @@
 			buildPhases = (
 				EA6A4F4AD0999E509EFA72E5 /* Sources */,
 				C59A865879B193E3B766C514 /* Resources */,
+				F43C314FE65CD6E89323F200 /* Embed Foundation Extensions */,
 			);
 			buildRules = (
 			);
 			dependencies = (
+				1C12DA1D5530A0B3BDA41896 /* PBXTargetDependency */,
 			);
 			name = Kolmogor;
 			packageProductDependencies = (
@@ -146,6 +204,24 @@
 			productName = KolmogorUITests;
 			productReference = 98A12D83879BD44A39FA644E /* KolmogorUITests.xctest */;
 			productType = "com.apple.product-type.bundle.ui-testing";
+		};
+		B0AFA74C262B1061DC58A781 /* DeviceCodeAction */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 57F520A71F7DAFFDBAE742FC /* Build configuration list for PBXNativeTarget "DeviceCodeAction" */;
+			buildPhases = (
+				3639D26B65E09D998C344B00 /* Sources */,
+				61029B6CFBB2B09EF654772F /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = DeviceCodeAction;
+			packageProductDependencies = (
+			);
+			productName = DeviceCodeAction;
+			productReference = FDB6668125BE51AF7CF29323 /* DeviceCodeAction.appex */;
+			productType = "com.apple.product-type.app-extension";
 		};
 		D9E48BC9ECEE4A4E59073EC7 /* KolmogorTests */ = {
 			isa = PBXNativeTarget;
@@ -183,6 +259,10 @@
 						ProvisioningStyle = Automatic;
 						TestTargetID = 76D2301953BB073D8C52EC9C;
 					};
+					B0AFA74C262B1061DC58A781 = {
+						DevelopmentTeam = MSMG8CJLB3;
+						ProvisioningStyle = Automatic;
+					};
 					D9E48BC9ECEE4A4E59073EC7 = {
 						DevelopmentTeam = MSMG8CJLB3;
 						ProvisioningStyle = Automatic;
@@ -203,6 +283,7 @@
 			projectDirPath = "";
 			projectRoot = "";
 			targets = (
+				B0AFA74C262B1061DC58A781 /* DeviceCodeAction */,
 				76D2301953BB073D8C52EC9C /* Kolmogor */,
 				D9E48BC9ECEE4A4E59073EC7 /* KolmogorTests */,
 				80BCCFF0E0D9B5E1BD9F7450 /* KolmogorUITests */,
@@ -211,6 +292,14 @@
 /* End PBXProject section */
 
 /* Begin PBXResourcesBuildPhase section */
+		61029B6CFBB2B09EF654772F /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				E5D02E5061E2BB2880EB3FB7 /* PageOrigin.js in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		C59A865879B193E3B766C514 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
@@ -222,6 +311,15 @@
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
+		3639D26B65E09D998C344B00 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				8468E17C3C67D662D7A99DE7 /* CopyCodeController.swift in Sources */,
+				D0671DA54478555706FF16FD /* DeviceCodeToolbar.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		A81CD0240A41F06AFD93B3C4 /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
@@ -235,6 +333,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				660F99C058CE4F69B7DE2CAD /* ChromeLoginApproval.swift in Sources */,
+				244675A315F852E0273882A5 /* DeviceCodeToolbar.swift in Sources */,
 				B2E27FEEA3A49B120A71077F /* KolmogorApp.swift in Sources */,
 				E8E121F2401B3A90FA9EBB8B /* WorkspaceSignIn.swift in Sources */,
 			);
@@ -252,6 +351,11 @@
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
+		1C12DA1D5530A0B3BDA41896 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = B0AFA74C262B1061DC58A781 /* DeviceCodeAction */;
+			targetProxy = B3A1F65E02576CE430359B0F /* PBXContainerItemProxy */;
+		};
 		D135DCA95CE9F6B0DF28F632 /* PBXTargetDependency */ = {
 			isa = PBXTargetDependency;
 			target = 76D2301953BB073D8C52EC9C /* Kolmogor */;
@@ -287,6 +391,7 @@
 			baseConfigurationReference = 8CDE43FF3DADA8D02C8ECD4E /* Version.xcconfig */;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = Kolmogor/DeviceCode.entitlements;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				INFOPLIST_FILE = Kolmogor/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -299,11 +404,30 @@
 			};
 			name = Release;
 		};
+		59ED39FAF73B5995BAE72B72 /* Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 8CDE43FF3DADA8D02C8ECD4E /* Version.xcconfig */;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = DeviceCodeAction/DeviceCode.entitlements;
+				INFOPLIST_FILE = DeviceCodeAction/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.ahmedelamin.Kolmogor.DeviceCodeAction;
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
 		B48E2373B5CEA61CB24632EA /* Debug */ = {
 			isa = XCBuildConfiguration;
 			baseConfigurationReference = 8CDE43FF3DADA8D02C8ECD4E /* Version.xcconfig */;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = Kolmogor/DeviceCode.entitlements;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				INFOPLIST_FILE = Kolmogor/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -433,6 +557,24 @@
 			};
 			name = Debug;
 		};
+		F3C361867756AE28F9DB5E17 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 8CDE43FF3DADA8D02C8ECD4E /* Version.xcconfig */;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = DeviceCodeAction/DeviceCode.entitlements;
+				INFOPLIST_FILE = DeviceCodeAction/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.ahmedelamin.Kolmogor.DeviceCodeAction;
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
 		FC7E498F9A891F2C65102ED4 /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
@@ -509,6 +651,15 @@
 			buildConfigurations = (
 				B48E2373B5CEA61CB24632EA /* Debug */,
 				40586D4A93CD376940B1B4AE /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		57F520A71F7DAFFDBAE742FC /* Build configuration list for PBXNativeTarget "DeviceCodeAction" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				F3C361867756AE28F9DB5E17 /* Debug */,
+				59ED39FAF73B5995BAE72B72 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Debug;

@@ -234,6 +234,7 @@ export interface AppSnapshot {
   selectedMemory?: import('./agentMemory').AgentMemories;
   memoryNotice?: string;
   agentNames?: Record<string, string>;
+  canonicalAgentChatIDs?: Record<string, string>;
   agentAvatars?: Record<string, string>;
   priorAgentConversationIDs?: string[];
   canStartFresh?: boolean;

@@ -29,7 +29,7 @@ extension AppState {
         for cached in remoteSyncCache.conversations.values.sorted(by: { $0.updatedAt > $1.updatedAt }) {
             let lowerChat = cached.chatID.lowercased()
             let lowerAgent = cached.agentID.lowercased()
-            guard !deleted.contains(lowerChat), !deleted.contains(lowerAgent) else { continue }
+            guard !deleted.contains(lowerChat), !workspaceTabs.deletedRemoteAgentIDs.contains(lowerAgent) else { continue }
             if cached.needsLocalContextHandoff {
                 remoteSyncNeedsContextHandoff.insert(cached.chatID)
             }
@@ -215,7 +215,9 @@ extension AppState {
                     if let alias = h.aliasId?.lowercased() { serverChatIDs.insert(alias) }
                 }
                 if remote.deleted {
-                    applyRemoteAgentDeleted(agentID: remote.id, chatIds: [remote.activeChatId].compactMap { $0 } + remote.history.map(\.id))
+                    let owned = ([remote.activeChat].compactMap { $0 } + remote.history)
+                        .flatMap { [$0.id, $0.aliasId].compactMap { $0 } }
+                    applyRemoteAgentDeleted(agentID: remote.id, chatIds: owned)
                 } else {
                     applyRemoteAgentSnapshot(remote, includeTurns: true)
                     if let chatID = remote.activeChatId ?? remote.activeChat?.id,
@@ -254,6 +256,9 @@ extension AppState {
         var syncedChatKeys = Set<String>()
         for task in localCandidates {
             guard !Task.isCancelled, !isShuttingDown else { break }
+            let origin = runtimeHandoffOrigin(for: task)
+            if let origin, workspaceTabs.deletedRemoteAgentIDs.contains(origin.agentID)
+                || workspaceTabs.deletedAgentIDs.contains(origin.chatID) { continue }
             let profile = workspaceTabs.agent(for: task)
             // Skip completely empty unsent default drafts with no custom profile.
             if task.entries.isEmpty && profile == nil { continue }
@@ -352,14 +357,15 @@ extension AppState {
         for saved in savedChats.prefix(100) {
             guard !Task.isCancelled, !isShuttingDown else { break }
             let lowerSaved = saved.id.lowercased()
+            let handoff = runtimeHandoffOrigins[lowerSaved]
             guard !workspaceWindows.primary.deletedAgentIDs.contains(lowerSaved),
                   !syncedChatKeys.contains(lowerSaved),
-                  let chatUUID = UUID(uuidString: saved.id)?.uuidString.lowercased() else { continue }
+                  let chatUUID = handoff?.chatID ?? UUID(uuidString: saved.id)?.uuidString.lowercased() else { continue }
             let profile = workspaceTabs.agent(forKey: lowerSaved)
-            let agentID = (profile?.id.uuidString.lowercased())
+            let agentID = handoff?.agentID ?? (profile?.id.uuidString.lowercased())
                 ?? remoteSyncCache.agentIDByChatID[chatUUID]
                 ?? chatUUID
-            guard !workspaceWindows.primary.deletedAgentIDs.contains(agentID) else { continue }
+            guard !workspaceWindows.primary.deletedRemoteAgentIDs.contains(agentID) else { continue }
             let remoteMatch = response.agents.first { $0.id.lowercased() == agentID }
             if remoteMatch?.deleted == true { continue }
 
@@ -378,12 +384,13 @@ extension AppState {
                     avatarDataUrl: localAvatar,
                     includeAvatarField: localAvatar != nil,
                     activeChatId: chatUUID,
-                    activeChatAlias: nil,
+                    activeChatAlias: handoff == nil || chatUUID == lowerSaved ? nil : lowerSaved,
                     model: nil,
                     title: saved.title.isEmpty ? name : saved.title,
                     updatedAt: Int64(saved.updatedAt * 1000),
                     history: historyItems.isEmpty ? nil : historyItems,
-                    clientId: transport.clientID
+                    clientId: transport.clientID,
+                    handoffOrigin: handoff
                 )
                 if (try? await transport.upsertAgent(agentID: agentID, payload: payload)) != nil {
                     remoteSyncCache.agentIDByChatID[chatUUID] = agentID
@@ -406,7 +413,8 @@ extension AppState {
                         agentName: name,
                         archived: false,
                         turns: savedTurns,
-                        transport: transport
+                        transport: transport,
+                        sourceTask: loaded
                     )
                 }
             }
@@ -561,7 +569,7 @@ extension AppState {
         }) {
             return idx
         }
-        if let agentID, let targetUUID = UUID(uuidString: agentID) {
+        if let agentID, candidateSet.isEmpty, let targetUUID = UUID(uuidString: agentID) {
             if let idx = tasks.firstIndex(where: { workspaceTabs.agent(for: $0)?.id == targetUUID }) {
                 return idx
             }
@@ -573,7 +581,7 @@ extension AppState {
         guard let chatID = remote.activeChatId ?? remote.activeChat?.id else { return }
         let lowerChat = chatID.lowercased()
         let lowerAgent = remote.id.lowercased()
-        guard !workspaceWindows.primary.deletedAgentIDs.contains(lowerAgent),
+        guard !workspaceWindows.primary.deletedRemoteAgentIDs.contains(lowerAgent),
               !workspaceWindows.primary.deletedAgentIDs.contains(lowerChat) else { return }
 
         remoteSyncCache.agentIDByChatID[lowerChat] = lowerAgent
@@ -616,9 +624,14 @@ extension AppState {
         }
 
         // Update agent profile (name, instructions, history, and async avatar hydration if changed).
-        let existingProfile = workspaceTabs.agent(for: tasks[targetIndex])
-        let stableUUID = UUID(uuidString: remote.id) ?? existingProfile?.id ?? UUID()
+        let activeKeys = Set([chatID, remote.activeChatAlias, localTaskID, tasks[targetIndex].runtimeThreadID]
+            .compactMap { $0?.lowercased() })
+        let stableUUID = UUID(uuidString: remote.id) ?? UUID()
+        let matchingProfile = workspaceTabs.agent(for: tasks[targetIndex]).flatMap { $0.id == stableUUID ? $0 : nil }
+        let savedPhoto = workspaceTabs.agents.values.first { $0.id == stableUUID && $0.avatarFile != nil }
+        let existingProfile = matchingProfile ?? savedPhoto
         var profile = existingProfile ?? SavedWorkspace.Agent(id: stableUUID, name: remote.name)
+        if profile.avatarFile == nil { profile.avatarFile = savedPhoto?.avatarFile }
         profile.id = stableUUID
         profile.name = remote.name
         profile.instructions = remote.instructions
@@ -628,7 +641,7 @@ extension AppState {
             let extraLocal = profile.history.filter { seen.insert($0.id.lowercased()).inserted }
             profile.history = mergedHistory + extraLocal
         }
-        workspaceTabs.setAgent(profile, for: tasks[targetIndex])
+        for key in activeKeys where workspaceTabs.agent(forKey: key) != profile { workspaceTabs.setAgent(profile, forKey: key) }
 
         if remote.activeChat?.working == true,
            !activeTurnTaskIDs.contains(localTaskID) {
@@ -670,12 +683,14 @@ extension AppState {
                     guard let self, !self.isShuttingDown else { return }
                     guard let filename = try? await self.agentAvatarStore.saveImage(fromBase64: avatarDataUrl) else { return }
                     self.withRemoteSyncSuppression {
-                        if let task = self.resolveAgentTask(id: localTaskID) {
-                            var updated = self.workspaceTabs.agent(for: task) ?? profile
+                        if !self.workspaceTabs.deletedRemoteAgentIDs.contains(lowerAgent),
+                           var updated = self.workspaceTabs.agent(forKey: lowerChat), updated.id == stableUUID {
                             let old = updated.avatarFile
                             updated.avatarFile = filename
-                            self.workspaceTabs.setAgent(updated, for: task)
-                            if let old, old != filename { self.agentAvatarStore.delete(filename: old) }
+                            for key in activeKeys where self.workspaceTabs.agent(forKey: key)?.id == stableUUID {
+                                self.workspaceTabs.setAgent(updated, forKey: key)
+                            }
+                            if let old, !self.workspaceTabs.agents.values.contains(where: { $0.avatarFile == old }) { self.agentAvatarStore.delete(filename: old) }
                             self.saveWorkspace()
                         }
                     }
@@ -686,8 +701,10 @@ extension AppState {
                   let oldAvatar = existingProfile?.avatarFile {
             var updated = profile
             updated.avatarFile = nil
-            workspaceTabs.setAgent(updated, for: tasks[targetIndex])
-            agentAvatarStore.delete(filename: oldAvatar)
+            for key in activeKeys { workspaceTabs.setAgent(updated, forKey: key) }
+            if !workspaceTabs.agents.values.contains(where: { $0.avatarFile == oldAvatar }) {
+                agentAvatarStore.delete(filename: oldAvatar)
+            }
         }
 
         if includeTurns, let turns = remote.activeChat?.turns, !turns.isEmpty {
@@ -868,26 +885,32 @@ extension AppState {
 
     private func applyRemoteAgentDeleted(agentID: String, chatIds: [String]) {
         let lowerAgent = agentID.lowercased()
-        let lowerChats = Set(chatIds.map { $0.lowercased() })
-        let matchingTaskIDs = tasks.filter { task in
-            let matchesProfile = workspaceTabs.agent(for: task)?.id.uuidString.lowercased() == lowerAgent
-            let matchesID = lowerChats.contains(task.id.lowercased())
-                || task.runtimeThreadID.map { lowerChats.contains($0.lowercased()) } == true
-            return matchesProfile || matchesID
-        }.map(\.id)
-
-        for taskID in matchingTaskIDs {
-            _ = try? deleteAgent(id: taskID, preserveInFlightTurn: false)
-            remoteSyncedTaskIDs.remove(taskID)
-            remoteSyncNeedsContextHandoff.remove(taskID)
+        var keys = Set(chatIds.map { $0.lowercased() })
+        let owned = keys
+        for (thread, origin) in runtimeHandoffOrigins where origin.agentID == lowerAgent || owned.contains(origin.chatID) {
+            keys.insert(thread)
         }
-        var idsToMark = [lowerAgent] + Array(lowerChats)
-        idsToMark.append(contentsOf: matchingTaskIDs.map { $0.lowercased() })
-        workspaceWindows.primary.markAgentsDeleted(idsToMark)
-        for cid in lowerChats {
-            remoteSyncCache.conversations.removeValue(forKey: cid)
-            remoteSyncCache.agentIDByChatID.removeValue(forKey: cid)
+        for (key, canonical) in remoteSyncCache.serverChatIDByLocalKey where owned.contains(canonical.lowercased()) {
+            keys.insert(key.lowercased())
         }
+        let matching = tasks.filter { $0.matchesAnyAgentID(in: keys) }
+        for task in matching {
+            keys.insert(task.id.lowercased())
+            if let runtime = task.runtimeThreadID { keys.insert(runtime.lowercased()) }
+        }
+        let inserted = workspaceTabs.deletedRemoteAgentIDs.insert(lowerAgent).inserted
+        guard inserted || !keys.isSubset(of: workspaceTabs.deletedAgentIDs) || !matching.isEmpty else { return }
+        workspaceTabs.markAgentsDeleted(Array(keys))
+        for window in workspaceWindows.all {
+            let closed = Set(window.order.filter { $0.kind == .agent && keys.contains($0.id.lowercased()) })
+            window.removeTransferred(closed)
+            if let selected = window.selectedTaskID, keys.contains(selected.lowercased()) {
+                window.selectedTaskID = window.order.first { $0.kind == .agent }?.id
+            }
+        }
+        // A remote tombstone changes visibility. Keep runtime transcripts, drafts, and stored turns.
+        tasks.removeAll { $0.matchesAnyAgentID(in: keys) }
+        removeSavedChats(matching: keys)
         saveWorkspace()
     }
 
@@ -1405,7 +1428,20 @@ extension AppState {
 
     // MARK: - Outbound Mirroring (Mac -> Server -> Phone)
 
+    func runtimeHandoffOrigin(for task: AgentTask) -> RuntimeHandoffOrigin? {
+        task.handoffOrigin ?? task.runtimeThreadID.flatMap { runtimeHandoffOrigins[$0.lowercased()] }
+            ?? runtimeHandoffOrigins[backendTaskID(for: task.id).lowercased()]
+    }
+
     func resolveSyncIdentity(for task: AgentTask) -> (agentID: String, chatID: String, aliasID: String?) {
+        if let origin = runtimeHandoffOrigin(for: task) {
+            let alias = task.runtimeThreadID?.lowercased()
+            for key in [task.id.lowercased(), alias].compactMap({ $0 }) {
+                remoteSyncCache.serverChatIDByLocalKey[key] = origin.chatID
+                remoteSyncCache.agentIDByChatID[key] = origin.agentID
+            }
+            return (origin.agentID, origin.chatID, alias == origin.chatID ? nil : alias)
+        }
         let lowerTaskID = task.id.lowercased()
         let lowerThreadID = task.runtimeThreadID?.lowercased()
 
@@ -1571,6 +1607,7 @@ extension AppState {
             syncAgentProfileToServer(taskID: taskID, includeAvatar: true)
         }
 
+        let handoffOrigin = runtimeHandoffOrigin(for: task)
         let localImages = images ?? []
         let cleanPrompt = localImages.isEmpty
             ? cleanSyncedUserPrompt(prompt)
@@ -1624,7 +1661,8 @@ extension AppState {
                 updatedAt: updatedAtMs,
                 clientId: transport.clientID,
                 startedAt: startedAtMs,
-                imageIds: uploadedIDs.isEmpty ? nil : uploadedIDs
+                imageIds: uploadedIDs.isEmpty ? nil : uploadedIDs,
+                handoffOrigin: handoffOrigin
             )
             _ = try? await transport.mirrorTurnStart(agentID: identity.agentID, chatID: identity.chatID, payload: payload)
         }
@@ -2101,7 +2139,8 @@ extension AppState {
             title: task.title == "Untitled task" ? name : task.title,
             updatedAt: Int64(updatedSeconds * 1000),
             history: historyItems.isEmpty ? nil : historyItems,
-            clientId: agentSyncTransport?.clientID
+            clientId: agentSyncTransport?.clientID,
+            handoffOrigin: runtimeHandoffOrigin(for: task)
         )
     }
 
@@ -2218,7 +2257,8 @@ extension AppState {
                 agentName: agentName,
                 archived: archived,
                 turns: chunk,
-                clientId: transport.clientID
+                clientId: transport.clientID,
+                handoffOrigin: sourceTask.flatMap { runtimeHandoffOrigin(for: $0) }
             )
             _ = try? await transport.backfillTurns(
                 agentID: agentID,

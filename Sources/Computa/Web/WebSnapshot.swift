@@ -69,6 +69,7 @@ struct WebUISnapshot: Codable, Equatable, Sendable {
     let memoryNotice: String?
     let priorAgentConversationIDs: [String]
     let agentNames: [String: String]
+    let canonicalAgentChatIDs: [String: String]
     let agentAvatars: [String: String]
     let canStartFresh: Bool
     let savedChats: [SavedChatSummary]
@@ -129,7 +130,7 @@ struct WebUISnapshot: Codable, Equatable, Sendable {
         let includesLibrary = !window.spacesEnabled || window.activeIndex == 0
         let spaceAgents: Set<String> = window.spacesEnabled ? Set((includesLibrary ? window.spaces.dropFirst().flatMap(\.members) : Array(window.activeSpace.members))
             .filter { $0.kind == .agent }.map { $0.id.lowercased() }) : []
-        func visibleAgent(_ id: String) -> Bool { includesLibrary != spaceAgents.contains(id.lowercased()) }
+        func visibleAgent(_ id: String) -> Bool { !window.deletedAgentIDs.contains(id.lowercased()) && includesLibrary != spaceAgents.contains(id.lowercased()) }
         agentRailOrder = mixesBrowserTabsInSidebar ? nil : window.agentRailOrder.filter(visibleAgent)
         let open = Set(workspaceOrder)
         workspacePinnedCount = mixesBrowserTabsInSidebar ? state.workspaceTabs.pinnedTabs.filter(open.contains).count : 0
@@ -175,6 +176,7 @@ struct WebUISnapshot: Codable, Equatable, Sendable {
         }
         priorAgentConversationIDs = prior.union(priorLocalIDs).sorted()
         agentNames = names
+        canonicalAgentChatIDs = state.remoteSyncCache.serverChatIDByLocalKey
         agentAvatars = avatars
         savedChats = state.savedChats.filter { visibleAgent($0.id) }
         // A window can paint its saved tabs before any backend has returned tasks.

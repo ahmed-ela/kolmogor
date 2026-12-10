@@ -80,7 +80,16 @@ export function workspaceItems(snapshot: AppSnapshot, search: string): Item[] {
   } else {
     items = open.concat(closed.sort((a, b) => b.updatedAt - a.updatedAt));
   }
-  return items.filter(item => item.searchText.toLocaleLowerCase().includes(needle));
+  const rows = new Map<string, Item>();
+  for (const item of items.filter(item => item.searchText.toLocaleLowerCase().includes(needle))) {
+    const id = item.ref.id.toLowerCase();
+    const canonical = item.ref.kind === 'agent' && snapshot.canonicalAgentChatIDs?.[id];
+    const key = canonical ? 'agent:' + canonical.toLowerCase() : keyOf(item.ref);
+    const previous = rows.get(key);
+    if (!previous || item.ref.id === snapshot.selectedTaskID ||
+        (item.open && !previous.open && previous.ref.id !== snapshot.selectedTaskID)) rows.set(key, item);
+  }
+  return [...rows.values()];
 }
 
 // Headings occupy one row so shortcuts, virtual scrolling and the compact rail share the same geometry.

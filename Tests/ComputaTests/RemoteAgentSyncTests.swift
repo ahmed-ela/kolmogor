@@ -216,6 +216,30 @@ final class RemoteAgentSyncTests: XCTestCase {
     }
 
     @MainActor
+    func testRenamedRuntimeThreadResolvesItsOriginalConversationAfterRestart() throws {
+        let defaults = makePreferences()
+        let store = makeTempStore()
+        let id = UUID().uuidString.lowercased(), agent = UUID().uuidString.lowercased()
+        let thread = UUID().uuidString.lowercased()
+        let origin = RuntimeHandoffOrigin(agentID: agent, chatID: id)
+        let state = AppState(tasks: [], runtime: nil, preferences: defaults, syncedAgentLocalStore: store)
+        state.rememberRuntimeHandoff(origin, threadID: thread)
+        let restarted = AppState(tasks: [], runtime: nil, preferences: defaults, syncedAgentLocalStore: store)
+        defer { state.browserSession.shutdown(); restarted.browserSession.shutdown() }
+        let task = AgentTask(id: thread, runtimeThreadID: thread, title: "Changed wording",
+                             summary: "", status: .completed, workspace: "", model: "local")
+        let binding = restarted.resolveSyncIdentity(for: task)
+        XCTAssertEqual(binding.agentID, agent)
+        XCTAssertEqual(binding.chatID, id)
+        XCTAssertEqual(binding.aliasID, thread)
+        XCTAssertNil(restarted.workspaceTabs.agent(forKey: thread), "The importer must not create a new agent")
+        var persisted = task
+        persisted.handoffOrigin = origin
+        let decoded = try JSONDecoder().decode(AgentTask.self, from: JSONEncoder().encode(persisted))
+        XCTAssertEqual(decoded.withID(UUID().uuidString).handoffOrigin, origin)
+    }
+
+    @MainActor
     func testReconcileHydratesPhoneAgentAndBackfillsLocalAgent() async throws {
         let phoneAgentID = UUID().uuidString.lowercased()
         let phoneChatID = UUID().uuidString.lowercased()

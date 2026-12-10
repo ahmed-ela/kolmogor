@@ -126,6 +126,7 @@ struct SavedWorkspace: Codable, Equatable {
     var agents: [String: Agent]? = nil
     // Open-tab labels only; conversations and runtime status are never cached here.
     var openAgentTitles: [String: String]? = nil
+    var deletedRemoteAgentIDs: [String]? = nil
     var deletedAgentIDs: [String]? = nil
     var order: [WorkspaceTabID]
     var pinnedCount: Int? = nil
@@ -300,6 +301,7 @@ final class WorkspaceTabs {
     @MainActor @Observable
     final class AgentProfiles {
         var entries: [String: SavedWorkspace.Agent]
+        var deletedRemoteIDs: Set<String> = []
         var deletedIDs: Set<String>
         init(_ entries: [String: SavedWorkspace.Agent], deletedIDs: Set<String> = []) {
             self.entries = entries
@@ -310,6 +312,10 @@ final class WorkspaceTabs {
     private(set) var agents: [String: SavedWorkspace.Agent] {
         get { profiles.entries }
         set { profiles.entries = newValue }
+    }
+    var deletedRemoteAgentIDs: Set<String> {
+        get { profiles.deletedRemoteIDs }
+        set { profiles.deletedRemoteIDs = newValue }
     }
     var deletedAgentIDs: Set<String> {
         get { profiles.deletedIDs }
@@ -344,6 +350,7 @@ final class WorkspaceTabs {
         snapshot?.reconcileDeletedAgents(bindings: firstMessages)
         saved = original
         profiles = AgentProfiles(snapshot?.agents ?? [:], deletedIDs: Set((snapshot?.deletedAgentIDs ?? []).map { $0.lowercased() }))
+        profiles.deletedRemoteIDs = Set((snapshot?.deletedRemoteAgentIDs ?? []).map { $0.lowercased() })
         let legacy = defaults.stringArray(forKey: Self.legacyKey)
         hasSavedAgents = snapshot != nil || legacy != nil
         var seen = Set<WorkspaceTabID>()

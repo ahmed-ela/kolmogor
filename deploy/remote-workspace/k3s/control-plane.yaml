@@ -169,7 +169,7 @@ spec:
             capabilities:
               drop: ["ALL"]
         - name: accounts
-          image: localhost/kolmogor-accounts:v29
+          image: localhost/kolmogor-accounts:v36
           imagePullPolicy: IfNotPresent
           ports:
             - name: http
@@ -273,3 +273,26 @@ spec:
       ports:
         - protocol: TCP
           port: 8786
+---
+# The broker starts providers through the gateway using the workspace credential.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: gateway-from-control-plane
+  namespace: kolmogor
+spec:
+  podSelector:
+    matchLabels:
+      app: gateway
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kolmogor-control
+          podSelector:
+            matchLabels:
+              app: control-plane
+      ports:
+        - protocol: TCP
+          port: 8080

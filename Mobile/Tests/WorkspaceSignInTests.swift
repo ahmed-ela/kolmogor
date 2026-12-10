@@ -61,6 +61,8 @@ final class WorkspaceSignInTests: XCTestCase {
             let tokens = try XCTUnwrap(value as? String).split(separator: " ")
             XCTAssertEqual(tokens.contains("KolmogorPhoneUI/1"), idiom == .phone)
             XCTAssertTrue(tokens.contains("KolmogorProviderSheet/1"))
+            XCTAssertTrue(tokens.contains("KolmogorDeviceCodeShare/1"))
+            XCTAssertTrue(tokens.contains("KolmogorDeviceCodeToolbar/1"))
         }
     }
 
@@ -79,10 +81,54 @@ final class WorkspaceSignInTests: XCTestCase {
         ] {
             XCTAssertNil(ProviderDeviceCode.destination(try XCTUnwrap(URL(string: url + "#kolmogor-copy-code"))))
         }
+        let official = try XCTUnwrap(URL(string: "https://auth.openai.com/codex/device"))
+        XCTAssertEqual(ProviderDeviceCode.verificationPage(official), official)
+        XCTAssertEqual(ProviderDeviceCode.verificationPage(url), official)
+        XCTAssertNil(ProviderDeviceCode.verificationPage(try XCTUnwrap(URL(string: "https://auth.openai.com/codex/device?other=1"))))
+        XCTAssertFalse(ProviderDeviceCode.allowsCopy(on: try XCTUnwrap(URL(string: "https://auth.openai.com.example.org/codex/device"))))
         XCTAssertTrue(ProviderDeviceCode.valid("AB12-CD34"))
         for code in ["", "AB12-CD3", "AB12-cd34", "AB12-CD34\n", "http://example.test"] {
             XCTAssertFalse(ProviderDeviceCode.valid(code))
         }
+    }
+
+    @MainActor
+    func testRecopyUsesCurrentCodeForTheOriginalProfileAfterClipboardReplacement() async throws {
+        let web = WKWebView()
+        let url = try XCTUnwrap(URL(string: "https://auth.openai.com/codex/device#kolmogor-copy-code"))
+        web.loadHTMLString("""
+            <p id="identity">owner@example.test</p><section id="connections" data-profile="work">
+            <div id="pairing-code"><code id="device-code">INIT-TEST</code></div>
+            <a id="authorize" href="\(url.absoluteString)">Open OpenAI</a></section>
+            """, baseURL: WorkspaceSignIn.origin)
+        for _ in 0..<100 {
+            if (try? await web.evaluateJavaScript("Boolean(document.querySelector('#authorize'))")) as? Bool == true { break }
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        let bound = await ProviderDeviceCode.bind(in: web, url: url, nonce: "first")
+        XCTAssertEqual(bound, "INIT-TEST")
+        // The broker can return a fresh pairing after a long MFA round trip.
+        _ = try await web.callAsyncJavaScript("""
+            globalThis.fetch = async (path, opts) => ({
+                ok: path === '/api/connections/codex/start?profile=work' && opts.method === 'POST',
+                json: async () => ({url:'https://auth.openai.com/codex/device',userCode:'NEXT-TEST'})
+            });
+            """, arguments: [:], in: nil, contentWorld: .defaultClient)
+        ProviderDeviceCode.copy("INIT-TEST")
+        UIPasteboard.general.string = "fixture-authenticator"
+        let refreshed = await ProviderDeviceCode.current(in: web, nonce: "first")
+        ProviderDeviceCode.copy(try XCTUnwrap(refreshed))
+        XCTAssertEqual(UIPasteboard.general.string, "NEXT-TEST")
+        _ = try await web.evaluateJavaScript("document.querySelector('#connections').dataset.profile = 'other'")
+        _ = try await web.evaluateJavaScript("document.querySelector('#connections').dataset.codexStatus = 'connected'")
+        let wrongConnection = await ProviderDeviceCode.connected(in: web, nonce: "first")
+        XCTAssertFalse(wrongConnection)
+        _ = try await web.evaluateJavaScript("document.querySelector('#connections').dataset.profile = 'work'")
+        let confirmed = await ProviderDeviceCode.connected(in: web, nonce: "first")
+        XCTAssertTrue(confirmed)
+        _ = try await web.evaluateJavaScript("document.querySelector('#connections').dataset.profile = 'other'")
+        let wrongProfile = await ProviderDeviceCode.current(in: web, nonce: "first")
+        XCTAssertNil(wrongProfile)
     }
 
     func testAttemptBindsSingleUseTicketToItsOwnVerifier() throws {

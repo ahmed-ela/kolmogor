@@ -156,6 +156,14 @@ struct TimelineEntry: Identifiable, Hashable, Codable, Sendable {
     }
 }
 
+/// A provider transcript created to continue an existing user conversation.
+struct RuntimeHandoffOrigin: Codable, Hashable, Sendable {
+    let agentID: String
+    let chatID: String
+
+    @TaskLocal static var submitting: RuntimeHandoffOrigin?
+}
+
 struct AgentTask: Identifiable, Hashable, Codable, Sendable {
     /// Foundation and the runtime serialize the same UUID with different casing.
     static func identityKey(_ id: String) -> String { UUID(uuidString: id)?.uuidString ?? id }
@@ -169,6 +177,7 @@ struct AgentTask: Identifiable, Hashable, Codable, Sendable {
     var runtimeThreadID: String?
     /// Latest turn for which the runtime can verify an interruption and settled tool state.
     var restartInterruptedTurnID: String?
+    var handoffOrigin: RuntimeHandoffOrigin?
     var restartModelFromReceipt: Bool?
     var restartRequiresReceipt: Bool?
     var historyLoadError: String?
@@ -233,6 +242,7 @@ struct AgentTask: Identifiable, Hashable, Codable, Sendable {
         copy.restartInterruptedTurnID = restartInterruptedTurnID
         copy.restartModelFromReceipt = restartModelFromReceipt
         copy.restartRequiresReceipt = restartRequiresReceipt
+        copy.handoffOrigin = handoffOrigin
         copy.historyLoadError = historyLoadError
         copy.artifactDirectory = artifactDirectory
         return copy

@@ -6,6 +6,7 @@ import { once } from 'node:events';
 import { WebSocket } from 'ws';
 import { Accounts, workspaceFor } from '../identity.mjs';
 import { accountServer } from '../server.mjs';
+import { WorkspaceAgents } from '../agents.mjs';
 import {
   MAX_AVATAR_BYTES,
   computeSquareCrop,
@@ -1289,4 +1290,106 @@ test('Mac mirror update revives a prematurely retired turn and keeps server send
   );
   assert.equal(followSettled.data.payload.state, 'completed');
   assert.deepEqual(brokerCalls, ['Wait for revived Mac turn']);
+});
+
+test('sync retries and a synthetic agent cannot restore or take a deleted chat', async t => {
+  const { signIn, api } = await fixture(t, { seedLegacy: true });
+  const cookie = await signIn('alice');
+  const [original] = (await api(cookie, '/api/agents')).json.agents;
+  const id = original.id, chat = original.activeChatId, alias = randomUUID();
+  const put = (id, data) => api(cookie, '/api/agents/' + id, { method: 'PUT', jsonBody: data });
+  assert.equal((await put(id, { activeChatId: chat, activeChatAlias: alias })).status, 200);
+  const before = (await api(cookie, '/api/chats/' + chat)).json.turns;
+  await api(cookie, '/api/agents/' + id, { method: 'DELETE' });
+  assert.equal((await put(id, { force: true, updatedAt: Date.now() + 86_400_000 })).json.skippedDeleted, true);
+  for (const activeChatId of [chat, alias]) {
+    assert.equal((await put(randomUUID(), { activeChatId })).status, 409);
+  }
+  assert.equal((await api(cookie, '/api/agents', { method: 'POST', jsonBody: { id, name: 'retry' } })).status, 409);
+  assert.deepEqual((await api(cookie, '/api/agents')).json.agents, []);
+  assert.deepEqual((await api(cookie, '/api/chats/' + chat)).json.turns, before);
+});
+
+test('startup retires only the synthetic duplicate and retains its transcript across restarts', async t => {
+  const { accounts, signIn, api } = await fixture(t, { seedLegacy: true });
+  const cookie = await signIn('alice'), owner = workspaceFor('alice');
+  const db = accounts.db;
+  const [live] = (await api(cookie,'/api/agents')).json.agents;
+  const phantom = (await api(cookie,'/api/agents',{method:'POST',jsonBody:{name:'[KOLMOGOR_MODEL_SWITCH_HANDOFF_V1] old'}})).json.agent;
+  const original = (await api(cookie,'/api/agents',{method:'POST',jsonBody:{name:'Old agent'}})).json.agent;
+  await api(cookie,'/api/agents/'+original.id,{method:'DELETE'});
+  db.prepare('UPDATE workspace_agents SET active_chat_id=? WHERE owner=? AND id=?').run(phantom.activeChatId,owner,original.id);
+  db.prepare('INSERT INTO workspace_turns(owner,chat,request,fingerprint,prompt,reply,state) VALUES(?,?,?,?,?,?,?)')
+    .run(owner,phantom.activeChatId,randomUUID(),'seed','Saved question','Saved answer','completed');
+  const turns = () => db.prepare('SELECT * FROM workspace_turns WHERE owner=? ORDER BY seq').all(owner);
+  const before = turns();
+  for (let i=0; i<2; i++) {
+    new WorkspaceAgents(db, {});
+    assert.deepEqual((await api(cookie,'/api/agents')).json.agents.map(a=>a.id),[live.id]);
+    assert.deepEqual(turns(),before);
+  }
+});
+
+test('background imports preserve the active chat and suppress standalone model-switch replays', async t => {
+  const { signIn, api, accounts } = await fixture(t);
+  const cookie = await signIn('alice');
+  const made = (await api(cookie,'/api/agents',{method:'POST',jsonBody:{name:'Real agent'}})).json.agent;
+  const other = randomUUID(), alias = randomUUID();
+  const put = (id,body) => api(cookie,'/api/agents/'+id,{method:'PUT',jsonBody:body});
+  await put(made.id,{activeChatId:made.activeChatId,activeChatAlias:alias});
+  const updated = await put(made.id,{activeChatId:other,name:'Real agent',force:true});
+  assert.equal(updated.json.agent.activeChatId,made.activeChatId);
+  assert.ok(updated.json.agent.history.some(h=>h.id===other));
+  const generated = '[KOLMOGOR_MODEL_SWITCH_HANDOFF_V1]\nThe user switched models mid-conversation';
+  const synthetic = randomUUID();
+  assert.equal((await put(synthetic,{activeChatId:synthetic,name:generated})).status,409);
+  const legacy = (await api(cookie,'/api/agents',{method:'POST',jsonBody:{id:synthetic,activeChatId:synthetic,name:'Legacy replay'}})).json.agent;
+  accounts.db.prepare('UPDATE workspace_agents SET name=? WHERE id=?').run(generated,legacy.id);
+  const owner = workspaceFor('alice');
+  const db = accounts.db;
+  db.prepare('UPDATE workspace_agents SET active_chat_id=? WHERE owner=? AND id=?').run(other,owner,made.id);
+  for (const chat of [made.activeChatId,other]) {
+    db.prepare("INSERT INTO workspace_agent_events(owner,kind,agent_id,chat_id,payload,created_at) VALUES(?,'agent_upserted',?,?,?,?)")
+      .run(owner,made.id,chat,JSON.stringify({agent:{activeChatId:chat}}),Date.now());
+  }
+  new WorkspaceAgents(db,{readQueue: () => ({updatedAtMs:0,items:[],paused:false})});
+  const list = (await api(cookie,'/api/agents?includeDeleted=1')).json.agents;
+  assert.equal(list.find(a=>a.id===legacy.id).deleted,true);
+  assert.equal(list.find(a=>a.id===made.id).activeChatId,made.activeChatId);
+  assert.equal((await api(cookie,'/api/chats/'+synthetic)).status,200);
+});
+
+test('runtime ownership survives renamed threads, alias rotations, restart and stale imports', async t => {
+  const { accounts, signIn, api } = await fixture(t, { seedLegacy: true });
+  const cookie = await signIn('alice');
+  const [agent] = (await api(cookie, '/api/agents')).json.agents;
+  const agentID = agent.id, chatID = agent.activeChatId;
+  const origin = { agentID, chatID };
+  const row = await api(cookie, '/api/chats/' + chatID);
+  const [first, second] = [randomUUID(), randomUUID()];
+  const write = (path, method, jsonBody) => api(cookie, '/api/agents' + path, { method, jsonBody });
+  for (const aliasId of [first, second, first, second]) {
+    assert.equal((await write('/' + agentID + '/chats/' + chatID + '/rebind', 'POST', { aliasId })).status, 200);
+  }
+  new WorkspaceAgents(accounts.db, {});
+  const title = 'A completely different generated title';
+  for (const alias of [first, second]) {
+    const bogus = randomUUID();
+    assert.equal((await write('/' + bogus, 'PUT', { activeChatId: alias, name: title })).status, 409);
+    assert.equal((await write('', 'POST', { id: bogus, activeChatId: alias, name: title })).status, 409);
+    assert.equal((await write('/' + bogus + '/chats/' + alias + '/turns/backfill', 'POST', { turns: [] })).status, 409);
+  }
+  const runtime = randomUUID(), wrong = '/' + runtime + '/chats/' + runtime;
+  const handoff = { handoffOrigin: origin, title, agentName: title };
+  assert.equal((await write('', 'POST', { ...handoff, name: title })).status, 409);
+  assert.equal((await write('/' + runtime, 'PUT', { ...handoff, activeChatId: runtime })).status, 409);
+  assert.equal((await write(wrong + '/turns/mirror', 'POST', { ...handoff, request: randomUUID(), prompt: 'continued' })).status, 409);
+  assert.equal((await write(wrong + '/turns/backfill', 'POST', { ...handoff, turns: [] })).status, 409);
+  assert.equal((await write('/' + agentID, 'PUT', { ...handoff, activeChatId: chatID, activeChatAlias: second })).status, 200);
+  assert.equal((await write('/' + agentID, 'PUT', { handoffOrigin: {}, activeChatId: chatID })).status, 400);
+  assert.deepEqual((await api(cookie, '/api/agents')).json.agents.map(a => a.id), [agentID]);
+  const removed = await api(cookie, '/api/agents/' + agentID, { method: 'DELETE' });
+  assert.ok(removed.json.chatIds.includes(first) && removed.json.chatIds.includes(second));
+  assert.equal((await write('/' + runtime, 'PUT', { activeChatId: first })).status, 409);
+  assert.deepEqual((await api(cookie, '/api/chats/' + chatID)).json.turns, row.json.turns);
 });

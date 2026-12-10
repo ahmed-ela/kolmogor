@@ -305,3 +305,15 @@ test('hover-expanded sidebar overlays without resizing the workspace in styles.c
   expect(css).toContain('transition: flex-basis 140ms cubic-bezier(0.65, 0, 0.35, 1), margin-inline-end 140ms cubic-bezier(0.65, 0, 0.35, 1);');
   expect(css).toContain(':is([data-sidebar-collapsed], [data-sidebar-peeked]) .task-toolbar { --toolbar-min-start: 132px; }');
 });
+
+test('synced alias and canonical chat share a row while other conversations stay available', () => {
+  const snapshot = fixture();
+  snapshot.mixesBrowserTabsInSidebar = false;
+  const first = snapshot.tasks[0];
+  const alias = { ...first, id: 'alias' }, other = { ...first, id: 'archived' };
+  snapshot.tasks = [first, alias, other];
+  snapshot.workspaceOrder = snapshot.tasks.map(t => ({kind: 'agent', id: t.id}));
+  snapshot.canonicalAgentChatIDs = { alias: first.id, [first.id]: first.id };
+  snapshot.selectedTaskID = alias.id;
+  expect(workspaceItems(snapshot, '').map(r => r.ref.id)).toEqual(['alias','archived']);
+});

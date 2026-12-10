@@ -14,7 +14,7 @@ members = [
 default-members = ["crates/computa-contracts"]
 
 [workspace.package]
-version = "0.79.1"
+version = "0.79.4"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
