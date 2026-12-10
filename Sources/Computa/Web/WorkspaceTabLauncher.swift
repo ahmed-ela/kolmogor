@@ -10,6 +10,42 @@ enum NewTabDestination: CaseIterable {
     @MainActor var icon: Image { self == .browser ? Image(systemName: "globe") : Self.agentIcon }
 }
 
+/// Mark actual paste operations without inspecting or keeping the clipboard.
+@MainActor final class BrowserAddressEditor: NSTextView {
+    private(set) var isPasting = false
+    override func readSelection(from board: NSPasteboard, type: NSPasteboard.PasteboardType) -> Bool {
+        isPasting = true
+        defer { isPasting = false }
+        return super.readSelection(from: board, type: type)
+    }
+}
+
+@MainActor final class BrowserAddressCell: NSTextFieldCell {
+    private lazy var editor: BrowserAddressEditor = {
+        let value = BrowserAddressEditor()
+        value.isFieldEditor = true
+        value.isRichText = false
+        return value
+    }()
+
+    override func fieldEditor(for controlView: NSView) -> NSTextView? { editor }
+
+    static func canDisplay(_ candidate: String, in field: NSTextField) -> Bool {
+        let font = field.font ?? NSFont.systemFont(ofSize: NSFont.systemFontSize)
+        return (candidate as NSString).size(withAttributes: [.font: font]).width + 12 <= field.bounds.width
+    }
+
+    static func withdrawStaleCompletion(in field: NSTextField, typed: String, candidate: String?, active: inout String?) {
+        guard let prior = active, candidate.map({ !canDisplay($0, in: field) }) ?? true,
+              let editor = field.currentEditor() as? NSTextView, !editor.hasMarkedText(),
+              editor.string == prior, prior.hasPrefix(typed),
+              editor.selectedRange() == NSRange(location: typed.utf16.count, length: prior.utf16.count - typed.utf16.count) else { return }
+        editor.string = typed
+        editor.selectedRange = NSRange(location: typed.utf16.count, length: 0)
+        active = nil
+    }
+}
+
 /// Window-level input also works when a website currently owns the keyboard.
 struct WorkspaceTabLauncher: View {
     static let requestNotification = Notification.Name("Kolmogor.OpenWorkspaceTabLauncher")
@@ -23,13 +59,23 @@ struct WorkspaceTabLauncher: View {
     var error: String?
     var protectFocus: ((NSTextField, Bool) -> Void)?
     let launch: (NewTabDestination, String) -> Void
-    let openPage: (URL) -> Void
+    let openPage: (URL, ChromeProfileLibrary.AddressChoice?) -> Void
     let cancel: () -> Void
     @State private var text = ""
     @State private var selection = 0
     @State private var imported = ChromeProfileLibrary.Results()
     @State private var suppressInline = false
     @State private var acceptedMatch: ChromeProfileLibrary.InlineMatch?
+    @State private var acceptedChoice: ChromeProfileLibrary.AddressChoice?
+    @State private var editRevision = 0
+
+    private var selectedPlace: ChromeProfileLibrary.Suggestion? {
+        places.indices.contains(selection - 2) ? places[selection - 2] : nil
+    }
+
+    private func choose(_ place: ChromeProfileLibrary.Suggestion) {
+        openPage(place.url, .init(text, picking: place))
+    }
     private var places: [ChromeProfileLibrary.Suggestion] {
         imported.query == text ? imported.entries : ChromeProfileLibrary.filterCached(imported.entries, for: text)
     }
@@ -43,17 +89,29 @@ struct WorkspaceTabLauncher: View {
         WorkspaceCommandPanel(width: 360) {
             WorkspaceCommandField(text: $text, placeholder: "Search Google or start an agent", label: "New tab",
                                   identifier: "workspace-tab-launcher", typedPrefix: text, inlineCompletion: displayedMatch?.completed,
+                                  selectedURLCompletion: { selectedPlace?.url.absoluteString },
                                   protectFocus: protectFocus, onUserEdit: { _, deletion in
+                                      editRevision &+= 1
+                                      selection = 0
+                                      acceptedChoice = nil
                                       acceptedMatch = nil
                                       suppressInline = deletion
-                                  }, onAcceptInlineCompletion: { _ in
+                                  }, onAcceptInlineCompletion: { value in
+                                      acceptedChoice = selectedPlace.flatMap { .init(text, picking: $0) }
+                                      selection = 0
                                       acceptedMatch = displayedMatch
                                       suppressInline = true
-                                  }, move: { selection = min(max(0, selection + $0), 1 + places.count) },
+                                  }, tabCycles: true, move: { delta in
+                                      acceptedChoice = nil
+                                      selection = min(max(0, selection + delta), 1 + places.count)
+                                  },
                                   submit: { value in
                                       if selection == 1 { launch(.agent, value) }
-                                      else if selection == 0, let url = (acceptedMatch ?? inlineMatch)?.destination(for: value) { openPage(url) }
-                                      else if value == text, places.indices.contains(selection - 2) { openPage(places[selection - 2].url) }
+                                      else if selection == 0, let acceptedChoice, value == acceptedChoice.url.absoluteString {
+                                          openPage(acceptedChoice.url, acceptedChoice)
+                                      }
+                                      else if selection == 0, let url = (acceptedMatch ?? inlineMatch)?.destination(for: value) { openPage(url, nil) }
+                                      else if let selectedPlace { choose(selectedPlace) }
                                       else { launch(.browser, value) }
                                   }, cancel: cancel)
         } choices: {
@@ -66,15 +124,35 @@ struct WorkspaceTabLauncher: View {
                     launch(destination, text)
                 }
             }
+            if !text.isEmpty, let search = try? EmbeddedBrowserURLPolicy.searchURL(for: text),
+               let resolved = try? EmbeddedBrowserURLPolicy.normalize(text), inlineMatch != nil || resolved != search {
+                WorkspaceCommandRow(title: "Search Google for “\(text)”", icon: Image(systemName: "magnifyingglass"), selected: false) {
+                    openPage(search, nil)
+                }
+            }
             ForEach(Array(places.enumerated()), id: \.element.id) { index, place in
                 WorkspaceCommandRow(title: place.label(for: text), icon: Image(systemName: place.bookmark ? "bookmark" : "clock"), selected: selection == index + 2) {
-                    openPage(place.url)
+                    choose(place)
+                }
+                .contextMenu {
+                    if let prefix = place.preferredPrefix {
+                        Button("Forget preference") {
+                            selection = 0
+                            imported = .init()
+                            suppressInline = true
+                            Task {
+                                await library?.forgetFromAddressBar(prefix)
+                                editRevision &+= 1
+                            }
+                        }
+                    }
                 }
             }
         }
-        .task(id: text) {
+        .task(id: ChromeProfileLibrary.Lookup(text, library, revision: editRevision)) {
             let result = await ChromeProfileLibrary.Results.search(text, in: library)
-            if !Task.isCancelled { imported = result }
+            guard !Task.isCancelled, text == result.query, selection <= 1 else { return }
+            imported = result
         }
         .onChange(of: text) { _, _ in if selection > 1 { selection = 0 } }
     }
@@ -145,17 +223,17 @@ struct WorkspaceCommandField: NSViewRepresentable {
     var focusRequest: Int = 0
     var typedPrefix: String = ""
     var inlineCompletion: String? = nil
-    // An address field completes the selected URL on Tab; the general-purpose
-    // new-tab launcher keeps its existing Tab-to-cycle behavior.
+    // A selected URL wins over cycling. Tab alone never opens the page.
     var selectedURLCompletion: (() -> String?)? = nil
     var protectFocus: ((NSTextField, Bool) -> Void)?
     var onUserEdit: ((String, Bool) -> Void)? = nil
     var onAcceptInlineCompletion: ((String) -> Void)? = nil
+    var tabCycles = false
     let move: (Int) -> Void
     let submit: (String) -> Void
     let cancel: () -> Void
 
-    final class Field: NSTextField {
+    final class Field: BrowserPasteTextField {
         var lastFocusRequest = 0
         var protectFocus: ((NSTextField, Bool) -> Void)?
 
@@ -198,7 +276,8 @@ struct WorkspaceCommandField: NSViewRepresentable {
             let editor = sender.currentEditor() as? NSTextView
             if editor?.hasMarkedText() == true { return }
             let value = sender.stringValue
-            let isDeletion = pendingDeletion || value.count < lastTypedPrefix.count
+            let isDeletion = pendingDeletion ||
+                (editor as? BrowserAddressEditor)?.isPasting == true
             pendingDeletion = false
             activeInlineCompletion = nil
             lastTypedPrefix = value
@@ -224,8 +303,9 @@ struct WorkspaceCommandField: NSViewRepresentable {
             textView.selectedRange = NSRange(location: completion.utf16.count, length: 0)
             activeInlineCompletion = nil
             lastTypedPrefix = completion
-            field.text = completion
+            // Capture the selected row before replacing the prefix/resetting selection.
             field.onAcceptInlineCompletion?(completion)
+            field.text = completion
         }
 
         func control(_ control: NSControl, textView: NSTextView, doCommandBy command: Selector) -> Bool {
@@ -244,7 +324,7 @@ struct WorkspaceCommandField: NSViewRepresentable {
                     acceptInlineCompletion(completion, in: textView)
                     return true
                 }
-                if field.selectedURLCompletion != nil { return false }
+                if field.selectedURLCompletion != nil && !field.tabCycles { return false }
                 field.move(1)
                 return true
             case #selector(NSResponder.insertBacktab(_:)):
@@ -279,6 +359,9 @@ struct WorkspaceCommandField: NSViewRepresentable {
 
     func makeNSView(context: Context) -> Field {
         let field = Field()
+        field.cell = BrowserAddressCell(textCell: "")
+        field.isEditable = true
+        field.isSelectable = true
         field.isBordered = false
         field.drawsBackground = false
         field.focusRingType = .none
@@ -295,8 +378,11 @@ struct WorkspaceCommandField: NSViewRepresentable {
 
     func updateNSView(_ field: Field, context: Context) {
         context.coordinator.field = self
+        BrowserAddressCell.withdrawStaleCompletion(in: field, typed: typedPrefix, candidate: inlineCompletion,
+                                                   active: &context.coordinator.activeInlineCompletion)
         if let completion = inlineCompletion,
            !typedPrefix.isEmpty,
+           BrowserAddressCell.canDisplay(completion, in: field),
            completion.hasPrefix(typedPrefix),
            completion.count > typedPrefix.count,
            let editor = field.currentEditor() as? NSTextView,

@@ -10,6 +10,20 @@ final class EmbeddedBrowserTab: Identifiable {
     // The privileged sidebar receives this display handle, never a browser-tool target ID.
     let workspaceID: UUID
     fileprivate var isDormant = false
+    // A workspace-only browser has no WebKit entry, broker handle, or URL.
+    let isChatGPTWorkspace: Bool
+    #if KOLMOGOR_CHATGPT_BROWSER
+    @ObservationIgnored private var workspaceBrowser: ChatGPTWorkspaceBrowser?
+    var chatGPTBrowser: ChatGPTWorkspaceBrowser {
+        if let workspaceBrowser { return workspaceBrowser }
+        let browser = ChatGPTWorkspaceBrowser { [weak self] canGoBack in
+            self?.canGoBack = canGoBack
+        }
+        workspaceBrowser = browser
+        return browser
+    }
+    fileprivate func closeChatGPTBrowser() { workspaceBrowser?.close() }
+    #endif
     // Only human zoom commands change this value; it follows the tab across view replacement.
     fileprivate var userPageZoom: CGFloat = 1
     let isPopup: Bool
@@ -42,7 +56,9 @@ final class EmbeddedBrowserTab: Identifiable {
     fileprivate(set) var hasLoginForm = false
     fileprivate(set) var dismissedCookieBannerCount = 0
 
-    fileprivate init(id: UUID = UUID(), workspaceID: UUID = UUID(), isPopup: Bool = false, kimiProfileID: UUID? = nil, requestsMobileSite: Bool = false) {
+    fileprivate init(id: UUID = UUID(), workspaceID: UUID = UUID(), isPopup: Bool = false, kimiProfileID: UUID? = nil,
+                     requestsMobileSite: Bool = false, isChatGPTWorkspace: Bool = false) {
+        self.isChatGPTWorkspace = isChatGPTWorkspace
         self.workspaceID = workspaceID
         self.requestsMobileSite = requestsMobileSite
         self.id = id; self.isPopup = isPopup; self.kimiProfileID = kimiProfileID
@@ -564,9 +580,9 @@ final class EmbeddedBrowserSession {
         return PasskeySignIn.destination(for: url, chatGPTSetup: tab.setupProvider == .chatgpt, history: history())
     }
 
-    var humanTabs: [EmbeddedBrowserTab] { tabs.filter { $0.isDormant || entries[$0.id]?.isModelOwned == false } }
+    var humanTabs: [EmbeddedBrowserTab] { tabs.filter { $0.isChatGPTWorkspace || $0.isDormant || entries[$0.id]?.isModelOwned == false } }
     var workspaceBrowserTabs: [EmbeddedBrowserTab] {
-        humanTabs.filter { $0.isDormant || entries[$0.id]?.isToolOwned == false }
+        humanTabs.filter { $0.isChatGPTWorkspace || $0.isDormant || entries[$0.id]?.isToolOwned == false }
     }
     @ObservationIgnored private var workspaceFaviconsEnabled = false
     @ObservationIgnored var onWorkspaceTabOpened: ((UUID, UUID?) -> Void)?
@@ -596,6 +612,9 @@ final class EmbeddedBrowserSession {
     }
 
     func restorablePage(for tab: EmbeddedBrowserTab, pinned: Bool = false) -> SavedWorkspace.Page? {
+        if tab.isChatGPTWorkspace {
+            return SavedWorkspace.Page(id: tab.workspaceID, url: nil, mobile: false, chatGPTWorkspace: true)
+        }
         if tab.cliSignInRoute != nil { return nil }
         if let provider = tab.setupProvider {
             guard pinned, !tab.isPopup else { return nil }
@@ -656,7 +675,7 @@ final class EmbeddedBrowserSession {
     }
 
     private func createWorkspacePage(_ page: SavedWorkspace.Page) throws -> UUID {
-        if page.signIn != nil {
+        if page.signIn != nil || page.chatGPTWorkspace == true {
             guard let tab = restoredTab(page) else { throw Failure.tabClosed }
             tabs.append(tab)
             onWorkspaceTabOpened?(tab.workspaceID, nil)
@@ -666,7 +685,32 @@ final class EmbeddedBrowserSession {
                       requestsMobileSite: page.mobile, workspaceID: page.id)
     }
 
+    private func makeChatGPTWorkspaceTab(id: UUID) -> EmbeddedBrowserTab {
+        let tab = EmbeddedBrowserTab(workspaceID: id, isChatGPTWorkspace: true)
+        tab.title = "ChatGPT"
+        return tab
+    }
+
+    func chatGPTWorkspaceTab(in visibleTabs: [EmbeddedBrowserTab]) throws -> EmbeddedBrowserTab {
+        guard !isShutdown else { throw Failure.sessionClosed }
+        if let existing = visibleTabs.first(where: { page in
+            page.isChatGPTWorkspace && tabs.contains { $0 === page }
+        }) { return existing }
+        let tab = makeChatGPTWorkspaceTab(id: UUID())
+        tabs.append(tab)
+        onWorkspaceTabOpened?(tab.workspaceID, nil)
+        return tab
+    }
+
     private func restoredTab(_ page: SavedWorkspace.Page) -> EmbeddedBrowserTab? {
+        if page.chatGPTWorkspace == true {
+            guard page.signIn == nil, page.url == nil, !page.mobile else { return nil }
+            #if KOLMOGOR_CHATGPT_BROWSER || DEBUG
+            return makeChatGPTWorkspaceTab(id: page.id)
+            #else
+            return nil
+            #endif
+        }
         let tab = EmbeddedBrowserTab(workspaceID: page.id, kimiProfileID: page.signIn?.kimiProfileID, requestsMobileSite: page.mobile)
         tab.isDormant = true
         if let signIn = page.signIn {
@@ -936,7 +980,12 @@ final class EmbeddedBrowserSession {
         var shouldMountInBackground: Bool { needsBackgroundRendering && (presentationHost == nil || !toolRenderLeases.isEmpty) }
         var observations: [NSKeyValueObservation] = []
         var faviconRequestedGeneration: UUID?
-        var pendingTypedNavigationURL: URL?
+        // This handle follows exactly one main-frame load in this tab. A page
+        // transition, automation request, error or duplicate callback cannot reuse it.
+        var addressLoad: (navigation: WKNavigation, url: URL, choice: ChromeProfileLibrary.AddressChoice?)?
+        var successfulResponse: URL?
+        var failedResponse = false
+        var automatedNavigation: WKNavigation?
         var lastRecordedHistoryURL: URL?
         var navigation: WKNavigation?
         var convertedNavigationToDownload = false
@@ -1574,8 +1623,11 @@ final class EmbeddedBrowserSession {
     }
 
     @discardableResult
-    func createTab(url: URL? = nil, select: Bool = true, requestsMobileSite: Bool = false) throws -> UUID {
-        try createTab(url: url, select: select, modelOwned: false, requestsMobileSite: requestsMobileSite)
+    func createTab(url: URL? = nil, select: Bool = true, requestsMobileSite: Bool = false,
+                   fromAddressBar: Bool = false, choice: ChromeProfileLibrary.AddressChoice? = nil) throws -> UUID {
+        let id = try createTab(url: url, select: select, modelOwned: false, requestsMobileSite: requestsMobileSite)
+        if fromAddressBar, let url, let entry = entries[id] { markAddressLoad(entry, url: url, choice: choice) }
+        return id
     }
 
     private func createTab(url: URL? = nil, select: Bool, modelOwned: Bool, toolOwned: Bool = false,
@@ -1774,13 +1826,20 @@ final class EmbeddedBrowserSession {
     private func updateSelection(to id: UUID, notifyWorkspace: Bool = true) {
         let previous = selectedTabID
         selectedTabID = id
-        if notifyWorkspace, let entry = entries[id], !entry.isModelOwned && !entry.isToolOwned {
-            onWorkspacePageSelected?(entry.tab.workspaceID)
+        if notifyWorkspace, let page = humanTab(id: id), entries[id]?.isToolOwned != true {
+            onWorkspacePageSelected?(page.workspaceID)
         }
         if let previous, previous != id, let old = entries[previous] { applyMemoryPolicy(to: old) }
     }
 
     func selectTab(_ id: UUID, notifyWorkspace: Bool = true, focusPage: Bool = false) {
+        if entries[id] == nil, humanTab(id: id)?.isChatGPTWorkspace == true {
+            pendingHumanFocusTabID = nil
+            updateSelection(to: id, notifyWorkspace: notifyWorkspace)
+            errorMessage = nil
+            onWorkspacePageChanged?()
+            return
+        }
         do { try wakeTabIfNeeded(id) } catch { errorMessage = error.localizedDescription; return }
         guard let entry = entries[id] else { errorMessage = Failure.tabClosed.localizedDescription; return }
         guard !entry.isModelOwned else { return }
@@ -1805,6 +1864,23 @@ final class EmbeddedBrowserSession {
 
     func closeTab(_ id: UUID) {
         guard let index = tabs.firstIndex(where: { $0.id == id }) else { return }
+        if tabs[index].isChatGPTWorkspace {
+            let tab = tabs[index]
+            let position = workspaceBrowserTabs.firstIndex(where: { $0 === tab }) ?? 0
+            tabs.remove(at: index)
+            #if KOLMOGOR_CHATGPT_BROWSER
+            tab.closeChatGPTBrowser()
+            #endif
+            if selectedTabID == id {
+                selectedTabID = nil
+                let remaining = workspaceBrowserTabs
+                if !isShutdown, !remaining.isEmpty {
+                    selectTab(remaining[min(position, remaining.count - 1)].id, notifyWorkspace: false)
+                }
+            }
+            if !isShutdown { onWorkspaceTabClosed?(tab.workspaceID, nil) }
+            return
+        }
         if tabs[index].isDormant {
             let tab = tabs.remove(at: index)
             if !isShutdown { onWorkspaceTabClosed?(tab.workspaceID, nil) }
@@ -1831,7 +1907,7 @@ final class EmbeddedBrowserSession {
         revokeModelInspector(entry, reason: isShutdown ? .shutdown : .closed)
         revokeGroqFixtureInspector(entry, reason: isShutdown ? .shutdown : .closed)
         let wasSelected = selectedTabID == id
-        let humanIndex = tabs.prefix(index).filter { $0.isDormant || (entries[$0.id]?.isModelOwned == false && entries[$0.id]?.isToolOwned == false) }.count
+        let humanIndex = tabs.prefix(index).filter { $0.isChatGPTWorkspace || $0.isDormant || (entries[$0.id]?.isModelOwned == false && entries[$0.id]?.isToolOwned == false) }.count
         entry.view.isInspectable = false
         entry.tab.isWebInspectorEnabled = false
         entry.tab.isWebInspectorAvailable = false
@@ -1923,11 +1999,10 @@ final class EmbeddedBrowserSession {
         }
     }
 
-    func navigate(tabID: UUID, to url: URL, fromAddressBar: Bool = false) throws {
+    func navigate(tabID: UUID, to url: URL, fromAddressBar: Bool = false,
+                  choice: ChromeProfileLibrary.AddressChoice? = nil, automated: Bool = false) throws {
         let entry = try entry(tabID)
-        if fromAddressBar {
-            entry.pendingTypedNavigationURL = url
-        }
+        entry.addressLoad = nil
         if fromAddressBar, entry.tab.isPopup, entry.tab.setupProvider == nil {
             try EmbeddedBrowserURLPolicy.validate(url)
             // Explicitly leaving a sign-in flow starts an independent human navigation in the same tab.
@@ -1935,6 +2010,14 @@ final class EmbeddedBrowserSession {
             updatePopupAddress(nil, for: entry)
         }
         try navigate(entry, to: url, initialRequest: false)
+        if automated { entry.automatedNavigation = entry.navigation }
+        else if fromAddressBar { markAddressLoad(entry, url: url, choice: choice) }
+    }
+
+    private func markAddressLoad(_ entry: Entry, url: URL, choice: ChromeProfileLibrary.AddressChoice?) {
+        guard persistent, entry.isRestorable, entry.toolRenderLeases.isEmpty,
+              let navigation = entry.navigation else { return }
+        entry.addressLoad = (navigation, url, choice)
     }
 
     private func navigate(_ entry: Entry, to url: URL, initialRequest: Bool) throws {
@@ -1957,6 +2040,9 @@ final class EmbeddedBrowserSession {
     }
 
     func goBack(tabID: UUID) {
+        #if KOLMOGOR_CHATGPT_BROWSER
+        if let tab = humanTab(id: tabID), tab.isChatGPTWorkspace { tab.chatGPTBrowser.view.goBack(); return }
+        #endif
         guard let entry = entries[tabID], entry.view.canGoBack else { return }
         prepareNavigation(entry)
         entry.pendingConversationURL = entry.view.backForwardList.backItem?.url
@@ -2001,6 +2087,9 @@ final class EmbeddedBrowserSession {
     }
 
     func reload(tabID: UUID) {
+        #if KOLMOGOR_CHATGPT_BROWSER
+        if let tab = humanTab(id: tabID), tab.isChatGPTWorkspace { tab.chatGPTBrowser.view.reload(); return }
+        #endif
         guard let entry = entries[tabID], entry.view.url != nil else { return }
         prepareNavigation(entry, replacesDocument: true)
         entry.pendingConversationURL = entry.view.url
@@ -2009,6 +2098,7 @@ final class EmbeddedBrowserSession {
 
     func stop(tabID: UUID) {
         guard let entry = entries[tabID] else { return }
+        entry.addressLoad = nil
         entry.pendingCacheAdmission = nil
         entry.delegate.cancelCacheAdmission()
         revokeResponseCompletion(entry)
@@ -3956,14 +4046,19 @@ final class EmbeddedBrowserSession {
     }
 
     func humanTab(id: UUID) -> EmbeddedBrowserTab? {
-        if entries[id] == nil { return tabs.first { $0.id == id && $0.isDormant } }
+        if entries[id] == nil { return tabs.first { $0.id == id && ($0.isDormant || $0.isChatGPTWorkspace) } }
         guard let entry = entries[id], !entry.isModelOwned else { return nil }
         return entry.tab
     }
 
     /// Dedicated sign-in and OAuth pages remain visible to the person only.
     func browserToolTab(id: UUID) -> EmbeddedBrowserTab? {
-        if entries[id] == nil { return tabs.first { $0.id == id && $0.isDormant && $0.setupProvider == nil && $0.cliSignInRoute == nil && $0.kimiProfileID == nil } }
+        if entries[id] == nil {
+            return tabs.first {
+                $0.id == id && !$0.isChatGPTWorkspace && $0.isDormant && $0.setupProvider == nil
+                    && $0.cliSignInRoute == nil && $0.kimiProfileID == nil
+            }
+        }
         guard let entry = entries[id], entry.isAvailableToBrowserTools else { return nil }
         return entry.tab
     }
@@ -4720,6 +4815,12 @@ final class EmbeddedBrowserSession {
 
     fileprivate func recordMainResponse(_ response: URLResponse, view: WKWebView, tabID: UUID) {
         guard let entry = entries[tabID], entry.view === view, let http = response as? HTTPURLResponse else { return }
+        if (200...299).contains(http.statusCode), http.statusCode != 204, http.statusCode != 205 {
+            entry.successfulResponse = http.url
+        } else {
+            entry.failedResponse = true
+            entry.addressLoad = nil
+        }
         if entry.tab.isPopup { entry.popupPinNavigation.receive(http) }
         defer { entry.readOnlyGET = nil }
         let readOnlyTypes = ["text/plain", "image/png", "image/jpeg", "image/webp", "image/gif"]
@@ -4746,6 +4847,12 @@ final class EmbeddedBrowserSession {
     }
 
     private func prepareNavigation(_ entry: Entry, replacesDocument: Bool = false, claudeInitialStart: Bool = false) {
+        entry.successfulResponse = nil
+        entry.failedResponse = false
+        if !claudeInitialStart {
+            entry.addressLoad = nil
+            entry.automatedNavigation = nil
+        }
         entry.pageFit.cancelMeasurement()
         entry.applyPresentedZoom()
         entry.pendingCacheAdmission = nil
@@ -4928,6 +5035,7 @@ final class EmbeddedBrowserSession {
 
     fileprivate func markConvertedNavigationToDownload(view: WKWebView, tabID: UUID) {
         guard let entry = entries[tabID], entry.view === view else { return }
+        entry.addressLoad = nil
         entry.convertedNavigationToDownload = true
     }
 
@@ -5207,6 +5315,8 @@ final class EmbeddedBrowserSession {
         guard let entry = entries[tabID], entry.view === view else { return }
         // A native load/reload invalidates synchronously, before WebKit starts it.
         // Page-initiated full navigations advance here; pushState does not arrive here.
+        if entry.addressLoad?.navigation !== navigation { entry.addressLoad = nil }
+        if entry.automatedNavigation !== navigation { entry.automatedNavigation = nil }
         let prepared = entry.preparedDocumentNavigation && entry.navigation === navigation
         let prior = entry.tab.documentGeneration
         let exactRoot = !prepared && navigation != nil && entry.isModelOwned && entry.usesIsolatedChatGPTProfile
@@ -5234,6 +5344,9 @@ final class EmbeddedBrowserSession {
     }
 
     fileprivate func serverRedirected(_ view: WKWebView, navigation: WKNavigation?, tabID: UUID) {
+        if let entry = entries[tabID], entry.view === view, entry.addressLoad?.navigation === navigation {
+            entry.addressLoad = nil
+        }
         if let entry = entries[tabID], entry.view === view, entry.tab.isPopup, entry.navigation === navigation {
             entry.popupPinNavigation.observe(view.url)
         }
@@ -5282,18 +5395,26 @@ final class EmbeddedBrowserSession {
     }
 
     private func recordHistoryVisitIfEligible(_ entry: Entry, view: WKWebView) {
-        let pendingTyped = entry.pendingTypedNavigationURL
-        entry.pendingTypedNavigationURL = nil
-        guard persistent, !entry.isModelOwned, !entry.isToolOwned,
+        let load = entry.addressLoad
+        entry.addressLoad = nil
+        guard persistent, !entry.isModelOwned, !entry.isToolOwned, !entry.convertedNavigationToDownload,
+              !entry.failedResponse, let navigation = entry.navigation, navigation !== entry.automatedNavigation,
+              navigation === entry.humanCommittedNavigation, entry.toolRenderLeases.isEmpty,
               entry.tab.kimiProfileID == nil, entry.tab.setupProvider == nil, entry.tab.cliSignInRoute == nil,
               let url = view.url, EmbeddedBrowserURLPolicy.workspaceAddress(url) != nil,
               !EmbeddedBrowserURLPolicy.isSignInAddress(url),
               let library = persistentPlacesLibrary() else { return }
-        let wasTyped = pendingTyped != nil && pendingTyped?.host?.lowercased() == url.host?.lowercased()
+        let sameAddress = load.map { submission in
+            if submission.url == url { return true }
+            // WebKit serializes a bare origin with a trailing slash.
+            return submission.url.path.isEmpty && submission.url.absoluteString + "/" == url.absoluteString
+        } ?? false
+        let wasTyped = load?.navigation === navigation && sameAddress && entry.successfulResponse == url
+        let choice = wasTyped && entry.isRestorable && !entry.tab.hasLoginForm ? load?.choice : nil
         let title = (view.title?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? entry.tab.title
         entry.lastRecordedHistoryURL = url
         Self.historyWriteQueue.async {
-            try? library.recordVisit(url: url, title: title, typed: wasTyped)
+            try? library.recordVisit(url: url, title: title, typed: wasTyped, choice: choice)
         }
     }
 
@@ -5311,7 +5432,7 @@ final class EmbeddedBrowserSession {
             readFaviconIfNeeded(entry)
             recordHistoryVisitIfEligible(entry, view: view)
         } else {
-            entry.pendingTypedNavigationURL = nil
+            entry.addressLoad = nil
         }
         entry.navigation = nil
         if error != nil { entry.geminiRecoveryNavigationStart = nil }

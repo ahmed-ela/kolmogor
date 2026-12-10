@@ -1,5 +1,5 @@
 // Canonical app release version and build number. See docs/VERSIONING.md.
-MARKETING_VERSION = 0.81.0
+MARKETING_VERSION = 0.82.0
 // Reserve through the highest direct install (848). The next merge starts at 849.
 CURRENT_PROJECT_VERSION = 848
 COMPUTA_ALPHA_BUILD_ANCHOR = a615aacb731d01539b789ba29f4c445b1d4879bf

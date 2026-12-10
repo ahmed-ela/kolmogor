@@ -180,7 +180,7 @@ The Apple bundle identifier, signing team, Sparkle public key, saved chat and ta
 
 ### Website passkeys on macOS
 
-The Apple Silicon merge worker also builds the [dedicated ChatGPT window](../Scripts/PhonePasskeyPreview/README.md) using CMake and a verified CEF archive. It is available through **File → Open ChatGPT with Phone Passkey** and the ChatGPT sign-in notice. This window uses a separate browser profile. It does not grant the WebKit entitlement or transfer sign-in to agents. Verify the Chromium framework, helper signatures and phone sign-in option in the packaged app when updating CEF.
+The Apple Silicon merge worker builds the [ChatGPT workspace tab](../Scripts/PhonePasskeyPreview/README.md) using CMake and a verified CEF archive. Open **File → Open ChatGPT Tab** or use the ChatGPT sign-in notice. The tab reuses the previous phone-passkey window’s profile. It does not grant the WebKit entitlement or transfer sign-in to agents. Verify the Chromium framework, helper signatures, tab switching, and phone sign-in option in the packaged app when updating CEF.
 
 Kolmogor uses WebKit’s own WebAuthn flow in its browser tabs. Passkeys for arbitrary websites require the managed macOS browser entitlement. The organization’s Apple Developer Account Holder can request it for bundle ID `com.ahmedelamin.LocalCodex`, team `MSMG8CJLB3`. [Apple’s eligibility criteria](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.developer.web-browser.public-key-credential) · [Apple request form](https://developer.apple.com/contact/request/macos-browsers-passkeys/)
 

@@ -88,6 +88,8 @@ struct SavedWorkspace: Codable, Equatable {
         let mobile: Bool
         var title: String? = nil
         var signIn: ProviderSignIn? = nil
+        // Only the tab kind is saved. The phone-passkey profile owns the website state.
+        var chatGPTWorkspace: Bool? = nil
     }
 
     struct Draft: Codable, Equatable {
@@ -500,7 +502,7 @@ final class WorkspaceTabs {
 
     var lastClosedBrowserTab: (page: SavedWorkspace.Page, paneIndex: Int)? {
         for record in recentlyClosed.reversed() where record.spaceID == spaces[toolSpaceIndex].id {
-            if case .browser(let page, let paneIndex) = record.content {
+            if case .browser(let page, let paneIndex) = record.content, page.chatGPTWorkspace != true, page.signIn == nil {
                 return (page, paneIndex)
             }
         }
@@ -840,7 +842,7 @@ extension AppState {
         guard shouldPresentBrowserPane, !approvalGateBlocksInteraction, presentedSheet == nil,
               inBrowserPane || primaryBrowserID != nil,
               let tab = displayedBrowserTab,
-              tab.url != nil, !tab.isLoading else { return nil }
+              tab.url != nil || tab.isChatGPTWorkspace, !tab.isLoading else { return nil }
         return tab.id
     }
 
@@ -950,6 +952,21 @@ extension AppState {
         window.showsPrimaryBrowser || window.isBrowserExpanded || (workspaceLayout.allowsBrowserSidePane && window.browserSidePaneOpen) ? window.selectedPage : nil
     }
 
+    /// A human command is the only way to create this tab. Keep the current
+    /// WebKit page (including any other signed-in account) intact.
+    func openChatGPTWorkspace() {
+        guard !workspaceTabs.isClosed, !approvalGateBlocksInteraction, presentedSheet == nil,
+              !workspaceTabs.isAPIProvidersPresented else { return }
+        do {
+            let page = try browserSession.chatGPTWorkspaceTab(in: windowBrowserTabs)
+            workspaceTabs.requestedBrowserAddress = nil
+            selectWorkspaceTab(.browser(page.workspaceID))
+            saveWorkspace()
+        } catch {
+            presentBrowserTabOpenError(error)
+        }
+    }
+
     /// Launch Services delivers links to the scene that should own the new human tab.
     func openExternalWebsite(_ url: URL, in window: WorkspaceTabs) {
         guard EmbeddedBrowserURLPolicy.acceptsExternalWebURL(url) else { return }
@@ -957,12 +974,13 @@ extension AppState {
     }
 
     @discardableResult
-    func newWorkspaceBrowserTab(url: URL = EmbeddedBrowserURLPolicy.newTabURL, besideChat: Bool = false) -> UUID? {
+    func newWorkspaceBrowserTab(url: URL = EmbeddedBrowserURLPolicy.newTabURL, besideChat: Bool = false,
+                                fromAddressBar: Bool = false, choice: ChromeProfileLibrary.AddressChoice? = nil) -> UUID? {
         guard !workspaceTabs.isClosed, !approvalGateBlocksInteraction, presentedSheet == nil else { return nil }
         let tabs = workspaceTabs
         let alreadySplit = tabs.browserSidePaneOpen && !tabs.isBrowserExpanded && !tabs.showsPrimaryBrowser
         do {
-            let id = try browserSession.createTab(url: url)
+            let id = try browserSession.createTab(url: url, fromAddressBar: fromAddressBar, choice: choice)
             guard let page = browserSession.humanTab(id: id) else { return nil }
             if besideChat && workspaceLayout.allowsBrowserSidePane {
                 browserSession.selectTab(page.id)

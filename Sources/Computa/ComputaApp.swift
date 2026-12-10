@@ -159,7 +159,7 @@ struct WorkspaceCommands: Commands {
                 .keyboardShortcut("t", modifiers: .command)
                 .disabled(workspaceUnavailable)
             #if KOLMOGOR_CHATGPT_BROWSER
-            Button("Open ChatGPT with Phone Passkey") { openWindow(id: PhonePasskeyWindow.id) }
+            Button("Open ChatGPT Tab") { open(.chatGPT) }
                 .keyboardShortcut("p", modifiers: [.command, .option])
                 .disabled(workspaceUnavailable)
             #endif
@@ -448,14 +448,6 @@ struct ComputaApp: App {
             }
             #endif
         }
-        #if KOLMOGOR_CHATGPT_BROWSER
-        Window("ChatGPT", id: PhonePasskeyWindow.id) {
-            if launchMode == .application {
-                PhonePasskeyWindow()
-            }
-        }
-        .defaultSize(width: 1_140, height: 800)
-        #endif
         #endif
     }
 }

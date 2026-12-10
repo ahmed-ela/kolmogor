@@ -4,38 +4,95 @@ import PhoneBrowser
 import SwiftUI
 
 #if KOLMOGOR_CHATGPT_BROWSER
-/// One dedicated human window. SwiftUI owns it independently of the workspace
-/// so a browser close or a restored chat cannot discard the other session.
-struct PhonePasskeyWindow: View {
-    static let id = "chatgpt-phone-passkey"
-    @State private var browser = KPBrowserView(frame: .zero)
-    @State private var origin = "Connecting…"
-    @State private var canGoBack = false
+/// The tab owns the renderer so switching tabs, layouts or windows keeps drafts alive.
+@MainActor @Observable
+final class ChatGPTWorkspaceBrowser {
+    let view = KPBrowserView(frame: .zero)
+    private(set) var origin = "Connecting…"
+    private(set) var canGoBack = false
+
+    init(updateHistory: @escaping @MainActor (Bool) -> Void) {
+        view.onLocation = { [weak self] label, available in
+            self?.origin = label
+            self?.canGoBack = available
+            updateHistory(available)
+        }
+    }
+
+    func close() {
+        view.closeBrowser()
+    }
+}
+
+struct ChatGPTWorkspaceControls: View {
+    let browser: ChatGPTWorkspaceBrowser
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Button { browser.view.goBack() } label: { Image(systemName: "chevron.left") }
+                .help("Go back").accessibilityLabel("Go back").disabled(!browser.canGoBack)
+            Button { browser.view.reload() } label: { Image(systemName: "arrow.clockwise") }
+                .help("Reload").accessibilityLabel("Reload")
+            Label(browser.origin, systemImage: "person.badge.key")
+                .font(.callout).lineLimit(1).truncationMode(.middle)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .help("Your ChatGPT profile is separate from regular browsing and agent accounts.")
+            if browser.origin != "chatgpt.com" {
+                Button("Start over") { browser.view.restart() }
+                    .help("Restart ChatGPT sign-in without clearing this profile")
+            }
+        }
+        .buttonStyle(.borderless)
+        .padding(.horizontal, 8)
+        .accessibilityIdentifier("chatgpt-workspace-controls")
+    }
+}
+
+struct ChatGPTWorkspacePage: View {
+    let browser: ChatGPTWorkspaceBrowser
+    let blocked: Bool
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 14) {
-                Button { browser.goBack() } label: { Image(systemName: "chevron.left") }
-                    .help("Go back").accessibilityLabel("Go back").disabled(!canGoBack)
-                Button { browser.reload() } label: { Image(systemName: "arrow.clockwise") }
-                    .help("Reload").accessibilityLabel("Reload").keyboardShortcut("r")
-                Text(origin).font(.callout).lineLimit(1).truncationMode(.middle)
-                Spacer()
-                Button("Start over") { browser.restart() }
-                    .help("Restart ChatGPT sign-in without clearing this profile")
-            }
-            .buttonStyle(.borderless).padding(.horizontal, 16).frame(height: 40)
-            Divider()
-            if origin != "chatgpt.com" {
-                Label("For a passkey, choose a phone or tablet and scan the QR code. If a redirect stops, choose Start over and select Google again.", systemImage: "iphone.gen3")
+            if browser.origin == "auth.openai.com" || browser.origin == "accounts.google.com" {
+                Label("To use a passkey, choose a phone or tablet and scan the QR code.", systemImage: "iphone.gen3")
                     .font(.callout).foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 16).padding(.vertical, 8)
                 Divider()
             }
-            PhoneBrowserHost(view: browser, origin: $origin, canGoBack: $canGoBack, active: true)
+            ChatGPTPageHost(view: browser.view, blocked: blocked)
+                .accessibilityIdentifier("chatgpt-workspace-page")
         }
-        .frame(minWidth: 640, minHeight: 480)
+    }
+}
+
+/// Only the containing view is disposable. Reparenting a live browser must
+/// not let an old SwiftUI host tear down the new host's child.
+struct ChatGPTPageHost: NSViewRepresentable {
+    let view: KPBrowserView
+    let blocked: Bool
+
+    func makeNSView(context: Context) -> NSView {
+        let container = NSView()
+        view.removeFromSuperview()
+        view.isHidden = blocked
+        view.frame = container.bounds
+        view.autoresizingMask = [.width, .height]
+        container.addSubview(view)
+        return container
+    }
+
+    func updateNSView(_ container: NSView, context: Context) {
+        guard view.superview === container, view.isHidden != blocked else { return }
+        if blocked, let focused = view.window?.firstResponder as? NSView, focused.isDescendant(of: view) {
+            view.window?.makeFirstResponder(nil)
+        }
+        view.isHidden = blocked
+    }
+
+    static func dismantleNSView(_ container: NSView, coordinator: ()) {
+        container.subviews.first?.removeFromSuperview()
     }
 }
 #else
@@ -114,8 +171,6 @@ struct PhonePasskeyTabs<Workspace: View>: View {
     }
 }
 
-#endif
-
 private struct PhoneBrowserHost: NSViewRepresentable {
     let view: KPBrowserView
     @Binding var origin: String
@@ -142,4 +197,5 @@ private struct PhoneBrowserHost: NSViewRepresentable {
         view.closeBrowser()
     }
 }
+#endif
 #endif

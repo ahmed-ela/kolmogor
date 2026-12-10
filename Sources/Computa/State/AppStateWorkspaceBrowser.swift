@@ -340,7 +340,7 @@ extension AppState {
             guard let url else {
                 throw WorkspaceBrowserTools.ValidationError.invalidArguments("'url' is required when action is 'url'.")
             }
-            try browserSession.navigate(tabID: page.id, to: url, fromAddressBar: true)
+            try browserSession.navigate(tabID: page.id, to: url, automated: true)
             readyTimedOut = await waitForHumanTabLoad(id: page.id)
         case "back":
             guard page.canGoBack else {

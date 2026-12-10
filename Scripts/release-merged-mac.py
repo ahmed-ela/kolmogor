@@ -113,10 +113,20 @@ def build_jobs():
 def verify_native_regressions(scratch):
     run("swift", "test", "--jobs", "4", "--scratch-path", scratch,
         "--filter", "RemoteAgentSyncTests|CrossProviderModelSwitchTests|BrowserPasskeyTests|"
+                    "ChromeProfileLibraryTests.testAddress|EmbeddedBrowserInitialRequestTests.testAddressVisit|"
+                    "EmbeddedBrowserPaneStateTests.testAddressPreferenceFields|"
+                    "EmbeddedBrowserPaneStateTests.testAddressSuggestionEnter|"
                     "EmbeddedBrowserPaneStateTests.testExternalWebLinksOpenInSelectedHumanTabsOnly")
     # SwiftPM exits successfully for an empty filter. Require these regressions to exist in the tested binary.
     required = {
+        "ComputaTests.ChromeProfileLibraryTests/testAddressChoicesUseTwoCompletedPicksAndExpireIndependentlyOfFrequency",
+        "ComputaTests.ChromeProfileLibraryTests/testAddressChoiceSafetyAndDeletionWinAgainstLateWrites",
+        "ComputaTests.ChromeProfileLibraryTests/testAddressChoicesUpgradeAndPromoteBeyondTenThousandCandidates",
+        "ComputaTests.EmbeddedBrowserPaneStateTests/testAddressPreferenceFieldsAndLiveUpgradeOffscreen",
+        "ComputaTests.EmbeddedBrowserInitialRequestTests/testAddressVisitRequiresSuccessfulHumanNavigationAndCannotLeakToReplacement",
         "ComputaTests.BrowserPasskeyTests/testChecksGrantBeforeTouchingBrowserCredentialManager",
+        "ComputaTests.BrowserPasskeyTests/testChatGPTWorkspaceKeepsRegularTabsAndDoesNotExposeBrowserToolTargets",
+        "ComputaTests.BrowserPasskeyTests/testWorkspaceRestoresOnlyChatGPTKindWithoutURLOrPageContent",
         "ComputaTests.EmbeddedBrowserPaneStateTests/testExternalWebLinksOpenInSelectedHumanTabsOnly",
         "ComputaTests.RemoteAgentSyncTests/testMobileAvatarUpdateSurvivesReconcileAndMobileRemovalDeletesLocalAvatar",
         "ComputaTests.RemoteAgentSyncTests/testRenamedRuntimeThreadResolvesItsOriginalConversationAfterRestart",

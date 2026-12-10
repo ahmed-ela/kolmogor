@@ -4,6 +4,168 @@ import XCTest
 @testable import Computa
 
 final class ChromeProfileLibraryTests: XCTestCase {
+
+    private func temporaryAddresses() -> ChromeProfileLibrary {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        return ChromeProfileLibrary(database: root.appendingPathComponent("places.sqlite"))
+    }
+
+    func testAddressChoicesUseTwoCompletedPicksAndExpireIndependentlyOfFrequency() throws {
+        let store = temporaryAddresses()
+        let other = temporaryAddresses()
+        let base = Date(timeIntervalSince1970: 1_800_000_000)
+        let home = URL(string: "https://github.com/")!
+        let a = URL(string: "https://github.com/acme/Atlas")!
+        let b = URL(string: "https://github.com/acme/Other")!
+        for _ in 0..<8 { try store.recordVisit(url: home, at: base) }
+        for i in 1...20 {
+            try store.recordVisit(url: a, typed: true, at: base)
+            let rows = try store.matches("git", now: base)
+            XCTAssertEqual(rows.first?.url, i == 1 ? home : a)
+            XCTAssertEqual(ChromeProfileLibrary.inlineCompletion(for: "git", from: rows), "github.com")
+        }
+        try store.recordVisit(url: b, at: base)
+        func pick(_ url: URL, _ prefix: String = "git", _ days: Double = 0) throws {
+            let now = base.addingTimeInterval(86_400 * days)
+            let row = try XCTUnwrap(store.matches(prefix, now: now).first { $0.url == url })
+            let choice = try XCTUnwrap(ChromeProfileLibrary.AddressChoice(prefix, picking: row))
+            try store.recordVisit(url: url, typed: true, choice: choice, at: now)
+        }
+        try pick(a, "Git")
+        XCTAssertNil(try store.matches("git", now: base).first?.preferredPrefix)
+        try pick(a)
+        let rows = try ChromeProfileLibrary(database: store.database).matches("git", now: base)
+        XCTAssertEqual(rows.first?.preferredPrefix, "git")
+        let match = try XCTUnwrap(ChromeProfileLibrary.inlineCompletionMatch(for: "git", from: rows))
+        XCTAssertEqual(match.completed, "github.com/acme/Atlas")
+        XCTAssertEqual(match.destination(for: match.completed), a)
+        XCTAssertNil(match.destination(for: "git"))
+        XCTAssertNil(ChromeProfileLibrary.inlineCompletion(for: "github.com", from: rows))
+        XCTAssertNil(ChromeProfileLibrary.inlineCompletion(for: "github.com/", from: rows))
+        XCTAssertNil(ChromeProfileLibrary.inlineCompletion(for: "https://github.com", from: rows))
+        for p in ["g", "gi", "gith"] {
+            XCTAssertEqual(ChromeProfileLibrary.inlineCompletion(for: p, from: try store.matches(p, now: base)), "github.com")
+        }
+        XCTAssertNil(ChromeProfileLibrary.filterCached(rows, for: "gi").first?.preferredPrefix)
+        let oldChoice = try XCTUnwrap(ChromeProfileLibrary.AddressChoice("git", picking: rows[0]))
+        for _ in 0..<2 { try other.recordVisit(url: a, typed: true, choice: oldChoice, at: base) }
+        XCTAssertNil(try other.matches("git", now: base).first?.preferredPrefix)
+        try pick(b)
+        XCTAssertNil(try store.matches("git", now: base).first?.preferredPrefix)
+        try pick(b, "git", 14)
+        let end = base.addingTimeInterval(14 * 86_400)
+        XCTAssertEqual(try store.matches("git", now: end).first?.url, b)
+        XCTAssertEqual(try store.matches("git", now: end).map(\.url).filter { $0 == b }.count, 1)
+        XCTAssertNil(try store.matches("git", now: end.addingTimeInterval(1)).first?.preferredPrefix)
+        try pick(b, "git", 29)
+        XCTAssertNil(try store.matches("git", now: base.addingTimeInterval(29 * 86_400)).first?.preferredPrefix)
+    }
+
+    func testAddressChoiceSafetyAndDeletionWinAgainstLateWrites() throws {
+        let store = temporaryAddresses()
+        let page = URL(string: "https://github.com/Team/Repository")!
+        try store.recordVisit(url: page)
+        var row = try XCTUnwrap(store.matches("git").first)
+        for input in ["g", "git ", " git", "gît", "github.com", "user", "github/", "git?"] {
+            XCTAssertNil(ChromeProfileLibrary.AddressChoice(input, picking: row), input)
+        }
+        row.searchTerm = "git example"
+        XCTAssertNil(ChromeProfileLibrary.AddressChoice("git", picking: row))
+        for address in ["http://github.com/a", "https://github.com:8443/b", "https://user:pw@github.com/",
+                        "https://github.com/secret", "https://github.com/a/callback/b", "https://github.com/a?x=1",
+                        "https://github.com/a#test", "https://github.com/%61", "https://github.com/login",
+                        "https://github.com/../b", "https://github.com/path//item", "https://github.xn--p1ai/"] {
+            let unsafe = ChromeProfileLibrary.Suggestion(url: URL(string: address)!, title: "", bookmark: false, source: row.source)
+            XCTAssertNil(ChromeProfileLibrary.AddressChoice("git", picking: unsafe), address)
+        }
+        func teach(_ prefix: String) throws -> ChromeProfileLibrary.AddressChoice {
+            let item = try XCTUnwrap(store.matches(prefix).first { $0.url == page })
+            let choice = try XCTUnwrap(ChromeProfileLibrary.AddressChoice(prefix, picking: item))
+            for _ in 0..<2 { try store.recordVisit(url: page, typed: true, choice: choice) }
+            XCTAssertEqual(try store.matches(prefix).first?.preferredPrefix, prefix)
+            return choice
+        }
+        let old = try teach("git")
+        _ = try teach("gi")
+        try store.forgetPreference(for: "git")
+        for _ in 0..<2 { try store.recordVisit(url: page, typed: true, choice: old) }
+        XCTAssertNil(try store.matches("git").first?.preferredPrefix)
+        XCTAssertEqual(try store.matches("gi").first?.preferredPrefix, "gi")
+        try store.remove(url: page)
+        XCTAssertTrue(try store.matches("gi").isEmpty)
+        try store.recordVisit(url: page)
+        XCTAssertNil(try store.matches("gi").first?.preferredPrefix)
+        _ = try teach("git")
+        try store.recordVisit(url: URL(string: "https://abcd.test/other")!, at: Date().addingTimeInterval(60), maxHistoryRows: 1)
+        XCTAssertTrue(try store.matches("git").isEmpty)
+        try store.recordVisit(url: page)
+        XCTAssertNil(try store.matches("git").first?.preferredPrefix)
+        let late = try teach("git")
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(store.database.path, &db), SQLITE_OK)
+        XCTAssertEqual(sqlite3_exec(db, "UPDATE places SET bookmark='Saved' WHERE url LIKE '%github.com%'", nil, nil, nil), SQLITE_OK)
+        sqlite3_close(db)
+        try store.clearHistory()
+        XCTAssertEqual(try store.matches("git").first?.bookmark, true)
+        for _ in 0..<2 { try store.recordVisit(url: page, typed: true, choice: late) }
+        XCTAssertNil(try store.matches("git").first?.preferredPrefix)
+    }
+
+    @MainActor
+    func testAddressLookupFallsBackWhileLockedAndRetainsOldHistory() async throws {
+        let library = temporaryAddresses()
+        let page = URL(string: "https://github.com/Team/Repository")!
+        try library.recordVisit(url: page)
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(library.database.path, &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        XCTAssertEqual(sqlite3_exec(db, "PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE", nil, nil, nil), SQLITE_OK)
+        let reply = await ChromeProfileLibrary.Results.search("git", in: library)
+        XCTAssertTrue(reply.entries.isEmpty)
+        XCTAssertEqual(try EmbeddedBrowserURLPolicy.normalize(page.absoluteString), page)
+        XCTAssertEqual(sqlite3_exec(db, "ROLLBACK", nil, nil, nil), SQLITE_OK)
+        XCTAssertEqual(try library.matches("git").first?.url, page)
+    }
+
+    func testAddressChoicesUpgradeAndPromoteBeyondTenThousandCandidates() throws {
+        let store = temporaryAddresses()
+        let page = URL(string: "https://github.com/Team/Repository")!
+        try FileManager.default.createDirectory(at: store.database.deletingLastPathComponent(), withIntermediateDirectories: true)
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(store.database.path, &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        let legacy = """
+            CREATE TABLE places(url TEXT PRIMARY KEY,title TEXT,bookmark TEXT,term TEXT DEFAULT '',visited INTEGER DEFAULT 0);
+            CREATE TABLE bookmark_locations(url TEXT,folder TEXT,title TEXT);
+            INSERT INTO places VALUES('https://github.com/Team/Repository','Repository','Keep this','',1)
+            """
+        XCTAssertEqual(sqlite3_exec(db, legacy, nil, nil, nil), SQLITE_OK)
+        let row = try XCTUnwrap(store.matches("git").first)
+        XCTAssertTrue(row.bookmark)
+        XCTAssertEqual(sqlite3_exec(db, "SELECT * FROM address_choices", nil, nil, nil), SQLITE_ERROR)
+        let choice = try XCTUnwrap(ChromeProfileLibrary.AddressChoice("git", picking: row))
+        for _ in 0..<2 { try store.recordVisit(url: page, typed: true, choice: choice) }
+        let fill = """
+            WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<10000)
+            INSERT INTO places(url,title,visited,visit_count,typed_count,last_visit_at)
+            SELECT 'https://github.com/popular/'||i,'Other',i,500,500,1900000000 FROM n
+            """
+        XCTAssertEqual(sqlite3_exec(db, fill, nil, nil, nil), SQLITE_OK)
+        let start = ContinuousClock.now
+        let results = try store.matches("git", limit: 6)
+        print("10,001 candidates", start.duration(to: .now))
+        XCTAssertEqual(results.count, 6)
+        XCTAssertEqual(results.first?.url, page)
+        XCTAssertEqual(results.first?.title, "Keep this")
+        XCTAssertEqual(Set(results.map(\.url)).count, results.count)
+        XCTAssertEqual(try store.matches("git", limit: 1).count, 1)
+        XCTAssertEqual(sqlite3_exec(db, "DROP TABLE address_choices; CREATE TABLE address_choices(broken)", nil, nil, nil), SQLITE_OK)
+        XCTAssertNil(try store.matches("git").first?.preferredPrefix)
+        try store.recordVisit(url: page, typed: true, choice: choice)
+        XCTAssertEqual(try store.matches("Repository").first?.title, "Keep this")
+    }
+
     @MainActor
     func testImportsVisitWrittenByDisposableChrome() async throws {
         let chrome = URL(fileURLWithPath: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")

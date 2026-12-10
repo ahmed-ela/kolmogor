@@ -16,6 +16,10 @@ Under **Settings → Browser**, choose horizontal or vertical browser pane tabs.
 
 Browser tabs start at 100%. Pages can reflow as the pane changes size, but cannot change Kolmogor’s zoom by changing their content. For a wide page, choose **View → Fit Page to Pane**: Kolmogor measures the page once and fits that width as you resize the pane. This fit ends when a new document loads or you use a zoom shortcut. **⌘0** returns to actual size.
 
+Pasting an address and opening it raises its rank in your history. To make a short prefix such as `git` complete to a specific page, choose that page from the history results twice in a row within 14 days. Press **Tab** to edit the suggestion or **Return** to open it. To undo a shortcut, right-click the preferred result and choose **Forget preference**. These shortcuts stay in your local browser profile.
+
+Use **File → Open ChatGPT Tab** (**⌥⌘P**) to open the ChatGPT account you used in the phone-passkey window. The tab keeps that browser profile separate from ordinary web tabs and agent accounts.
+
 In **Settings → Import from Chrome…**, select your Chrome profile. **Browsing and search history** includes past searches and remembered address-bar shortcuts; **Bookmarks** includes local and synced bookmarks saved on this Mac. Type a search or URL prefix in the browser address bar, press **Return** to open the highlighted suggestion, or **Tab** to complete it and keep editing. Suggestions come from the local import, not a live Chrome or Google sync.
 
 In a regular agent chat, choose another connected model to continue the same conversation across providers. Kolmogor keeps its Codex CLI chats in a private profile while reusing your existing Codex CLI sign-in (`~/.codex/auth.json`) so you stay signed in without syncing chats.

@@ -73,6 +73,106 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
         }
     }
 
+
+    @MainActor
+    func testAddressPreferenceFieldsAndLiveUpgradeOffscreen() async throws {
+        let live = ProcessInfo.processInfo.environment["KOLMOGOR_TEST_ADDRESS_HTTPS"] == "1"
+        let prefs = isolatedTestPreferences()
+        let session = try makePersistentBrowserTestSession(profileID: UUID(), defaults: prefs)
+        defer { session.shutdown() }
+        let library = try XCTUnwrap(session.historyLibrary)
+        let state = AppState(tasks: [], preferences: prefs, browserSession: session)
+        let url = URL(string: live ? "https://docs.python.org/3/tutorial/" : "https://docs.example.test/Team/Guide")!
+        let shown = String(url.absoluteString.dropFirst(8))
+        let prefix = "doc"
+        let hostName = try XCTUnwrap(url.host)
+        try library.recordVisit(url: url, title: "Guide")
+        let choice = try XCTUnwrap(ChromeProfileLibrary.AddressChoice(prefix, picking: XCTUnwrap(library.matches(prefix).first)))
+        if !live {
+            for _ in 0..<2 { try library.recordVisit(url: url, typed: true, choice: choice) }
+        }
+        enum Surface: CaseIterable { case pane, palette, launcher }
+        for surface in Surface.allCases {
+            let id = try session.createTab()
+            let tab = try XCTUnwrap(session.humanTab(id: id))
+            state.selectWorkspaceTab(.browser(tab.workspaceID))
+            var received: (URL, ChromeProfileLibrary.AddressChoice?)?
+            var action: (NewTabDestination, String)?
+            let root: AnyView
+            switch surface {
+            case .pane:
+                root = AnyView(EmbeddedBrowserPane(session: session, onCloseTab: { _ in }, onClose: {}))
+            case .palette:
+                root = AnyView(BrowserAddressPalette(state: state, window: state.workspaceTabs, tab: tab, focusRequest: 1, close: {}))
+            case .launcher:
+                root = AnyView(WorkspaceTabLauncher(library: library, error: nil, launch: { action = ($0, $1) },
+                                                   openPage: { received = ($0, $1) }, cancel: {}))
+            }
+            let host = NSHostingView(rootView: root)
+            let window = NSWindow(contentRect: NSRect(x: -4000, y: -4000, width: 780, height: 520),
+                                  styleMask: [.titled], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = host
+            defer { window.close(); session.closeTab(id) }
+            await settleLayout(host)
+            let tag = surface == .launcher ? "workspace-tab-launcher" : "browser-address"
+            let field = try XCTUnwrap(nativeViews(in: host).compactMap { $0 as? NSTextField }.first { $0.identifier?.rawValue == tag })
+            field.selectText(nil)
+            let editor = try XCTUnwrap(field.currentEditor() as? NSTextView)
+            await settleLayout(host)
+            let board = NSPasteboard.withUniqueName()
+            defer { board.releaseGlobally() }
+            let literal = hostName + "/" + (live ? "3/" : "Team/")
+            board.setString(literal, forType: .string)
+            XCTAssertTrue(editor.readSelection(from: board, type: .string))
+            await settleLayout(host)
+            XCTAssertEqual(editor.string, literal, "\(surface) must leave pasted text alone")
+            editor.selectAll(nil)
+            editor.insertText(prefix, replacementRange: editor.selectedRange())
+            let expected = !live || surface == .launcher ? shown : hostName
+            for _ in 0..<80 where editor.string != expected { try await Task.sleep(for: .milliseconds(20)) }
+            XCTAssertEqual(editor.string, expected, "\(surface)")
+            XCTAssertEqual(editor.selectedRange(), NSRange(location: 3, length: expected.utf16.count - 3), "\(surface)")
+            editor.doCommand(by: #selector(NSResponder.deleteBackward(_:)))
+            await settleLayout(host)
+            XCTAssertEqual(editor.string, prefix, "\(surface) must dismiss the suffix")
+            XCTAssertNil(session.webView(for: id)?.url)
+            if surface == .launcher {
+                editor.doCommand(by: #selector(NSResponder.moveDown(_:)))
+                await settleLayout(host)
+            }
+            editor.doCommand(by: #selector(NSResponder.moveDown(_:)))
+            await settleLayout(host)
+            if surface != .pane {
+                editor.doCommand(by: #selector(NSResponder.insertTab(_:)))
+                await settleLayout(host)
+                XCTAssertEqual(editor.string, url.absoluteString, "\(surface)")
+                XCTAssertNil(session.webView(for: id)?.url)
+                XCTAssertNil(received)
+            }
+            if live || surface == .launcher {
+                editor.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+                await settleLayout(host)
+                if surface == .launcher {
+                    XCTAssertEqual(received?.0, url)
+                    XCTAssertEqual(received?.1?.prefix, prefix)
+                    XCTAssertNil(action)
+                } else {
+                    let page = try XCTUnwrap(session.webView(for: id))
+                    for _ in 0..<300 where page.url != url || page.isLoading { try await Task.sleep(for: .milliseconds(50)) }
+                    XCTAssertEqual(page.url, url)
+                    await session.flushHistoryWrites()
+                    let preferred = try library.matches(prefix).first?.preferredPrefix
+                    XCTAssertEqual(preferred, surface == .palette ? prefix : nil, "\(surface) completed picks")
+                }
+            } else {
+                editor.doCommand(by: #selector(NSResponder.cancelOperation(_:)))
+                XCTAssertNil(session.webView(for: id)?.url)
+            }
+            XCTAssertFalse(window.isVisible)
+        }
+    }
+
     @MainActor
     func testAddressSuggestionEnterOpensAndTabOnlyFillsInBothLayouts() async throws {
         let site = try InitialRequestHTTPFixture(finalStatus: 200, finalHTML: "<title>Address keys fixture</title>")

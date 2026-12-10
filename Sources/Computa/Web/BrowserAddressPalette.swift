@@ -17,6 +17,18 @@ struct BrowserTitlebarAddressControls: View {
     @State private var hovered = false
 
     var body: some View {
+        #if KOLMOGOR_CHATGPT_BROWSER
+        if tab.isChatGPTWorkspace {
+            ChatGPTWorkspaceControls(browser: tab.chatGPTBrowser)
+        } else {
+            webKitControls
+        }
+        #else
+        webKitControls
+        #endif
+    }
+
+    @ViewBuilder private var webKitControls: some View {
         let scale: CGFloat = rowHeight > 36 ? BrowserChromeMetrics.topBarScale : 1
         HStack(spacing: 4) {
             BrowserHistoryButtons(session: session, selectedTab: tab, scale: scale)
@@ -79,6 +91,8 @@ struct BrowserAddressPalette: View {
     @State private var edited = false
     @State private var suppressInlineAutofill = false
     @State private var acceptedAddressInput: String?
+    @State private var acceptedChoice: ChromeProfileLibrary.AddressChoice?
+    @State private var editRevision = 0
     @State private var selectedIndex = 0
     @State private var error: String?
     @State private var imported = ChromeProfileLibrary.Results()
@@ -96,7 +110,7 @@ struct BrowserAddressPalette: View {
     }
 
     private enum Choice: Hashable {
-        case navigate, switchTab(UUID), importedPage(URL), back, forward, reload
+        case navigate, search, switchTab(UUID), importedPage(URL), back, forward, reload
     }
 
     private struct Row: Identifiable {
@@ -119,10 +133,12 @@ struct BrowserAddressPalette: View {
     private func rows(for text: String) -> [Row] {
         let query = text.trimmingCharacters(in: .whitespacesAndNewlines)
         var rows: [Row] = []
+        var offerSearch = false
         if !query.isEmpty {
             let displayed = inlineMatch?.completed ?? query
             let url = try? EmbeddedBrowserURLPolicy.normalize(displayed)
             let search = url != nil && url == (try? EmbeddedBrowserURLPolicy.searchURL(for: query))
+            offerSearch = !search && url != nil
             rows.append(Row(id: .navigate, title: search ? "Search Google for “\(query)”" : "Go to \(displayed)",
                             symbol: search ? "magnifyingglass" : "arrow.up.right"))
         }
@@ -137,6 +153,9 @@ struct BrowserAddressPalette: View {
         let places = imported.query == text ? imported.entries : ChromeProfileLibrary.filterCached(imported.entries, for: text, limit: 6)
         for place in places {
             rows.append(Row(id: .importedPage(place.url), title: place.label(for: text), symbol: place.bookmark ? "bookmark" : "clock"))
+        }
+        if offerSearch {
+            rows.append(Row(id: .search, title: "Search Google for “\(query)”", symbol: "magnifyingglass"))
         }
         if tab.canGoBack && matches("Back") { rows.append(Row(id: .back, title: "Back", symbol: "chevron.left")) }
         if tab.canGoForward && matches("Forward") { rows.append(Row(id: .forward, title: "Forward", symbol: "chevron.right")) }
@@ -167,6 +186,8 @@ struct BrowserAddressPalette: View {
                 },
                 protectFocus: { state.browserSession.protectCommandField($0, on: tab.id, active: $1) },
                 onUserEdit: { value, isDeletion in
+                    editRevision &+= 1
+                    acceptedChoice = nil
                     acceptedAddressInput = nil
                     edited = true
                     suppressInlineAutofill = isDeletion
@@ -174,6 +195,11 @@ struct BrowserAddressPalette: View {
                 },
                 onAcceptInlineCompletion: { accepted in
                     let match = inlineMatch
+                    acceptedChoice = nil
+                    if choices.indices.contains(selectedIndex), case .importedPage(let url) = choices[selectedIndex].id,
+                       let picked = matchedPlaces.first(where: { $0.url == url }) {
+                        acceptedChoice = .init(typedQuery, picking: picked)
+                    }
                     acceptedAddressInput = match?.completed == accepted ? match?.navigationText : accepted
                     edited = true
                     typedQuery = accepted
@@ -181,6 +207,7 @@ struct BrowserAddressPalette: View {
                 },
                 move: { delta in
                     acceptedAddressInput = nil
+                    acceptedChoice = nil
                     selectedIndex = min(max(0, selectedIndex + delta), max(0, rows(for: text).count - 1))
                 },
                 submit: { value in
@@ -189,7 +216,7 @@ struct BrowserAddressPalette: View {
                     } else if text == displayedQuery, value == displayedQuery || selectedIndex > 0,
                               choices.indices.contains(selectedIndex), choices[selectedIndex].id != .navigate {
                         perform(choices[selectedIndex].id, value)
-                    } else if let match = inlineMatch, value == match.completed || value == typedQuery {
+                    } else if let match = inlineMatch, value == match.completed {
                         perform(.navigate, match.navigationText)
                     } else if !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         perform(.navigate, value)
@@ -199,6 +226,20 @@ struct BrowserAddressPalette: View {
             ForEach(Array(choices.enumerated()), id: \.element.id) { index, row in
                 WorkspaceCommandRow(title: row.title, icon: Image(systemName: row.symbol), selected: selectedIndex == index) {
                     perform(row.id, row.id == .navigate ? inlineMatch?.navigationText ?? text : text)
+                }
+                .contextMenu {
+                    if case .importedPage(let url) = row.id,
+                       let prefix = matchedPlaces.first(where: { $0.url == url })?.preferredPrefix {
+                        Button("Forget preference") {
+                            selectedIndex = 0
+                            imported = .init()
+                            suppressInlineAutofill = true
+                            Task {
+                                await state.browserSession.historyLibrary?.forgetFromAddressBar(prefix)
+                                editRevision &+= 1
+                            }
+                        }
+                    }
                 }
             }
             if let error { Text(error).foregroundStyle(.secondary).padding(.horizontal, 8) }
@@ -228,9 +269,10 @@ struct BrowserAddressPalette: View {
                 }
             }
         }
-        .task(id: text) {
+        .task(id: ChromeProfileLibrary.Lookup(text, state.browserSession.historyLibrary, tab: tab.id, revision: editRevision)) {
             let results = await ChromeProfileLibrary.Results.search(text, in: state.browserSession.historyLibrary)
-            if !Task.isCancelled { imported = results }
+            guard !Task.isCancelled, text == results.query, selectedIndex == 0 else { return }
+            imported = results
         }
         .onChange(of: choices.count) { _, count in selectedIndex = min(selectedIndex, max(0, count - 1)) }
     }
@@ -241,10 +283,19 @@ struct BrowserAddressPalette: View {
               !state.approvalGateBlocksInteraction, window.presentedSheet == nil else { close(); return }
         switch choice {
         case .navigate:
-            do { try session.navigate(tabID: tab.id, to: EmbeddedBrowserURLPolicy.normalize(input), fromAddressBar: true) }
+            do {
+                let url = try EmbeddedBrowserURLPolicy.normalize(input)
+                try session.navigate(tabID: tab.id, to: url, fromAddressBar: true,
+                                     choice: acceptedChoice?.url == url ? acceptedChoice : nil)
+            }
+            catch { self.error = error.localizedDescription; return }
+        case .search:
+            do { try session.navigate(tabID: tab.id, to: EmbeddedBrowserURLPolicy.searchURL(for: typedQuery), fromAddressBar: true) }
             catch { self.error = error.localizedDescription; return }
         case .importedPage(let url):
-            do { try session.navigate(tabID: tab.id, to: url, fromAddressBar: true) }
+            let picked = matchedPlaces.first(where: { $0.url == url })
+            let selection = picked.flatMap { ChromeProfileLibrary.AddressChoice(typedQuery, picking: $0) }
+            do { try session.navigate(tabID: tab.id, to: url, fromAddressBar: true, choice: selection) }
             catch { self.error = error.localizedDescription; return }
         case .switchTab(let id): state.workspaceWindows.withWindow(window) { state.selectWorkspaceTab(.browser(id)) }
         case .back: session.goBack(tabID: tab.id)
