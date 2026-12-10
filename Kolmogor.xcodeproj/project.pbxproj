@@ -1838,7 +1838,7 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
-			shellScript = "set -eu\nif [ \"$PRODUCT_BUNDLE_IDENTIFIER\" = \"com.ahmedelamin.LocalCodex\" ]; then\n  export PATH=\"$PATH:/opt/homebrew/bin:$HOME/.bun/bin\"\n  expected=$(bun \"$SRCROOT/Scripts/version.ts\" mac-build)\n  if [ \"$CURRENT_PROJECT_VERSION\" != \"$expected\" ]; then\n    echo \"error: Expected public Mac build $expected, got $CURRENT_PROJECT_VERSION. Use bun Scripts/version.ts mac-build.\"\n    exit 1\n  fi\nfi\n";
+			shellScript = "set -eu\nif [ \"$PRODUCT_BUNDLE_IDENTIFIER\" = \"com.ahmedelamin.LocalCodex\" ]; then\n  cd \"$SRCROOT\"\n  expected=$(/bin/sh Scripts/mac-build.sh)\n  if [ \"$CURRENT_PROJECT_VERSION\" != \"$expected\" ]; then\n    echo \"error: Expected public Mac build $expected, got $CURRENT_PROJECT_VERSION. Use bun Scripts/version.ts mac-build.\"\n    exit 1\n  fi\nfi\n";
 		};
 		E8D3DA63F306244751E99064 /* Copy Swift Objective-C Interface Header */ = {
 			isa = PBXShellScriptBuildPhase;

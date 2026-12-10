@@ -73,8 +73,8 @@ targets:
         script: |
           set -eu
           if [ "$PRODUCT_BUNDLE_IDENTIFIER" = "com.ahmedelamin.LocalCodex" ]; then
-            export PATH="$PATH:/opt/homebrew/bin:$HOME/.bun/bin"
-            expected=$(bun "$SRCROOT/Scripts/version.ts" mac-build)
+            cd "$SRCROOT"
+            expected=$(/bin/sh Scripts/mac-build.sh)
             if [ "$CURRENT_PROJECT_VERSION" != "$expected" ]; then
               echo "error: Expected public Mac build $expected, got $CURRENT_PROJECT_VERSION. Use bun Scripts/version.ts mac-build."
               exit 1
