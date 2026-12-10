@@ -1329,3 +1329,32 @@ test('startup retires only the synthetic duplicate and retains its transcript ac
     assert.deepEqual(turns(),before);
   }
 });
+
+test('background imports preserve the active chat and suppress standalone model-switch replays', async t => {
+  const { signIn, api, accounts } = await fixture(t);
+  const cookie = await signIn('alice');
+  const made = (await api(cookie,'/api/agents',{method:'POST',jsonBody:{name:'Real agent'}})).json.agent;
+  const other = randomUUID(), alias = randomUUID();
+  const put = (id,body) => api(cookie,'/api/agents/'+id,{method:'PUT',jsonBody:body});
+  await put(made.id,{activeChatId:made.activeChatId,activeChatAlias:alias});
+  const updated = await put(made.id,{activeChatId:other,name:'Real agent',force:true});
+  assert.equal(updated.json.agent.activeChatId,made.activeChatId);
+  assert.ok(updated.json.agent.history.some(h=>h.id===other));
+  const generated = '[KOLMOGOR_MODEL_SWITCH_HANDOFF_V1]\nThe user switched models mid-conversation';
+  const synthetic = randomUUID();
+  assert.equal((await put(synthetic,{activeChatId:synthetic,name:generated})).status,409);
+  const legacy = (await api(cookie,'/api/agents',{method:'POST',jsonBody:{id:synthetic,activeChatId:synthetic,name:'Legacy replay'}})).json.agent;
+  accounts.db.prepare('UPDATE workspace_agents SET name=? WHERE id=?').run(generated,legacy.id);
+  const owner = workspaceFor('alice');
+  const db = accounts.db;
+  db.prepare('UPDATE workspace_agents SET active_chat_id=? WHERE owner=? AND id=?').run(other,owner,made.id);
+  for (const chat of [made.activeChatId,other]) {
+    db.prepare("INSERT INTO workspace_agent_events(owner,kind,agent_id,chat_id,payload,created_at) VALUES(?,'agent_upserted',?,?,?,?)")
+      .run(owner,made.id,chat,JSON.stringify({agent:{activeChatId:chat}}),Date.now());
+  }
+  new WorkspaceAgents(db,{readQueue: () => ({updatedAtMs:0,items:[],paused:false})});
+  const list = (await api(cookie,'/api/agents?includeDeleted=1')).json.agents;
+  assert.equal(list.find(a=>a.id===legacy.id).deleted,true);
+  assert.equal(list.find(a=>a.id===made.id).activeChatId,made.activeChatId);
+  assert.equal((await api(cookie,'/api/chats/'+synthetic)).status,200);
+});

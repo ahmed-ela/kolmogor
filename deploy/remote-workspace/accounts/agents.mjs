@@ -36,6 +36,16 @@ function normalizeClientID(value) {
   return clientIDPattern.test(trimmed) ? trimmed : null;
 }
 
+const handoffTitle = '[KOLMOGOR_MODEL_SWITCH_HANDOFF_V1] The user switched models mid-conversa';
+
+function isRuntimeHandoffTitle(value) {
+  return typeof value === 'string' && value.replace(/\s+/g, ' ').startsWith(handoffTitle);
+}
+
+function rejectRuntimeAgent(...titles) {
+  if (titles.some(isRuntimeHandoffTitle)) throw new ChatError(409, 'Internal model switches belong to the existing conversation.');
+}
+
 function sanitizeName(value, fallback = null) {
   if (value === undefined || value === null) return fallback;
   if (typeof value !== 'string') throw new ChatError(400, 'Invalid agent name.');
@@ -495,6 +505,50 @@ export class WorkspaceAgents {
         AND (SELECT COUNT(*) FROM workspace_chats c WHERE c.owner=a.owner AND c.agent_id=a.id)=1
         AND EXISTS (SELECT 1 FROM workspace_chats c WHERE c.owner=a.owner AND c.agent_id=a.id AND c.id=a.active_chat_id)
       `);
+    this.repairRuntimeImports();
+  }
+
+  repairRuntimeImports() {
+    // A runtime-only replay may have a fresh UUID on every import. Its generated
+    // title, self-bound chat, and lack of a custom profile identify the legacy row.
+    const imports = this.db.prepare(`SELECT a.owner,a.id,c.id AS chat,c.client_alias AS alias,a.name
+      FROM workspace_agents a JOIN workspace_chats c ON c.owner=a.owner AND c.agent_id=a.id AND c.id=a.id
+      WHERE a.deleted=0 AND a.active_chat_id=c.id AND a.avatar_data_url IS NULL AND a.instructions=''
+        AND a.name LIKE '[KOLMOGOR_MODEL_SWITCH_HANDOFF_V1]%'
+        AND NOT EXISTS(SELECT 1 FROM workspace_chats h WHERE h.owner=a.owner AND h.agent_id=a.id AND h.id<>c.id)`).all();
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const row of imports.filter(row => isRuntimeHandoffTitle(row.name))) {
+        this.db.prepare('UPDATE workspace_agents SET deleted=1 WHERE owner=? AND id=?').run(row.owner,row.id);
+        this.hub.publish(row.owner,'agent_deleted',{agentId:row.id,chatId:row.chat,
+          payload:{agentId:row.id,chatIds:[row.chat,row.alias].filter(Boolean),updatedAt:Date.now()}});
+      }
+      // Old metadata PUTs could promote an empty runtime chat over the actual
+      // conversation. Only revert a recorded metadata switch, never Start Fresh.
+      const displaced = this.db.prepare(`SELECT a.owner,a.id,a.active_chat_id AS current
+        FROM workspace_agents a JOIN workspace_chats c ON c.owner=a.owner AND c.id=a.active_chat_id AND c.agent_id=a.id
+        WHERE a.deleted=0 AND c.client_alias IS NULL
+          AND NOT EXISTS(SELECT 1 FROM workspace_turns t WHERE t.owner=c.owner AND t.chat=c.id)
+          AND EXISTS(SELECT 1 FROM workspace_chats h WHERE h.owner=a.owner AND h.agent_id=a.id AND h.id<>c.id)`).all();
+      for (const row of displaced) {
+        const events = this.db.prepare(`SELECT kind,json_extract(payload,'$.agent.activeChatId') AS chat
+          FROM workspace_agent_events WHERE owner=? AND agent_id=? AND kind IN ('agent_upserted','agent_started_fresh')
+          ORDER BY seq DESC`).all(row.owner,row.id);
+        if (events[0]?.chat !== row.current) continue;
+        const priorIndex = events.findIndex(event => event.chat && event.chat !== row.current);
+        if (priorIndex < 1 || events.slice(0,priorIndex).some(event => event.kind === 'agent_started_fresh')) continue;
+        const prior = this.resolveChat(row.owner,events[priorIndex].chat);
+        if (!prior || prior.agentId !== row.id || !prior.clientAlias) continue;
+        this.db.prepare('UPDATE workspace_agents SET active_chat_id=? WHERE owner=? AND id=?').run(prior.id,row.owner,row.id);
+        this.db.prepare('UPDATE workspace_chats SET archived=1 WHERE owner=? AND id=?').run(row.owner,row.current);
+        const agent = this.buildAgentDTO(row.owner,row.id);
+        this.hub.publish(row.owner,'agent_upserted',{agentId:row.id,chatId:prior.id,payload:{agent}});
+      }
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
   }
 
   migrateLegacyChats() {
@@ -1127,6 +1181,7 @@ export class WorkspaceAgents {
       };
     }
 
+    if (!existing) rejectRuntimeAgent(payload.name, payload.title);
     const name = hasName
       ? sanitizeName(payload.name, existing?.name || 'New agent')
       : existing?.name || 'New agent';
@@ -1243,7 +1298,7 @@ export class WorkspaceAgents {
         const nextInstructions = shouldApplyMeta ? instructions : (existing.instructions || instructions);
         const nextAvatar = shouldApplyMeta ? avatarDataUrl : (existing.avatar_data_url ?? avatarDataUrl);
         const nextModel = shouldApplyMeta ? model : (existing.model ?? model);
-        const nextActive = canonicalChatId || existing.active_chat_id;
+        const nextActive = existing.active_chat_id || canonicalChatId;
         if (
           nextName !== existing.name ||
           nextInstructions !== existing.instructions ||
@@ -1261,7 +1316,7 @@ export class WorkspaceAgents {
             )
             .run(nextName, nextInstructions, nextAvatar, nextActive, nextModel, Math.max(updatedAt, Number(existing.updated_at), now), owner, id);
         }
-        if (shouldApplyMeta && hasModel && nextActive && nextModel) {
+        if (shouldApplyMeta && hasModel && nextActive === canonicalChatId && nextModel) {
           const activeRow = this.resolveChat(owner, nextActive);
           if (activeRow && activeRow.model !== nextModel) {
             this.db.prepare('UPDATE workspace_chats SET model=? WHERE owner=? AND id=?').run(nextModel, owner, activeRow.id);
@@ -1741,6 +1796,7 @@ export class WorkspaceAgents {
 
     // Ensure agent + chat exist so mirroring works even on first message before explicit upsert completes.
     let agentRow = this.db.prepare('SELECT id, deleted, active_chat_id FROM workspace_agents WHERE owner=? AND id=?').get(owner, agentId);
+    if (!agentRow) rejectRuntimeAgent(payload.agentName, payload.title, payload.prompt);
     if (agentRow?.deleted) throw new ChatError(404, 'Agent was deleted.');
     let chatRow = this.resolveChat(owner, chatInput);
     this.checkChatOwner(chatRow, agentId);
@@ -2143,6 +2199,7 @@ export class WorkspaceAgents {
     const existingAgent = this.db
       .prepare('SELECT id, deleted FROM workspace_agents WHERE owner=? AND id=?')
       .get(owner, agentId);
+    if (!existingAgent) rejectRuntimeAgent(payload.agentName, payload.title, payload.turns[0]?.prompt);
     if (existingAgent?.deleted) throw new ChatError(404, 'Agent was deleted.');
     let chatRow = this.resolveChat(owner, chatInput);
     this.checkChatOwner(chatRow, agentId);

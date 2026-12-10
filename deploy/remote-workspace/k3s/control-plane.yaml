@@ -169,7 +169,7 @@ spec:
             capabilities:
               drop: ["ALL"]
         - name: accounts
-          image: localhost/kolmogor-accounts:v34
+          image: localhost/kolmogor-accounts:v35
           imagePullPolicy: IfNotPresent
           ports:
             - name: http
