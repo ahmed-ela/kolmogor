@@ -2554,6 +2554,11 @@ export function openChats(account) {
 
   function canEdgeNavigateBack() {
     if (openDialogForBack()) return true;
+    const connectionsSection = $('connections');
+    const backSettings = $('back-settings');
+    if (connectionsSection && !connectionsSection.hidden && backSettings && !backSettings.hidden && !backSettings.disabled) {
+      return true;
+    }
     const chatsSection = $('chats');
     const backBtn = $('all-chats');
     return Boolean(chatsSection && !chatsSection.hidden && backBtn && !backBtn.hidden && !backBtn.disabled);
@@ -2561,13 +2566,25 @@ export function openChats(account) {
 
   const edgeSwipeBack = createEdgeSwipeBackController({
     root: document,
-    getTarget: () => openDialogForBack() || $('chats'),
+    getTarget: () => {
+      const dialog = openDialogForBack();
+      if (dialog) return dialog;
+      const connectionsSection = $('connections');
+      if (connectionsSection && !connectionsSection.hidden) return connectionsSection;
+      return $('chats');
+    },
     canGoBack: canEdgeNavigateBack,
     onBack: () => {
       const dialog = openDialogForBack();
       if (dialog) {
         if (dialog === signInDialog) closeSignIn();
         else dialog.close();
+        return;
+      }
+      const connectionsSection = $('connections');
+      const backSettings = $('back-settings');
+      if (connectionsSection && !connectionsSection.hidden && backSettings && !backSettings.hidden && !backSettings.disabled) {
+        backSettings.click();
         return;
       }
       const backBtn = $('all-chats');

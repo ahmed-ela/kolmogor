@@ -10,9 +10,19 @@
     --line: var(--border);
     --surface: var(--muted);
     --tint: var(--secondary);
+    --muted-ink: var(--muted-foreground);
+    --card-bg: var(--card);
+    --status-ok: #16a34a;
+    --status-warn: #d97706;
+    --status-off: oklch(0.68 0 0);
     --pad: clamp(16px, 4.8vw, 28px);
     font: -apple-system-body;
     line-height: 1.48;
+  }
+  .dark {
+    --status-ok: #4ade80;
+    --status-warn: #fbbf24;
+    --status-off: oklch(0.55 0 0);
   }
   /* Each workspace screen owns its scroll area, including the list between chats. */
   :root:has(#workspace:not([hidden])) { overflow: clip; overscroll-behavior-y: none; }
@@ -22,21 +32,27 @@
   body { color: var(--foreground); background: var(--background); }
   .btn, .input, select.select, #device-help summary { min-height: 44px; }
   .btn { height: auto; white-space: normal; touch-action: manipulation; }
-  .btn[data-variant="ghost"] { background: transparent; color: var(--foreground); }
+  .btn[data-variant="ghost"], a.btn[data-variant="ghost"] { background: transparent; color: var(--foreground); }
+  a.btn, a.btn[data-variant="outline"] { color: var(--foreground); text-decoration: none; }
+  .btn.primary, a.btn.primary, a.btn[data-variant="primary"], .primary, #authorize {
+    background: var(--primary); color: var(--primary-foreground); text-decoration: none;
+  }
+  .btn.settings-compact-btn { min-height: 36px; padding: 6px 12px; font-size: .84rem; border-radius: 10px; }
   .btn:disabled { opacity: .5; }
   .btn:focus-visible, select:focus-visible, summary:focus-visible { outline: 2px solid var(--ring); outline-offset: 1px; }
   .btn.icon-button, #chat-send { width: 44px; height: 44px; padding: 0; }
   .btn.icon-button svg, #chat-send svg { width: 19px; height: 19px; }
-  .primary, #authorize { text-decoration: none; }
   h1 { font-size: 1.875rem; line-height: 1.2; font-weight: 650; letter-spacing: -.04em; }
   h2 { font-weight: 600; }
   .brand, .agent-message > strong svg { color: var(--foreground); background: var(--muted); }
   .brand { border: 1px solid var(--border); border-radius: var(--radius); }
   .screen-heading { padding-block: 16px; }
+  .connections-heading { padding-block: 6px; }
+  #connections-title { font-size: 1.05rem; line-height: 1.25; font-weight: 620; letter-spacing: -.015em; }
   #entry .btn, #chat-empty .btn { padding-inline: 18px; }
   #entry p, .chevron, .chat-glyph, #provider-health, #status, #instructions p,
-  #identity, #thread-profile, #chat-status, #draft-greeting label, #messages > li > strong,
-  #device-help summary, #pairing-code > span, #providers small { color: var(--muted-foreground); }
+  #thread-profile, #chat-status, #draft-greeting label, #messages > li > strong,
+  #device-help summary, #pairing-code > span { color: var(--muted-foreground); }
   #chat-list button { border-radius: var(--radius); }
   .chat-glyph { border-radius: var(--radius); }
   .row-title { font-size: 1rem; font-weight: 550; }
@@ -68,22 +84,32 @@
   #chat-send.enqueue { width: auto; padding-inline: .85rem; }
   #chat-send:disabled { background: var(--muted); color: var(--muted-foreground); opacity: 1; }
   .user-message > div { border-radius: 14px 14px 4px 14px; }
-  .settings-content { display: grid; gap: 14px; padding-bottom: 24px; }
+  .settings-content { display: grid; gap: 20px; padding-bottom: 28px; }
   .settings-content > :empty:not(button), #pairing-code > span:empty { display: none; }
   .card { min-width: 0; overflow-wrap: anywhere; }
-  .settings-group, #instructions, .action-card { padding: 16px; display: grid; gap: 10px; }
-  .settings-group label, #connection-account, #instructions label { font-size: .9rem; font-weight: 550; }
-  .settings-group p { color: var(--muted-foreground); font-size: .9rem; }
-  .settings-group select, #connection-profile { width: 100%; }
-  #workspace-access, #connect-google, #providers, #instructions, #instructions p { margin: 0; }
-  #providers { display: block; padding: 0 14px; }
+  .settings-card {
+    background: var(--card); border-color: var(--border);
+    box-shadow: 0 1px 2px rgb(0 0 0 / 3%);
+  }
+  .settings-row-main:focus-visible::after { outline-color: var(--ring); }
+  .settings-pill-btn { background: var(--background); border-color: var(--border); color: var(--foreground); }
+  .profile-default { background: var(--secondary); color: var(--muted-foreground); }
+  #add-account select.select, #add-account .input {
+    width: 100%; height: auto; min-height: 44px;
+    background-color: var(--background); background-image: none;
+    border-color: var(--input); color: var(--foreground);
+  }
+  #add-account select.select { padding-inline: 11px 32px; }
+  #instructions, .action-card { padding: 16px; display: grid; gap: 10px; }
+  #connection-account, #instructions label { font-size: .9rem; font-weight: 550; }
+  #connection-profile { width: 100%; }
+  #connect-google, #providers, #instructions, #instructions p { margin: 0; }
+  #providers { display: block; padding: 0; }
   #providers:empty { display: none; }
-  #providers li > span { min-width: 0; }
   #providers button { max-width: 48%; }
-  .account-row, #viewer header { display: flex; flex-direction: row; align-items: center; padding: 14px; }
-  .account-row { border: 0; }
+  #viewer header { display: flex; flex-direction: row; align-items: center; padding: 14px; }
   #viewer { padding: 0; display: block; }
-  #connection-account, #provider-account-form:not([hidden]) { display: grid; gap: 8px; }
+  #connection-account, #provider-account-form:not([hidden]) { display: grid; gap: 12px; }
   #instructions > h2 { font-size: 1rem; }
   #instructions .code-row { justify-content: space-between; }
   #copy-code { background: var(--background); color: var(--foreground); }

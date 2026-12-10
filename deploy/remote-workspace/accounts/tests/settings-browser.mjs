@@ -43,19 +43,33 @@ try {
     await settings.getByText('owner@example.test',{exact:true}).waitFor();
     await work.getByText('Different account signed in').waitFor();
     await settings.getByText('Status unavailable').waitFor();
-    await settings.locator('#browser-list').getByText('Private browser ready').waitFor();
+    await settings.locator('#browser-list').getByText('Ready').waitFor();
     assert.equal(await settings.locator('#account-list section').count(),3);
+    assert.equal(await settings.locator('#providers-footnote').isVisible(),true);
     assert.equal(await settings.evaluate(el=>el.scrollWidth<=el.clientWidth),true);
+    // Guard against Basecoat --secondary/--accent surface colors leaking onto text.
+    const colors = await page.evaluate(() => {
+      const signIns = document.querySelector('a[href="/sign-ins"]');
+      const status = document.querySelector('#browser-list .status-text');
+      const bg = getComputedStyle(document.querySelector('.settings-card')).backgroundColor;
+      return {
+        bg,
+        signIns: getComputedStyle(signIns).color,
+        status: getComputedStyle(status).color,
+      };
+    });
+    assert.notEqual(colors.signIns, colors.bg);
+    assert.notEqual(colors.status, colors.bg);
     assert.deepEqual(writes,[]);
     await work.getByRole('button',{name:/Make default/}).click();
-    await work.getByText('Default for new chats').waitFor();
+    await work.locator('.profile-default').getByText('Default',{exact:true}).waitFor();
     assert.deepEqual(writes,[{profile:'work',provider:'codex'}]);
     await work.getByRole('button',{name:/Manage/}).click();
     await page.locator('#detail-account').getByText('work@example.test').waitFor();
     await page.getByRole('button',{name:'Reconnect'}).waitFor();
     assert.equal(await page.locator('#providers li').count(),1);
     await page.getByRole('button',{name:'Back to Settings'}).click();
-    await work.getByText('Default for new chats').waitFor();
+    await work.locator('.profile-default').getByText('Default',{exact:true}).waitFor();
     await page.locator('#add-account summary').click();
     await page.getByLabel('Provider to add').selectOption('gemini');
     await settings.getByRole('link',{name:'Continue with Google'}).waitFor();
