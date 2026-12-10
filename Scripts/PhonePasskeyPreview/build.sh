@@ -33,6 +33,20 @@ if [[ ! -f "$sdk/README.txt" ]]; then
   mkdir -p "$sdk"
   tar -xJf "$archive" --strip-components=1 -C "$sdk"
 fi
+if (( release )); then
+  # The launch agent may store large archives on removable storage. Build
+  # tools and ephemeral test executables should only need a local directory.
+  staging="$work"
+  local_build=$(mktemp -d /private/tmp/kolmogor-cef.XXXXXXXX)
+  trap 'rm -rf -- "$local_build"' EXIT
+  mkdir -p "$local_build/sdk/Release"
+  cp -R "$sdk"/{CMakeLists.txt,cmake,include,libcef_dll} "$local_build/sdk/"
+  cp -R "$src" "$local_build/source"
+  cd "$local_build"
+  src="$local_build/source"
+  work="$local_build"
+  sdk="$local_build/sdk"
+fi
 cmake -S "$sdk" -B "$work/wrapper" -DCMAKE_BUILD_TYPE=Release -DPROJECT_ARCH=arm64 \
   -DUSE_SANDBOX=ON -DCMAKE_OSX_ARCHITECTURES=arm64
 cmake --build "$work/wrapper" --target libcef_dll_wrapper --parallel 6
@@ -53,12 +67,20 @@ if [[ -n "${KP_LOOPBACK_PORT:-}" ]]; then
 fi
 clang++ "${flags[@]}" -fobjc-arc "$src/NavigationTests.mm" "$lib" -framework Cocoa -framework IOSurface \
   -o "$work/NavigationTests-$mode"
+if (( release )); then
+  # Use a local copy for the parser test. Keep the verified distribution
+  # untouched in staging for packaging and Developer ID signing.
+  cp -R "$staging/sdk/Release/Chromium Embedded Framework.framework" "$sdk/Release/"
+fi
 "$work/NavigationTests-$mode" "$sdk/Release/Chromium Embedded Framework.framework/Chromium Embedded Framework"
 # Content-address the external object so SwiftPM relinks even on an incremental build.
 obj="$work/$mode-$(cat "$src/PhoneBrowser.mm" "$src/PhoneBrowser.h" | shasum -a 256 | cut -c1-20).o"
 clang++ "${flags[@]}" -fobjc-arc -c "$src/PhoneBrowser.mm" -o "$obj"
 if (( release )); then
-  mv "$obj" "$work/PhoneBrowser.o"
+  mkdir -p "$staging/wrapper/libcef_dll_wrapper"
+  cp "$lib" "$staging/wrapper/libcef_dll_wrapper/"
+  cp "$work/Helper" "$staging/"
+  cp "$obj" "$staging/PhoneBrowser.o"
   exit 0
 fi
 swift build --jobs 6 -Xswiftc -DKOLMOGOR_PHONE_PASSKEYS -Xswiftc -I -Xswiftc "$src" \
