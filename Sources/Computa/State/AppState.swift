@@ -659,7 +659,7 @@ final class AppState {
         // Attaching the first native window reports its frame before agent history arrives.
         // Preserve the fresh-profile history bootstrap until there is a real layout to save.
         if waitingForWorkspaceHistory, workspaceTabs.saved == nil, windows.count == 1,
-           workspaceTabs.deletedAgentIDs.isEmpty, threadModelSelections.isEmpty,
+           workspaceTabs.deletedAgentIDs.isEmpty, workspaceTabs.deletedRemoteAgentIDs.isEmpty, threadModelSelections.isEmpty,
            windows[0].order.isEmpty, windows[0].spaces.count == 1, windows[0].activeSpace.name == "Main" { return }
         let regularTabs = windows.flatMap { $0.order.dropFirst($0.pinnedCount) }
         let pinnedTabs = windows.flatMap(\.pinnedTabs)
@@ -724,7 +724,7 @@ final class AppState {
             }
         }
         let deletedIDs = workspaceTabs.deletedAgentIDs.sorted()
-        workspaceTabs.save(SavedWorkspace(windows: layouts, focusedWindow: active?.id, thinkingSelections: threadThinkingSelections.isEmpty ? nil : threadThinkingSelections, modelSelections: threadModelSelections.isEmpty ? nil : threadModelSelections, agents: profiles.isEmpty ? nil : profiles, openAgentTitles: titles.isEmpty ? nil : titles, deletedAgentIDs: deletedIDs.isEmpty ? nil : deletedIDs, order: order,
+        workspaceTabs.save(SavedWorkspace(windows: layouts, focusedWindow: active?.id, thinkingSelections: threadThinkingSelections.isEmpty ? nil : threadThinkingSelections, modelSelections: threadModelSelections.isEmpty ? nil : threadModelSelections, agents: profiles.isEmpty ? nil : profiles, openAgentTitles: titles.isEmpty ? nil : titles, deletedRemoteAgentIDs: workspaceTabs.deletedRemoteAgentIDs.isEmpty ? nil : workspaceTabs.deletedRemoteAgentIDs.sorted(), deletedAgentIDs: deletedIDs.isEmpty ? nil : deletedIDs, order: order,
             pinnedCount: pins.isEmpty ? nil : pins.count, selectedAgent: active?.selectedAgent, drafts: drafts,
             browserProfile: pages.isEmpty ? nil : browserSession.workspaceProfileID,
             pages: pages, selectedPage: active?.selectedPage, browserIsPrimary: active?.browserIsPrimary == true,

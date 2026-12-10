@@ -485,6 +485,16 @@ export class WorkspaceAgents {
     `);
 
     this.migrateLegacyChats();
+    // Older sync clients could reassign a deleted conversation to a synthetic
+    // model-handoff agent. Retire only that one-chat placeholder; keep its turns.
+    db.exec(`UPDATE workspace_agents AS a SET deleted=1
+      WHERE a.deleted=0 AND instr(a.name,'[KOLMOGOR_MODEL_SWITCH_HANDOFF_V1]')=1
+        AND a.avatar_data_url IS NULL AND a.instructions=''
+        AND EXISTS (SELECT 1 FROM workspace_agents d WHERE d.owner=a.owner AND d.deleted=1
+          AND d.active_chat_id=a.active_chat_id AND d.id<>a.id)
+        AND (SELECT COUNT(*) FROM workspace_chats c WHERE c.owner=a.owner AND c.agent_id=a.id)=1
+        AND EXISTS (SELECT 1 FROM workspace_chats c WHERE c.owner=a.owner AND c.agent_id=a.id AND c.id=a.active_chat_id)
+      `);
   }
 
   migrateLegacyChats() {
@@ -848,6 +858,11 @@ export class WorkspaceAgents {
     return row?.agent_id ?? null;
   }
 
+  checkChatOwner(chat, agentId) {
+    if (chat?.agentId && chat.agentId !== agentId)
+      throw new ChatError(409, 'This conversation already belongs to another agent.');
+  }
+
   resolveChat(owner, rawChatId) {
     const id = normalizeUUID(rawChatId);
     if (!id) return null;
@@ -983,7 +998,7 @@ export class WorkspaceAgents {
       name: row.name,
       instructions: row.instructions ?? '',
       avatarDataUrl: row.avatarDataUrl ?? null,
-      activeChatId: activeRow?.id ?? row.activeChatId ?? null,
+      activeChatId: activeRow?.id ?? (row.deleted ? null : row.activeChatId) ?? null,
       activeChatAlias: activeRow?.clientAlias ?? null,
       model: row.model ?? activeRow?.model ?? null,
       deleted: Boolean(row.deleted),
@@ -1035,13 +1050,15 @@ export class WorkspaceAgents {
       const existing = this.db
         .prepare('SELECT id, deleted FROM workspace_agents WHERE owner=? AND id=?')
         .get(owner, id);
-      if (existing && !existing.deleted) {
+      if (existing?.deleted) throw new ChatError(409, 'This agent was deleted.');
+      if (existing) {
         this.db.exec('COMMIT');
         const agent = this.buildAgentDTO(owner, id, { includeTurns: true });
         return { created: false, agent, syncSeq: this.hub.latestSeq(owner) };
       }
       const nextAct = this.nextChatActivity(owner);
       const existingChat = this.resolveChat(owner, activeChatId);
+      this.checkChatOwner(existingChat, id);
       const canonicalChatId = existingChat ? existingChat.id : activeChatId;
       if (!existingChat) {
         this.db
@@ -1101,8 +1118,8 @@ export class WorkspaceAgents {
       .prepare('SELECT * FROM workspace_agents WHERE owner=? AND id=?')
       .get(owner, id);
 
-    // Respect newer tombstone so offline Mac doesn't accidentally resurrect a Phone-deleted agent.
-    if (existing?.deleted && updatedAt <= Number(existing.updated_at)) {
+    // Sync is never an explicit restore, regardless of clock skew or force.
+    if (existing?.deleted) {
       return {
         agent: this.buildAgentDTO(owner, id, { includeTurns: false }),
         skippedDeleted: true,
@@ -1125,10 +1142,13 @@ export class WorkspaceAgents {
     this.db.exec('BEGIN IMMEDIATE');
     try {
       if (requestedChatId || requestedAlias) {
-        const found =
-          (requestedChatId && this.resolveChat(owner, requestedChatId)) ||
-          (requestedAlias && this.resolveChat(owner, requestedAlias)) ||
-          null;
+        const byID = requestedChatId && this.resolveChat(owner, requestedChatId);
+        const byAlias = requestedAlias && this.resolveChat(owner, requestedAlias);
+        this.checkChatOwner(byID, id);
+        this.checkChatOwner(byAlias, id);
+        if (byID && byAlias && byID.id !== byAlias.id)
+          throw new ChatError(409, 'These identifiers refer to different conversations.');
+        const found = byID || byAlias;
         if (found) {
           canonicalChatId = found.id;
           if (found.agentId !== id) {
@@ -1354,6 +1374,7 @@ export class WorkspaceAgents {
           .run(owner, previousChatId);
       }
       const existingNew = this.resolveChat(owner, newChatId);
+      this.checkChatOwner(existingNew, id);
       const canonicalNewId = existingNew ? existingNew.id : newChatId;
       const nextAct = this.nextChatActivity(owner);
       if (!existingNew) {
@@ -1439,6 +1460,9 @@ export class WorkspaceAgents {
     if (!agentId || !chatId || !aliasId) throw new ChatError(400, 'Invalid chat binding.');
     const chat = this.resolveChat(owner, chatId);
     if (!chat) throw new ChatError(404, 'Chat not found.');
+    this.checkChatOwner(chat, agentId);
+    const alias = this.resolveChat(owner, aliasId);
+    if (alias && alias.id !== chat.id) throw new ChatError(409, 'This identifier belongs to another conversation.');
     if (chat.id !== aliasId) {
       this.db
         .prepare('UPDATE workspace_chats SET client_alias=? WHERE owner=? AND id=?')
@@ -1719,6 +1743,7 @@ export class WorkspaceAgents {
     let agentRow = this.db.prepare('SELECT id, deleted, active_chat_id FROM workspace_agents WHERE owner=? AND id=?').get(owner, agentId);
     if (agentRow?.deleted) throw new ChatError(404, 'Agent was deleted.');
     let chatRow = this.resolveChat(owner, chatInput);
+    this.checkChatOwner(chatRow, agentId);
     const canonicalChatId = chatRow ? chatRow.id : chatInput;
     const promptTitle = sanitizeTitle(payload.title || payload.prompt, 'New conversation');
     const fingerprint = createHash('sha256')
@@ -2120,6 +2145,7 @@ export class WorkspaceAgents {
       .get(owner, agentId);
     if (existingAgent?.deleted) throw new ChatError(404, 'Agent was deleted.');
     let chatRow = this.resolveChat(owner, chatInput);
+    this.checkChatOwner(chatRow, agentId);
     const canonicalChatId = chatRow ? chatRow.id : chatInput;
     const now = Date.now();
     const cleaned = [];

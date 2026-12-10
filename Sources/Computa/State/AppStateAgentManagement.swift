@@ -501,6 +501,7 @@ extension AppState {
             queuedPrompts.removeValue(forKey: key)
         }
         workspaceTabs.removeAgentProfiles(forKeys: allIDs)
+        if let remoteDeleteAgentID { workspaceTabs.deletedRemoteAgentIDs.insert(remoteDeleteAgentID) }
         markDeletedAgentsAndRetireHandoffs(allIDs)
 
         if selectedTaskID == nil && !workspaceTabs.showsNewAgent {
