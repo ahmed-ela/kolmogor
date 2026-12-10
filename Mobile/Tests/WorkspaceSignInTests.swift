@@ -62,6 +62,7 @@ final class WorkspaceSignInTests: XCTestCase {
             XCTAssertEqual(tokens.contains("KolmogorPhoneUI/1"), idiom == .phone)
             XCTAssertTrue(tokens.contains("KolmogorProviderSheet/1"))
             XCTAssertTrue(tokens.contains("KolmogorDeviceCodeShare/1"))
+            XCTAssertTrue(tokens.contains("KolmogorDeviceCodeToolbar/1"))
         }
     }
 
@@ -118,6 +119,13 @@ final class WorkspaceSignInTests: XCTestCase {
         let refreshed = await ProviderDeviceCode.current(in: web, nonce: "first")
         ProviderDeviceCode.copy(try XCTUnwrap(refreshed))
         XCTAssertEqual(UIPasteboard.general.string, "NEXT-TEST")
+        _ = try await web.evaluateJavaScript("document.querySelector('#connections').dataset.profile = 'other'")
+        _ = try await web.evaluateJavaScript("document.querySelector('#connections').dataset.codexStatus = 'connected'")
+        let wrongConnection = await ProviderDeviceCode.connected(in: web, nonce: "first")
+        XCTAssertFalse(wrongConnection)
+        _ = try await web.evaluateJavaScript("document.querySelector('#connections').dataset.profile = 'work'")
+        let confirmed = await ProviderDeviceCode.connected(in: web, nonce: "first")
+        XCTAssertTrue(confirmed)
         _ = try await web.evaluateJavaScript("document.querySelector('#connections').dataset.profile = 'other'")
         let wrongProfile = await ProviderDeviceCode.current(in: web, nonce: "first")
         XCTAssertNil(wrongProfile)

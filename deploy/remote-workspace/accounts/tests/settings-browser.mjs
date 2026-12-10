@@ -7,9 +7,10 @@ const browser = await chromium.launch({headless:true, executablePath:process.env
   (process.platform === 'darwin' ? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' : '/usr/bin/google-chrome')});
 const file = path => fileURLToPath(new URL('../' + path,import.meta.url));
 try {
-  for (const phone of [true,false]) {
+  for (const client of ['toolbar','share','desktop']) {
+    const phone = client !== 'desktop';
     const page = await browser.newPage({viewport:{width:phone ? 320 : 980,height:740},
-      ...(phone && {userAgent:'KolmogorProviderSheet/1 KolmogorDeviceCodeShare/1'})});
+      ...(phone && {userAgent:'KolmogorProviderSheet/1 KolmogorDeviceCodeShare/1 ' + (client === 'toolbar' ? 'KolmogorDeviceCodeToolbar/1' : '')})});
     page.setDefaultTimeout(5000);
     const errors = [], writes = [];
     let selected = 'primary', workState = 'identity_mismatch', attempts = 0;
@@ -82,9 +83,13 @@ try {
     await page.locator('#status').getByText('Workspace could not start.').waitFor();
     assert.equal(await page.locator('#instructions').isVisible(),false);
     await connect.click();
-    await page.locator('#authorize').getByText(phone ? 'Copy code and open OpenAI' : 'Open OpenAI').waitFor();
+    await page.locator('#authorize').getByText(client === 'share' ? 'Copy code and open OpenAI' : 'Open OpenAI').waitFor();
     assert.equal(await page.locator('#connections').getAttribute('data-profile'),'work');
-    if (phone) await page.locator('#instructions p').getByText(/Share, then Copy device code/).waitFor();
+    if (client === 'share') await page.locator('#instructions p').getByText(/Share, then Copy device code/).waitFor();
+    if (client === 'toolbar') {
+      await page.locator('#instructions p').getByText(/copy icon in the sign-in toolbar/).waitFor();
+      assert.equal(await page.locator('#authorize').getAttribute('href'),'https://auth.openai.com/codex/device');
+    }
     assert.equal(await page.locator('#status').textContent(),'');
     if (phone) assert.equal(await page.locator('#device-code').textContent(),'DEMO-TEST');
     assert.equal(attempts,2);

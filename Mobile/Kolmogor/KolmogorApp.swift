@@ -18,7 +18,7 @@ struct WorkspaceScreen: View {
         config.allowsInlineMediaPlayback = true
         config.mediaTypesRequiringUserActionForPlayback = []
         let phoneUI = idiom == .phone ? WorkspaceSignIn.phoneUIUserAgentToken : nil
-        config.applicationNameForUserAgent = [config.applicationNameForUserAgent, "KolmogorProviderSheet/1", "KolmogorDeviceCodeShare/1", "KolmogorSavedLogin/1", phoneUI]
+        config.applicationNameForUserAgent = [config.applicationNameForUserAgent, "KolmogorProviderSheet/1", "KolmogorDeviceCodeShare/1", "KolmogorDeviceCodeToolbar/1", "KolmogorSavedLogin/1", phoneUI]
             .compactMap { $0 }.joined(separator: " ")
         if idiom == .phone {
             let web = PhoneWorkspaceWebView(frame: .zero, configuration: config)
@@ -106,9 +106,10 @@ private struct WorkspacePage: UIViewRepresentable {
     func updateUIView(_ view: WKWebView, context: Context) { context.coordinator.page = self }
 
     @MainActor
-    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, UIGestureRecognizerDelegate, @preconcurrency SFSafariViewControllerDelegate {
+    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, UIGestureRecognizerDelegate, @preconcurrency SFSafariViewControllerDelegate, UIAdaptivePresentationControllerDelegate {
         private weak var codeSheet: SFSafariViewController?
         private var codeRequest: String?
+        private var pairingMonitor: Task<Void, Never>?
         var approving = false
         var page: WorkspacePage
         private weak var webView: WKWebView?
@@ -203,6 +204,7 @@ private struct WorkspacePage: UIViewRepresentable {
             let copying = requested.fragment == "kolmogor-copy-code"
             let codePage = ProviderDeviceCode.verificationPage(requested)
             var request: String?
+            var initialCode: String?
             if copying || codePage != nil {
                 guard let official = codePage else { return }
                 let nonce = UUID().uuidString
@@ -210,6 +212,7 @@ private struct WorkspacePage: UIViewRepresentable {
                 guard web.url?.host == WorkspaceSignIn.origin.host, host.presentedViewController == nil else { return }
                 if let code = value {
                     request = nonce
+                    initialCode = code
                     if copying { ProviderDeviceCode.copy(code) }
                 } else if copying {
                     page.failed("Return to Connections and request a fresh OpenAI device code.")
@@ -218,15 +221,65 @@ private struct WorkspacePage: UIViewRepresentable {
                 target = official
             }
             let configuration = SFSafariViewController.Configuration()
-            if request != nil { configuration.barCollapsingEnabled = false }
+            if request != nil {
+                configuration.barCollapsingEnabled = false
+                let image = UIImage(systemName: "doc.on.doc")!
+                configuration.activityButton = SFSafariViewController.ActivityButton(templateImage: image, extensionIdentifier: DeviceCodeToolbar.extensionID)
+                configuration.activityButton?.accessibilityLabel = "Copy CLI code"
+            }
             let sheet = SFSafariViewController(url: target, configuration: configuration)
             sheet.dismissButtonStyle = .done
             if let request {
                 codeSheet = sheet
                 codeRequest = request
                 sheet.delegate = self
+                DeviceCodeToolbar.clear()
+                DeviceCodeToolbar.write(request, to: .session)
+                if let initialCode { DeviceCodeToolbar.cache(initialCode, session: request) }
+                monitorPairing(request, in: web, sheet: sheet)
             }
             host.present(sheet, animated: true)
+            if request != nil { sheet.presentationController?.delegate = self }
+        }
+
+        private func monitorPairing(_ session: String, in web: WKWebView, sheet: SFSafariViewController) {
+            pairingMonitor?.cancel()
+            pairingMonitor = Task { [weak self, weak sheet, weak web] in
+                var nextStatus = Date.now
+                var handled: String?
+                while !Task.isCancelled {
+                    guard let self, let sheet, let web, self.codeSheet === sheet, self.codeRequest == session else { return }
+                    if let id = DeviceCodeToolbar.read(.request), id.hasPrefix(session + "/"), id != handled {
+                        handled = id
+                        let code = await ProviderDeviceCode.current(in: web, nonce: session)
+                        guard !Task.isCancelled, self.codeRequest == session, DeviceCodeToolbar.read(.request) == id else { return }
+                        DeviceCodeToolbar.write(code.map { id + "/" + $0 } ?? "failed/" + id, to: .result)
+                    }
+                    if Date.now >= nextStatus {
+                        nextStatus = .now.addingTimeInterval(5)
+                        let connected = await ProviderDeviceCode.connected(in: web, nonce: session)
+                        guard !Task.isCancelled, self.codeRequest == session else { return }
+                        if connected {
+                            self.endPairing()
+                            sheet.dismiss(animated: true)
+                            return
+                        }
+                    }
+                    try? await Task.sleep(for: .milliseconds(400))
+                }
+            }
+        }
+
+        private func endPairing() {
+            pairingMonitor?.cancel()
+            pairingMonitor = nil
+            codeRequest = nil
+            codeSheet = nil
+            DeviceCodeToolbar.clear()
+        }
+
+        func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
+            if presentationController.presentedViewController === codeSheet { endPairing() }
         }
 
         func safariViewController(_ controller: SFSafariViewController, activityItemsFor URL: URL, title: String?) -> [UIActivity] {
@@ -246,8 +299,7 @@ private struct WorkspacePage: UIViewRepresentable {
 
         func safariViewControllerDidFinish(_ controller: SFSafariViewController) {
             if controller === codeSheet {
-                codeRequest = nil
-                codeSheet = nil
+                endPairing()
             }
         }
 
@@ -332,10 +384,21 @@ enum ProviderDeviceCode {
         return code
     }
 
-    static func allowsCopy(on url: URL) -> Bool {
-        url.scheme == "https" && ["auth.openai.com", "chatgpt.com"].contains(url.host)
-            && url.user == nil && url.password == nil && url.port == nil
+    @MainActor static func connected(in web: WKWebView, nonce: String) async -> Bool {
+        let script = """
+            if (location.origin !== origin) return false;
+            const s = globalThis.kolmogorDeviceCopy;
+            if (!s || s.nonce !== nonce || !s.panel.isConnected || s.panel.hidden ||
+                s.panel.dataset.profile !== s.profile || document.getElementById('identity').textContent !== s.identity) return false;
+            s.panel.dispatchEvent(new Event('kolmogor-pairing-refresh'));
+            return s.panel.dataset.codexStatus === 'connected';
+            """
+        let value = try? await web.callAsyncJavaScript(script, arguments: ["nonce": nonce, "origin": WorkspaceSignIn.origin.absoluteString],
+                                                      in: nil, contentWorld: .defaultClient)
+        return value as? Bool == true
     }
+
+    static func allowsCopy(on url: URL) -> Bool { DeviceCodeToolbar.allowsCopy(on: url) }
 
     static func verificationPage(_ url: URL) -> URL? {
         if url.fragment != nil { return destination(url) }

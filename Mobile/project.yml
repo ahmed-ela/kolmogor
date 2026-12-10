@@ -15,10 +15,16 @@ targets:
     configFiles:
       Debug: Version.xcconfig
       Release: Version.xcconfig
-    sources: [Kolmogor]
+    sources: [Kolmogor, DeviceCodeShared]
+    dependencies: [{target: DeviceCodeAction, embed: true}]
+    entitlements:
+      path: Kolmogor/DeviceCode.entitlements
+      properties:
+        keychain-access-groups: ["$(AppIdentifierPrefix)$(PRODUCT_BUNDLE_IDENTIFIER)", "$(AppIdentifierPrefix)com.ahmedelamin.Kolmogor.device-code"]
     info:
       path: Kolmogor/Info.plist
       properties:
+        DeviceCodeGroup: $(AppIdentifierPrefix)com.ahmedelamin.Kolmogor.device-code
         CFBundleDisplayName: Kolmogor
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
@@ -39,6 +45,36 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.ahmedelamin.Kolmogor
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+  DeviceCodeAction:
+    type: app-extension
+    platform: iOS
+    sources: [DeviceCodeAction, DeviceCodeShared]
+    configFiles:
+      Debug: Version.xcconfig
+      Release: Version.xcconfig
+    entitlements:
+      path: DeviceCodeAction/DeviceCode.entitlements
+      properties:
+        keychain-access-groups: ["$(AppIdentifierPrefix)com.ahmedelamin.Kolmogor.device-code"]
+    info:
+      path: DeviceCodeAction/Info.plist
+      properties:
+        CFBundleDisplayName: Copy CLI code
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        DeviceCodeGroup: $(AppIdentifierPrefix)com.ahmedelamin.Kolmogor.device-code
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.ui-services
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).CopyCodeController
+          NSExtensionAttributes:
+            NSExtensionActivationRule:
+              NSExtensionActivationSupportsWebPageWithMaxCount: 1
+              NSExtensionActivationSupportsWebURLWithMaxCount: 1
+            NSExtensionJavaScriptPreprocessingFile: PageOrigin
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.ahmedelamin.Kolmogor.DeviceCodeAction
+        SKIP_INSTALL: YES
   KolmogorTests:
     type: bundle.unit-test
     platform: iOS
