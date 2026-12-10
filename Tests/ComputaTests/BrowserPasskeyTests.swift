@@ -4,6 +4,105 @@ import XCTest
 
 final class BrowserPasskeyTests: XCTestCase {
     @MainActor
+    func testChatGPTWorkspaceKeepsRegularTabsAndDoesNotExposeBrowserToolTargets() async throws {
+        for layout in [WorkspaceLayout.chatListWithSidePane, .mixedTabsWithSidePane, .mixedTabs] {
+            let prefs = isolatedTestPreferences()
+            let session = EmbeddedBrowserSession(persistent: false, defaults: prefs)
+            defer { session.shutdown() }
+            let state = AppState(tasks: [], preferences: prefs, browserSession: session, workspaceLayout: layout)
+            let task = try state.createAgent(name: "Editor", select: true)
+            let webID = try XCTUnwrap(state.newWorkspaceBrowserTab())
+            let web = try XCTUnwrap(state.displayedBrowserTab)
+            let original = try XCTUnwrap(session.webView(for: web.id))
+            state.openChatGPTWorkspace()
+            let chat = try XCTUnwrap(state.displayedBrowserTab)
+            XCTAssertTrue(state.shouldPresentBrowserPane)
+            XCTAssertTrue(chat.isChatGPTWorkspace)
+            XCTAssertEqual(chat.title, "ChatGPT")
+            XCTAssertNil(chat.url)
+            XCTAssertNil(session.webView(for: chat.id))
+            XCTAssertNil(session.browserToolTab(id: chat.id))
+            XCTAssertEqual(session.selectedTabID, chat.id)
+            XCTAssertEqual(state.reloadableBrowserTabID(inBrowserPane: true), chat.id)
+            if layout.mixesBrowserTabs {
+                let row = try XCTUnwrap(WebUISnapshot(state: state).workspaceBrowsers.first { $0.id == chat.workspaceID.uuidString })
+                XCTAssertTrue(row.canReload)
+                XCTAssertNil(row.host)
+            }
+            XCTAssertThrowsError(try session.navigate(tabID: chat.id, to: XCTUnwrap(URL(string: "https://example.com/"))))
+            try session.wakeTabIfNeeded(chat.id)
+            XCTAssertNil(session.webView(for: chat.id))
+            let list = try await state.executeWorkspaceBrowserTool("browser_tab_list", argumentsData: Data("{}".utf8), callingTaskID: task.id)
+            XCTAssertFalse(list.localizedCaseInsensitiveContains(chat.id.uuidString))
+            XCTAssertFalse(list.localizedCaseInsensitiveContains(chat.workspaceID.uuidString))
+            XCTAssertTrue(list.localizedCaseInsensitiveContains(web.id.uuidString))
+            state.selectWorkspaceTab(.browser(webID))
+            XCTAssertTrue(session.webView(for: web.id) === original)
+            state.openChatGPTWorkspace()
+            XCTAssertTrue(state.displayedBrowserTab === chat)
+            XCTAssertEqual(state.windowBrowserTabs.count, 2)
+            state.closeWorkspaceTab(.browser(chat.workspaceID))
+            XCTAssertTrue(state.displayedBrowserTab === web)
+            XCTAssertTrue(session.webView(for: web.id) === original)
+            XCTAssertNil(state.workspaceTabs.lastClosedBrowserTab)
+            do {
+                _ = try await state.reopenWorkspaceBrowserTabForAgent(callingTaskID: task.id)
+                XCTFail("An agent reopened a human-only tab")
+            } catch AppState.WorkspaceBrowserError.noClosedBrowserTab {}
+            state.reopenClosedTab()
+            let reopened = try XCTUnwrap(state.displayedBrowserTab)
+            XCTAssertTrue(reopened.isChatGPTWorkspace)
+            XCTAssertEqual(reopened.workspaceID, chat.workspaceID)
+            XCTAssertNotEqual(reopened.id, chat.id)
+            XCTAssertNil(session.browserToolTab(id: reopened.id))
+        }
+    }
+
+    @MainActor
+    func testWorkspaceRestoresOnlyChatGPTKindWithoutURLOrPageContent() throws {
+        let prefs = isolatedTestPreferences(), profile = UUID()
+        let original = EmbeddedBrowserSession(profileID: profile, defaults: prefs)
+        let first = AppState(tasks: [], preferences: prefs, browserSession: original)
+        first.openChatGPTWorkspace()
+        let tab = try XCTUnwrap(first.displayedBrowserTab)
+        let saved = try XCTUnwrap(first.workspaceTabs.saved?.pages.first)
+        XCTAssertEqual(saved, SavedWorkspace.Page(id: tab.workspaceID, url: nil, mobile: false, chatGPTWorkspace: true))
+        original.shutdown()
+        let session = EmbeddedBrowserSession(profileID: profile, defaults: prefs)
+        defer { session.shutdown() }
+        let restored = AppState(tasks: [], preferences: prefs, browserSession: session)
+        let page = try XCTUnwrap(restored.displayedBrowserTab)
+        XCTAssertTrue(page.isChatGPTWorkspace)
+        XCTAssertEqual(page.workspaceID, tab.workspaceID)
+        XCTAssertNil(session.browserToolTab(id: page.id))
+        XCTAssertNil(session.webView(for: page.id))
+        let untrusted = SavedWorkspace.Page(id: UUID(), url: URL(string: "https://example.com/"), mobile: false, chatGPTWorkspace: true)
+        XCTAssertThrowsError(try session.reopenWorkspacePage(untrusted, at: 0))
+        XCTAssertEqual(session.tabs.count, 1)
+    }
+
+    @MainActor
+    func testWorkspaceChatGPTRespectsWindowOwnershipAndShutdown() throws {
+        let prefs = isolatedTestPreferences()
+        let session = EmbeddedBrowserSession(persistent: false, defaults: prefs)
+        let state = AppState(tasks: [], preferences: prefs, browserSession: session)
+        state.openChatGPTWorkspace()
+        let first = try XCTUnwrap(state.displayedBrowserTab)
+        let other = state.workspaceWindows.createTemporary()
+        try state.workspaceWindows.withWindow(other) {
+            state.openChatGPTWorkspace()
+            let second = try XCTUnwrap(state.displayedBrowserTab)
+            XCTAssertNotEqual(first.workspaceID, second.workspaceID)
+            XCTAssertTrue(second.isChatGPTWorkspace)
+            XCTAssertEqual(state.windowBrowserTabs.count, 1)
+        }
+        XCTAssertTrue(state.displayedBrowserTab === first)
+        session.shutdown()
+        XCTAssertTrue(session.tabs.isEmpty)
+        XCTAssertThrowsError(try session.chatGPTWorkspaceTab(in: []))
+    }
+
+    @MainActor
     func testChecksGrantBeforeTouchingBrowserCredentialManager() {
         func forbidden<T>(_ value: T) -> T {
             XCTFail("Unexpected access to a protected API")

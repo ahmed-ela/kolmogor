@@ -10,6 +10,20 @@ final class EmbeddedBrowserTab: Identifiable {
     // The privileged sidebar receives this display handle, never a browser-tool target ID.
     let workspaceID: UUID
     fileprivate var isDormant = false
+    // A workspace-only browser has no WebKit entry, broker handle, or URL.
+    let isChatGPTWorkspace: Bool
+    #if KOLMOGOR_CHATGPT_BROWSER
+    @ObservationIgnored private var workspaceBrowser: ChatGPTWorkspaceBrowser?
+    var chatGPTBrowser: ChatGPTWorkspaceBrowser {
+        if let workspaceBrowser { return workspaceBrowser }
+        let browser = ChatGPTWorkspaceBrowser { [weak self] canGoBack in
+            self?.canGoBack = canGoBack
+        }
+        workspaceBrowser = browser
+        return browser
+    }
+    fileprivate func closeChatGPTBrowser() { workspaceBrowser?.close() }
+    #endif
     // Only human zoom commands change this value; it follows the tab across view replacement.
     fileprivate var userPageZoom: CGFloat = 1
     let isPopup: Bool
@@ -42,7 +56,9 @@ final class EmbeddedBrowserTab: Identifiable {
     fileprivate(set) var hasLoginForm = false
     fileprivate(set) var dismissedCookieBannerCount = 0
 
-    fileprivate init(id: UUID = UUID(), workspaceID: UUID = UUID(), isPopup: Bool = false, kimiProfileID: UUID? = nil, requestsMobileSite: Bool = false) {
+    fileprivate init(id: UUID = UUID(), workspaceID: UUID = UUID(), isPopup: Bool = false, kimiProfileID: UUID? = nil,
+                     requestsMobileSite: Bool = false, isChatGPTWorkspace: Bool = false) {
+        self.isChatGPTWorkspace = isChatGPTWorkspace
         self.workspaceID = workspaceID
         self.requestsMobileSite = requestsMobileSite
         self.id = id; self.isPopup = isPopup; self.kimiProfileID = kimiProfileID
@@ -564,9 +580,9 @@ final class EmbeddedBrowserSession {
         return PasskeySignIn.destination(for: url, chatGPTSetup: tab.setupProvider == .chatgpt, history: history())
     }
 
-    var humanTabs: [EmbeddedBrowserTab] { tabs.filter { $0.isDormant || entries[$0.id]?.isModelOwned == false } }
+    var humanTabs: [EmbeddedBrowserTab] { tabs.filter { $0.isChatGPTWorkspace || $0.isDormant || entries[$0.id]?.isModelOwned == false } }
     var workspaceBrowserTabs: [EmbeddedBrowserTab] {
-        humanTabs.filter { $0.isDormant || entries[$0.id]?.isToolOwned == false }
+        humanTabs.filter { $0.isChatGPTWorkspace || $0.isDormant || entries[$0.id]?.isToolOwned == false }
     }
     @ObservationIgnored private var workspaceFaviconsEnabled = false
     @ObservationIgnored var onWorkspaceTabOpened: ((UUID, UUID?) -> Void)?
@@ -596,6 +612,9 @@ final class EmbeddedBrowserSession {
     }
 
     func restorablePage(for tab: EmbeddedBrowserTab, pinned: Bool = false) -> SavedWorkspace.Page? {
+        if tab.isChatGPTWorkspace {
+            return SavedWorkspace.Page(id: tab.workspaceID, url: nil, mobile: false, chatGPTWorkspace: true)
+        }
         if tab.cliSignInRoute != nil { return nil }
         if let provider = tab.setupProvider {
             guard pinned, !tab.isPopup else { return nil }
@@ -656,7 +675,7 @@ final class EmbeddedBrowserSession {
     }
 
     private func createWorkspacePage(_ page: SavedWorkspace.Page) throws -> UUID {
-        if page.signIn != nil {
+        if page.signIn != nil || page.chatGPTWorkspace == true {
             guard let tab = restoredTab(page) else { throw Failure.tabClosed }
             tabs.append(tab)
             onWorkspaceTabOpened?(tab.workspaceID, nil)
@@ -666,7 +685,32 @@ final class EmbeddedBrowserSession {
                       requestsMobileSite: page.mobile, workspaceID: page.id)
     }
 
+    private func makeChatGPTWorkspaceTab(id: UUID) -> EmbeddedBrowserTab {
+        let tab = EmbeddedBrowserTab(workspaceID: id, isChatGPTWorkspace: true)
+        tab.title = "ChatGPT"
+        return tab
+    }
+
+    func chatGPTWorkspaceTab(in visibleTabs: [EmbeddedBrowserTab]) throws -> EmbeddedBrowserTab {
+        guard !isShutdown else { throw Failure.sessionClosed }
+        if let existing = visibleTabs.first(where: { page in
+            page.isChatGPTWorkspace && tabs.contains { $0 === page }
+        }) { return existing }
+        let tab = makeChatGPTWorkspaceTab(id: UUID())
+        tabs.append(tab)
+        onWorkspaceTabOpened?(tab.workspaceID, nil)
+        return tab
+    }
+
     private func restoredTab(_ page: SavedWorkspace.Page) -> EmbeddedBrowserTab? {
+        if page.chatGPTWorkspace == true {
+            guard page.signIn == nil, page.url == nil, !page.mobile else { return nil }
+            #if KOLMOGOR_CHATGPT_BROWSER || DEBUG
+            return makeChatGPTWorkspaceTab(id: page.id)
+            #else
+            return nil
+            #endif
+        }
         let tab = EmbeddedBrowserTab(workspaceID: page.id, kimiProfileID: page.signIn?.kimiProfileID, requestsMobileSite: page.mobile)
         tab.isDormant = true
         if let signIn = page.signIn {
@@ -1774,13 +1818,20 @@ final class EmbeddedBrowserSession {
     private func updateSelection(to id: UUID, notifyWorkspace: Bool = true) {
         let previous = selectedTabID
         selectedTabID = id
-        if notifyWorkspace, let entry = entries[id], !entry.isModelOwned && !entry.isToolOwned {
-            onWorkspacePageSelected?(entry.tab.workspaceID)
+        if notifyWorkspace, let page = humanTab(id: id), entries[id]?.isToolOwned != true {
+            onWorkspacePageSelected?(page.workspaceID)
         }
         if let previous, previous != id, let old = entries[previous] { applyMemoryPolicy(to: old) }
     }
 
     func selectTab(_ id: UUID, notifyWorkspace: Bool = true, focusPage: Bool = false) {
+        if entries[id] == nil, humanTab(id: id)?.isChatGPTWorkspace == true {
+            pendingHumanFocusTabID = nil
+            updateSelection(to: id, notifyWorkspace: notifyWorkspace)
+            errorMessage = nil
+            onWorkspacePageChanged?()
+            return
+        }
         do { try wakeTabIfNeeded(id) } catch { errorMessage = error.localizedDescription; return }
         guard let entry = entries[id] else { errorMessage = Failure.tabClosed.localizedDescription; return }
         guard !entry.isModelOwned else { return }
@@ -1805,6 +1856,23 @@ final class EmbeddedBrowserSession {
 
     func closeTab(_ id: UUID) {
         guard let index = tabs.firstIndex(where: { $0.id == id }) else { return }
+        if tabs[index].isChatGPTWorkspace {
+            let tab = tabs[index]
+            let position = workspaceBrowserTabs.firstIndex(where: { $0 === tab }) ?? 0
+            tabs.remove(at: index)
+            #if KOLMOGOR_CHATGPT_BROWSER
+            tab.closeChatGPTBrowser()
+            #endif
+            if selectedTabID == id {
+                selectedTabID = nil
+                let remaining = workspaceBrowserTabs
+                if !isShutdown, !remaining.isEmpty {
+                    selectTab(remaining[min(position, remaining.count - 1)].id, notifyWorkspace: false)
+                }
+            }
+            if !isShutdown { onWorkspaceTabClosed?(tab.workspaceID, nil) }
+            return
+        }
         if tabs[index].isDormant {
             let tab = tabs.remove(at: index)
             if !isShutdown { onWorkspaceTabClosed?(tab.workspaceID, nil) }
@@ -1831,7 +1899,7 @@ final class EmbeddedBrowserSession {
         revokeModelInspector(entry, reason: isShutdown ? .shutdown : .closed)
         revokeGroqFixtureInspector(entry, reason: isShutdown ? .shutdown : .closed)
         let wasSelected = selectedTabID == id
-        let humanIndex = tabs.prefix(index).filter { $0.isDormant || (entries[$0.id]?.isModelOwned == false && entries[$0.id]?.isToolOwned == false) }.count
+        let humanIndex = tabs.prefix(index).filter { $0.isChatGPTWorkspace || $0.isDormant || (entries[$0.id]?.isModelOwned == false && entries[$0.id]?.isToolOwned == false) }.count
         entry.view.isInspectable = false
         entry.tab.isWebInspectorEnabled = false
         entry.tab.isWebInspectorAvailable = false
@@ -1957,6 +2025,9 @@ final class EmbeddedBrowserSession {
     }
 
     func goBack(tabID: UUID) {
+        #if KOLMOGOR_CHATGPT_BROWSER
+        if let tab = humanTab(id: tabID), tab.isChatGPTWorkspace { tab.chatGPTBrowser.view.goBack(); return }
+        #endif
         guard let entry = entries[tabID], entry.view.canGoBack else { return }
         prepareNavigation(entry)
         entry.pendingConversationURL = entry.view.backForwardList.backItem?.url
@@ -2001,6 +2072,9 @@ final class EmbeddedBrowserSession {
     }
 
     func reload(tabID: UUID) {
+        #if KOLMOGOR_CHATGPT_BROWSER
+        if let tab = humanTab(id: tabID), tab.isChatGPTWorkspace { tab.chatGPTBrowser.view.reload(); return }
+        #endif
         guard let entry = entries[tabID], entry.view.url != nil else { return }
         prepareNavigation(entry, replacesDocument: true)
         entry.pendingConversationURL = entry.view.url
@@ -3956,14 +4030,19 @@ final class EmbeddedBrowserSession {
     }
 
     func humanTab(id: UUID) -> EmbeddedBrowserTab? {
-        if entries[id] == nil { return tabs.first { $0.id == id && $0.isDormant } }
+        if entries[id] == nil { return tabs.first { $0.id == id && ($0.isDormant || $0.isChatGPTWorkspace) } }
         guard let entry = entries[id], !entry.isModelOwned else { return nil }
         return entry.tab
     }
 
     /// Dedicated sign-in and OAuth pages remain visible to the person only.
     func browserToolTab(id: UUID) -> EmbeddedBrowserTab? {
-        if entries[id] == nil { return tabs.first { $0.id == id && $0.isDormant && $0.setupProvider == nil && $0.cliSignInRoute == nil && $0.kimiProfileID == nil } }
+        if entries[id] == nil {
+            return tabs.first {
+                $0.id == id && !$0.isChatGPTWorkspace && $0.isDormant && $0.setupProvider == nil
+                    && $0.cliSignInRoute == nil && $0.kimiProfileID == nil
+            }
+        }
         guard let entry = entries[id], entry.isAvailableToBrowserTools else { return nil }
         return entry.tab
     }

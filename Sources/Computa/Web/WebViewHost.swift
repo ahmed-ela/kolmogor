@@ -39,6 +39,13 @@ struct WebWorkspaceView: View {
 
     private func openBrowserAddress() {
         guard launcherAllowed, let id = state.addressableBrowserPage(in: windowTabs) else { return }
+        if state.browserSession.workspaceBrowserTabs.contains(where: { $0.workspaceID == id && $0.isChatGPTWorkspace }) {
+            // A general address always opens in WebKit, never in the signed-in profile.
+            state.workspaceWindows.withWindow(windowTabs) {
+                windowTabs.requestedBrowserAddress = state.newWorkspaceBrowserTab(besideChat: !windowTabs.isBrowserExpanded)
+            }
+            return
+        }
         launcherPresented = false
         if (!state.mixesBrowserTabsInSidebar || windowTabs.isBrowserExpanded) && !windowTabs.showsPrimaryBrowser {
             editingBrowserID = nil

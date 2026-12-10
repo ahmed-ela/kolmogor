@@ -117,6 +117,8 @@ def verify_native_regressions(scratch):
     # SwiftPM exits successfully for an empty filter. Require these regressions to exist in the tested binary.
     required = {
         "ComputaTests.BrowserPasskeyTests/testChecksGrantBeforeTouchingBrowserCredentialManager",
+        "ComputaTests.BrowserPasskeyTests/testChatGPTWorkspaceKeepsRegularTabsAndDoesNotExposeBrowserToolTargets",
+        "ComputaTests.BrowserPasskeyTests/testWorkspaceRestoresOnlyChatGPTKindWithoutURLOrPageContent",
         "ComputaTests.EmbeddedBrowserPaneStateTests/testExternalWebLinksOpenInSelectedHumanTabsOnly",
         "ComputaTests.RemoteAgentSyncTests/testMobileAvatarUpdateSurvivesReconcileAndMobileRemovalDeletesLocalAvatar",
         "ComputaTests.RemoteAgentSyncTests/testRenamedRuntimeThreadResolvesItsOriginalConversationAfterRestart",

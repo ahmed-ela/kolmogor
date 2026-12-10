@@ -254,6 +254,7 @@ struct EmbeddedBrowserPane: View {
 
     private var showsEmptyPage: Bool {
         guard let tab = selectedTab else { return true }
+        if tab.isChatGPTWorkspace { return false }
         return session.webView(for: tab.id) == nil || (tab.url == nil && !tab.isLoading && !tab.isPopup)
     }
 
@@ -312,7 +313,7 @@ struct EmbeddedBrowserPane: View {
             }
         }
         .accessibilityIdentifier("embedded-browser-pane")
-        .focusedSceneValue(\.browserZoomTabID, selectedTab?.id)
+        .focusedSceneValue(\.browserZoomTabID, selectedTab?.isChatGPTWorkspace == true ? nil : selectedTab?.id)
         .focusedSceneValue(\.focusBrowserAddress, focusAddressFromCommand)
         .onAppear { synchronizeAddress() }
         .onChange(of: externalAddressFocusRequest, initial: true) { _, request in
@@ -408,7 +409,27 @@ struct EmbeddedBrowserPane: View {
         }
     }
 
-    private var pageContent: some View {
+    @ViewBuilder private var pageContent: some View {
+        #if KOLMOGOR_CHATGPT_BROWSER
+        if let tab = selectedTab, tab.isChatGPTWorkspace {
+            VStack(spacing: 0) {
+                if usesSidebarTabs && !reservesWindowTitlebar && openTitlebarAddress == nil {
+                    ChatGPTWorkspaceControls(browser: tab.chatGPTBrowser)
+                        .frame(height: tabRowHeight).disabled(isInteractionBlocked)
+                    Divider()
+                }
+                ChatGPTWorkspacePage(browser: tab.chatGPTBrowser, blocked: isInteractionBlocked || tabSearchActive)
+                    .id(tab.id)
+            }
+        } else {
+            webKitPage
+        }
+        #else
+        webKitPage
+        #endif
+    }
+
+    private var webKitPage: some View {
         VStack(spacing: 0) {
 
             if let tab = selectedTab, let provider = tab.setupProvider,
@@ -472,7 +493,12 @@ struct EmbeddedBrowserPane: View {
             }
 
             if let tab = selectedTab, let destination = session.passkeySignIn(for: tab) {
-                BrowserPasskeyNotice(destination: destination)
+                BrowserPasskeyNotice(destination: destination) {
+                    guard !isInteractionBlocked, let workspace, workspace.tabs.selectedPage == tab.workspaceID else { return }
+                    workspace.state.workspaceWindows.withWindow(workspace.tabs) {
+                        workspace.state.openChatGPTWorkspace()
+                    }
+                }
                     .id(tab.documentID)
                     .disabled(isInteractionBlocked)
             }
@@ -1101,7 +1127,19 @@ struct EmbeddedBrowserPane: View {
         }
     }
 
-    private var navigationBar: some View {
+    @ViewBuilder private var navigationBar: some View {
+        #if KOLMOGOR_CHATGPT_BROWSER
+        if let tab = selectedTab, tab.isChatGPTWorkspace {
+            ChatGPTWorkspaceControls(browser: tab.chatGPTBrowser).disabled(isInteractionBlocked)
+        } else {
+            webKitNavigationBar
+        }
+        #else
+        webKitNavigationBar
+        #endif
+    }
+
+    private var webKitNavigationBar: some View {
         HStack(spacing: 9) {
             BrowserHistoryButtons(session: session, selectedTab: selectedTab, scale: BrowserChromeMetrics.topBarScale)
 

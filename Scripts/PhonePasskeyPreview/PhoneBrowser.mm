@@ -162,8 +162,14 @@ private:
 };
 } // namespace
 
+static bool frameworkLoaded = false;
+
 void KPBootstrap() {
-    // Register the AppKit event adapter before SwiftUI creates its application.
+    // Load before AppKit starts concurrent work. Loading Chromium for the
+    // first time during workspace restoration can race its process initializers.
+    // No browsing context or profile is opened until a tab is actually attached.
+    static CefScopedLibraryLoader loader;
+    frameworkLoaded = loader.LoadInMain();
     [KPApplication sharedApplication];
 }
 
@@ -171,10 +177,8 @@ static bool initializeBrowserIfNeeded() {
     // Opening a workspace must never create or lock a Chromium profile.
     static bool attempted = false;
     if (running) return true;
-    if (attempted || ![NSApp isKindOfClass:KPApplication.class]) return false;
+    if (attempted || !frameworkLoaded || ![NSApp isKindOfClass:KPApplication.class]) return false;
     attempted = true;
-    static CefScopedLibraryLoader loader;
-    if (!loader.LoadInMain()) return false;
     NSURL* support = [NSFileManager.defaultManager URLsForDirectory:NSApplicationSupportDirectory
                                                         inDomains:NSUserDomainMask].firstObject;
     NSURL* root = [support URLByAppendingPathComponent:@(kProfile) isDirectory:YES];
@@ -217,14 +221,12 @@ void KPShutdown(void (^completion)(void)) {
 
 - (void)viewDidMoveToWindow {
     [super viewDidMoveToWindow];
+    if (!self.window && _browser && !_closed) _browser->GetHost()->SetFocus(false);
     if (self.window) dispatch_async(dispatch_get_main_queue(), ^{ [self startIfNeeded]; });
 }
 
 - (void)startIfNeeded {
     if (!self.window || _browser || _closed || finish) return;
-#ifdef KP_RELEASE
-    self.window.restorable = NO;
-#endif
     if (!initializeBrowserIfNeeded()) {
         [self showLocation:@"ChatGPT couldn’t start. Quit and reopen Kolmogor to retry." back:NO];
         return;
@@ -249,21 +251,14 @@ void KPShutdown(void (^completion)(void)) {
     NSView* child = CAST_CEF_WINDOW_HANDLE_TO_NSVIEW(_browser->GetHost()->GetWindowHandle());
     child.frame = self.bounds;
     child.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-    if (self.window.isKeyWindow && !self.isHidden) _browser->GetHost()->SetFocus(true);
-    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(windowFocused:)
-        name:NSWindowDidBecomeKeyNotification object:self.window];
-}
-
-- (void)windowFocused:(NSNotification*)notification {
-    if (!_closed && _browser && !self.isHidden) _browser->GetHost()->SetFocus(true);
+    // The workspace may also have an editor or an approval sheet. Let AppKit
+    // restore the key responder instead of forcing focus on every activation.
+    if (self.window.isKeyWindow && !self.isHiddenOrHasHiddenAncestor && !self.window.attachedSheet)
+        _browser->GetHost()->SetFocus(true);
 }
 - (void)viewDidHide {
     [super viewDidHide];
     if (!_closed && _browser) _browser->GetHost()->SetFocus(false);
-}
-- (void)viewDidUnhide {
-    [super viewDidUnhide];
-    if (!_closed && _browser && self.window.isKeyWindow) _browser->GetHost()->SetFocus(true);
 }
 - (void)showLocation:(NSString*)label back:(BOOL)back {
     if (!_closed && self.onLocation) self.onLocation(label, back);
@@ -275,7 +270,6 @@ void KPShutdown(void (^completion)(void)) {
 - (void)closeBrowser {
     if (_closed) return;
     _closed = YES;
-    [NSNotificationCenter.defaultCenter removeObserver:self];
     self.onLocation = nil;
     if (_browser) {
         // Detach just the child view. Closing its top-level NSWindow would also close the workspace.

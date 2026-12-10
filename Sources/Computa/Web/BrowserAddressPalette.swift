@@ -17,6 +17,18 @@ struct BrowserTitlebarAddressControls: View {
     @State private var hovered = false
 
     var body: some View {
+        #if KOLMOGOR_CHATGPT_BROWSER
+        if tab.isChatGPTWorkspace {
+            ChatGPTWorkspaceControls(browser: tab.chatGPTBrowser)
+        } else {
+            webKitControls
+        }
+        #else
+        webKitControls
+        #endif
+    }
+
+    @ViewBuilder private var webKitControls: some View {
         let scale: CGFloat = rowHeight > 36 ? BrowserChromeMetrics.topBarScale : 1
         HStack(spacing: 4) {
             BrowserHistoryButtons(session: session, selectedTab: tab, scale: scale)

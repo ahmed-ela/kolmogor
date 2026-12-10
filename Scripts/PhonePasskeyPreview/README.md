@@ -1,12 +1,14 @@
-# ChatGPT phone passkeys for macOS
+# ChatGPT workspace tab and phone passkeys
 
-The Mac release includes a dedicated ChatGPT window inside Kolmogor. Open **File → Open ChatGPT with Phone Passkey** or choose **Use phone in Kolmogor** on the ChatGPT sign-in notice. Select **Log in**, choose Google and follow the site’s instructions. The window has a separate persistent profile. It does not transfer cookies from WebKit or the preview, and no agent gets a handle to this window. Closing it leaves the workspace running. Use ChatGPT’s own sign-out action to end a session. It uses the Chromium Embedded Framework (CEF) Alloy browser on Apple Silicon. Chromium handles the site's WebAuthn request and can offer a nearby phone or tablet. The app never receives the passkey. This does not grant the Apple web browser public key credential entitlement or enable native iCloud Keychain integration in WKWebView.
+Open **File → Open ChatGPT Tab** (⌥⌘P) or choose **Open ChatGPT tab** on a ChatGPT sign-in notice. Kolmogor opens a tab in the current workspace using the same persistent Chromium profile as the previous phone-passkey window. If you are already signed in, your account and chats should appear there. Otherwise select **Log in** and follow the site’s instructions. For a passkey you can choose a nearby phone or tablet.
+
+The tab keeps its page when you switch tabs. Closing and reopening it or restoring the workspace starts at the ChatGPT home page. Use ChatGPT’s own sign-out action to end the session. Ordinary WebKit tabs and agent accounts stay separate. Kolmogor does not copy cookies or send the tab’s address or content to browser tools. The app never receives the passkey. This does not grant Apple’s browser entitlement for native iCloud Keychain support in WKWebView.
 
 ## Release build
 
-The Mac merge worker verifies a pinned CEF archive, builds the sandboxed helper, tests Chromium’s URL parser and links the adapter only for distribution. The browser loads on demand. A clean job extracts the verified archive into staging, and the release signer signs libraries and helpers before the app. Only renderer and GPU helpers get the JIT entitlement. The app and disk image go through notarization.
+The Mac merge worker verifies a pinned CEF archive, builds the sandboxed helper, tests Chromium’s URL parser and links the adapter only for distribution. The app loads the Chromium framework before AppKit starts other work. It waits until the first ChatGPT tab appears to initialize the browser and open the profile. A clean job extracts the verified archive into staging, and the release signer signs libraries and helpers before the app. Only renderer and GPU helpers get the JIT entitlement. The app and disk image go through notarization.
 
-When updating Chromium, review the official CEF distribution, its security fixes, licensing, helper list and [macOS signing guidance](https://github.com/chromiumembedded/cef/blob/master/docs/code_signing.md). Update the version and SHA-256 in build.sh together. Recheck the URL tests, QR challenge, closing and reopening the window, the Google flow and the signed app before shipping. Treat changes to the nested library list as a review requirement.
+When updating Chromium, review the official CEF distribution, its security fixes, licensing, helper list and [macOS signing guidance](https://github.com/chromiumembedded/cef/blob/master/docs/code_signing.md). Update the version and SHA-256 in build.sh together. Recheck the URL tests, QR challenge, switching, closing and reopening the workspace tab, the Google flow and the signed app before shipping. Treat changes to the nested library list as a review requirement.
 
 ## Isolated test build
 

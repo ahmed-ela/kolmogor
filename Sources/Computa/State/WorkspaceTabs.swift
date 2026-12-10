@@ -88,6 +88,8 @@ struct SavedWorkspace: Codable, Equatable {
         let mobile: Bool
         var title: String? = nil
         var signIn: ProviderSignIn? = nil
+        // Only the tab kind is saved. The phone-passkey profile owns the website state.
+        var chatGPTWorkspace: Bool? = nil
     }
 
     struct Draft: Codable, Equatable {
@@ -500,7 +502,7 @@ final class WorkspaceTabs {
 
     var lastClosedBrowserTab: (page: SavedWorkspace.Page, paneIndex: Int)? {
         for record in recentlyClosed.reversed() where record.spaceID == spaces[toolSpaceIndex].id {
-            if case .browser(let page, let paneIndex) = record.content {
+            if case .browser(let page, let paneIndex) = record.content, page.chatGPTWorkspace != true, page.signIn == nil {
                 return (page, paneIndex)
             }
         }
@@ -840,7 +842,7 @@ extension AppState {
         guard shouldPresentBrowserPane, !approvalGateBlocksInteraction, presentedSheet == nil,
               inBrowserPane || primaryBrowserID != nil,
               let tab = displayedBrowserTab,
-              tab.url != nil, !tab.isLoading else { return nil }
+              tab.url != nil || tab.isChatGPTWorkspace, !tab.isLoading else { return nil }
         return tab.id
     }
 
@@ -948,6 +950,21 @@ extension AppState {
 
     func addressableBrowserPage(in window: WorkspaceTabs) -> UUID? {
         window.showsPrimaryBrowser || window.isBrowserExpanded || (workspaceLayout.allowsBrowserSidePane && window.browserSidePaneOpen) ? window.selectedPage : nil
+    }
+
+    /// A human command is the only way to create this tab. Keep the current
+    /// WebKit page (including any other signed-in account) intact.
+    func openChatGPTWorkspace() {
+        guard !workspaceTabs.isClosed, !approvalGateBlocksInteraction, presentedSheet == nil,
+              !workspaceTabs.isAPIProvidersPresented else { return }
+        do {
+            let page = try browserSession.chatGPTWorkspaceTab(in: windowBrowserTabs)
+            workspaceTabs.requestedBrowserAddress = nil
+            selectWorkspaceTab(.browser(page.workspaceID))
+            saveWorkspace()
+        } catch {
+            presentBrowserTabOpenError(error)
+        }
     }
 
     /// Launch Services delivers links to the scene that should own the new human tab.

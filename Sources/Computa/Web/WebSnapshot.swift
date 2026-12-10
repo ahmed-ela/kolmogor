@@ -138,7 +138,7 @@ struct WebUISnapshot: Codable, Equatable, Sendable {
             WorkspaceBrowserSnapshot(id: $0.workspaceID.uuidString, title: $0.title, host: $0.url?.host,
                                      favicon: $0.favicon, isFaviconLoading: $0.isFaviconLoading, pinIsTemporary: $0.pinIsTemporary,
                                      canGoBack: $0.canGoBack, canGoForward: $0.canGoForward,
-                                     canReload: $0.url != nil, isLoading: $0.isLoading)
+                                     canReload: $0.url != nil || $0.isChatGPTWorkspace, isLoading: $0.isLoading)
         } : []
         primaryBrowserID = state.primaryBrowserID?.uuidString
         isBrowserExpanded = state.workspaceTabs.isBrowserExpanded
