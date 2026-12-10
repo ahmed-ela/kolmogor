@@ -372,7 +372,7 @@ enum ProviderDeviceCode {
                     ? document.getElementById('device-code').textContent : null;
             }
             const response = await fetch('/api/connections/codex/start?profile=' + encodeURIComponent(s.profile),
-                { method: 'POST', mode: 'same-origin', redirect: 'error' });
+                { method: 'POST', mode: 'cors', referrerPolicy: 'same-origin', redirect: 'error' });
             if (!response.ok || !current()) return null;
             const data = await response.json();
             if (data.url !== 'https://auth.openai.com/codex/device' && data.url !== 'https://chatgpt.com/codex/device') return null;
