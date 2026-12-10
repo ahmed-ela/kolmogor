@@ -269,10 +269,9 @@ def release_info(tag, has_remote_tag=True):
 
 
 def main(state, tag):
-    # Keep compiler and packaging scratch alongside the release on the build volume.
-    scratch = state / "tmp"
-    scratch.mkdir(mode=0o700, exist_ok=True)
-    os.environ["TMPDIR"] = str(scratch) + "/"
+    # Inherit launchd's system TMPDIR. SwiftPM executes a new manifest helper
+    # there. A removable volume would prompt separately for each generated binary.
+    # DerivedData, Chromium, archives and package downloads stay under state.
     commit = read("git", "rev-parse", "HEAD")
     if tag != read("bun", "Scripts/version.ts", "alpha-tag"):
         raise RuntimeError("Release tag differs from this checkout")
