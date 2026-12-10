@@ -177,3 +177,23 @@ migration have separate qualification gates.
 Both `https://computa.wtf/appcast.xml` and `https://kolmogor.com/appcast.xml` serve the signed update feed. The Worker recognizes historical Computa disk images and new Kolmogor images. Keep the old domain registered and routed for installed clients. Existing copies update in place through Sparkle and can retain the filename `Computa.app`. The updated bundle displays Kolmogor. New downloads install as `Kolmogor.app`.
 
 The Apple bundle identifier, signing team, Sparkle public key, saved chat and tab keys, Keychain services, provider protocols and private signing-worker directory retain their existing identifiers for upgrade compatibility.
+
+### Website passkeys on macOS
+
+Kolmogor uses WebKit’s own WebAuthn flow in its browser tabs. Passkeys for arbitrary websites require the managed macOS browser entitlement. The organization’s Apple Developer Account Holder can request it for bundle ID `com.ahmedelamin.LocalCodex`, team `MSMG8CJLB3`. [Apple’s eligibility criteria](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.developer.web-browser.public-key-credential) · [Apple request form](https://developer.apple.com/contact/request/macos-browsers-passkeys/)
+
+Before submitting, check **Membership details → Enrolled as** in the signed-in Apple Developer account. The request form can be opened with an individual membership. Apple documents eligibility for the Account Holder of an organization. For a team enrolled as Individual, Apple provides a conversion request and asks for organization details including a D‑U‑N‑S Number. [Membership details](https://developer.apple.com/account/#MembershipDetailsCard) · [Apple’s membership conversion instructions](https://developer.apple.com/help/account/membership/updating-your-account-information/)
+
+The **View → Website Passkeys** command checks the running signature before asking AuthenticationServices for permission. Requests are initiated by the user. WebKit handles registration and authentication. A sign-in notice on supported ChatGPT, OpenAI, and Google routes offers a fresh login in Safari or Chrome. The external session stays in that browser. Kolmogor never forwards an in-flight authorization URL through this action.
+
+Suggested application wording
+
+> Kolmogor is a macOS app with a tabbed web browser built on WKWebView. People can open the new-tab address/search field, enter a website address, follow links, and sign in directly on the site. The browser declares the HTTP and HTTPS URL schemes and opens a requested web address in a visible tab. We request the macOS browser passkeys capability so people can register and sign in to sites they visit using WebKit’s system credential prompt.
+
+After approval, enable the capability on the explicit App ID and issue a Developer ID provisioning profile for the app’s distribution certificate. Keep that file on the signing Mac. Supply its absolute path using `--browser-passkey-profile FILE` on the merge worker’s install command (or on `Scripts/sign-release.ts` for a staged build). The worker uses it on subsequent releases. An expired, mismatched or unavailable configured profile stops signing.
+
+Qualify the first provisioned build before publishing. Check the outer signature and its embedded profile, then use **View → Website Passkeys** and grant permission. Run `node Scripts/qualify-browser-passkeys.cjs` on the same Mac. Open the printed localhost URL in a visible Kolmogor tab. Use **Register** with a disposable credential, then reload and choose **Sign in**. Both operations require user verification. The test server checks the origin, one-time challenge, relying party, user, and signature. The expected result is “Authenticated and verified the signature”. Test cancellation separately. No credential should be returned. The server keeps one public key in memory until exit. Stop it with Control-C, then remove the test passkey from the credential provider.
+
+Repeat on [WebAuthn.io](https://webauthn.io/) to check a third-party HTTPS origin. Record the build, OS, signing status, and outcomes. Neither a Chrome virtual authenticator test nor a profile fixture qualifies the Mac app for release.
+
+Test an existing passkey through an identity-provider redirect. In ChatGPT, use **Add account → Continue with Google**, select the designated test account, then choose **Continue with passkey** on OpenAI’s verification page. Confirm macOS presents its credential sheet, have the account owner authorize it, and verify ChatGPT opens the intended account. Reaching the Google chooser or the website challenge alone does not establish authentication.

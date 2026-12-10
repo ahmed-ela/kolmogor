@@ -218,6 +218,9 @@ struct WorkspaceCommands: Commands {
             .keyboardShortcut("b", modifiers: [.command, .shift])
             .disabled(workspaceUnavailable || tabWorkspace == nil || browserPageCommandsAllowed != true)
 
+            Button("Website Passkeys…") { BrowserPasskeys.showStatus() }
+                .disabled(workspaceUnavailable || browserPageCommandsAllowed != true)
+
             Button("Fill Saved Login…") {
                 guard let tabWorkspace, let window = NSApp.keyWindow else { return }
                 if tabNavigationInBrowserPane,
@@ -424,6 +427,7 @@ private struct WorkspaceScene: View {
     var body: some View {
         if let tabs {
             WebWorkspaceView(state: state, window: tabs)
+                .onOpenURL { state.openExternalWebsite($0, in: tabs) }
                 .preferredColorScheme(state.appearance.colorScheme)
                 .onAppear {
                     state.windowHosting.openScene = { openWindow(id: "workspace", value: $0) }

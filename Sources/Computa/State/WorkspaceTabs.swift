@@ -950,6 +950,12 @@ extension AppState {
         window.showsPrimaryBrowser || window.isBrowserExpanded || (workspaceLayout.allowsBrowserSidePane && window.browserSidePaneOpen) ? window.selectedPage : nil
     }
 
+    /// Launch Services delivers links to the scene that should own the new human tab.
+    func openExternalWebsite(_ url: URL, in window: WorkspaceTabs) {
+        guard EmbeddedBrowserURLPolicy.acceptsExternalWebURL(url) else { return }
+        workspaceWindows.withWindow(window) { _ = newWorkspaceBrowserTab(url: url) }
+    }
+
     @discardableResult
     func newWorkspaceBrowserTab(url: URL = EmbeddedBrowserURLPolicy.newTabURL, besideChat: Bool = false) -> UUID? {
         guard !workspaceTabs.isClosed, !approvalGateBlocksInteraction, presentedSheet == nil else { return nil }

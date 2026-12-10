@@ -471,6 +471,12 @@ struct EmbeddedBrowserPane: View {
                 Divider()
             }
 
+            if let tab = selectedTab, let destination = session.passkeySignIn(for: tab) {
+                BrowserPasskeyNotice(destination: destination)
+                    .id(tab.documentID)
+                    .disabled(isInteractionBlocked)
+            }
+
             if let error = addressError ?? selectedTab?.error ?? (workspacePageID == nil ? session.errorMessage : nil) {
                 HStack(alignment: .top, spacing: 8) {
                     Image(systemName: "exclamationmark.circle")
