@@ -344,8 +344,7 @@ export function accountServer({ origin, accounts, google, broker, admit = () => 
         const requestedProfile = url.searchParams.get('profile');
         let profile;
         if (chat !== null) {
-          const chatProfile = chats.profileForChat(workspace, chat);
-          profile = profiles.profileForProvider(workspace, chatProfile, provider);
+          profile = chats.profileForChat(workspace, chat, provider);
         } else if (requestedProfile !== null) {
           if (!profiles.list(workspace, provider).profiles.some(p => p.id === requestedProfile))
             return fail(404,'Account unavailable for this provider.');
@@ -369,34 +368,43 @@ export function accountServer({ origin, accounts, google, broker, admit = () => 
         if (provider && explicitProfile !== undefined && chatId === undefined)
           profiles.forProvider(workspace,profile,provider);
         const sources = provider ? [provider] : chatProviders;
-        const sourceProfiles = sources.map(source =>
-          chatId !== undefined || explicitProfile !== undefined
-            ? profiles.profileForProvider(workspace, profile, source)
-            : profiles.list(workspace, source).selected,
-        );
-        const catalogs = await Promise.allSettled(
-          sources.map((source, i) => broker.call(profiles.namespace(workspace, sourceProfiles[i]), 'chat-models', source)),
-        );
+        async function readCatalog(source, sourceProfile) {
+          const target = profiles.namespace(workspace, sourceProfile);
+          const catalog = await broker.call(target, 'chat-models', source).catch(() => ({}));
+          const account = typeof catalog?.account === 'string' ? catalog.account.trim() : undefined;
+          const expected = profiles.binding(workspace, sourceProfile)?.email;
+          if (expected && catalog?.models?.length && account?.toLowerCase() !== expected)
+            return { status: 'identity_mismatch', profile: sourceProfile, models: [] };
+          const models = (catalog?.models || []).map(row => ({ ...row, provider: source }));
+          if (account && sourceProfile === primaryProfile) profiles.observePrimary(workspace, source, account);
+          return { profile: sourceProfile, account, plan: catalog?.plan,
+            status: catalog?.status || (models.length ? 'connected' : 'unavailable'), models };
+        }
+        const byProvider = await Promise.all(sources.map(source => {
+          const selected = chatId !== undefined ? chats.profileForChat(workspace, chatId, source)
+            : explicitProfile !== undefined ? profiles.profileForProvider(workspace, profile, source)
+            : profiles.list(workspace, source).selected;
+          return readCatalog(source, selected);
+        }));
         const models = [], providers = {};
-        for (const [i,source] of sources.entries()) {
-          const sourceProfile = sourceProfiles[i];
-          const sourceBinding = profiles.binding(workspace, sourceProfile);
-          const catalog = catalogs[i].value;
-          providers[source] = {
-            status: catalog?.status || (catalog?.models?.length ? 'connected' : 'unavailable'),
-            plan: catalog?.plan,
-            profile: sourceProfile,
-          };
-          const catalogAccount = typeof catalog?.account === 'string' ? catalog.account.trim().toLowerCase() : undefined;
-          if (sourceBinding?.email && catalog?.models?.length && catalogAccount !== sourceBinding.email) {
-            providers[source] = {status:'identity_mismatch', profile: sourceProfile};
-            continue;
-          }
-          if (typeof catalog?.account === 'string') {
-            providers[source].account = catalog.account.trim();
-            if (sourceProfile === primaryProfile) profiles.observePrimary(workspace,source,catalog.account);
-          }
-          for (const row of catalog?.models || []) models.push({...row,provider:source});
+        for (const [i, source] of sources.entries()) {
+          const { models: rows, ...summary } = byProvider[i];
+          models.push(...rows);
+          providers[source] = summary;
+        }
+        let codexAccounts;
+        const codexChoices = profiles.list(workspace, 'codex').profiles;
+        if (chatId !== undefined && sources.includes('codex') && url.searchParams.get('accounts') === '1' && codexChoices.length > 1) {
+          const current = byProvider[sources.indexOf('codex')];
+          codexAccounts = await Promise.all(codexChoices.map(async choice => {
+            const entry = current.profile === choice.id ? current : await readCatalog('codex', choice.id);
+            const target = profiles.namespace(workspace, choice.id);
+            const models = await Promise.all(entry.models.map(async row => {
+              const windows = await readUsage(target, 'codex', row.id, entry.account);
+              return { ...row, remaining: windows.length ? Math.min(...windows.map(w => w.remaining)) : null };
+            }));
+            return { profile: choice.id, account: entry.account || choice.email || choice.label, plan: entry.plan, models };
+          }));
         }
         const choices = profiles.list(workspace,provider).profiles;
         const profilesByProvider = Object.fromEntries(sources.map(source => [source, profiles.list(workspace, source)]));
@@ -407,6 +415,7 @@ export function accountServer({ origin, accounts, google, broker, admit = () => 
           profileLabel:binding?.email ?? choices.find(p=>p.id===profile)?.label,
           profiles:choices,
           profilesByProvider,
+          ...(codexAccounts && { codexAccounts }),
         });
       }
       if (path === '/api/agents' || path.startsWith('/api/agents/'))

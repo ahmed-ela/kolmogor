@@ -14,7 +14,7 @@ export function normalizeQueuePromptText(raw) {
   return trimmed;
 }
 
-export function createQueueItem(rawText, { id, model = null, imageIds = [], images = [] } = {}) {
+export function createQueueItem(rawText, { id, model = null, codexProfile, browserMode, imageIds = [], images = [] } = {}) {
   const validImageIds = Array.isArray(imageIds) ? imageIds.filter((x) => typeof x === 'string' && x.trim()) : [];
   const text = normalizeQueuePromptText(rawText) ?? (validImageIds.length > 0 ? '' : null);
   if (text === null) throw new Error('Enter a message to queue.');
@@ -31,6 +31,7 @@ export function createQueueItem(rawText, { id, model = null, imageIds = [], imag
     error: null,
     deliveryUncertain: false,
     model: typeof model === 'string' && model.trim() ? model.trim() : null,
+    ...(codexProfile && { codexProfile, browserMode }),
     ...(validImageIds.length ? { imageIds: validImageIds } : {}),
     ...(Array.isArray(images) && images.length ? { images } : {}),
   };
@@ -116,6 +117,7 @@ export function sanitizeSyncedQueueForWire(items) {
     status: item.status === 'failed' ? 'failed' : 'queued',
     error: item.error ?? null,
     deliveryUncertain: Boolean(item.deliveryUncertain),
+    ...(item.codexProfile && { codexProfile: item.codexProfile, browserMode: item.browserMode }),
     ...(item.model ? { model: item.model } : {}),
     ...(Array.isArray(item.imageIds) && item.imageIds.length ? { imageIds: item.imageIds } : {}),
   }));

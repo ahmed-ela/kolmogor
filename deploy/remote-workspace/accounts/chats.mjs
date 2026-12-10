@@ -156,8 +156,8 @@ export class WorkspaceChats {
     });
     for (const [table, columns] of [
       ['workspace_prompt_queue', [['browser_profile', 'TEXT'], ['primary_google_email', 'TEXT'], ['effective_profile', 'TEXT'], ['image_ids_json', 'TEXT']]],
-      ['workspace_chats', [['model', 'TEXT'], ['thread_provider', 'TEXT'], ['thread_profile', 'TEXT'], ['profile', 'TEXT'], ['browser_profile', 'TEXT'], ['source_owner', 'TEXT'], ['source_thread', 'TEXT'], ['source_updated', 'REAL'], ['native_tool_thread', 'INTEGER NOT NULL DEFAULT 0']]],
-      ['workspace_turns', [['requested_model', 'TEXT'], ['model', 'TEXT'], ['provider_email', 'TEXT'], ['browser_profile', 'TEXT'], ['source', "TEXT NOT NULL DEFAULT 'server'"], ['updated_at', 'INTEGER NOT NULL DEFAULT 0'], ['started_at', 'INTEGER'], ['worked_for_seconds', 'REAL'], ['activity_json', 'TEXT']]],
+      ['workspace_chats', [['codex_profile', 'TEXT'], ['browser_mode', 'TEXT'], ['model', 'TEXT'], ['thread_provider', 'TEXT'], ['thread_profile', 'TEXT'], ['profile', 'TEXT'], ['browser_profile', 'TEXT'], ['source_owner', 'TEXT'], ['source_thread', 'TEXT'], ['source_updated', 'REAL'], ['native_tool_thread', 'INTEGER NOT NULL DEFAULT 0']]],
+      ['workspace_turns', [['effective_profile', 'TEXT'], ['requested_model', 'TEXT'], ['model', 'TEXT'], ['provider_email', 'TEXT'], ['browser_profile', 'TEXT'], ['source', "TEXT NOT NULL DEFAULT 'server'"], ['updated_at', 'INTEGER NOT NULL DEFAULT 0'], ['started_at', 'INTEGER'], ['worked_for_seconds', 'REAL'], ['activity_json', 'TEXT']]],
     ]) {
       const existing = new Set(db.prepare(`PRAGMA table_info(${table})`).all().map((row) => row.name));
       for (const [column, type] of columns)
@@ -205,8 +205,11 @@ export class WorkspaceChats {
       );
       CREATE INDEX IF NOT EXISTS chat_queue_order ON workspace_queued_prompts(owner, chat, position);
     `);
-    if (!db.prepare('PRAGMA table_info(workspace_queued_prompts)').all().some(c => c.name === 'image_ids_json'))
-      db.exec('ALTER TABLE workspace_queued_prompts ADD COLUMN image_ids_json TEXT');
+    const queuedColumns = new Set(db.prepare('PRAGMA table_info(workspace_queued_prompts)').all().map(c => c.name));
+    for (const column of ['image_ids_json', 'codex_profile', 'browser_mode']) {
+      if (!queuedColumns.has(column))
+        db.exec(`ALTER TABLE workspace_queued_prompts ADD COLUMN ${column} TEXT`);
+    }
     db.exec(`BEGIN IMMEDIATE;
       UPDATE workspace_chats SET queue_held=1 WHERE id IN (
         SELECT q.chat FROM workspace_prompt_queue q JOIN workspace_turns t
@@ -394,7 +397,7 @@ export class WorkspaceChats {
       .get(owner, chat);
     const items = this.db
       .prepare(
-        'SELECT id, text, status, error, delivery_uncertain AS deliveryUncertain, model, image_ids_json AS imageIdsJson FROM workspace_queued_prompts WHERE owner=? AND chat=? ORDER BY position ASC',
+        'SELECT id, text, status, error, delivery_uncertain AS deliveryUncertain, model, codex_profile AS codexProfile, browser_mode AS browserMode, image_ids_json AS imageIdsJson FROM workspace_queued_prompts WHERE owner=? AND chat=? ORDER BY position ASC',
       )
       .all(owner, chat)
       .map((row) => {
@@ -413,6 +416,7 @@ export class WorkspaceChats {
           error: row.error ?? null,
           deliveryUncertain: Boolean(row.deliveryUncertain),
           model: row.model ?? null,
+          ...(row.codexProfile && { codexProfile: row.codexProfile, browserMode: row.browserMode }),
           ...(imageIds.length ? { imageIds, images } : {}),
         };
       });
@@ -429,7 +433,7 @@ export class WorkspaceChats {
       .all(owner);
     const rows = this.db
       .prepare(
-        'SELECT chat, id, text, status, error, delivery_uncertain AS deliveryUncertain, model, image_ids_json AS imageIdsJson FROM workspace_queued_prompts WHERE owner=? ORDER BY chat ASC, position ASC',
+        'SELECT chat, id, text, status, error, delivery_uncertain AS deliveryUncertain, model, codex_profile AS codexProfile, browser_mode AS browserMode, image_ids_json AS imageIdsJson FROM workspace_queued_prompts WHERE owner=? ORDER BY chat ASC, position ASC',
       )
       .all(owner);
     const queues = {};
@@ -459,6 +463,7 @@ export class WorkspaceChats {
         error: row.error ?? null,
         deliveryUncertain: Boolean(row.deliveryUncertain),
         model: row.model ?? null,
+        ...(row.codexProfile && { codexProfile: row.codexProfile, browserMode: row.browserMode }),
         ...(imageIds.length ? { imageIds, images } : {}),
       });
     }
@@ -499,6 +504,7 @@ export class WorkspaceChats {
     if (updatedAtMs === null) throw new ChatError(400, 'Invalid queue timestamp.');
 
     const seen = new Set();
+    const savedRoute = this.db.prepare('SELECT codex_profile,browser_mode,model FROM workspace_queued_prompts WHERE owner=? AND chat=? AND id=?');
     const items = payload.items.map((raw) => {
       if (!raw || typeof raw !== 'object' || Array.isArray(raw))
         throw new ChatError(400, 'Invalid queued prompt.');
@@ -527,7 +533,15 @@ export class WorkspaceChats {
           throw new ChatError(400, 'Invalid queued prompt model.');
         model = raw.model;
       }
+      // Older sync clients round-trip existing item IDs without account fields.
+      const prior = raw.codexProfile === undefined ? savedRoute.get(owner, chat, raw.id) : null;
+      const codexProfile = raw.codexProfile ?? (prior?.model === model ? prior.codex_profile : null);
+      if (codexProfile != null) this.validateCodexProfile(owner, codexProfile, model);
+      if (raw.browserMode != null && !['model','primary'].includes(raw.browserMode))
+        throw new ChatError(400, 'Invalid browser choice.');
       return {
+        codexProfile,
+        browserMode: raw.browserMode ?? prior?.browser_mode ?? null,
         id: raw.id,
         text,
         status,
@@ -562,7 +576,7 @@ export class WorkspaceChats {
       this.db.prepare('DELETE FROM workspace_queued_prompts WHERE owner=? AND chat=?').run(owner, chat);
       const checkImg = this.db.prepare('SELECT 1 FROM workspace_images WHERE owner=? AND id=?');
       const insert = this.db.prepare(
-        'INSERT INTO workspace_queued_prompts(id,owner,chat,position,text,status,error,delivery_uncertain,model,image_ids_json) VALUES(?,?,?,?,?,?,?,?,?,?)',
+        'INSERT INTO workspace_queued_prompts(id,owner,chat,position,text,status,error,delivery_uncertain,model,codex_profile,browser_mode,image_ids_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
       );
       for (const [position, item] of items.entries()) {
         for (const imgId of item.imageIds) {
@@ -578,6 +592,8 @@ export class WorkspaceChats {
           item.error,
           item.deliveryUncertain,
           item.model,
+          item.codexProfile,
+          item.browserMode,
           item.imageIds.length ? JSON.stringify(item.imageIds) : null,
         );
       }
@@ -725,9 +741,19 @@ export class WorkspaceChats {
     }
   }
 
-  profileForChat(owner, id) {
-    const row = this.db.prepare('SELECT profile FROM workspace_chats WHERE owner=? AND id=?').get(owner,id);
+  validateCodexProfile(owner, profile, model) {
+    if (profile === undefined) return;
+    if (typeof model !== 'string' || !modelID.test(model) || providerOf(model) !== 'codex')
+      throw new ChatError(400, 'Choose an OpenAI model for this account.');
+    if (!this.profiles.list(owner, 'codex').profiles.some(p => p.id === profile))
+      throw new ChatError(404, 'OpenAI account unavailable.');
+  }
+
+  profileForChat(owner, id, provider) {
+    const row = this.db.prepare('SELECT profile,codex_profile FROM workspace_chats WHERE owner=? AND id=?').get(owner,id);
     if (!row) throw new ChatError(404, 'Chat not found.');
+    if (provider) return this.profiles.profileForProvider(owner,
+      (provider === 'codex' && row.codex_profile) || row.profile || primaryProfile, provider);
     return row.profile ?? primaryProfile;
   }
 
@@ -739,22 +765,22 @@ export class WorkspaceChats {
     return turn.profile;
   }
 
-  confirmedEmail(owner,id,provider) {
+  confirmedEmail(owner,id,provider,profile) {
     return this.db.prepare(`SELECT provider_email FROM workspace_turns
-          WHERE owner=? AND chat=? AND provider_email IS NOT NULL AND
+          WHERE owner=? AND chat=? AND (effective_profile IS NULL OR effective_profile=?) AND provider_email IS NOT NULL AND
           CASE WHEN model LIKE 'claude/%' THEN 'claude' WHEN model LIKE 'gemini/%' THEN 'gemini' ELSE 'codex' END = ?
-          ORDER BY seq DESC LIMIT 1`).get(owner,id,provider)?.provider_email?.trim().toLowerCase();
+          ORDER BY seq DESC LIMIT 1`).get(owner,id,profile,provider)?.provider_email?.trim().toLowerCase();
   }
 
   read(owner, id, before) {
     const chat = this.db
-      .prepare(`SELECT id,title,model,queue_held AS queueHeld, CASE WHEN browser_profile='primary' AND profile<>'primary'
-         THEN 'primary' ELSE 'model' END AS browserMode FROM workspace_chats WHERE owner=? AND id=?`)
+      .prepare(`SELECT id,title,model,queue_held AS queueHeld, COALESCE(browser_mode,CASE WHEN browser_profile='primary' AND profile<>'primary'
+         THEN 'primary' ELSE 'model' END) AS browserMode FROM workspace_chats WHERE owner=? AND id=?`)
       .get(owner, id);
     if (!chat) throw new ChatError(404, 'Chat not found.');
     const rows = this.db
       .prepare(
-        "SELECT seq,request,prompt,reply,CASE WHEN state='interrupted' AND pause_requested=1 AND error IS NULL THEN 'paused' ELSE state END AS state,pause_requested AS pauseRequested,error,requested_model AS requestedModel,model,source,updated_at AS updatedAt,started_at AS startedAt,worked_for_seconds AS workedForSeconds,activity_json AS activityJson FROM workspace_turns WHERE owner=? AND chat=? AND seq<? ORDER BY seq DESC LIMIT ?",
+        "SELECT seq,request,prompt,reply,CASE WHEN state='interrupted' AND pause_requested=1 AND error IS NULL THEN 'paused' ELSE state END AS state,pause_requested AS pauseRequested,error,requested_model AS requestedModel,model,provider_email AS providerEmail,source,updated_at AS updatedAt,started_at AS startedAt,worked_for_seconds AS workedForSeconds,activity_json AS activityJson FROM workspace_turns WHERE owner=? AND chat=? AND seq<? ORDER BY seq DESC LIMIT ?",
       )
       .all(owner, id, before, pageSize + 1);
     const turns = rows.slice(0, pageSize).reverse();
@@ -794,6 +820,8 @@ export class WorkspaceChats {
     prompt = normalizedPrompt;
     if (model !== undefined && (typeof model !== 'string' || !modelID.test(model)))
       throw new ChatError(400, 'Choose a valid model.');
+    const codexProfile = meta?.codexProfile;
+    this.validateCodexProfile(owner, codexProfile, model);
     const old = this.db.prepare(`
       SELECT t.chat,t.request,t.fingerprint,c.profile,t.browser_profile FROM (
         SELECT owner,chat,request,fingerprint,browser_profile FROM workspace_turns WHERE owner=? AND request=?
@@ -810,10 +838,11 @@ export class WorkspaceChats {
     const savedBrowser = old ? old.browser_profile : target && this.db.prepare(
       'SELECT browser_profile FROM workspace_chats WHERE owner=? AND id=?').get(owner,target)?.browser_profile;
     const browserProfile = browserMode === 'primary' ? primaryProfile :
-      browserMode === 'model' ? account : savedBrowser ?? account;
+      browserMode === 'model' ? (codexProfile ?? account) : savedBrowser ?? account;
     const payload = model === undefined ? [target, prompt] : [target, prompt, model];
     if (account !== primaryProfile) payload.push({profile:account});
     if (browserProfile !== account) payload.push({browserProfile});
+    if (codexProfile !== undefined) payload.push({codexProfile});
     if (imageIds.length) payload.push({imageIds});
     const fingerprint = createHash('sha256').update(JSON.stringify(payload)).digest('hex');
     if (old) {
@@ -877,10 +906,11 @@ export class WorkspaceChats {
           }
         }
       }
-      effectiveProfile = this.profiles.profileForProvider(owner, chat.profile ?? primaryProfile, provider);
+      effectiveProfile = codexProfile ?? this.profileForChat(owner, chat.id, provider);
       this.profiles.forProvider(owner, effectiveProfile, provider);
       const binding = this.profiles.binding(owner, effectiveProfile);
       if (binding) expectedEmail = binding.email;
+      else if (codexProfile === primaryProfile) expectedEmail = this.profiles.primaryEmail(owner, provider);
       if (imageIds.length) {
         const attach = this.db.prepare('UPDATE workspace_images SET chat=?, request=?, position=? WHERE owner=? AND id=? AND (request IS NULL OR request=?)');
         for (const [position, imgId] of imageIds.entries()) {
@@ -891,8 +921,9 @@ export class WorkspaceChats {
       this.db.prepare(`INSERT INTO workspace_prompt_queue(owner,chat,request,fingerprint,prompt,model,expected_email,browser_profile,primary_google_email,effective_profile,image_ids_json)
         VALUES(?,?,?,?,?,?,?,?,?,?,?)`).run(owner,chat.id,request,fingerprint,prompt,model ?? null,expectedEmail ?? null,
           browserProfile,browserProfile === primaryProfile ? primaryGoogleEmail ?? null : null,effectiveProfile,imageIds.length ? JSON.stringify(imageIds) : null);
-      this.db.prepare(`UPDATE workspace_chats SET updated=(SELECT max(updated)+1 FROM workspace_chats WHERE owner=?),browser_profile=?
-        WHERE owner=? AND id=?`).run(owner,browserProfile,owner,chat.id);
+      this.db.prepare(`UPDATE workspace_chats SET updated=(SELECT max(updated)+1 FROM workspace_chats WHERE owner=?),
+        browser_profile=?,browser_mode=COALESCE(?,browser_mode),codex_profile=COALESCE(codex_profile,?)
+        WHERE owner=? AND id=?`).run(owner,browserProfile,browserMode ?? null,codexProfile ?? null,owner,chat.id);
       this.db.exec('COMMIT');
     } catch (error) {
       this.db.exec('ROLLBACK');
@@ -956,8 +987,8 @@ export class WorkspaceChats {
       let turnSeq = null;
       this.db.exec('BEGIN IMMEDIATE');
       try {
-        const info = this.db.prepare(`INSERT INTO workspace_turns(owner,chat,request,fingerprint,prompt,requested_model,browser_profile,state,started_at,updated_at)
-          VALUES(?,?,?,?,?,?,?,'working',?,?)`).run(owner,next.id,next.request,next.fingerprint,next.prompt,next.model,browserProfile,startedAt,startedAt);
+        const info = this.db.prepare(`INSERT INTO workspace_turns(owner,chat,request,fingerprint,prompt,requested_model,browser_profile,effective_profile,state,started_at,updated_at)
+          VALUES(?,?,?,?,?,?,?,?,'working',?,?)`).run(owner,next.id,next.request,next.fingerprint,next.prompt,next.model,browserProfile,next.effective_profile,startedAt,startedAt);
         turnSeq = Number(info.lastInsertRowid);
         this.db.prepare('DELETE FROM workspace_prompt_queue WHERE position=?').run(next.position);
         this.db.exec('COMMIT');
@@ -1032,7 +1063,7 @@ export class WorkspaceChats {
     const effectiveProfile = chat.effective_profile ?? this.profiles.profileForProvider(owner, chat.profile ?? primaryProfile, provider);
     const binding = this.profiles.binding(owner, effectiveProfile);
     const prevConfirmed = !binding && (provider === 'codex' || provider === 'claude')
-      ? this.confirmedEmail(owner, chat.id, provider)
+      ? this.confirmedEmail(owner, chat.id, provider, effectiveProfile)
       : undefined;
     const currentPrimary = !binding && effectiveProfile === primaryProfile && (provider === 'codex' || provider === 'claude')
       ? this.profiles.primaryEmail(owner, provider)
@@ -1294,7 +1325,7 @@ export class WorkspaceChats {
       action_stopped: result?.explanation,
       identity_mismatch: 'The signed-in provider account differs from the selected email. Open Settings → AI provider accounts and reconnect the correct account.',
       disconnected: 'Connect ' + (provider === 'gemini' ? 'Antigravity' : provider === 'claude' ? 'Claude' : 'Codex') + ' in this workspace and send again.',
-      usage_limit: 'This OpenAI account reached its Codex usage limit. Try again after it resets, or start a chat with another account.',
+      usage_limit: 'This OpenAI account reached its Codex usage limit. Choose another OpenAI account in the model picker or try again after it resets.',
       rate_limited: 'The provider is rate-limiting requests. Wait a little before trying again.',
       context_limit: 'This conversation exceeds the model’s context limit. Start a new chat with a shorter request.',
       session_budget: 'This session has reached its budget. Start a new chat to continue.',

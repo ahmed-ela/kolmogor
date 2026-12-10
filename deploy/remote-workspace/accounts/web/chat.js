@@ -139,6 +139,8 @@ export function openChats(account) {
   let savedBrowserMode = 'model';
   const drafts = new Map();
   const choices = new Map();
+  const accountChoices = new Map();
+  let codexAccounts = [], catalogUpdatedAt = 0;
   const picker = $('chat-model');
   const profilePicker = $('chat-profile'), providerPicker = $('chat-provider');
   let modelRequest = 0, draftProfile, catalogProfile, loadedModelsKey = null;
@@ -170,7 +172,17 @@ export function openChats(account) {
     });
   }
 
-  function activeModelProfile(model = picker.value) {
+  function selectedModel() {
+    const option = picker.selectedOptions[0];
+    return option?.dataset.model ?? option?.value ?? '';
+  }
+
+  function pickedCodexProfile() {
+    return picker.selectedOptions[0]?.dataset.profile;
+  }
+
+  function activeModelProfile(model = selectedModel()) {
+    if (model === selectedModel() && pickedCodexProfile()) return pickedCodexProfile();
     const provider = inferModelProvider(model);
     if (provider && providers[provider]?.profile) return providers[provider].profile;
     return catalogProfile;
@@ -180,12 +192,12 @@ export function openChats(account) {
     const isEmptyDraft = isEmptyDraftState();
     const activeProvider = isEmptyDraft
       ? providerPicker.value
-      : inferModelProvider(picker.value) || providerPicker.value;
+      : inferModelProvider(selectedModel()) || providerPicker.value;
     const providerGroup = profilesByProvider[activeProvider];
     const providerChoices = providerGroup?.profiles ?? lastProfiles;
     const activeProfile =
-      providers[activeProvider]?.profile || providerGroup?.selected || catalogProfile || 'primary';
-    const actual = providers[activeProvider]?.account;
+      pickedCodexProfile() || providers[activeProvider]?.profile || providerGroup?.selected || catalogProfile || 'primary';
+    const actual = codexAccounts.find(a => a.profile === pickedCodexProfile())?.account ?? providers[activeProvider]?.account;
     profilePicker.replaceChildren(
       ...providerChoices.map(
         (p) =>
@@ -222,7 +234,37 @@ export function openChats(account) {
     const defaultChoice = fallbackPool.find((m) => m.isDefault)?.id || fallbackPool[0]?.id || '';
     const choice = resolvedChoice || (!explicitChoice ? defaultChoice : '');
     const options = [];
+    let optionValue = choice;
     for (const [k, label] of [['codex', 'Codex'], ['gemini', 'Gemini'], ['claude', 'Claude']]) {
+      if (k === 'codex' && codexAccounts.length) {
+        const candidates = [];
+        for (const { account, plan, profile, models } of codexAccounts) {
+          if (!models.length) continue;
+          const group = document.createElement('optgroup');
+          group.label = [account, plan?.toUpperCase()].filter(Boolean).join(' · ');
+          for (const model of models) {
+            const balance = model.remaining == null ? 'usage unknown' : model.remaining + '% left';
+            const option = new Option(model.name + ' · ' + balance, profile + ':' + model.id);
+            option.dataset.model = model.id;
+            option.dataset.profile = profile;
+            option.disabled = model.remaining === 0;
+            group.append(option);
+            if (model.id === choice && !option.disabled)
+              candidates.push({ value: option.value, profile, remaining: model.remaining });
+          }
+          options.push(group);
+        }
+        if (catalog.some(m => m.id === choice && m.provider === k)) {
+          const preferred = accountChoices.get(scopeKey) ?? providers.codex?.profile;
+          const available = candidates.filter(c => c.remaining > 0);
+          const pool = available.length ? available : candidates;
+          const picked = pool.find(c => c.profile === preferred)
+            ?? pool.sort((a, b) => (b.remaining ?? -1) - (a.remaining ?? -1))[0];
+          optionValue = picked?.value ?? '';
+          if (!picked) options.unshift(new Option(choice + ' · no usage left', ''));
+        }
+        continue;
+      }
       const models = catalog.filter((row) => row.provider === k);
       if (!models.length) continue;
       const group = document.createElement('optgroup');
@@ -235,12 +277,12 @@ export function openChats(account) {
     else if (explicitChoice && !resolvedChoice)
       options.unshift(new Option(explicitChoice + ' (unavailable)', ''));
     picker.replaceChildren(...options);
-    picker.value = choice && catalog.some((m) => m.id === choice) ? choice : '';
+    picker.value = optionValue || '';
     renderAccountControls();
     controls();
   }
 
-  async function loadModels() {
+  async function loadModels({ refreshOnly = false } = {}) {
     const current = ++modelRequest;
     const agentId = selectedAgentId;
     const chat = selectedChatId;
@@ -252,16 +294,30 @@ export function openChats(account) {
     const query = new URLSearchParams(
       chat && !isEmptyDraft ? { chat } : draftProfile ? { profile: draftProfile } : {},
     );
+    if (phone && chat && !isEmptyDraft && !viewingArchived) query.set('accounts', '1');
     loadedModelsKey = chat && !isEmptyDraft ? 'chat:' + chat : 'draft:' + (draftProfile || 'auto');
-    catalog = [];
-    catalogProfile = undefined;
-    catalogError = '';
-    renderPicker();
+    if (!refreshOnly) {
+      catalog = [];
+      codexAccounts = [];
+      catalogProfile = undefined;
+      catalogError = '';
+      renderPicker();
+    }
     try {
       const result = await api('/models' + (query.size ? '?' + query : ''));
       if (current !== modelRequest || selectedAgentId !== agentId || selectedChatId !== chat) return;
+      catalogUpdatedAt = Date.now();
+      catalogError = '';
       catalogProfile = result.profile;
       catalog = result.models || [];
+      codexAccounts = result.codexAccounts || [];
+      const knownModels = new Set(catalog.map(m => m.id));
+      for (const account of codexAccounts) {
+        for (const model of account.models) {
+          if (!knownModels.has(model.id)) catalog.push(model);
+          knownModels.add(model.id);
+        }
+      }
       providers = result.providers || {};
       profilesByProvider = result.profilesByProvider || {};
       lastProfiles = result.profiles ?? [];
@@ -282,13 +338,13 @@ export function openChats(account) {
         catalogError = 'Some models are unavailable';
     } catch {
       if (current !== modelRequest || selectedAgentId !== agentId) return;
-      loadedModelsKey = null;
+      if (!refreshOnly) loadedModelsKey = null;
       catalogError = 'Models unavailable';
     }
     renderPicker();
   }
 
-  function syncAgentModelChoice(nextModel, targetAgentId, targetChatId) {
+  function syncAgentModelChoice(nextModel, targetAgentId, targetChatId, codexProfile) {
     if (!targetAgentId || viewingArchived || !nextModel) return;
     const existingAgent = agentsMap.get(targetAgentId);
     if (existingAgent) {
@@ -301,6 +357,7 @@ export function openChats(account) {
       method: 'PATCH',
       data: {
         model: nextModel,
+        ...(codexProfile && { codexProfile }),
         ...(targetChatId ? { chatId: targetChatId } : {}),
       },
     })
@@ -343,11 +400,13 @@ export function openChats(account) {
     void loadModels();
   };
   picker.onchange = () => {
-    const nextModel = picker.value;
+    const nextModel = selectedModel();
     const targetAgentId = selectedAgentId;
     const targetChatId = selectedChatId;
     const scopeKey = targetChatId || targetAgentId || '';
     if (scopeKey) choices.set(scopeKey, nextModel);
+    const codexProfile = pickedCodexProfile();
+    if (scopeKey && codexProfile) accountChoices.set(scopeKey, codexProfile);
     if (nextModel) storedModel = nextModel;
     const nextProvider = inferModelProvider(nextModel);
     let needsReload = false;
@@ -362,10 +421,15 @@ export function openChats(account) {
     }
     renderAccountControls();
     controls();
-    syncAgentModelChoice(nextModel, targetAgentId, targetChatId);
+    syncAgentModelChoice(nextModel, targetAgentId, targetChatId, codexProfile);
     if (needsReload) void loadModels();
   };
-  $('retry-models').onclick = loadModels;
+  function refreshAccountBalances() {
+    if (document.hidden || !codexAccounts.length || Date.now() - catalogUpdatedAt < 60_000) return;
+    catalogUpdatedAt = Date.now();
+    void loadModels({ refreshOnly: true });
+  }
+  $('retry-models').onclick = () => loadModels();
 
   const input = $('chat-input');
   const scroller = $('conversation');
@@ -464,8 +528,8 @@ export function openChats(account) {
     $('workspace').toggleAttribute('data-thread', visible);
     $('destinations').hidden = visible;
     picker.hidden = !visible || viewingArchived;
-    const effectiveProfile = activeModelProfile(picker.value);
-    usage?.select(isEmptyDraftState() ? '' : selectedChatId, effectiveProfile, picker.value, picker.selectedOptions[0]?.text);
+    const effectiveProfile = activeModelProfile(selectedModel());
+    usage?.select(isEmptyDraftState() || pickedCodexProfile() ? '' : selectedChatId, effectiveProfile, selectedModel(), picker.selectedOptions[0]?.text);
     $('browser-profile-choice').hidden = !visible || viewingArchived || !effectiveProfile || effectiveProfile === 'primary';
     browserPicker.value = browserChoices.get(selectedChatId || selectedAgentId) ?? savedBrowserMode;
     browserPicker.disabled = !historyReady || sending || Boolean(retry && retry.prompt === input.value);
@@ -497,8 +561,8 @@ export function openChats(account) {
     sendButton.disabled = canPause
       ? pauseRequested || pausePosting === workingRequest
       : willQueueToSynced
-        ? sending || uploadingImages || queueBusy || dictating || !hasContent || viewingArchived
-        : sending || uploadingImages || queueBusy || dictating || !historyReady || !picker.value || !hasContent || viewingArchived;
+        ? sending || uploadingImages || queueBusy || dictating || !selectedModel() || !hasContent || viewingArchived
+        : sending || uploadingImages || queueBusy || dictating || !historyReady || !selectedModel() || !hasContent || viewingArchived;
     if (attachButton) {
       attachButton.disabled = sending || viewingArchived || pendingImages.length >= MAX_CHAT_IMAGES;
     }
@@ -1258,6 +1322,7 @@ export function openChats(account) {
     draftProviderTouched = false;
     loadedModelsKey = null;
     catalog = [];
+    codexAccounts = [];
     providers = {};
     profilesByProvider = {};
     lastProfiles = [];
@@ -1522,7 +1587,7 @@ export function openChats(account) {
     }
     const targetAgentId = selectedAgentId;
     const targetChatId = selectedChatId;
-    const modelToUse = item.model || picker.value || undefined;
+    const modelToUse = item.model || selectedModel() || undefined;
     if (!modelToUse) {
       $('chat-status').textContent = 'Select a model before sending this queued message.';
       return;
@@ -1534,14 +1599,16 @@ export function openChats(account) {
     $('chat-status').textContent = 'Sending queued message…';
     try {
       const isEmptyDraft = isEmptyDraftState();
-      const targetProfile = activeModelProfile(modelToUse);
+      const codexProfile = item.codexProfile ?? (!item.model || item.model === selectedModel() ? pickedCodexProfile() : undefined);
+      const targetProfile = codexProfile ?? activeModelProfile(modelToUse);
       const payload = {
         prompt: item.text ?? '',
         ...(Array.isArray(item.imageIds) && item.imageIds.length ? { imageIds: item.imageIds } : {}),
         queue: true,
         model: modelToUse,
+        ...(codexProfile && { codexProfile }),
         ...(isEmptyDraft && targetProfile ? { profile: targetProfile } : {}),
-        browserMode: !targetProfile || targetProfile === 'primary' ? 'model' : browserPicker.value,
+        browserMode: item.browserMode ?? (!targetProfile || targetProfile === 'primary' ? 'model' : browserPicker.value),
         request: crypto.randomUUID(),
         source: phone ? 'phone' : 'server',
       };
@@ -1780,7 +1847,7 @@ export function openChats(account) {
         sendBtn.type = 'button';
         sendBtn.className = 'btn queue-mini-btn';
         sendBtn.dataset.variant = 'outline';
-        sendBtn.disabled = queueBusy || sending || (!item.model && !picker.value);
+        sendBtn.disabled = queueBusy || sending || (!item.model && !selectedModel());
         sendBtn.setAttribute('aria-label', 'Send queued message now');
         sendBtn.append(icon('play'), document.createTextNode('Send'));
         sendBtn.onclick = () => void sendQueuedMessageNow(item);
@@ -2243,10 +2310,10 @@ export function openChats(account) {
       if (!older) savedBrowserMode = page.browserMode ?? 'model';
       const latestTurn = incoming.at(-1);
       const currentModel =
-        syncedQueue.items.at(-1)?.model ||
-        queue.at(-1)?.model ||
         page.model ||
         res.agent?.model ||
+        syncedQueue.items.at(-1)?.model ||
+        queue.at(-1)?.model ||
         (!older && latestTurn?.state === 'working' ? latestTurn.requestedModel : null);
       if (!historyReady || (!older && storedModel !== currentModel)) {
         storedModel = currentModel;
@@ -2725,7 +2792,9 @@ export function openChats(account) {
     if (queueToSynced) {
       try {
         const nextItems = appendQueueItem(syncedQueue.items, prompt, {
-          model: picker.value || null,
+          model: selectedModel() || null,
+          codexProfile: pickedCodexProfile(),
+          browserMode: browserPicker.value,
           imageIds,
           images: attached.map(({ id, url, filename, mimeType }) => ({ id, url, filename, mimeType })),
         });
@@ -2751,13 +2820,14 @@ export function openChats(account) {
     const retryKey = JSON.stringify([prompt, imageIds]);
     if (!retry || retry._key !== retryKey) {
       const isEmptyDraft = isEmptyDraftState();
-      const targetProfile = activeModelProfile(picker.value);
+      const targetProfile = activeModelProfile(selectedModel());
       retry = {
         _key: retryKey,
         prompt,
         ...(imageIds.length ? { imageIds } : {}),
         queue: true,
-        model: picker.value,
+        model: selectedModel(),
+        ...(pickedCodexProfile() && { codexProfile: pickedCodexProfile() }),
         ...(isEmptyDraft && targetProfile ? { profile: targetProfile } : {}),
         browserMode: !targetProfile || targetProfile === 'primary' ? 'model' : browserPicker.value,
         request: crypto.randomUUID(),
@@ -2831,6 +2901,7 @@ export function openChats(account) {
   connectAgentSync();
 
   async function poll() {
+    refreshAccountBalances();
     void usage?.refresh();
     if (!document.hidden && (!syncSource || syncSource.readyState !== EventSource.OPEN) && source?.readyState !== EventSource.OPEN) {
       await refresh();
@@ -2849,6 +2920,7 @@ export function openChats(account) {
       closeAgentSync();
       syncActivityTicker();
     } else {
+      refreshAccountBalances();
       void usage?.refresh();
       connectAgentSync();
       void refresh();

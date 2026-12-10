@@ -7,6 +7,7 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Accounts, workspaceFor } from '../identity.mjs';
 import { accountServer } from '../server.mjs';
+import { ConnectionProfiles } from '../profiles.mjs';
 
 const origin = 'https://accounts.example.invalid';
 const host = new URL(origin).host;
@@ -453,4 +454,74 @@ test('primary account switch and mixed-case emails avoid false identity_mismatch
   const pinnedPage = await waitForSettled(alice, pinnedAgent.id, pinnedAgent.activeChatId);
   assert.equal(pinnedPage.turns[0].state, 'failed');
   assert.match(pinnedPage.turns[0].error, /differs from the selected email/i);
+});
+
+test('a legacy Free conversation can select either owned Pro account and keep its transcript and queued account', async t => {
+  const owner = workspaceFor('legacy');
+  const astra = 'gpt-6.2-astra', luna = 'gpt-6-luna';
+  const identities = new Map([[owner, 'free@example.com']]);
+  const calls = [];
+  const { request, signIn, waitForSettled, accounts } = await startFixture(t, {
+    async onCall(ns, action, provider) {
+      const account = identities.get(ns);
+      if (provider !== 'codex') return {};
+      if (action === 'chat-models') return { account, plan: ns === owner ? 'free' : 'pro',
+        models: [{ id: ns === owner ? luna : astra, name: ns === owner ? 'Luna' : 'Astra', isDefault: true }] };
+      if (action === 'chat-usage') return { account, usage: { rateLimits: {
+        primary: { usedPercent: account === 'b@example.com' ? 100 : 12 }
+      } } };
+      return {};
+    },
+    async onChat(ns, turn) {
+      calls.push({ ns, turn });
+      return { status:'completed', model:turn.model, account:identities.get(ns),
+        thread:turn.thread || randomUUID(), reply:'Answer ' + calls.length };
+    }
+  });
+  const cookie = await signIn('legacy');
+  const headers = { cookie, origin, 'content-type':'application/json' };
+  const write = (path, method, data) => request(path, { method, headers, data:JSON.stringify(data) });
+  const read = async path => JSON.parse((await request(path, { headers:{ cookie } })).body);
+  const {agent} = JSON.parse((await write('/api/agents','POST',{name:'Old chat'})).body);
+  const id = agent.activeChatId, path = '/api/agents/' + agent.id;
+  const original = {request:randomUUID(), prompt:'Original question', model:luna};
+  assert.equal((await write(path + '/messages','POST',original)).status,202);
+  const old = (await waitForSettled(cookie,agent.id,id)).turns[0];
+  // Existing rows on a migrated database have no new profile metadata.
+  accounts.db.prepare('UPDATE workspace_turns SET effective_profile=NULL WHERE request=?').run(original.request);
+  const profiles = new ConnectionProfiles(accounts.db);
+  const [a,b] = ['a@example.com','b@example.com'].map(email => {
+    const {id} = profiles.addProvider(owner,'codex',email);
+    identities.set(profiles.namespace(owner,id),email);
+    return id;
+  });
+  const catalog = () => read('/api/chats/models?accounts=1&chat=' + id);
+  const before = await catalog();
+  assert.deepEqual(before.codexAccounts.map(c => [c.profile,c.models[0].id,c.models[0].remaining]),
+    [['primary',luna,88],[a,astra,88],[b,astra,0]]);
+  assert.equal((await write(path,'PATCH',{chatId:id,model:astra,codexProfile:a})).status,200);
+  assert.equal((await catalog()).providers.codex.profile,a);
+  const msg = {request:randomUUID(),model:astra,codexProfile:a,prompt:'Follow up',browserMode:'primary'};
+  assert.equal((await write(path + '/messages','POST',msg)).status,202);
+  const after = await waitForSettled(cookie,agent.id,id);
+  assert.deepEqual(after.turns[0],old);
+  assert.equal(after.id,id);
+  assert.equal(after.turns[1].state,'completed');
+  assert.equal(after.turns[1].providerEmail,'a@example.com');
+  assert.equal(calls[1].turn.expectedEmail,'a@example.com');
+  assert.equal(calls[1].turn.thread,null);
+  assert.equal(JSON.parse(calls[1].turn.context).turns[0].prompt,original.prompt);
+  assert.equal((await write(path + '/messages','POST',msg)).status,202);
+  assert.equal((await write(path + '/messages','POST',{...msg,codexProfile:b})).status,409);
+  assert.equal((await write(path + '/messages','POST',original)).status,202);
+  assert.equal((await write(path,'PATCH',{chatId:id,model:astra,codexProfile:randomUUID()})).status,404);
+  assert.equal((await read('/api/chats/models')).providers.codex.profile,'primary');
+  const syncPath = path + '/chats/' + id + '/queue';
+  const item = {id:randomUUID(),text:'Queued follow-up',model:astra};
+  await write(syncPath,'POST',{paused:true,items:[{...item,codexProfile:a,browserMode:'primary'}]});
+  await write(syncPath,'POST',{paused:true,items:[item]});
+  const queued = (await read(syncPath)).syncedQueue.items[0];
+  assert.equal(queued.codexProfile,a);
+  assert.equal(queued.browserMode,'primary');
+  assert.equal(calls.length,2);
 });

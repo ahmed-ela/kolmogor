@@ -816,10 +816,10 @@ export class WorkspaceAgents {
           first.text,
           modelToUse,
           undefined,
-          browserMode,
+          first.browserMode ?? browserMode,
           undefined,
           true,
-          { source: 'phone', clientId: 'server-queue-drain', imageIds: first.imageIds },
+          { source: 'phone', clientId: 'server-queue-drain', imageIds: first.imageIds, codexProfile: first.codexProfile },
         );
       } catch (err) {
         const failedFirst = {
@@ -1286,6 +1286,9 @@ export class WorkspaceAgents {
     const instructions = patch.instructions !== undefined ? sanitizeInstructions(patch.instructions) : existing.instructions;
     const avatarDataUrl = patch.avatarDataUrl !== undefined ? sanitizeAvatar(patch.avatarDataUrl) : existing.avatar_data_url;
     const model = patch.model !== undefined ? sanitizeModel(patch.model) : existing.model;
+    this.chats.validateCodexProfile(owner, patch.codexProfile, patch.model);
+    if (patch.codexProfile !== undefined && (!patch.chatId || patch.chatId !== existing.active_chat_id))
+      throw new ChatError(409, 'Open the active conversation to change its account.');
     const now = Date.now();
     this.db
       .prepare(
@@ -1297,7 +1300,8 @@ export class WorkspaceAgents {
         (patch.chatId ? this.resolveChat(owner, patch.chatId) : null) ||
         (existing.active_chat_id ? this.resolveChat(owner, existing.active_chat_id) : null);
       if (targetChat && (!targetChat.agentId || targetChat.agentId === id)) {
-        this.db.prepare('UPDATE workspace_chats SET model=? WHERE owner=? AND id=?').run(model, owner, targetChat.id);
+        this.db.prepare('UPDATE workspace_chats SET model=?,codex_profile=COALESCE(?,codex_profile) WHERE owner=? AND id=?')
+          .run(model, patch.codexProfile ?? null, owner, targetChat.id);
         const workingTurn = this.db
           .prepare("SELECT started_at AS startedAt FROM workspace_turns WHERE owner=? AND chat=? AND state='working' LIMIT 1")
           .get(owner, targetChat.id);
@@ -1601,7 +1605,7 @@ export class WorkspaceAgents {
       payload?.browserMode,
       primaryGoogleEmail,
       payload?.queue ?? true,
-      { source: payload?.source === 'phone' ? 'phone' : 'server', clientId, imageIds: payload?.imageIds },
+      { source: payload?.source === 'phone' ? 'phone' : 'server', clientId, imageIds: payload?.imageIds, codexProfile: payload?.codexProfile },
     );
     return { ...result, agentId };
   }
