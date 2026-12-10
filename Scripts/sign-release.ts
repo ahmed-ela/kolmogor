@@ -133,6 +133,38 @@ export async function signRelease(options: SignOptions, run: SignRunner): Promis
     await run(["/usr/bin/codesign", "--force", "--options", "runtime", "--timestamp", "--sign", identity, framework]);
     await run(["/usr/bin/codesign", "--verify", "--strict", "--deep", framework]);
   }
+  const frameworks = join(output, "Contents/Frameworks");
+  const chromium = join(frameworks, "Chromium Embedded Framework.framework");
+  const chromiumInfo = await lstat(chromium).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== "ENOENT") throw error;
+  });
+  if (chromiumInfo) {
+    // Sign the libraries before sealing the framework. JIT belongs only to
+    // Chromium's isolated renderer and GPU processes, never the workspace.
+    await regular(chromium, true);
+    const libraries = join(chromium, "Libraries");
+    const names = (await readdir(libraries)).filter(name => name.endsWith(".dylib")).sort();
+    if (names.join(",") !== "libcef_sandbox.dylib,libvk_swiftshader.dylib,libvulkan.dylib") {
+      throw new Error("Unexpected Chromium library layout. Review the pinned SDK before signing.");
+    }
+    const seal = async (path: string, jit = false) => {
+      const extra = jit ? ["--entitlements", join(import.meta.dir, "../Config/ChromiumJIT.entitlements")] : [];
+      await run(["/usr/bin/codesign", "--force", "--options", "runtime", "--timestamp", ...extra, "--sign", identity, path]);
+      await run(["/usr/bin/codesign", "--verify", "--deep", "--strict", "-R",
+        "=anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists", path]);
+    };
+    for (const name of names) {
+      await regular(join(libraries, name));
+      await seal(join(libraries, name));
+    }
+    await seal(chromium);
+    for (const role of ["", "Alerts", "Renderer", "GPU"]) {
+      const label = "Kolmogor Helper" + (role ? ` (${role})` : "");
+      const path = join(frameworks, label + ".app");
+      await regular(join(path, "Contents/MacOS", label));
+      await seal(path, role === "Renderer" || role === "GPU");
+    }
+  }
   const signedRuntime = await readFile(join(output, runtimePath));
   manifest.binarySHA256 = digest(signedRuntime);
   manifest.binarySize = signedRuntime.length;

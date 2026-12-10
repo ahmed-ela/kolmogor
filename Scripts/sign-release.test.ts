@@ -160,3 +160,36 @@ test("re-signing a provisioned input without its explicit profile cannot silentl
   await writeFile(join(f.app, "Contents/embedded.provisionprofile"), "existing profile");
   await expect(signRelease(f.options, f.run)).rejects.toThrow("explicit provisioning");
 });
+
+test("Chromium signs inside out and only its renderer and GPU get JIT privileges", async () => {
+  const f = await fixture();
+  const root = "Contents/Frameworks";
+  const framework = join(root, "Chromium Embedded Framework.framework");
+  const libraries = join(framework, "Libraries");
+  await mkdir(join(f.app, libraries), { recursive: true });
+  for (const name of ["libcef_sandbox", "libvk_swiftshader", "libvulkan"]) {
+    await writeFile(join(f.app, libraries, name + ".dylib"), "library");
+  }
+  const helpers = ["", " (Alerts)", " (Renderer)", " (GPU)"].map(suffix => "Kolmogor Helper" + suffix);
+  for (const label of helpers) {
+    const folder = join(f.app, root, label + ".app/Contents/MacOS");
+    await mkdir(folder, { recursive: true });
+    await writeFile(join(folder, label), "helper");
+  }
+  await signRelease(f.options, f.run);
+  const signs = f.calls.filter(call => call.includes("--sign"));
+  expect(signs.slice(1, 4).every(call => call.at(-1)?.startsWith(join(f.output, libraries)))).toBe(true);
+  expect(signs.slice(4).map(call => call.at(-1))).toEqual([
+    join(f.output, framework), ...helpers.map(name => join(f.output, root, name + ".app")), f.output
+  ]);
+  expect(signs.filter(call => call.some(arg => arg.endsWith("/ChromiumJIT.entitlements")))
+    .map(call => call.at(-1))).toEqual(helpers.slice(2).map(name => join(f.output, root, name + ".app")));
+  expect(signs.every(call => call.includes("--timestamp") && call.includes("runtime"))).toBe(true);
+});
+
+test("unreviewed Chromium library layouts cannot be signed for release", async () => {
+  const f = await fixture();
+  await mkdir(join(f.app, "Contents/Frameworks/Chromium Embedded Framework.framework/Libraries"), { recursive: true });
+  await expect(signRelease(f.options, f.run)).rejects.toThrow("Unexpected Chromium library layout");
+  expect(f.calls.some(call => call.includes("--sign") && call.at(-1) === f.output)).toBe(false);
+});

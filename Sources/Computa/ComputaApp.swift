@@ -158,6 +158,11 @@ struct WorkspaceCommands: Commands {
             Button("New Browser Tab") { open(.browser) }
                 .keyboardShortcut("t", modifiers: .command)
                 .disabled(workspaceUnavailable)
+            #if KOLMOGOR_CHATGPT_BROWSER
+            Button("Open ChatGPT with Phone Passkey") { openWindow(id: PhonePasskeyWindow.id) }
+                .keyboardShortcut("p", modifiers: [.command, .option])
+                .disabled(workspaceUnavailable)
+            #endif
         }
         CommandGroup(replacing: .saveItem) {
             if let tabWorkspace {
@@ -342,7 +347,20 @@ struct WorkspaceCommands: Commands {
     }
 }
 
+#if KOLMOGOR_PHONE_PASSKEYS || KOLMOGOR_CHATGPT_BROWSER
+import PhoneBrowser
+
 @main
+private enum KolmogorBrowserMain {
+    @MainActor static func main() {
+        KPBootstrap()
+        ComputaApp.main()
+    }
+}
+#endif
+#if !KOLMOGOR_PHONE_PASSKEYS && !KOLMOGOR_CHATGPT_BROWSER
+@main
+#endif
 @MainActor
 struct ComputaApp: App {
     @NSApplicationDelegateAdaptor(ComputaAppDelegate.self) private var appDelegate
@@ -362,12 +380,33 @@ struct ComputaApp: App {
         updates = launchMode == .application && Bundle.main.bundleIdentifier == "com.ahmedelamin.LocalCodex"
             ? ComputaUpdates() : nil
         #endif
+        #if KOLMOGOR_PHONE_PASSKEYS
+        // No agent runtime, sync, production browser profile or automation permissions in the preview.
+        let preferences = UserDefaults(suiteName: "Kolmogor.Preview.\(UUID().uuidString)")!
+        let state = AppState(tasks: [], runtime: nil, permissionClient: InertTestHostPermissions(),
+                             preferences: preferences,
+                             browserSession: EmbeddedBrowserSession(persistent: false, defaults: preferences),
+                             cookieMaintenanceOnlyLaunch: false)
+        #else
         let state = launchMode.makeState()
+        #endif
         _state = State(initialValue: state)
         appDelegate.state = state
     }
 
     var body: some Scene {
+        #if KOLMOGOR_PHONE_PASSKEYS
+        Window("Kolmogor Passkey Preview", id: "workspace") {
+            PhonePasskeyTabs { WorkspaceScene(state: state, id: nil) }
+        }
+        .defaultSize(width: 1_180, height: 800)
+        .commands {
+            CommandGroup(replacing: .newItem) {
+                Button("Open ChatGPT with Phone Passkey") { PhonePasskeyTabsRequest.open() }
+                    .keyboardShortcut("p", modifiers: [.command, .option])
+            }
+        }
+        #else
         WindowGroup("Kolmogor", id: "workspace", for: UUID.self) { $windowID in
             if launchMode == .testHost {
                 Text("Kolmogor test host — application runtime disabled")
@@ -409,6 +448,15 @@ struct ComputaApp: App {
             }
             #endif
         }
+        #if KOLMOGOR_CHATGPT_BROWSER
+        Window("ChatGPT", id: PhonePasskeyWindow.id) {
+            if launchMode == .application {
+                PhonePasskeyWindow()
+            }
+        }
+        .defaultSize(width: 1_140, height: 800)
+        #endif
+        #endif
     }
 }
 
@@ -485,6 +533,10 @@ final class ComputaAppDelegate: NSObject, NSApplicationDelegate {
         guard !replied else { return }
         replied = true
         watchdog?.cancel()
+        #if KOLMOGOR_PHONE_PASSKEYS || KOLMOGOR_CHATGPT_BROWSER
+        KPShutdown { application.reply(toApplicationShouldTerminate: true) }
+        #else
         application.reply(toApplicationShouldTerminate: true)
+        #endif
     }
 }

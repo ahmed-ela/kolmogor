@@ -50,6 +50,8 @@
 	<true/>
 	<key>SUAutomaticallyUpdate</key>
 	<false/>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>Kolmogor uses Bluetooth to confirm your phone is nearby during passkey sign-in.</string>
 	<key>NSScreenCaptureUsageDescription</key>
 	<string>Kolmogor captures your display for local computer-use requests after you grant Screen Recording access.</string>
 	<key>NSMicrophoneUsageDescription</key>
