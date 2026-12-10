@@ -220,10 +220,10 @@
           </form>
         </section>
         <section id="connections" class="scroll-area" aria-labelledby="connections-title" hidden>
-          <header class="screen-heading"><h1 id="connections-title" tabindex="-1">Connections</h1></header>
+          <header class="screen-heading"><button type="button" id="back-settings" class="btn" data-variant="ghost" aria-label="Back to Settings">‹ Settings</button><h1 id="connections-title" tabindex="-1">Connection details</h1></header>
           <div class="settings-content">
             <button id="connect" class="btn primary">Connect all accounts</button>
-            <label id="connection-account" hidden>Account<select id="connection-profile" aria-label="Connection account" class="select"></select></label>
+            <p id="detail-account"></p>
             <p id="status" role="status"></p>
             <p id="provider-health" role="status">Checking connections…</p>
             <ul class="card" id="providers" aria-label="Providers"></ul>
@@ -248,12 +248,40 @@
               <header><h2>Workspace Chrome</h2><button id="close-view" class="btn" data-variant="outline">Close display</button></header>
               <div id="screen"></div>
             </section>
-            <div class="account-row card"><div><h2>Account</h2><p id="identity"></p></div><button id="logout" class="btn" data-variant="outline">Sign out</button></div>
           </div>
         </section>
         <section id="settings" class="scroll-area" aria-labelledby="settings-title" hidden>
           <header class="screen-heading"><h1 id="settings-title" tabindex="-1">Settings</h1></header>
           <div class="settings-content">
+            <div class="card settings-group">
+              <div class="account-row"><div><h2>Kolmogor account</h2><p id="identity"></p></div><button id="logout" class="btn" data-variant="outline">Sign out</button></div>
+              <p>The primary account for this workspace. Your agents can use different accounts below.</p>
+              <a class="btn" data-variant="outline" href="/sign-ins">Manage workspace sign-ins</a>
+            </div>
+            <section class="card settings-group">
+              <h2>AI provider accounts</h2>
+              <p>The default for each provider applies to new chats only.</p>
+              <div id="account-list"></div>
+              <details id="add-account"><summary>Add a provider account</summary>
+                <label for="settings-provider">Provider to add</label>
+                <select id="settings-provider" class="select"><option value="codex">OpenAI</option><option value="gemini">Gemini</option><option value="claude">Claude</option></select>
+                <form id="provider-account-form">
+                  <label for="provider-email">Provider account email</label>
+                  <input id="provider-email" type="email" autocomplete="email" maxlength="254" required class="input">
+                  <button type="submit" class="btn">Continue to sign in</button>
+                </form>
+                <a id="connect-google" class="btn primary" href="/auth/google?connect=1" hidden>Continue with Google</a>
+              </details>
+              <p id="profile-status" role="status"></p>
+            </section>
+            <section class="card settings-group">
+              <h2>Workspace browser</h2>
+              <p>Chrome sessions used by browser tools, separate from model sign-ins.</p>
+              <div id="browser-list"></div>
+            </section>
+            <div class="card settings-group">
+              <button type="button" id="primary-setup" class="btn" data-variant="outline">Set up primary connections together</button>
+            </div>
             <div class="card settings-group">
               <label for="workspace-access">Workspace access</label>
               <select id="workspace-access" disabled class="select">
@@ -263,28 +291,10 @@
               <p>Full Access lets your agent run commands and use your workspace browser without asking.</p>
               <p id="access-status" role="status"></p>
             </div>
-            <div class="card settings-group">
-              <h2>Provider accounts</h2>
-              <label for="settings-provider">Provider</label>
-              <select id="settings-provider" class="select"><option value="codex">OpenAI</option><option value="gemini">Gemini</option><option value="claude">Claude</option></select>
-              <label for="default-profile">Account for new chats</label>
-              <select id="default-profile" disabled class="select"></select>
-              <button type="button" id="manage-profile" disabled class="btn" data-variant="outline">Manage connections</button>
-              <button id="add-provider-account" type="button" hidden class="btn" data-variant="outline">Connect another OpenAI account</button>
-              <form id="provider-account-form" hidden>
-                <label for="provider-email">Account email</label>
-                <input id="provider-email" type="email" autocomplete="email" maxlength="254" required class="input">
-                <button type="submit" class="btn">Continue to sign in</button>
-              </form>
-              <a id="connect-google" class="btn primary" hidden>Connect another Google account</a>
-              <p>Choose an account for each new chat. Manage its provider sign-ins in Connections.</p>
-              <p id="profile-status" role="status"></p>
-            </div>
           </div>
         </section>
         <nav id="destinations" aria-label="Workspace">
           <button id="nav-chats" aria-current="page" class="btn" data-variant="ghost"><svg aria-hidden="true"><use href="#i-chats"/></svg>Agents</button>
-          <button id="nav-connections" class="btn" data-variant="ghost"><svg aria-hidden="true"><use href="#i-connect"/></svg>Connections</button>
           <button id="nav-settings" class="btn" data-variant="ghost"><svg aria-hidden="true"><use href="#i-settings"/></svg>Settings</button>
         </nav>
       </div>

@@ -1,0 +1,1 @@
+Settings now lists your workspace sign-in, AI provider accounts, and Chrome profiles separately. See connection status and choose a default per provider without changing existing chats.

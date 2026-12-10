@@ -22,7 +22,9 @@ The workspace streams Codex's answer text from its private app-server transport.
 
 When upgrading an existing workspace, apply the updated Codex pod manifest before starting the new broker. The CLI pod mounts the same account and session volume at an additional path with read-only empty configuration and rules for chat inference. Its normal interactive configuration remains available at the original path.
 
-The workspace picker groups models by provider. Codex lists every selectable model for the remote Codex login and shows its plan. To use another subscription, open **Connections → Codex CLI → Switch account** and authorize the new login on OpenAI’s device page. Gemini lists the Google models and reasoning levels available through the workspace’s Antigravity CLI connection.
+Settings separates your workspace sign-in, AI provider accounts, and workspace browsers. Under **AI provider accounts**, choose **Manage** to check a profile’s sign-in, **Make default** to use it for new chats, or **Add a provider account** to use another subscription. These settings do not switch existing chats. The workspace model picker still groups available models by provider.
+
+After `npm run build`, run `npm run test:settings` to exercise the phone and web Settings layouts against fixture accounts.
 
 Within a provider, the next message resumes the bound CLI session. Switching providers starts a new provider session in the same Kolmogor chat and includes recent completed exchanges from that chat. Transfers are limited to 32 KiB and 64 exchanges. The transfer marks omitted or shortened history, while the complete transcript stays in SQLite. Gemini checks the selected model and effort in its ACP session before dispatch and runs with a conversation-only agent. Completed replies retain their model and reopening restores the last successful choice.
 

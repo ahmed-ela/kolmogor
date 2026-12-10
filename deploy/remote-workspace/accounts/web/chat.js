@@ -276,8 +276,8 @@ export function openChats(account) {
       }
       const mismatchedActive = Boolean(activeProvider && providers[activeProvider]?.status === 'identity_mismatch');
       if ((!catalog.length && Object.values(providers).some((p) => p.status === 'identity_mismatch')) || mismatchedActive)
-        catalogError = 'Signed in with a different account. Check Connections.';
-      else if (!catalog.length) catalogError = 'Connect this account in Connections';
+        catalogError = 'Signed in with a different account. Check AI provider accounts in Settings.';
+      else if (!catalog.length) catalogError = 'Connect this account in Settings → AI provider accounts';
       else if (Object.values(providers).some((p) => p.status === 'unavailable'))
         catalogError = 'Some models are unavailable';
     } catch {

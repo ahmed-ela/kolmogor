@@ -278,6 +278,7 @@ export interface AppSnapshot {
   defaultThinkingEffort?: string;
   modelOptions: ModelOption[];
   providerSetups: ModelProviderSetup[];
+  configuredAPIProviderNames?: string[];
   websiteModelsRefreshing?: boolean;
   selectedModelAvailableForNewPrompt?: boolean;
   canRefreshWebsiteModels?: boolean;

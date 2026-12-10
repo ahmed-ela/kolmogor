@@ -126,7 +126,7 @@ try {
   await page.goto(origin);
   await page.getByRole('link', { name: 'Sign in with Google' }).click();
   const chats = page.getByRole('button',{name:'Chats',exact:true});
-  const connections = page.getByRole('button',{name:'Connections',exact:true});
+  const connections = page.getByRole('button',{name:'Settings',exact:true});
   const newChat = page.getByRole('button',{name:'New chat'});
   const input = page.getByLabel('Message',{exact:true});
   const back = page.getByRole('button',{name:'All chats'});
@@ -215,6 +215,7 @@ try {
   await back.click();
   await connections.click();
   console.log('Verified phone, landscape and desktop layouts, persistent composer, navigation and draft.');
+  await page.getByRole('button', { name: 'Set up primary connections together' }).click();
   await page.getByRole('button', { name: 'Connect all accounts' }).click();
   await page.getByRole('heading', { name: 'Codex CLI' }).waitFor();
   assert.equal(

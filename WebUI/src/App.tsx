@@ -21,6 +21,7 @@ import { copyText } from './clipboard';
 import { ReviewPanel } from './ReviewPanel';
 import { ChatFind } from './ChatFind';
 import { ModelLabel, ModelSelector } from './ModelSelector';
+import { MacProviderAccounts } from './MacProviderAccounts';
 import { CodexCLIUsage, SelectedCLIUsage, codexModelBuckets, isCodexCLIModel } from './CodexCLIUsage';
 import { WebsiteSessionCleanupControl } from './WebsiteSessionCleanupControl';
 import { fileChangeSummary } from './reviewDiff';
@@ -1279,6 +1280,7 @@ function DefaultModelSelector({ snapshot }: { snapshot: AppSnapshot }) {
       onAccountAction={(operation) => post({ action: 'manageCLISetup', route: 'cli/codex', operation })} /></div>;
 }
 
+
 function SettingsModal({ snapshot, nativeHost }: { snapshot: AppSnapshot; nativeHost: boolean }) {
   const dialog = useRef<HTMLElement | null>(null);
   const canRestoreFocus = useRef(true);
@@ -1324,13 +1326,13 @@ function SettingsModal({ snapshot, nativeHost }: { snapshot: AppSnapshot; native
             const isSignedIn = account.status === 'signedIn';
             const isSigningIn = account.status === 'signingIn';
             return <section>
-              <h2>Account</h2>
+              <h2>Workspace account</h2>
               <div className="setting-row">
                 <span>
-                  <strong>Kolmogor account</strong>
+                  <strong>{isSignedIn && account.email ? account.email : 'Kolmogor account'}</strong>
                   <small>
                     {isSignedIn
-                      ? `Signed in with Google${account.email ? ` as ${account.email}` : ''}.`
+                      ? 'Google sign-in for your hosted workspace.'
                       : isSigningIn
                         ? 'Complete Google sign-in in your browser…'
                         : 'Sign in with Google for hosted Parakeet voice dictation and your remote workspace.'}
@@ -1338,7 +1340,7 @@ function SettingsModal({ snapshot, nativeHost }: { snapshot: AppSnapshot; native
                 </span>
                 <span className="setting-actions">
                   {isSignedIn ? <>
-                    <Button variant="outline" onClick={() => post({ action: 'openWorkspaceAccount' })}>Manage workspace</Button>
+                    <Button variant="outline" onClick={() => post({ action: 'openWorkspaceAccount' })}>Workspace accounts</Button>
                     <Button variant="outline" onClick={() => post({ action: 'signOutWorkspaceAccount' })}>Sign out</Button>
                   </> : isSigningIn ? <>
                     <Button variant="outline" disabled>Signing in…</Button>
@@ -1364,6 +1366,7 @@ function SettingsModal({ snapshot, nativeHost }: { snapshot: AppSnapshot; native
               </div>
             </section>;
           })()}
+          {nativeHost && <MacProviderAccounts snapshot={snapshot} post={post} />}
           <section>
             <h2>Appearance</h2>
             <label className="setting-row">
@@ -1420,16 +1423,10 @@ function SettingsModal({ snapshot, nativeHost }: { snapshot: AppSnapshot; native
               <DefaultModelSelector snapshot={snapshot} />
             </label>
             <p className={defaultModel?.highMemory ? 'model-note high-memory' : 'model-note'}>{defaultModel?.detail}</p>
-            <div className="setting-row"><span><strong>Website models</strong><small>Choices come from the model menus on your signed-in provider websites.</small></span>
-              {/* Model refresh controls are temporarily hidden; retain the component for later restoration.
-              <WebsiteModelsRefresh canRefresh={snapshot.canRefreshWebsiteModels === true} refreshing={snapshot.websiteModelsRefreshing} onRefresh={post} />
-              */}
-            </div>
             {snapshot.websiteModelsError && <p className="model-note" role="status">{snapshot.websiteModelsError}</p>}
-            <div className="setting-row"><span><strong>API providers</strong><small>Connect an API provider and load its available models.</small></span>
-              <Button variant="outline" onClick={() => post({ action: 'showAPIProviders' })}>Manage providers</Button>
-            </div>
-            <div className="setting-row"><span><strong>Connection</strong><small>{snapshot.connection.label}</small></span><span className={`setting-state ${toneClass(snapshot.connection.tone)}`}><span />{snapshot.connection.state}</span></div>
+            {!nativeHost && <div className="setting-row"><span><strong>API providers</strong></span>
+              <Button variant="outline" onClick={() => post({action:'showAPIProviders'})}>Manage providers</Button></div>}
+            <div className="setting-row"><span><strong>Runtime connection</strong><small>{snapshot.connection.label}</small></span><span className={`setting-state ${toneClass(snapshot.connection.tone)}`}><span />{snapshot.connection.state}</span></div>
           </section>
           <section>
             <h2>Agent interface</h2>

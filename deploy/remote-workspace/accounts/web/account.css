@@ -155,6 +155,18 @@ a, .text-button { color: var(--accent); }
 #chat-send { width: 44px; height: 44px; flex: none; padding: 0; border-radius: 50%; color: var(--page); background: var(--ink); }
 #chat-send:disabled { color: var(--secondary); background: transparent; }
 .settings-content { padding: 0 var(--pad) 24px; }
+#settings .settings-content { display: grid; gap: 16px; }
+#settings .settings-group { padding: 16px; border: 1px solid var(--line); border-radius: 14px; }
+#account-list h3 { margin: 1em 0 0; font-size: 1rem; }
+.profile-row { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; padding: 10px 0; border-bottom: 1px solid var(--line); }
+.profile-row > div { min-width: 0; overflow-wrap: anywhere; }
+.profile-row strong, .profile-row small { display: block; }
+.profile-row small { color: var(--secondary); }
+.profile-default { display: inline-block; margin: 3px 0; padding: 1px 7px; border-radius: 12px; background: var(--tint); font-size: .78rem; }
+.profile-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+#add-account summary { cursor: pointer; min-height: 44px; padding-block: 10px; font-weight: 600; }
+#add-account label { display: block; }
+#detail-account { overflow-wrap: anywhere; }
 #connect-google { display: inline-flex; align-items: center; margin-block: 12px; }
 #connection-profile, #default-profile, #chat-profile { max-width: 100%; min-height: 44px; font: inherit; }
 #connection-profile, #thread-profile { color: var(--secondary); }

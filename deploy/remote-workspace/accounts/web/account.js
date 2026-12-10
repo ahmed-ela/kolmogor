@@ -173,7 +173,7 @@ function renderProviders(providers) {
   if (signature === renderedProviders) return;
   const rows = [];
   for (const [provider, name] of Object.entries(names)) {
-    if (connectionProvider && provider !== loginProvider(connectionProvider) && !(connectionProvider === 'gemini' && provider === 'chrome')) continue;
+    if (connectionProvider && provider !== loginProvider(connectionProvider)) continue;
     const row = document.createElement('li'),
       label = document.createElement('span'),
       sub = document.createElement('small'),
@@ -182,15 +182,7 @@ function renderProviders(providers) {
     button.dataset.variant = 'outline';
     const status = providers[provider];
     label.textContent = name;
-    sub.textContent =
-      status === 'connected'
-        ? 'Connected'
-        : status === 'identity_mismatch' ? 'Signed in with a different email'
-        : status === 'ready'
-          ? 'Private browser ready'
-          : status === 'pending'
-            ? 'Sign-in in progress'
-            : 'Available to connect';
+    sub.textContent = health[status] ?? 'Status unavailable';
     button.textContent =
       provider === 'chrome'
         ? 'Open browser'
@@ -265,82 +257,148 @@ access.onchange = async () => {
   } catch (err) { $('#access-status').textContent = err.message; }
   await loadAccess();
 };
-const defaultProfile = $('#default-profile'), managedProfile = $('#connection-profile');
 const settingsProvider = $('#settings-provider');
-let profilesRequest = 0, connectMarker, managedAccount;
-function manage(provider,id) {
+const providerNames = {codex:'OpenAI', gemini:'Gemini', claude:'Claude'};
+const health = {connected:'Connected', disconnected:'Not connected', identity_mismatch:'Different account signed in',
+  pending:'Sign-in in progress', ready:'Private browser ready'};
+let profilesRequest = 0, connectMarker;
+function manage(provider,id,label) {
   connectionProvider = provider;
-  managedAccount = id;
   resetConnections(id);
+  $('#connections-title').textContent = providerNames[provider] ?? (provider === 'chrome' ? 'Workspace Chrome' : 'Primary connections');
+  $('#detail-account').textContent = label;
   $('#connect').hidden = Boolean(provider);
   showSection('connections');
+  $('#connections').scrollTop = 0;
+}
+function accountAction(title, description, action) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'btn';
+  button.dataset.variant = 'outline';
+  button.textContent = title;
+  button.setAttribute('aria-label', title + ': ' + description);
+  button.onclick = () => action(button);
+  return button;
 }
 async function loadProfiles() {
   const request = ++profilesRequest;
-  const provider = $('#connections').hidden ? settingsProvider.value : connectionProvider;
-  const data = await api('/api/profiles' + (provider ? '?provider='+provider : ''));
+  connectMarker = undefined;
+  const list = $('#account-list'), browsers = $('#browser-list');
+  list.textContent = browsers.textContent = 'Loading accounts…';
+  const groups = await Promise.allSettled(Object.keys(providerNames).map(provider => api('/api/profiles?provider=' + provider)));
   if (request !== profilesRequest) return;
-  for (const picker of [defaultProfile, managedProfile])
-    picker.replaceChildren(...data.profiles.map(({id,label,email}) => new Option(email ? label + ' · ' + email : label,id)));
-  connectMarker = data.connectMarker;
-  const link = $('#connect-google');
-  link.href = '/auth/google?connect=1';
-  link.hidden = settingsProvider.value !== 'gemini';
-  const add = $('#add-provider-account');
-  add.hidden = settingsProvider.value === 'gemini';
-  add.textContent = 'Connect another ' + (settingsProvider.value === 'codex' ? 'OpenAI' : 'Claude') + ' account';
-  defaultProfile.value = data.selected;
-  managedProfile.value = profile;
-  defaultProfile.disabled = false;
-  $('#manage-profile').disabled = false;
-  $('#connection-account').hidden = data.profiles.length < 2;
+  list.replaceChildren();
+  browsers.replaceChildren();
+  // Each profile owns a separate workspace. Read status once per profile,
+  // shared across its rows; never allocate a workspace just to show Settings.
+  const byProfile = new Map();
+  function row(group, provider, account, isDefault) {
+    const name = account.email || (account.id === 'primary' ? 'Primary profile' : account.label);
+    const context = (providerNames[provider] ?? 'Chrome') + ' · ' + name;
+    const el = document.createElement('div'), info = document.createElement('div');
+    el.className = 'profile-row';
+    const title = document.createElement('strong'), status = document.createElement('small');
+    title.textContent = name;
+    info.append(title);
+    if (account.id === 'primary' && account.email) {
+      const source = document.createElement('small');
+      source.textContent = 'Last known email · Primary profile';
+      info.append(source);
+    }
+    if (isDefault) {
+      const badge = document.createElement('span');
+      badge.className = 'profile-default';
+      badge.textContent = 'Default for new chats';
+      info.append(badge);
+    }
+    status.textContent = 'Checking status…';
+    info.append(status);
+    const targets = byProfile.get(account.id) ?? [];
+    targets.push({key:loginProvider(provider),status});
+    byProfile.set(account.id,targets);
+    const actions = document.createElement('div');
+    actions.className = 'profile-actions';
+    actions.append(accountAction('Manage',context,() => manage(provider,account.id,name)));
+    if (provider !== 'chrome' && !isDefault) actions.append(accountAction('Make default',context,async () => {
+      const controls = list.querySelectorAll('button');
+      controls.forEach(control => { control.disabled = true; });
+      try {
+        await api('/api/profiles/select','POST',{profile:account.id,provider});
+        if (request === profilesRequest) $('#profile-status').textContent = context + ' is now the default for new chats.';
+      } catch (err) { if (request === profilesRequest) profileError(err); }
+      if (request === profilesRequest) await loadProfiles();
+    }));
+    el.append(info,actions);
+    group.append(el);
+  }
+  Object.entries(providerNames).forEach(([provider,name],index) => {
+    const group = document.createElement('section'), heading = document.createElement('h3');
+    heading.textContent = name;
+    group.append(heading);
+    list.append(group);
+    const result = groups[index];
+    if (result.status !== 'fulfilled') {
+      const message = document.createElement('p');
+      message.textContent = 'Could not load ' + name + ' accounts.';
+      group.append(message);
+      if (provider === 'gemini') browsers.textContent = 'Could not load browser profiles.';
+      return;
+    }
+    const data = result.value;
+    connectMarker = data.connectMarker;
+    for (const account of data.profiles) {
+      row(group,provider,account,account.id === data.selected);
+      if (provider === 'gemini') row(browsers,'chrome',{...account,email:undefined},false);
+    }
+  });
+  const pendingProfiles = [...byProfile.entries()];
+  async function checkNext() {
+    while (request === profilesRequest && pendingProfiles.length) {
+      const [id,targets] = pendingProfiles.shift();
+      let state;
+      try { state = await api('/api/connections?profile=' + encodeURIComponent(id)); } catch { /* Unknown is not disconnected. */ }
+      if (request !== profilesRequest) return;
+      for (const {key,status} of targets)
+        status.textContent = (state?.ready && health[state.providers?.[key]]) || 'Status unavailable';
+    }
+  }
+  await Promise.all(Array.from({length:Math.min(3,pendingProfiles.length)},checkNext));
 }
 function profileError(err) {
   $('#profile-status').textContent = err.message;
 }
-defaultProfile.onchange = async () => {
-  defaultProfile.disabled = true;
-  try {
-    await api('/api/profiles/select','POST',{profile:defaultProfile.value,provider:settingsProvider.value});
-    managedAccount = defaultProfile.value;
-    $('#profile-status').textContent = 'Account for new chats saved.';
-  } catch (err) { profileError(err); }
-  try { await loadProfiles(); } catch (err) { profileError(err); }
-};
-managedProfile.onchange = () => {
-  managedAccount = managedProfile.value;
-  resetConnections(managedAccount);
-  checkConnections();
-};
-$('#manage-profile').onclick = () => manage(settingsProvider.value,managedAccount ?? defaultProfile.value);
 settingsProvider.onchange = () => {
-  managedAccount = undefined;
-  defaultProfile.disabled = $('#manage-profile').disabled = true;
-  $('#provider-account-form').hidden = true;
-  $('#provider-email').value = $('#profile-status').textContent = '';
-  void loadProfiles().catch(profileError);
+  const google = settingsProvider.value === 'gemini';
+  $('#provider-account-form').hidden = google;
+  $('#connect-google').hidden = !google;
+  $('#provider-email').value = '';
 };
-$('#add-provider-account').onclick = () => {
-  $('#provider-account-form').hidden = false;
-  $('#provider-email').focus();
-};
+$('#primary-setup').onclick = () => manage(undefined,'primary','Primary profile');
 $('#provider-account-form').onsubmit = async event => {
   event.preventDefault();
-  const button = $('#provider-account-form button'), provider = settingsProvider.value;
+  const button = $('#provider-account-form button'), provider = settingsProvider.value, current = epoch;
   button.disabled = settingsProvider.disabled = true;
   try {
     const account = await api('/api/profiles','POST',{provider,email:$('#provider-email').value});
-    $('#provider-account-form').hidden = true;
+    if (current !== epoch) return;
+    $('#add-account').open = false;
     $('#provider-email').value = '';
-    manage(provider,account.id);
+    manage(provider,account.id,account.label);
     queue = [loginProvider(provider)];
     await refresh();
-  } catch (err) { profileError(err); }
-  finally { button.disabled = settingsProvider.disabled = false; }
+  } catch (err) {
+    if (!$('#connections').hidden) report(err);
+    else if (current === epoch) profileError(err);
+  } finally { button.disabled = settingsProvider.disabled = false; }
 };
 // The native host follows this tap using its existing system Google sign-in flow.
 $('#connect-google').onclick = event => {
-  if (!event.isTrusted || !connectMarker) { event.preventDefault(); return; }
+  if (!event.isTrusted || !connectMarker) {
+    event.preventDefault();
+    $('#profile-status').textContent = 'Account settings are not ready. Reopen Settings and try again.';
+    return;
+  }
   const secure = location.protocol === 'https:';
   const name = (secure ? '__Host-kg_' : 'kg_local_') + 'connect';
   document.cookie = name + '=' + connectMarker + '; Path=/; SameSite=Lax; Max-Age=600' + (secure ? '; Secure' : '');
@@ -351,26 +409,29 @@ $('#profile-authorize').onclick = () => busy($('#profile-authorize'), async () =
   if (current === epoch && provider === active) await showDisplay(data.password, current, provider);
 });
 function showSection(name) {
+  ++profilesRequest;
   for (const section of ['chats','connections','settings']) {
     const current = name === section, button = $('#nav-' + section);
     $('#' + section).hidden = !current;
-    if (current) button.setAttribute('aria-current', 'page');
-    else button.removeAttribute('aria-current');
+    if (button) {
+      if (current || (section === 'settings' && name === 'connections')) button.setAttribute('aria-current', 'page');
+      else button.removeAttribute('aria-current');
+    }
   }
   $(name === 'chats' ? '#chat-heading' : '#' + name + '-title').focus({ preventScroll: true });
   if (name === 'connections') {
-    void loadProfiles().catch(report);
     checkConnections();
   } else {
     resetConnections(profile);
     if (name === 'settings') {
-      if (connectionProvider === settingsProvider.value) managedAccount = profile;
+      $('#settings').scrollTop = 0;
       void loadAccess();
       void loadProfiles().catch(profileError);
     }
   }
 }
-for (const name of ['chats','connections','settings']) $('#nav-' + name).onclick = () => showSection(name);
+for (const name of ['chats','settings']) $('#nav-' + name).onclick = () => showSection(name);
+$('#back-settings').onclick = () => showSection('settings');
 
 // WebKit can resize only the visual viewport when the software keyboard opens.
 function fitWindow() {
@@ -432,15 +493,12 @@ try {
       // Return to account settings even if this device last had a chat open.
       document.querySelector('#all-chats:not([hidden])')?.click();
       history.replaceState(null,'','/');
-      settingsProvider.value = 'gemini';
       showSection('settings');
       if (connected) {
         const data = await api('/api/profiles');
         const account = data.profiles.find(row => row.id === connected);
         if (account) {
-          managedAccount = account.id;
-          resetConnections(account.id);
-          $('#profile-status').textContent = 'Connected ' + (connected === 'primary' ? me.email : account.label);
+          $('#profile-status').textContent = 'Google profile added: ' + (connected === 'primary' ? me.email : account.label);
         }
       }
     }

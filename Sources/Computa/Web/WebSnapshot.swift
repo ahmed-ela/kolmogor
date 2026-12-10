@@ -89,6 +89,7 @@ struct WebUISnapshot: Codable, Equatable, Sendable {
     let modelOptions: [LocalModelOption]
     let selectedModelAvailableForNewPrompt: Bool
     let providerSetups: [ModelProviderSetup]
+    let configuredAPIProviderNames: [String]?
     let websiteModelsRefreshing: Bool
     let canRefreshWebsiteModels: Bool
     let canDiscoverCLIModels: Bool
@@ -250,6 +251,7 @@ struct WebUISnapshot: Codable, Equatable, Sendable {
             detail: state.installedCLIError))
         setups += state.providerCLISetups
         providerSetups = setups
+        configuredAPIProviderNames = state.apiProviders.map(\.name)
         websiteModelsRefreshing = state.websiteModelsRefreshing
         canRefreshWebsiteModels = state.canRefreshWebsiteModels
         canDiscoverCLIModels = state.canDiscoverCLIModels

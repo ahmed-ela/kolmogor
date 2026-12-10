@@ -56,7 +56,7 @@ final class WorkspaceAccountWindow: NSObject, NSWindowDelegate, WKNavigationDele
             let view = makeWebView()
             web = view
             window.contentView = view
-            view.load(URLRequest(url: origin))
+            view.load(URLRequest(url: origin.appending(queryItems: [URLQueryItem(name: "settings", value: "accounts")])))
         }
     }
 

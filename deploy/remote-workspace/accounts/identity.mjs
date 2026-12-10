@@ -40,6 +40,12 @@ export class Accounts {
         challenge TEXT NOT NULL, expires INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, subject TEXT NOT NULL REFERENCES users,
         expires INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS workspace_signins(
+        alternate TEXT PRIMARY KEY REFERENCES users(subject),
+        primary_subject TEXT NOT NULL REFERENCES users(subject), CHECK(alternate != primary_subject));
+      CREATE TABLE IF NOT EXISTS signin_reviews(
+        proof TEXT PRIMARY KEY, session_hash TEXT NOT NULL REFERENCES sessions(token) ON DELETE CASCADE,
+        alternate TEXT NOT NULL, email TEXT NOT NULL, expires INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS google_link_logins(state TEXT PRIMARY KEY REFERENCES logins(state) ON DELETE CASCADE,
         sessionHash TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS identity_proofs(ticket TEXT PRIMARY KEY, challenge TEXT NOT NULL,
@@ -48,7 +54,7 @@ export class Accounts {
 
   }
   cleanup() {
-    for (const table of ['logins', 'grants', 'sessions', 'identity_proofs'])
+    for (const table of ['logins', 'grants', 'sessions', 'identity_proofs', 'signin_reviews'])
       this.db.prepare('DELETE FROM ' + table + ' WHERE expires<=?').run(this.now());
   }
   begin(challenge = '', linkSession = null) {
@@ -114,6 +120,50 @@ export class Accounts {
   }
   logout(token) {
     if (validChallenge(token)) this.db.prepare('DELETE FROM sessions WHERE token=?').run(digest(token));
+  }
+  primaryFor(subject) {
+    return this.db.prepare('SELECT users.* FROM workspace_signins JOIN users ON users.subject=primary_subject WHERE alternate=?').get(subject);
+  }
+  alternates(subject) {
+    return this.db.prepare('SELECT users.* FROM workspace_signins JOIN users ON users.subject=alternate WHERE primary_subject=? ORDER BY email').all(subject);
+  }
+  reviewSignIn(token, identity) {
+    const proof = opaque();
+    this.db.prepare('INSERT INTO signin_reviews VALUES(?,?,?,?,?)')
+      .run(digest(proof), digest(token), identity.subject, identity.email, this.now() + 5*minute);
+    return proof;
+  }
+  confirmSignIn(token, proof) {
+    if (!validChallenge(proof)) return false;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const owner = this.user(token);
+      const row = this.db.prepare('DELETE FROM signin_reviews WHERE proof=? AND session_hash=? AND expires>? RETURNING alternate,email')
+        .get(digest(proof),digest(token),this.now());
+      const ok = !!(owner && row && owner.subject !== row.alternate && !this.primaryFor(owner.subject)
+        && !this.primaryFor(row.alternate) && !this.alternates(row.alternate).length);
+      if (ok) {
+        this.db.prepare('INSERT INTO users VALUES(?,?) ON CONFLICT(subject) DO UPDATE SET email=excluded.email').run(row.alternate,row.email);
+        this.db.prepare('INSERT INTO workspace_signins VALUES(?,?)').run(row.alternate,owner.subject);
+        // Never grant a pre-link session access to a different workspace.
+        this.expireSignIn(row.alternate);
+      }
+      this.db.exec('COMMIT');
+      return ok;
+    } catch (e) { this.db.exec('ROLLBACK'); throw e; }
+  }
+  unlinkSignIn(owner, alternate) {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const removed = this.db.prepare('DELETE FROM workspace_signins WHERE primary_subject=? AND alternate=?').run(owner,alternate).changes;
+      if (removed) this.expireSignIn(alternate);
+      this.db.exec('COMMIT');
+      return !!removed;
+    } catch (e) { this.db.exec('ROLLBACK'); throw e; }
+  }
+  expireSignIn(subject) {
+    for (const table of ['sessions','identity_proofs','grants'])
+      this.db.prepare('DELETE FROM '+table+' WHERE subject=?').run(subject);
   }
 }
 

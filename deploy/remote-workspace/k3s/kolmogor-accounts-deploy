@@ -26,7 +26,6 @@ SHA_RE = re.compile(r"^[0-9a-f]{64}$")
 NS_RE = re.compile(r"^kolmogor-ws-u-[0-9a-f]{40}$")
 ALLOWED_TAR_ROOTS = (pathlib.Path("/tmp"), pathlib.Path("/home/vmadmin"))
 ALLOWED_CONTAINERS = ("accounts", "broker", "cloudflared")
-LEGACY_SKIP_TESTS = {"identity.test.mjs", "chats.test.mjs", "server.test.mjs"}
 
 ALLOWED_FILE_PATTERNS = [
     re.compile(r"^Dockerfile\.(broker|dev)$"),
@@ -228,7 +227,6 @@ def build_and_test_accounts(tag, skip_tests=False):
         test_files = sorted(
             f"/app/tests/{p.name}"
             for p in (ACCOUNTS_DIR / "tests").glob("*.test.mjs")
-            if p.name not in LEGACY_SKIP_TESTS
         )
         print(f"\n=== RUNNING CONTAINERIZED ACCOUNTS TESTS (--read-only): {len(test_files)} suites ===")
         run([
