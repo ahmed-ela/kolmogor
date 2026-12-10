@@ -116,6 +116,7 @@ export class WorkspaceChats {
     this.hooks = hooks;
     this.agentsReady = false;
     this.turnMeta = new Map();
+    this.modelChangedAt = new Map();
     this.profiles = new ConnectionProfiles(db);
     db.exec(`
       CREATE TABLE IF NOT EXISTS workspace_chats (
@@ -905,6 +906,17 @@ export class WorkspaceChats {
     return { id: chat.id, request };
   }
 
+  noteModelChanged(owner, chat, atMs = Date.now()) {
+    const key = owner + ':' + chat;
+    const prev = this.modelChangedAt.get(key) ?? 0;
+    this.modelChangedAt.set(key, Math.max(prev, Number(atMs) || Date.now()));
+  }
+
+  modelChangedSince(owner, chat, sinceMs) {
+    if (typeof sinceMs !== 'number' || !Number.isFinite(sinceMs)) return false;
+    return (this.modelChangedAt.get(owner + ':' + chat) ?? 0) > sinceMs;
+  }
+
   pending(owner, chat) {
     return this.db.prepare('SELECT 1 FROM workspace_prompt_queue WHERE owner=? AND chat=? LIMIT 1').get(owner,chat);
   }
@@ -1244,10 +1256,16 @@ export class WorkspaceChats {
         const stopped = ['paused','completed','action'].includes(result?.status);
         const error = stopped ? null : 'Pause requested. The worker did not confirm it stopped.';
         const elapsed = Math.max(0, (Date.now() - startedAt) / 1000);
+        const switchedMidTurn = this.modelChangedSince(owner, chat.id, startedAt);
         this.db.prepare("UPDATE workspace_turns SET state='interrupted',error=?,worked_for_seconds=? WHERE owner=? AND chat=? AND request=? AND state='working'")
           .run(error,elapsed,owner,chat.id,request);
-        this.db.prepare('UPDATE workspace_chats SET provider_thread=NULL,thread_provider=NULL,thread_profile=NULL,model=coalesce(?,model) WHERE owner=? AND id=?')
-          .run(model ?? null,owner,chat.id);
+        if (switchedMidTurn) {
+          this.db.prepare('UPDATE workspace_chats SET provider_thread=NULL,thread_provider=NULL,thread_profile=NULL WHERE owner=? AND id=?')
+            .run(owner,chat.id);
+        } else {
+          this.db.prepare('UPDATE workspace_chats SET provider_thread=NULL,thread_provider=NULL,thread_profile=NULL,model=coalesce(?,model) WHERE owner=? AND id=?')
+            .run(model ?? null,owner,chat.id);
+        }
         this.holdPending(owner,chat.id);
         this.db.exec('COMMIT');
       } catch (err) { this.db.exec('ROLLBACK'); throw err; }
@@ -1305,10 +1323,18 @@ export class WorkspaceChats {
         .run(valid ? result.reply : null, state, error, valid ? result.model ?? null : null, valid ? normalizedAccount : null, workedForSeconds, owner, request).changes;
       if (valid && effectiveProfile === primaryProfile && normalizedAccount)
         this.profiles.observePrimary(owner, provider, normalizedAccount);
-      if (changed && thread && (valid || !transferred))
-        this.db
-          .prepare('UPDATE workspace_chats SET native_tool_thread=1,provider_thread=?,thread_provider=?,thread_profile=?,model=coalesce(?,model) WHERE owner=? AND id=?')
-          .run(thread, provider, effectiveProfile, valid ? model ?? result.model ?? null : null, owner, chat.id);
+      if (changed && thread && (valid || !transferred)) {
+        const switchedMidTurn = this.modelChangedSince(owner, chat.id, startedAt);
+        if (switchedMidTurn) {
+          this.db
+            .prepare('UPDATE workspace_chats SET native_tool_thread=1,provider_thread=?,thread_provider=?,thread_profile=? WHERE owner=? AND id=?')
+            .run(thread, provider, effectiveProfile, owner, chat.id);
+        } else {
+          this.db
+            .prepare('UPDATE workspace_chats SET native_tool_thread=1,provider_thread=?,thread_provider=?,thread_profile=?,model=coalesce(?,model) WHERE owner=? AND id=?')
+            .run(thread, provider, effectiveProfile, valid ? model ?? result.model ?? null : null, owner, chat.id);
+        }
+      }
       if (!valid) this.holdPending(owner,chat.id);
       this.db.exec('COMMIT');
     } catch (err) {

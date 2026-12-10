@@ -483,7 +483,7 @@ export function openChats(account) {
     const willQueueToSynced =
       !viewingArchived &&
       Boolean(selectedChatId) &&
-      (working || hasSyncedQueue);
+      (working || hasSyncedQueue || queue.length > 0);
     const enqueue = working || hasSyncedQueue || queue.length > 0;
     const label = canPause ? 'Pause reply' : enqueue ? 'Queue message' : 'Send';
     input.placeholder = enqueue ? 'Queue a message' : 'Message';
@@ -1548,6 +1548,28 @@ export function openChats(account) {
       const result = await agentApi('/' + targetAgentId + '/messages', { method: 'POST', data: payload });
       selectedChatId = result.id;
       followReply = true;
+      const sentRequest = result.request || payload.request;
+      if (sentRequest && ![...rows.values()].some((r) => r.request === sentRequest)) {
+        const seq = rows.size ? Math.max(...rows.keys()) + 1 : 1;
+        rows.set(seq, {
+          seq,
+          request: sentRequest,
+          prompt: payload.prompt || '',
+          images: Array.isArray(item.images) ? item.images : [],
+          reply: null,
+          state: 'working',
+          pauseRequested: 0,
+          error: null,
+          requestedModel: payload.model || null,
+          model: null,
+          source: payload.source || (phone ? 'phone' : 'server'),
+          startedAt: Date.now(),
+          workedForSeconds: null,
+          activity: [],
+          actions: [],
+        });
+      }
+      renderTurns(false);
       const remaining = removeQueueItem(syncedQueue.items, item.id) ?? syncedQueue.items;
       const nextPaused = unpauseAfter ? false : syncedQueue.paused;
       const qRes = await agentApi('/' + targetAgentId + '/chats/' + selectedChatId + '/queue', {
@@ -2107,20 +2129,20 @@ export function openChats(account) {
         }
       }
     }
-    const latest = turns.at(-1);
-    working = latest?.state === 'working';
-    workingSource = working ? latest.source || 'server' : null;
+    const activeWorkingTurn = [...turns].reverse().find((t) => t.state === 'working') ?? null;
+    working = Boolean(activeWorkingTurn);
+    workingSource = working ? activeWorkingTurn.source || 'server' : null;
     $('messages').replaceChildren(...messages);
     $('older-turns').hidden = !next;
-    workingRequest = working ? latest.request : undefined;
-    pauseRequested = Boolean(working && latest.pauseRequested);
+    workingRequest = working ? activeWorkingTurn.request : undefined;
+    pauseRequested = Boolean(working && activeWorkingTurn.pauseRequested);
     $('chat-status').textContent = !working
       ? ''
       : pauseRequested
-        ? latest.actions?.at(-1)?.state === 'running'
+        ? activeWorkingTurn.actions?.at(-1)?.state === 'running'
           ? 'Pausing after the current action…'
           : 'Pausing…'
-        : latest.actions?.at(-1)?.state === 'pending'
+        : activeWorkingTurn.actions?.at(-1)?.state === 'pending'
           ? 'Waiting for your approval'
           : '';
     syncActivityTicker();
@@ -2221,7 +2243,11 @@ export function openChats(account) {
       if (!older) savedBrowserMode = page.browserMode ?? 'model';
       const latestTurn = incoming.at(-1);
       const currentModel =
-        queue.at(-1)?.model || (!older && latestTurn?.state === 'working' ? latestTurn.requestedModel : null) || page.model || res.agent?.model;
+        syncedQueue.items.at(-1)?.model ||
+        queue.at(-1)?.model ||
+        page.model ||
+        res.agent?.model ||
+        (!older && latestTurn?.state === 'working' ? latestTurn.requestedModel : null);
       if (!historyReady || (!older && storedModel !== currentModel)) {
         storedModel = currentModel;
         historyReady = true;
@@ -2268,15 +2294,28 @@ export function openChats(account) {
       else if (selectedAgentId === payload.agent.id) {
         updateHeader();
         if (!viewingArchived) {
+          const scopeKey = selectedChatId || selectedAgentId || '';
           const incomingModel = payload.agent.activeChat?.model || payload.agent.model || undefined;
-          if (incomingModel && incomingModel !== storedModel) {
+          const isOwnStaleEcho =
+            ev.originClientId === clientId &&
+            scopeKey &&
+            choices.has(scopeKey) &&
+            choices.get(scopeKey) !== incomingModel;
+          if (incomingModel && incomingModel !== storedModel && !isOwnStaleEcho) {
             storedModel = incomingModel;
-            choices.delete(selectedChatId || selectedAgentId || '');
+            choices.delete(scopeKey);
             const inferred = inferModelProvider(incomingModel);
             if (isEmptyDraftState() && inferred) {
               providerPicker.value = inferred;
             }
             renderPicker();
+          }
+          if (
+            payload.agent.activeChat?.working === true &&
+            !working &&
+            (!selectedChatId || payload.agent.activeChat.id === selectedChatId)
+          ) {
+            requestRefresh();
           }
         }
         if (prevAvatar !== (payload.agent.avatarDataUrl ?? null)) {
@@ -2334,27 +2373,28 @@ export function openChats(account) {
         requestRefresh();
       }
       if (selectedAgentId === agentId && selectedChatId === chatId) {
-        const already = [...rows.values()].find((r) => r.request === request);
-        if (!already) {
-          const seq = payload?.seq || (rows.size ? Math.max(...rows.keys()) + 1 : 1);
-          rows.set(seq, {
-            seq,
-            request,
-            prompt: payload?.prompt || '',
-            images: Array.isArray(payload?.images) ? payload.images : [],
-            reply: payload?.reply || null,
-            state: 'working',
-            pauseRequested: 0,
-            error: null,
-            requestedModel: payload?.requestedModel || payload?.model || null,
-            model: payload?.model || null,
-            source: payload?.source || 'server',
-            startedAt: payload?.startedAt || payload?.updatedAt || Date.now(),
-            workedForSeconds: null,
-            activity: Array.isArray(payload?.activity) ? payload.activity : [],
-            actions: [],
-          });
-        }
+        const alreadyEntry = [...rows.entries()].find(([, r]) => r.request === request);
+        const seq = payload?.seq || alreadyEntry?.[0] || (rows.size ? Math.max(...rows.keys()) + 1 : 1);
+        if (alreadyEntry && alreadyEntry[0] !== seq) rows.delete(alreadyEntry[0]);
+        const priorRow = alreadyEntry?.[1];
+        rows.set(seq, {
+          ...(priorRow || {}),
+          seq,
+          request,
+          prompt: payload?.prompt ?? priorRow?.prompt ?? '',
+          images: Array.isArray(payload?.images) ? payload.images : (priorRow?.images || []),
+          reply: payload?.reply ?? priorRow?.reply ?? null,
+          state: 'working',
+          pauseRequested: 0,
+          error: null,
+          requestedModel: payload?.requestedModel || payload?.model || priorRow?.requestedModel || null,
+          model: payload?.model ?? priorRow?.model ?? null,
+          source: payload?.source || priorRow?.source || 'server',
+          startedAt: payload?.startedAt || priorRow?.startedAt || payload?.updatedAt || Date.now(),
+          workedForSeconds: null,
+          activity: Array.isArray(payload?.activity) ? payload.activity : (priorRow?.activity || []),
+          actions: priorRow?.actions || [],
+        });
         streamRequest = request;
         preview = payload?.reply || '';
         followReply = true;
@@ -2372,9 +2412,16 @@ export function openChats(account) {
         } else if (typeof payload?.delta === 'string') {
           preview += payload.delta;
         }
+        let stateChanged = false;
         let activityChanged = false;
         const match = [...rows.values()].find((r) => r.request === request);
         if (match) {
+          if (match.state !== 'working') {
+            match.state = 'working';
+            match.error = null;
+            match.workedForSeconds = null;
+            stateChanged = true;
+          }
           if (typeof payload?.startedAt === 'number' && payload.startedAt > 0 && !match.startedAt) {
             match.startedAt = payload.startedAt;
             activityChanged = true;
@@ -2385,8 +2432,29 @@ export function openChats(account) {
               activityChanged = true;
             }
           }
+        } else if (request) {
+          const seq = rows.size ? Math.max(...rows.keys()) + 1 : 1;
+          rows.set(seq, {
+            seq,
+            request,
+            prompt: '',
+            images: [],
+            reply: preview || null,
+            state: 'working',
+            pauseRequested: 0,
+            error: null,
+            requestedModel: null,
+            model: null,
+            source: payload?.source || 'server',
+            startedAt: payload?.startedAt || Date.now(),
+            workedForSeconds: null,
+            activity: Array.isArray(payload?.activity) ? payload.activity : [],
+            actions: [],
+          });
+          stateChanged = true;
+          requestRefresh();
         }
-        if (!$('live-reply') || activityChanged) {
+        if (!$('live-reply') || activityChanged || stateChanged) {
           renderTurns(false);
         }
         paint ??= requestAnimationFrame(showPreview);
@@ -2653,7 +2721,7 @@ export function openChats(account) {
 
     // Whenever a reply is running (Mac or server/phone) or this chat already has queued items,
     // append directly to the single server-synced queue so Mobile and Desktop share one queue.
-    const queueToSynced = Boolean(selectedChatId) && (working || syncedQueue.items.length > 0);
+    const queueToSynced = Boolean(selectedChatId) && (working || syncedQueue.items.length > 0 || queue.length > 0);
     if (queueToSynced) {
       try {
         const nextItems = appendQueueItem(syncedQueue.items, prompt, {
@@ -2704,6 +2772,7 @@ export function openChats(account) {
     $('chat-status').textContent = 'Sending…';
     try {
       const { _key, ...wirePayload } = retry;
+      const sentImages = attached.map(({ id, url, filename, mimeType }) => ({ id, url, filename, mimeType }));
       const result = await agentApi('/' + targetAgentId + '/messages', { method: 'POST', data: wirePayload });
       const prevKey = selectedChatId || targetAgentId;
       drafts.delete(prevKey);
@@ -2721,6 +2790,28 @@ export function openChats(account) {
       renderAttachments();
       input.value = '';
       sizeInput();
+      const sentRequest = result.request || wirePayload.request;
+      if (sentRequest && ![...rows.values()].some((r) => r.request === sentRequest)) {
+        const seq = rows.size ? Math.max(...rows.keys()) + 1 : 1;
+        rows.set(seq, {
+          seq,
+          request: sentRequest,
+          prompt: wirePayload.prompt || '',
+          images: sentImages,
+          reply: null,
+          state: 'working',
+          pauseRequested: 0,
+          error: null,
+          requestedModel: wirePayload.model || null,
+          model: null,
+          source: wirePayload.source || (phone ? 'phone' : 'server'),
+          startedAt: Date.now(),
+          workedForSeconds: null,
+          activity: [],
+          actions: [],
+        });
+      }
+      renderTurns(false);
       $('chat-status').textContent = 'Message received.';
     } catch (err) {
       if (err.status >= 400 && err.status < 500) retry = undefined;

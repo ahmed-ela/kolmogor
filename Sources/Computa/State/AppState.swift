@@ -68,6 +68,8 @@ final class AppState {
     @ObservationIgnored var remoteSyncOutboundTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored var syncedRemoteProfileAgentIDs: Set<String> = []
     @ObservationIgnored var activeMirroredTurns: [AgentTask.ID: ActiveMirroredTurn] = [:]
+    @ObservationIgnored var pendingRemoteModelByTask: [AgentTask.ID: String] = [:]
+    @ObservationIgnored var remoteMirrorHeartbeatInterval: Duration = .seconds(45)
     @ObservationIgnored var remoteSyncNeedsContextHandoff: Set<AgentTask.ID> = []
     @ObservationIgnored var remoteSyncedTaskIDs: Set<AgentTask.ID> = []
     @ObservationIgnored private var queuedPromptStoreLoaded = true
@@ -2136,6 +2138,7 @@ final class AppState {
             return true
         }
         guard let index = tasks.firstIndex(where: { $0.id == taskID }) else { return false }
+        pendingRemoteModelByTask.removeValue(forKey: taskID)
         if tasks[index].runtimeThreadID != nil, boundModelByTask[taskID] == nil {
             boundModelByTask[taskID] = tasks[index].model
         }
@@ -3517,9 +3520,14 @@ final class AppState {
                     $0.taskID != taskID
                 }
                 if status == .completed {
+                    if queuedPrompts[taskID, default: []].isEmpty {
+                        applyPendingRemoteModelIfEligible(taskID: taskID)
+                    }
                     scheduleQueueDrain(taskID: taskID)
                 } else if !queuedPrompts[taskID, default: []].isEmpty {
                     pauseQueue(taskID: taskID)
+                } else {
+                    applyPendingRemoteModelIfEligible(taskID: taskID)
                 }
                 if isReviewPresented, selectedTaskID == taskID {
                     // Shell edits have no native patch item. Refresh current Git
@@ -4401,6 +4409,14 @@ final class AppState {
         let profile = queuedDispatchProfiles.removeValue(forKey: item.id)
         profile?.mark(.queueEntered)
         defer { profile?.mark(.queueExited) }
+        if item.imageAttachment == nil {
+            let requestedRemoteModel = item.model ?? pendingRemoteModelByTask[taskID]
+            pendingRemoteModelByTask.removeValue(forKey: taskID)
+            if let requestedRemoteModel, !requestedRemoteModel.isEmpty,
+               applyRemoteModelSelectionIfValid(requestedRemoteModel, taskID: taskID) {
+                saveWorkspace()
+            }
+        }
         let delivery: PromptDelivery = await WebsiteDispatchProfile.$current.withValue(profile) {
             if let attachment = item.imageAttachment {
                 guard let image = queuedImage(attachment) else {
@@ -4702,7 +4718,7 @@ final class AppState {
                   !trimmed.isEmpty, trimmed.utf8.count <= QueuedPromptStore.maximumPromptBytes else {
                 continue
             }
-            var prompt = QueuedPrompt(id: item.id, text: trimmed)
+            var prompt = QueuedPrompt(id: item.id, text: trimmed, model: item.model)
             prompt.status = item.status == "failed" ? .failed : .queued
             if let error = item.error, !error.isEmpty {
                 if error.utf8.count <= QueuedPromptStore.maximumErrorBytes {

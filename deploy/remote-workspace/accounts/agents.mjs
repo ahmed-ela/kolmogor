@@ -644,18 +644,6 @@ export class WorkspaceAgents {
         this.db
           .prepare('UPDATE workspace_turns SET updated_at=?, worked_for_seconds=coalesce(worked_for_seconds, ?) WHERE owner=? AND request=?')
           .run(now, worked, owner, info.request);
-        if (agentId) {
-          const turnModel = sanitizeModel(info.model);
-          if (turnModel) {
-            this.db
-              .prepare('UPDATE workspace_agents SET model=?, updated_at=? WHERE owner=? AND id=?')
-              .run(turnModel, now, owner, agentId);
-          } else {
-            this.db
-              .prepare('UPDATE workspace_agents SET updated_at=? WHERE owner=? AND id=?')
-              .run(now, owner, agentId);
-          }
-        }
         const turnRow = this.db
           .prepare(
             `SELECT seq, request, prompt, reply,
@@ -668,6 +656,19 @@ export class WorkspaceAgents {
         const finalState = turnRow?.state ?? info.state ?? 'completed';
         const finalSource = turnRow?.source ?? info.source ?? 'server';
         const finalStartedAt = typeof turnRow?.startedAt === 'number' && turnRow.startedAt > 0 ? turnRow.startedAt : normalizeTimestamp(info.startedAt, now);
+        const switchedMidTurn = this.chats.modelChangedSince(owner, chatId, finalStartedAt);
+        if (agentId) {
+          const turnModel = sanitizeModel(info.model);
+          if (turnModel && !switchedMidTurn) {
+            this.db
+              .prepare('UPDATE workspace_agents SET model=?, updated_at=? WHERE owner=? AND id=?')
+              .run(turnModel, now, owner, agentId);
+          } else {
+            this.db
+              .prepare('UPDATE workspace_agents SET updated_at=? WHERE owner=? AND id=?')
+              .run(now, owner, agentId);
+          }
+        }
         const finalWorked =
           normalizeWorkedForSeconds(turnRow?.workedForSeconds) ??
           worked ??
@@ -806,7 +807,7 @@ export class WorkspaceAgents {
       const remaining = synced.items.slice(1);
       this.syncAgentQueue(owner, agentId, chatRow.id, { paused: false, items: remaining }, 'server-queue-drain');
       try {
-        const modelToUse = first.model || fallbackModel || chatRow.model || undefined;
+        const modelToUse = first.model || chatRow.model || fallbackModel || undefined;
         const browserMode = chatRow.browserProfile === 'primary' && chatRow.profile !== 'primary' ? 'primary' : 'model';
         this.chats.send(
           owner,
@@ -1244,6 +1245,14 @@ export class WorkspaceAgents {
           const activeRow = this.resolveChat(owner, nextActive);
           if (activeRow && activeRow.model !== nextModel) {
             this.db.prepare('UPDATE workspace_chats SET model=? WHERE owner=? AND id=?').run(nextModel, owner, activeRow.id);
+            const workingTurn = this.db
+              .prepare("SELECT started_at AS startedAt FROM workspace_turns WHERE owner=? AND chat=? AND state='working' LIMIT 1")
+              .get(owner, activeRow.id);
+            this.chats.noteModelChanged(
+              owner,
+              activeRow.id,
+              workingTurn?.startedAt ? Math.max(now, Number(workingTurn.startedAt) + 1) : now,
+            );
             changed = true;
           }
         }
@@ -1289,6 +1298,14 @@ export class WorkspaceAgents {
         (existing.active_chat_id ? this.resolveChat(owner, existing.active_chat_id) : null);
       if (targetChat && (!targetChat.agentId || targetChat.agentId === id)) {
         this.db.prepare('UPDATE workspace_chats SET model=? WHERE owner=? AND id=?').run(model, owner, targetChat.id);
+        const workingTurn = this.db
+          .prepare("SELECT started_at AS startedAt FROM workspace_turns WHERE owner=? AND chat=? AND state='working' LIMIT 1")
+          .get(owner, targetChat.id);
+        this.chats.noteModelChanged(
+          owner,
+          targetChat.id,
+          workingTurn?.startedAt ? Math.max(now, Number(workingTurn.startedAt) + 1) : now,
+        );
       }
     }
     const agent = this.buildAgentDTO(owner, id, { includeTurns: false });
@@ -1917,6 +1934,23 @@ export class WorkspaceAgents {
     const key = owner + ':' + canonicalChatId;
 
     if (state === 'working') {
+      const canRevive =
+        turn.state === 'interrupted' &&
+        !turn.pauseRequested &&
+        (turn.source || 'mac') === 'mac';
+      if (turn.state !== 'working' && !canRevive) {
+        return { ok: true, agentId, chatId: canonicalChatId, request, syncSeq: this.hub.latestSeq(owner) };
+      }
+      let revived = false;
+      if (canRevive) {
+        const otherWorking = this.db
+          .prepare("SELECT 1 FROM workspace_turns WHERE owner=? AND chat=? AND state='working' AND request<>? LIMIT 1")
+          .get(owner, canonicalChatId, request);
+        if (otherWorking) {
+          return { ok: true, agentId, chatId: canonicalChatId, request, syncSeq: this.hub.latestSeq(owner) };
+        }
+        revived = true;
+      }
       this.macLiveUpdated.set(key, now);
       let live = this.chats.live.get(canonicalChatId);
       if (!live || live.request !== request) {
@@ -1940,9 +1974,40 @@ export class WorkspaceAgents {
       } else if (delta) {
         try { live.append(delta); } catch { /* preview cap */ }
       }
-      this.db
-        .prepare('UPDATE workspace_turns SET error=NULL, started_at=coalesce(started_at, ?), activity_json=?, updated_at=? WHERE owner=? AND request=?')
-        .run(startedAt, nextActivityJson, now, owner, request);
+      if (revived) {
+        this.db
+          .prepare("UPDATE workspace_turns SET state='working', error=NULL, worked_for_seconds=NULL, started_at=coalesce(started_at, ?), activity_json=?, updated_at=? WHERE owner=? AND request=?")
+          .run(startedAt, nextActivityJson, now, owner, request);
+        const turnImages = this.chats.imagesForTurn(owner, request);
+        this.hub.publish(owner, 'turn_started', {
+          agentId,
+          chatId: canonicalChatId,
+          request,
+          originClientId: clientId,
+          payload: {
+            seq: Number(turn.seq),
+            request,
+            prompt: turn.prompt,
+            ...(turnImages.length ? { images: turnImages } : {}),
+            reply: reply ?? (live.text || null),
+            model: model ?? turn.model ?? null,
+            requestedModel: turn.requestedModel ?? model ?? null,
+            state: 'working',
+            source: turn.source || 'mac',
+            startedAt,
+            ...(nextActivity.length ? { activity: nextActivity } : {}),
+            updatedAt: now,
+          },
+        });
+      } else {
+        this.db
+          .prepare('UPDATE workspace_turns SET error=NULL, started_at=coalesce(started_at, ?), activity_json=?, updated_at=? WHERE owner=? AND request=?')
+          .run(startedAt, nextActivityJson, now, owner, request);
+      }
+      const isHeartbeatOnly = !revived && !emittedDelta && reply === undefined && incomingActivity === null;
+      if (isHeartbeatOnly) {
+        return { ok: true, agentId, chatId: canonicalChatId, request, syncSeq: this.hub.latestSeq(owner) };
+      }
       const syncSeq = this.hub.publish(owner, 'turn_delta', {
         agentId,
         chatId: canonicalChatId,
