@@ -24,6 +24,17 @@ struct ChatGPTBrowserSignIn {
         return parts.percentEncodedPath == "/auth/login"
     }
 
+    // With an existing account, ChatGPT can redirect this exact login request
+    // to its home page until the user selects Add account in the profile menu.
+    static func isAccountSwitchLanding(_ url: URL?) -> Bool {
+        guard let url, let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              parts.scheme == "https", parts.host == "chatgpt.com", parts.port == nil,
+              parts.user == nil, parts.password == nil, parts.percentEncodedPath == "/",
+              parts.fragment == nil, let items = parts.queryItems, items.count == 2 else { return false }
+        return items.contains(URLQueryItem(name: "account_switch", value: "True"))
+            && items.contains(URLQueryItem(name: "account_switch_login", value: "add_account"))
+    }
+
     private static func fields(_ url: URL, endpoint: String) -> [String: String]? {
         let raw = url.absoluteString
         guard raw.utf8.count <= 8192, raw.hasPrefix(endpoint + "?"), !raw.contains("#"),

@@ -519,6 +519,19 @@ struct EmbeddedBrowserPane: View {
                 Divider()
             }
 
+            #if KOLMOGOR_CHATGPT_BROWSER
+            if let tab = selectedTab, tab.addingChatGPTAccount, !tab.isLoading,
+               tab.siteConnection == .secure, ChatGPTBrowserSignIn.isAccountSwitchLanding(tab.url) {
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: "person.crop.circle.badge.plus")
+                    Text("Open your ChatGPT profile, select your name, then choose “Add account”. To use your phone, choose “Use phone passkey” on the next page before “Continue with Google”.")
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer()
+                    Button("Dismiss") { session.dismissChatGPTAccountGuide(tab) }
+                }.font(.callout).padding(10)
+                Divider()
+            }
+            #endif
             if let tab = selectedTab, let message = tab.phoneSignInMessage {
                 HStack {
                     Text(message).fixedSize(horizontal: false, vertical: true)
