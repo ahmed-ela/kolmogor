@@ -18,7 +18,9 @@ struct BrowserTitlebarAddressControls: View {
 
     var body: some View {
         #if KOLMOGOR_CHATGPT_BROWSER
-        if tab.isChatGPTWorkspace {
+        if let phone = tab.phoneVerification {
+            PhoneVerificationOrigin(browser: phone)
+        } else if tab.isChatGPTWorkspace {
             ChatGPTWorkspaceControls(browser: tab.chatGPTBrowser)
         } else {
             webKitControls

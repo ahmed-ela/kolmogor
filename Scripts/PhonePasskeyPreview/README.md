@@ -1,8 +1,16 @@
 # ChatGPT workspace tab and phone passkeys
 
-Open **File → Open ChatGPT Tab** (⌥⌘P) or choose **Open ChatGPT tab** on a ChatGPT sign-in notice. Kolmogor opens a tab in the current workspace using the same persistent Chromium profile as the previous phone-passkey window. If you are already signed in, your account and chats should appear there. Otherwise select **Log in** and follow the site’s instructions. For a passkey you can choose a nearby phone or tablet.
+## Regular browser tabs
 
-The tab keeps its page when you switch tabs. Closing and reopening it or restoring the workspace starts at the ChatGPT home page. Use ChatGPT’s own sign-out action to end the session. Ordinary WebKit tabs and agent accounts stay separate. Kolmogor does not copy cookies or send the tab’s address or content to browser tools. The app never receives the passkey. This does not grant Apple’s browser entitlement for native iCloud Keychain support in WKWebView.
+Choose **File → Add ChatGPT Account to Browser…** or **Add account to regular tabs…** in the separate ChatGPT tab. On ChatGPT’s login page, choose **Use phone passkey** in the browser toolbar, then **Continue with Google** on the page. Choose the intended Google account and complete any required verification. Stay on this tab until ChatGPT finishes. A fresh regular tab opened at chatgpt.com should show the active account. ChatGPT controls how many accounts you can add and may ask you to sign in again.
+
+The WebKit tab initiates ChatGPT’s account-add flow. A temporary Chromium view handles Google and OpenAI verification using the existing phone profile. The site’s one-time redirect returns to the originating tab. Only WebKit redeems the response using its original PKCE verifier. The native host checks the source, destination, state, tab, document, and expiry. It does not export browser cookies, passwords or passkeys. Browser tools cannot access the verification view or the tab during the handoff. Regular browser access resumes after the return. This does not authorize a CLI or connect a new provider account in Settings.
+
+The handoff requires a supported ChatGPT Google sign-in request. If the site changes its flow, use a different sign-in method in the regular tab. Canceling, switching tabs or navigating away discards the pending phone verification. Retry with a fresh login if needed.
+
+## Separate ChatGPT session
+
+**File → Open Separate ChatGPT Tab** (⌥⌘P) opens the existing Chromium profile for people who want a separate session. Its chats and sign-in remain separate unless you explicitly add an account in the regular browser. Closing and reopening the tab restores the site’s home page. These browser features do not grant Apple’s entitlement for native iCloud Keychain passkeys in WebKit.
 
 ## Release build
 

@@ -952,6 +952,15 @@ extension AppState {
         window.showsPrimaryBrowser || window.isBrowserExpanded || (workspaceLayout.allowsBrowserSidePane && window.browserSidePaneOpen) ? window.selectedPage : nil
     }
 
+    /// Use ChatGPT's own add-account operation. Never replace another tab or
+    /// manufacture an account switch by editing site storage.
+    func addChatGPTBrowserAccount() {
+        guard !workspaceTabs.isAPIProvidersPresented, browserSession.workspaceProfileID != nil else { return }
+        if newWorkspaceBrowserTab(url: ChatGPTBrowserSignIn.addAccount) != nil {
+            workspaceTabs.requestedBrowserAddress = nil
+        }
+    }
+
     /// A human command is the only way to create this tab. Keep the current
     /// WebKit page (including any other signed-in account) intact.
     func openChatGPTWorkspace() {

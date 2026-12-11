@@ -10,6 +10,11 @@ final class EmbeddedBrowserTab: Identifiable {
     // The privileged sidebar receives this display handle, never a browser-tool target ID.
     let workspaceID: UUID
     fileprivate var isDormant = false
+    fileprivate(set) var phoneSignInArmed = false
+    fileprivate(set) var phoneSignInMessage: String?
+    #if KOLMOGOR_CHATGPT_BROWSER
+    fileprivate(set) var phoneVerification: ChatGPTWorkspaceBrowser?
+    #endif
     // A workspace-only browser has no WebKit entry, broker handle, or URL.
     let isChatGPTWorkspace: Bool
     #if KOLMOGOR_CHATGPT_BROWSER
@@ -563,6 +568,112 @@ final class EmbeddedBrowserSession {
     }
 
     private(set) var tabs: [EmbeddedBrowserTab] = []
+    /// Only an explicit command in a settled, selected regular browser tab can
+    /// opt in. The normal browser profile keeps all ChatGPT account switching.
+    private func eligibleForPhoneSignIn(_ tab: EmbeddedBrowserTab) -> Bool {
+        guard persistent, !isShutdown, selectedTabID == tab.id, let entry = entries[tab.id],
+              entry.tab === tab, entry.isDesktopHumanRecoverySource, !tab.isPopup,
+              tab.setupProvider == nil, tab.cliSignInRoute == nil, !entry.everInspected,
+              entry.toolRenderLeases.isEmpty, !entry.recoveryToolUsed, !tab.isBorrowedForRendering,
+              entry.view.configuration.websiteDataStore === websiteDataStore,
+              entry.recoveryCommittedGeneration == tab.documentGeneration, tab.siteConnection == .secure,
+              entry.view.url == tab.url, ChatGPTBrowserSignIn.isLogin(tab.url) else { return false }
+        return true
+    }
+
+    func canStartPhoneSignIn(_ tab: EmbeddedBrowserTab) -> Bool {
+        eligibleForPhoneSignIn(tab) && !tab.isLoading && entries[tab.id]?.view.isLoading == false
+    }
+
+    @discardableResult
+    func armPhoneSignIn(_ tab: EmbeddedBrowserTab) -> Bool {
+        guard canStartPhoneSignIn(tab), !tab.phoneSignInArmed, let entry = entries[tab.id] else { return false }
+        for other in tabs where other.phoneSignInArmed { cancelPhoneSignIn(other) }
+        tab.phoneSignInArmed = true
+        tab.phoneSignInMessage = nil
+        entry.phoneSignInSource = tab.documentID
+        schedulePhoneTimeout(entry, seconds: 90)
+        return true
+    }
+
+    private func schedulePhoneTimeout(_ entry: Entry, seconds: Int) {
+        entry.phoneTimeout?.cancel()
+        entry.phoneTimeout = Task { [weak self, weak entry] in
+            do { try await Task.sleep(for: .seconds(seconds)) } catch { return }
+            guard let self, let entry, self.entries[entry.tab.id] === entry else { return }
+            self.cancelPhoneSignIn(entry.tab, message: "Phone sign-in timed out. Try again in this tab.")
+        }
+    }
+
+    func cancelPhoneSignIn(_ tab: EmbeddedBrowserTab, message: String? = nil) {
+        guard let entry = entries[tab.id], entry.tab === tab else { return }
+        entry.phoneTimeout?.cancel()
+        entry.phoneTimeout = nil
+        entry.phoneSignInSource = nil
+        entry.phoneRequest = nil
+        tab.phoneSignInArmed = false
+        tab.phoneSignInMessage = message
+        #if KOLMOGOR_CHATGPT_BROWSER
+        tab.phoneVerification?.close()
+        tab.phoneVerification = nil
+        #endif
+    }
+
+    /// The provider page performs WebAuthn itself. Only the browser's own
+    /// authorization request and its corresponding redirect cross engines.
+    #if KOLMOGOR_CHATGPT_BROWSER
+    fileprivate func interceptPhoneSignIn(_ action: WKNavigationAction, view: WKWebView, tabID: UUID) -> Bool {
+        guard let entry = entries[tabID], entry.view === view, entry.tab.phoneSignInArmed,
+              action.targetFrame?.isMainFrame == true else { return false }
+        let tab = entry.tab
+        let origin = action.sourceFrame.securityOrigin
+        guard entry.phoneRequest == nil else { return true }
+        guard eligibleForPhoneSignIn(tab), entry.phoneSignInSource == tab.documentID,
+              action.sourceFrame.isMainFrame, origin.protocol == "https", origin.host == "chatgpt.com",
+              origin.port == 0 || origin.port == 443, !action.shouldPerformDownload,
+              let source = view.url, let url = action.request.url,
+              let request = ChatGPTBrowserSignIn(request: action.request, source: source, tabID: tabID,
+                  documentID: tab.documentID, generation: tab.documentGeneration) else {
+            cancelPhoneSignIn(tab, message: "Couldn’t use phone verification for this request. Continue on the page.")
+            return false
+        }
+        let browser = ChatGPTWorkspaceBrowser { _ in }
+        guard browser.view.prepareAuthorization(url, returning: { [weak self, weak entry, weak browser] result in
+            guard let self, let entry, let browser, entry.tab.phoneVerification === browser,
+                  self.entries[entry.tab.id] === entry else { return }
+            self.finishPhoneSignIn(result, in: entry)
+        }) else {
+            cancelPhoneSignIn(tab, message: "Couldn’t open phone verification. Continue on the page.")
+            return false
+        }
+        entry.phoneRequest = request
+        tab.phoneVerification = browser
+        schedulePhoneTimeout(entry, seconds: 600)
+        return true
+    }
+    #endif
+
+    private func finishPhoneSignIn(_ result: URL?, in entry: Entry) {
+        let tab = entry.tab
+        guard let result, eligibleForPhoneSignIn(tab), !entry.view.isLoading,
+              entry.phoneRequest?.accept(result, tabID: tab.id, documentID: tab.documentID,
+                                         generation: tab.documentGeneration) == true else {
+            cancelPhoneSignIn(tab, message: "Sign-in didn’t return to this tab. Reload ChatGPT to try again.")
+            return
+        }
+        cancelPhoneSignIn(tab)
+        // No page script, pasteboard, history entry or app-level network request.
+        // WebKit follows the site's redirect and receives its first-party session.
+        entry.awaitingChatGPTReturn = true
+        entry.restoreURL = nil
+        prepareNavigation(entry, replacesDocument: true)
+        entry.navigation = entry.view.load(URLRequest(url: result, cachePolicy: .reloadIgnoringLocalCacheData))
+        if entry.navigation == nil {
+            entry.awaitingChatGPTReturn = false
+            tab.phoneSignInMessage = "ChatGPT couldn’t finish sign-in. Reload the page and try again."
+        }
+    }
+
     /// The human browser never exposes an inference page, including a retained
     /// session whose website cleanup could not be confirmed.
     func passkeySignIn(for tab: EmbeddedBrowserTab) -> PasskeySignIn? {
@@ -912,6 +1023,10 @@ final class EmbeddedBrowserSession {
         let ownsLoginMonitor: Bool
         var awaitingPopupPinAddress = false
         var popupPinNavigation = PopupPinNavigation.pending
+        var phoneSignInSource: UUID?
+        var phoneRequest: ChatGPTBrowserSignIn?
+        var phoneTimeout: Task<Void, Never>?
+        var awaitingChatGPTReturn = false
         var restoreURL: URL?
         // Only the initial GET of a standalone, read-only resource can be replayed.
         var initialReadOnlyRequest: URL?
@@ -940,7 +1055,10 @@ final class EmbeddedBrowserSession {
         }
         var isRegularBrowserTab: Bool { !isModelOwned && tab.kimiProfileID == nil }
         var isDesktopHumanRecoverySource: Bool { isRegularBrowserTab && !isToolOwned && !tab.requestsMobileSite }
-        var isAvailableToBrowserTools: Bool { isRegularBrowserTab && tab.setupProvider == nil && tab.cliSignInRoute == nil }
+        var isAvailableToBrowserTools: Bool {
+            isRegularBrowserTab && tab.setupProvider == nil && tab.cliSignInRoute == nil
+                && !tab.phoneSignInArmed && !awaitingChatGPTReturn && !ChatGPTBrowserSignIn.isCallback(view.url)
+        }
         var suppressesHumanCookiePolicy = false
         var hasHumanCookieRuleList = false
         var ownsCookieConsentHandler = false
@@ -1825,6 +1943,9 @@ final class EmbeddedBrowserSession {
 
     private func updateSelection(to id: UUID, notifyWorkspace: Bool = true) {
         let previous = selectedTabID
+        if let previous, previous != id, let tab = entries[previous]?.tab, tab.phoneSignInArmed {
+            cancelPhoneSignIn(tab, message: "Phone sign-in stopped when you switched tabs. Reload to try again.")
+        }
         selectedTabID = id
         if notifyWorkspace, let page = humanTab(id: id), entries[id]?.isToolOwned != true {
             onWorkspacePageSelected?(page.workspaceID)
@@ -1887,6 +2008,7 @@ final class EmbeddedBrowserSession {
             return
         }
         guard let entry = entries[id] else { return }
+        cancelPhoneSignIn(entry.tab)
         // Freeze and sync evidence while this exact page, generation and its
         // delegates still exist. Failure to save never changes cleanup authority.
         if EmbeddedHumanVerificationStore.provider(forTrustedHumanURL: entry.view.url) == "gemini"
@@ -4847,6 +4969,8 @@ final class EmbeddedBrowserSession {
     }
 
     private func prepareNavigation(_ entry: Entry, replacesDocument: Bool = false, claudeInitialStart: Bool = false) {
+        if entry.tab.phoneSignInArmed { cancelPhoneSignIn(entry.tab) }
+        entry.tab.phoneSignInMessage = nil
         entry.successfulResponse = nil
         entry.failedResponse = false
         if !claudeInitialStart {
@@ -4937,9 +5061,21 @@ final class EmbeddedBrowserSession {
         entry.tab.title = nextTitle
         // Includes history.pushState/fragment navigation. This is intentionally conservative;
         // a document identity is not proof that arbitrary DOM content has remained unchanged.
+        // Keep the one-use address out of the tab model and workspace snapshot.
+        if ChatGPTBrowserSignIn.isCallback(view.url) {
+            entry.tab.url = nil
+            entry.tab.title = "Finishing ChatGPT sign-in"
+            entry.tab.siteConnection = .unknown
+            entry.tab.isLoading = view.isLoading
+            entry.restoreURL = nil
+            return
+        }
         if entry.tab.url?.host != view.url?.host || committedNavigation { entry.tab.favicon = nil }
         let changedLocation = entry.tab.url != view.url
-        if changedLocation { entry.tab.documentID = UUID() }
+        if changedLocation {
+            if entry.tab.phoneSignInArmed { cancelPhoneSignIn(entry.tab) }
+            entry.tab.documentID = UUID()
+        }
         entry.tab.url = view.url
         if entry.tab.isPopup {
             if committedNavigation { entry.popupPinNavigation.commit(view.url) }
@@ -5421,6 +5557,13 @@ final class EmbeddedBrowserSession {
     fileprivate func completed(_ view: WKWebView, navigation: WKNavigation?, tabID: UUID, error: Error? = nil) {
         guard let entry = entries[tabID], entry.view === view, entry.navigation === navigation else { return }
         defer { applyMemoryPolicy(to: entry) }
+        let returningToBrowser = entry.awaitingChatGPTReturn
+        if returningToBrowser {
+            entry.awaitingChatGPTReturn = false
+            if error != nil || entry.failedResponse || ChatGPTBrowserSignIn.isCallback(view.url) {
+                entry.tab.phoneSignInMessage = "ChatGPT couldn’t finish sign-in. Please try again."
+            }
+        }
         if entry.isModelOwned, navigation != nil {
             if error == nil, entry.modelCommittedGeneration == entry.tab.documentGeneration {
                 entry.modelFinishedGeneration = entry.tab.documentGeneration
@@ -5428,7 +5571,7 @@ final class EmbeddedBrowserSession {
                 entry.modelFailedGeneration = entry.tab.documentGeneration
             }
         }
-        if error == nil {
+        if error == nil, !returningToBrowser, !ChatGPTBrowserSignIn.isCallback(view.url) {
             readFaviconIfNeeded(entry)
             recordHistoryVisitIfEligible(entry, view: view)
         } else {
@@ -6012,6 +6155,12 @@ private final class EmbeddedBrowserDelegate: NSObject, WKNavigationDelegate, WKU
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
                  decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void) {
         guard session?.owns(webView, tabID: tabID) == true else { decisionHandler(.cancel); return }
+        #if KOLMOGOR_CHATGPT_BROWSER
+        if session?.interceptPhoneSignIn(navigationAction, view: webView, tabID: tabID) == true {
+            decisionHandler(.cancel)
+            return
+        }
+        #endif
         if session?.openModifiedLink(navigationAction, from: webView, tabID: tabID) == true {
             decisionHandler(.cancel)
             return

@@ -1,8 +1,110 @@
 import AuthenticationServices
 import XCTest
+import WebKit
 @testable import Computa
 
 final class BrowserPasskeyTests: XCTestCase {
+    private let nonce = String(repeating: "a", count: 43)
+    private var authorization: String {
+        "https://auth.openai.com/oauth/authorize?client_id=app_X8zY6vW2pQ9tR3dE7nK1jL5gH&audience=https%3A%2F%2Fapi.openai.com%2Fv1&connection=google-oauth2&response_type=code&redirect_uri=https%3A%2F%2Fchatgpt.com%2Fapi%2Fauth%2Fcallback%2Fopenai&state=" + nonce + "&code_challenge=" + String(repeating: "b", count: 43) + "&code_challenge_method=S256"
+    }
+
+    func testBrowserSignInAcceptsOnlyOneReturnToOriginalDocument() throws {
+        let tab = UUID(), doc = UUID(), generation = UUID(), start = ContinuousClock.now
+        let source = ChatGPTBrowserSignIn.addAccount
+        let request = URLRequest(url: try XCTUnwrap(URL(string: authorization)))
+        let response = ChatGPTBrowserSignIn.callback + "?state=" + nonce + "&code=sample"
+        let callback = try XCTUnwrap(URL(string: response))
+        func make() throws -> ChatGPTBrowserSignIn {
+            try XCTUnwrap(ChatGPTBrowserSignIn(request: request, source: source, tabID: tab,
+                                               documentID: doc, generation: generation, now: start))
+        }
+        var good = try make()
+        XCTAssertTrue(good.accept(callback, tabID: tab, documentID: doc, generation: generation))
+        XCTAssertFalse(good.accept(callback, tabID: tab, documentID: doc, generation: generation))
+        XCTAssertNil(EmbeddedBrowserURLPolicy.workspaceAddress(callback))
+        XCTAssertTrue(EmbeddedBrowserURLPolicy.isSignInAddress(callback))
+        for (t, d, g, seconds) in [(UUID(),doc,generation,0), (tab,UUID(),generation,0),
+                                   (tab,doc,UUID(),0), (tab,doc,generation,600)] {
+            var invalid = try make()
+            XCTAssertFalse(invalid.accept(callback, tabID: t, documentID: d, generation: g, now: start.advanced(by: .seconds(seconds))))
+        }
+        for address in [response + "&state=" + nonce, response + "&code=second", response + "&redirect_uri=https://example.com",
+                        response + "&error=denied", response + "#fragment", response + "&%73tate=evil",
+                        response.replacingOccurrences(of: nonce, with: "different"),
+                        response.replacingOccurrences(of: "chatgpt.com", with: "chatgpt.com.evil.test"),
+                        response.replacingOccurrences(of: "chatgpt.com", with: "user@chatgpt.com"),
+                        response.replacingOccurrences(of: "https:", with: "http:"),
+                        response.replacingOccurrences(of: "sample", with: ""), response + "%0A",
+                        response.replacingOccurrences(of: "/openai?", with: "/other?")] {
+            var invalid = try make()
+            XCTAssertFalse(invalid.accept(try XCTUnwrap(URL(string: address)), tabID: tab, documentID: doc, generation: generation))
+            XCTAssertFalse(invalid.accept(callback, tabID: tab, documentID: doc, generation: generation))
+        }
+    }
+
+    func testBrowserSignInRejectsForeignProvidersAndMissingPKCE() throws {
+        func accepts(_ raw: String, from source: URL = ChatGPTBrowserSignIn.addAccount, method: String = "GET") throws -> Bool {
+            var req = URLRequest(url: try XCTUnwrap(URL(string: raw)))
+            req.httpMethod = method
+            return ChatGPTBrowserSignIn(request: req, source: source, tabID: UUID(), documentID: UUID(), generation: UUID()) != nil
+        }
+        for (old, new) in [("S256", "plain"), ("app_X", "app_Y"), ("code_challenge=", "other="),
+                           ("auth.openai.com", "auth.openai.com.evil.test"), ("chatgpt.com", "other.example"),
+                           ("google-oauth2", "other"), ("oauth/authorize", "oauth/authorize/../authorize")] {
+            XCTAssertFalse(try accepts(authorization.replacingOccurrences(of: old, with: new)))
+        }
+        XCTAssertFalse(try accepts(authorization, method: "POST"))
+        XCTAssertFalse(try accepts(authorization + "&state=bogus"))
+        XCTAssertFalse(try accepts(authorization + "&response_mode=form_post"))
+        for url in ["https://chatgpt.com.evil.test/auth/login", "http://chatgpt.com/auth/login",
+                    "https://chatgpt.com:444/auth/login", "https://chatgpt.com/c/123", "https://user@chatgpt.com/auth/login"] {
+            XCTAssertFalse(try accepts(authorization, from: XCTUnwrap(URL(string: url))))
+        }
+    }
+
+    @MainActor
+    func testRegularChatGPTAccountUsesExistingWebKitStoreAndKeepsOtherTabs() async throws {
+        let prefs = isolatedTestPreferences()
+        let session = try makePersistentBrowserTestSession(profileID: UUID(), defaults: prefs)
+        defer { session.shutdown() }
+        let state = AppState(tasks: [], preferences: prefs, browserSession: session)
+        let firstID = try session.createTab()
+        let first = try XCTUnwrap(session.webView(for: firstID))
+        let store = first.configuration.websiteDataStore
+        let firstAccount = try XCTUnwrap(HTTPCookie(properties: [.name: "first", .value: "fixtureA",
+            .domain: "example.invalid", .path: "/", .secure: "TRUE"]))
+        await store.httpCookieStore.setCookie(firstAccount)
+        state.openChatGPTWorkspace()
+        let separate = try XCTUnwrap(state.displayedBrowserTab)
+        XCTAssertTrue(separate.isChatGPTWorkspace)
+        XCTAssertFalse(session.armPhoneSignIn(separate))
+        state.addChatGPTBrowserAccount()
+        let regular = try XCTUnwrap(state.displayedBrowserTab)
+        let web = try XCTUnwrap(session.webView(for: regular.id))
+        web.stopLoading()
+        XCTAssertFalse(regular.isChatGPTWorkspace)
+        XCTAssertNotEqual(regular.id, firstID)
+        XCTAssertTrue(web.configuration.websiteDataStore === store)
+        XCTAssertTrue(session.webView(for: firstID) === first)
+        XCTAssertTrue(session.humanTab(id: separate.id) === separate)
+        XCTAssertFalse(session.armPhoneSignIn(regular))
+        let secondAccount = try XCTUnwrap(HTTPCookie(properties: [.name: "second", .value: "fixtureB",
+            .domain: "example.invalid", .path: "/", .secure: "TRUE"]))
+        await web.configuration.websiteDataStore.httpCookieStore.setCookie(secondAccount)
+        session.closeTab(regular.id)
+        let newID = try session.createTab()
+        let next = try XCTUnwrap(session.webView(for: newID))
+        let markers = await next.configuration.websiteDataStore.httpCookieStore.allCookies()
+        XCTAssertEqual(Set(markers.filter { $0.domain == "example.invalid" }.map(\.name)), ["first", "second"])
+        let privateSession = EmbeddedBrowserSession(persistent: false, defaults: isolatedTestPreferences())
+        defer { privateSession.shutdown() }
+        let other = try XCTUnwrap(privateSession.webView(for: privateSession.createTab()))
+        let otherCookies = await other.configuration.websiteDataStore.httpCookieStore.allCookies()
+        XCTAssertTrue(otherCookies.isEmpty)
+        XCTAssertFalse(privateSession.armPhoneSignIn(try XCTUnwrap(privateSession.tabs.first)))
+    }
+
     @MainActor
     func testChatGPTWorkspaceKeepsRegularTabsAndDoesNotExposeBrowserToolTargets() async throws {
         for layout in [WorkspaceLayout.chatListWithSidePane, .mixedTabsWithSidePane, .mixedTabs] {

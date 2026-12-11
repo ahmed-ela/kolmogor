@@ -41,7 +41,8 @@ enum EmbeddedBrowserURLPolicy {
 
     /// Restore ordinary pages as GET navigations. OAuth grants belong to the original sign-in.
     static func workspaceAddress(_ url: URL?) -> URL? {
-        guard let url, (try? validate(url)) != nil, let parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+        guard let url, !ChatGPTBrowserSignIn.isCallback(url), (try? validate(url)) != nil,
+              let parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
             return nil
         }
         let keys = parameterNames(in: parts)

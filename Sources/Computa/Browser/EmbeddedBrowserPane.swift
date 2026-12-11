@@ -417,7 +417,28 @@ struct EmbeddedBrowserPane: View {
                         .frame(height: tabRowHeight).disabled(isInteractionBlocked)
                     Divider()
                 }
+                HStack {
+                    Text("This account is separate from regular tabs.").foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Add account to regular tabs…") { addBrowserAccount(from: tab) }
+                        .disabled(isInteractionBlocked)
+                }.font(.callout).padding(10)
+                Divider()
                 ChatGPTWorkspacePage(browser: tab.chatGPTBrowser, blocked: isInteractionBlocked || tabSearchActive)
+                    .id(tab.id)
+            }
+        } else if let tab = selectedTab, let browser = tab.phoneVerification {
+            VStack(spacing: 0) {
+                HStack {
+                    if usesSidebarTabs && !reservesWindowTitlebar && openTitlebarAddress == nil {
+                        PhoneVerificationOrigin(browser: browser)
+                    }
+                    Text("Finish verification here. ChatGPT will return to this browser tab.").foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Cancel") { session.cancelPhoneSignIn(tab) }
+                }.font(.callout).padding(10)
+                Divider()
+                ChatGPTWorkspacePage(browser: browser, blocked: isInteractionBlocked || tabSearchActive)
                     .id(tab.id)
             }
         } else {
@@ -426,6 +447,13 @@ struct EmbeddedBrowserPane: View {
         #else
         webKitPage
         #endif
+    }
+
+    private func addBrowserAccount(from tab: EmbeddedBrowserTab) {
+        guard !isInteractionBlocked, let workspace, workspace.tabs.selectedPage == tab.workspaceID else { return }
+        workspace.state.workspaceWindows.withWindow(workspace.tabs) {
+            workspace.state.addChatGPTBrowserAccount()
+        }
     }
 
     private var webKitPage: some View {
@@ -491,15 +519,31 @@ struct EmbeddedBrowserPane: View {
                 Divider()
             }
 
-            if let tab = selectedTab, let destination = session.passkeySignIn(for: tab) {
-                BrowserPasskeyNotice(destination: destination) {
-                    guard !isInteractionBlocked, let workspace, workspace.tabs.selectedPage == tab.workspaceID else { return }
-                    workspace.state.workspaceWindows.withWindow(workspace.tabs) {
-                        workspace.state.openChatGPTWorkspace()
+            if let tab = selectedTab, let message = tab.phoneSignInMessage {
+                HStack {
+                    Text(message).fixedSize(horizontal: false, vertical: true)
+                    Spacer()
+                    Button("Dismiss") { session.cancelPhoneSignIn(tab) }
+                }.font(.callout).padding(10)
+                Divider()
+            }
+            if let tab = selectedTab, tab.phoneSignInArmed {
+                HStack {
+                    Label("Choose Continue with Google below. Keep this tab open until sign-in finishes.", systemImage: "iphone")
+                    Spacer()
+                    Button("Cancel") { session.cancelPhoneSignIn(tab) }
+                }.font(.callout).padding(10)
+                Divider()
+            } else if let tab = selectedTab, let destination = session.passkeySignIn(for: tab) {
+                let canVerifyHere = session.canStartPhoneSignIn(tab)
+                BrowserPasskeyNotice(destination: destination, canVerifyHere: canVerifyHere) {
+                    guard !isInteractionBlocked, selectedTab === tab else { return }
+                    if canVerifyHere {
+                        session.armPhoneSignIn(tab)
+                    } else {
+                        addBrowserAccount(from: tab)
                     }
-                }
-                    .id(tab.documentID)
-                    .disabled(isInteractionBlocked)
+                }.id(tab.documentID).disabled(isInteractionBlocked)
             }
 
             if let error = addressError ?? selectedTab?.error ?? (workspacePageID == nil ? session.errorMessage : nil) {
@@ -1128,7 +1172,9 @@ struct EmbeddedBrowserPane: View {
 
     @ViewBuilder private var navigationBar: some View {
         #if KOLMOGOR_CHATGPT_BROWSER
-        if let tab = selectedTab, tab.isChatGPTWorkspace {
+        if let phone = selectedTab?.phoneVerification {
+            PhoneVerificationOrigin(browser: phone)
+        } else if let tab = selectedTab, tab.isChatGPTWorkspace {
             ChatGPTWorkspaceControls(browser: tab.chatGPTBrowser).disabled(isInteractionBlocked)
         } else {
             webKitNavigationBar

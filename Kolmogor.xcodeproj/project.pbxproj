@@ -9,6 +9,7 @@
 /* Begin PBXBuildFile section */
 		002525FE52E6340CB7F59EFA /* ChromeProfileLibrary.swift in Sources */ = {isa = PBXBuildFile; fileRef = E35DB180948FE115F587A10A /* ChromeProfileLibrary.swift */; };
 		00763BDEAE3781AF5BA113D2 /* NativeMessageEvidenceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BDD5499AC4A35D51014C2586 /* NativeMessageEvidenceTests.swift */; };
+		008F86281DD802613D7DDCED /* ChatGPTBrowserSignIn.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8B636049356B1EE0C7AFFFE4 /* ChatGPTBrowserSignIn.swift */; };
 		015E64696A240BD4D6CC99BD /* WindowCaptureFingerprintTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 805B39D5D468558BCB02C19B /* WindowCaptureFingerprintTests.swift */; };
 		01B4B6706C505695F2EBA1D4 /* WorkspaceAccountWindow.swift in Sources */ = {isa = PBXBuildFile; fileRef = E9860A9777C78B61E2752AD5 /* WorkspaceAccountWindow.swift */; };
 		0233FDC059CC5547779117D4 /* GroqNativePermissionPresentationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 413587AB4F8638385BA7F9F6 /* GroqNativePermissionPresentationTests.swift */; };
@@ -810,6 +811,7 @@
 		89E862C01250B8272D4B2E12 /* ApplicationWindowReaderTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ApplicationWindowReaderTests.swift; sourceTree = "<group>"; };
 		8A21AC4757E8D8AB3AC6D3F7 /* NativeActionVerificationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeActionVerificationTests.swift; sourceTree = "<group>"; };
 		8B3E71204A52E1664372147F /* WebsiteRequestFixtureTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WebsiteRequestFixtureTests.swift; sourceTree = "<group>"; };
+		8B636049356B1EE0C7AFFFE4 /* ChatGPTBrowserSignIn.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatGPTBrowserSignIn.swift; sourceTree = "<group>"; };
 		8BE7BC9B529211DFDBC5AC4C /* EmbeddedWebModelTransportTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EmbeddedWebModelTransportTests.swift; sourceTree = "<group>"; };
 		8C274BD9EE0D320AAA377417 /* PermissionInspector.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PermissionInspector.swift; sourceTree = "<group>"; };
 		8C3D5B9017989A77200ADFD9 /* ComputerReadContinuationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ComputerReadContinuationTests.swift; sourceTree = "<group>"; };
@@ -1063,6 +1065,7 @@
 				269F83C769F7C1F9E3A7266A /* BrowserPasskeys.swift */,
 				594112C9FDABDF8E59478486 /* BrowserSavedLogins.swift */,
 				AD698CF18FFB93F1BFCB5880 /* BrowserSiteControls.swift */,
+				8B636049356B1EE0C7AFFFE4 /* ChatGPTBrowserSignIn.swift */,
 				8512187B03AD59F15FB2366E /* ChatGPTCookieMaintenanceDiagnostic.swift */,
 				E1418A13ED6626BA8F6AFD9F /* ChatGPTInferenceCookieStore.swift */,
 				528449E7D750F76F15906792 /* ChatGPTObservationDiagnostic.swift */,
@@ -2208,6 +2211,7 @@
 				2FF640F27E5B16164180992B /* BrowserTurnExecutionCheckpoint.swift in Sources */,
 				884D48CCEFD0151963AAF6E3 /* CLIQuotaCommand.swift in Sources */,
 				B29F69755D119DAC6D944F21 /* CLIQuotaReader.swift in Sources */,
+				008F86281DD802613D7DDCED /* ChatGPTBrowserSignIn.swift in Sources */,
 				A2B89EACD3B540237BAE88F1 /* ChatGPTCookieMaintenanceDiagnostic.swift in Sources */,
 				26B852DDF0222003E8A8523B /* ChatGPTInferenceCookieStore.swift in Sources */,
 				05F33FF0EDB8B60193FE5DE4 /* ChatGPTInspectorLease.swift in Sources */,
