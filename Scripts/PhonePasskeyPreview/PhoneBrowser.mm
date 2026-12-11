@@ -29,11 +29,13 @@ namespace { bool pumping = false; }
 
 @interface KPBrowserView ()
 - (void)browserDidClose;
+- (void)finishAuthorization:(NSURL*)url;
 - (void)showLocation:(NSString*)origin back:(BOOL)back;
 @end
 
 namespace {
-// No API takes a URL from Swift, a WebKit page, a CLI argument, or an agent.
+// Dedicated tabs have a fixed start page. Only the short-lived authorization
+// view may open a site-issued request after validation by both URL parsers.
 #ifdef KP_LOOPBACK_PORT
 #define KP_STR2(value) #value
 #define KP_STR(value) KP_STR2(value)
@@ -64,6 +66,21 @@ NSString* originOf(const CefString& url) {
     if (host == "accounts.google.com") return @"accounts.google.com";
 #endif
     return nil;
+}
+
+bool isAuthorization(const CefString& url) {
+    CefURLParts parts;
+    return [originOf(url) isEqualToString:@"auth.openai.com"] && CefParseURL(url, parts)
+        && CefString(&parts.path) == "/oauth/authorize" && parts.query.length && !parts.fragment.length;
+}
+
+// Never let the phone view redeem a callback, including direct HTTP redirects.
+// Only the exact HTTPS endpoint can cross the boundary. Swift checks state,
+// PKCE request provenance, the initiating document and the one-use deadline.
+bool isBrowserReturn(const CefString& url) {
+    CefURLParts parts;
+    return [originOf(url) isEqualToString:@"chatgpt.com"] && CefParseURL(url, parts)
+        && CefString(&parts.path) == "/api/auth/callback/openai" && parts.query.length && !parts.fragment.length;
 }
 
 bool running = false;
@@ -112,18 +129,45 @@ void finishIfReady() {
 
 class PhoneClient final : public CefClient, public CefLifeSpanHandler,
                           public CefDisplayHandler, public CefRequestHandler,
-                          public CefLoadHandler, public CefDownloadHandler {
+                          public CefLoadHandler, public CefDownloadHandler, public CefResourceRequestHandler {
 public:
-    explicit PhoneClient(KPBrowserView* host) : host_(host) {}
+    PhoneClient(KPBrowserView* host, bool authorization) : host_(host), authorization_(authorization) {}
     CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return this; }
     CefRefPtr<CefDisplayHandler> GetDisplayHandler() override { return this; }
     CefRefPtr<CefRequestHandler> GetRequestHandler() override { return this; }
     CefRefPtr<CefLoadHandler> GetLoadHandler() override { return this; }
     CefRefPtr<CefDownloadHandler> GetDownloadHandler() override { return this; }
 
+    bool intercept(CefRefPtr<CefRequest> request) {
+        if (!authorization_) return false;
+        const auto url = request->GetURL();
+        auto host = originOf(url);
+        if ([host isEqualToString:@"auth.openai.com"] || [host isEqualToString:@"accounts.google.com"]) return false;
+        NSURL* result = nil;
+        if (isBrowserReturn(url) && request->GetMethod() == "GET" && !request->GetPostData()
+            && url.length() <= 8192) {
+            result = [NSURL URLWithString:[NSString stringWithUTF8String:url.ToString().c_str()]];
+        }
+        __weak KPBrowserView* target = host_;
+        dispatch_async(dispatch_get_main_queue(), ^{ [target finishAuthorization:result]; });
+        return true;
+    }
+    CefRefPtr<CefResourceRequestHandler> GetResourceRequestHandler(
+            CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>, CefRefPtr<CefRequest> request,
+            bool navigation, bool, const CefString&, bool&) override {
+        if (authorization_ && navigation && request->GetResourceType() == RT_MAIN_FRAME) return this;
+        return nullptr;
+    }
+    ReturnValue OnBeforeResourceLoad(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>,
+                                     CefRefPtr<CefRequest> request, CefRefPtr<CefCallback>) override {
+        @autoreleasepool { return intercept(request) ? RV_CANCEL : RV_CONTINUE; }
+    }
+
     bool OnBeforeBrowse(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame,
                         CefRefPtr<CefRequest> request, bool, bool) override {
-        if (!frame->IsMain() || originOf(request->GetURL())) return false;
+        if (!frame->IsMain()) return false;
+        if (intercept(request)) return true;
+        if (originOf(request->GetURL())) return false;
         CefURLParts parts;
         NSString* reason = @"Navigation blocked";
         if (CefParseURL(request->GetURL(), parts) && CefString(&parts.scheme) == "https") {
@@ -152,12 +196,19 @@ public:
     }
     void OnLoadError(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame,
                      ErrorCode code, const CefString&, const CefString&) override {
-        if (frame->IsMain() && code != ERR_ABORTED)
-            [host_ showLocation:@"Couldn’t load this page. Try Start over." back:browser->CanGoBack()];
+        if (frame->IsMain() && code != ERR_ABORTED) {
+            if (authorization_) {
+                __weak KPBrowserView* target = host_;
+                dispatch_async(dispatch_get_main_queue(), ^{ [target finishAuthorization:nil]; });
+            } else {
+                [host_ showLocation:@"Couldn’t load this page. Try Start over." back:browser->CanGoBack()];
+            }
+        }
     }
     void OnBeforeClose(CefRefPtr<CefBrowser>) override { [host_ browserDidClose]; }
 private:
     __weak KPBrowserView* host_;
+    const bool authorization_;
     IMPLEMENT_REFCOUNTING(PhoneClient);
 };
 } // namespace
@@ -217,6 +268,23 @@ void KPShutdown(void (^completion)(void)) {
 @implementation KPBrowserView {
     CefRefPtr<CefBrowser> _browser;
     BOOL _closed;
+    NSURL* _authorization;
+    void (^_returnAuthorization)(NSURL*);
+}
+
+- (BOOL)prepareAuthorization:(NSURL*)url returning:(void (^)(NSURL *))completion {
+    if (_closed || _browser || _authorization || self.window || !url || !completion ||
+        url.absoluteString.length > 8192 || !isAuthorization(url.absoluteString.UTF8String)) return NO;
+    _authorization = [url copy];
+    _returnAuthorization = [completion copy];
+    return YES;
+}
+
+- (void)finishAuthorization:(NSURL*)url {
+    if (_closed || !_returnAuthorization) return;
+    auto completion = _returnAuthorization;
+    _returnAuthorization = nil;
+    completion(url);
 }
 
 - (void)viewDidMoveToWindow {
@@ -229,6 +297,7 @@ void KPShutdown(void (^completion)(void)) {
     if (!self.window || _browser || _closed || finish) return;
     if (!initializeBrowserIfNeeded()) {
         [self showLocation:@"ChatGPT couldn’t start. Quit and reopen Kolmogor to retry." back:NO];
+        [self finishAuthorization:nil];
         return;
     }
     CefWindowInfo info;
@@ -241,10 +310,12 @@ void KPShutdown(void (^completion)(void)) {
 #else
     const char* entry = kStart;
 #endif
-    _browser = CefBrowserHost::CreateBrowserSync(info, new PhoneClient(self), entry,
+    if (_authorization) entry = _authorization.absoluteString.UTF8String;
+    _browser = CefBrowserHost::CreateBrowserSync(info, new PhoneClient(self, _authorization != nil), entry,
                                                  CefBrowserSettings(), nullptr, nullptr);
     if (!_browser) {
         [self showLocation:@"Couldn’t open ChatGPT. Close this tab and retry." back:NO];
+        [self finishAuthorization:nil];
         return;
     }
     [views addObject:self];
@@ -271,6 +342,8 @@ void KPShutdown(void (^completion)(void)) {
     if (_closed) return;
     _closed = YES;
     self.onLocation = nil;
+    _authorization = nil;
+    _returnAuthorization = nil;
     if (_browser) {
         // Detach just the child view. Closing its top-level NSWindow would also close the workspace.
         NSView* child = CAST_CEF_WINDOW_HANDLE_TO_NSVIEW(_browser->GetHost()->GetWindowHandle());

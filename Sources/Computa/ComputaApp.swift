@@ -159,7 +159,9 @@ struct WorkspaceCommands: Commands {
                 .keyboardShortcut("t", modifiers: .command)
                 .disabled(workspaceUnavailable)
             #if KOLMOGOR_CHATGPT_BROWSER
-            Button("Open ChatGPT Tab") { open(.chatGPT) }
+            Button("Add ChatGPT Account to Browser…") { open(.addChatGPTAccount) }
+                .disabled(workspaceUnavailable)
+            Button("Open Separate ChatGPT Tab") { open(.chatGPT) }
                 .keyboardShortcut("p", modifiers: [.command, .option])
                 .disabled(workspaceUnavailable)
             #endif

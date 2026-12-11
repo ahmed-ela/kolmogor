@@ -24,6 +24,19 @@ final class ChatGPTWorkspaceBrowser {
     }
 }
 
+/// Show the actual verification origin while WebKit waits underneath.
+struct PhoneVerificationOrigin: View {
+    let browser: ChatGPTWorkspaceBrowser
+
+    var body: some View {
+        Label(browser.origin, systemImage: "person.badge.key")
+            .font(.callout).lineLimit(1).truncationMode(.middle)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 8)
+            .accessibilityIdentifier("chatgpt-verification-origin")
+    }
+}
+
 struct ChatGPTWorkspaceControls: View {
     let browser: ChatGPTWorkspaceBrowser
 

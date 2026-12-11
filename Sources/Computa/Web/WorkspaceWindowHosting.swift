@@ -192,7 +192,7 @@ final class WorkspaceWindowHosting: NSObject {
         if let host = host(note) { recordFrame(host) }
     }
 
-    enum NewItem { case browser, chatGPT, agent, window }
+    enum NewItem { case browser, chatGPT, addChatGPTAccount, agent, window }
 
     /// Route the File menu to the originating window even when a page owns the keyboard.
     func open(_ item: NewItem, from origin: NSWindow?, showWindow: (WorkspaceTabs) -> Void) {
@@ -201,7 +201,7 @@ final class WorkspaceWindowHosting: NSObject {
         // A transient panel or a responder handoff may leave no registered key
         // window. Reuse the last attached workspace, not a new WindowGroup scene.
         let focused = state.workspaceWindows.focused
-        let current = origin.flatMap(host(for:))?.tabs ?? (item == .browser || item == .chatGPT
+        let current = origin.flatMap(host(for:))?.tabs ?? (item == .browser || item == .chatGPT || item == .addChatGPTAccount
             ? ([focused] + state.workspaceWindows.all).first { !$0.isClosed && hosts[$0.id]?.window != nil }
             : nil)
         if let current, hosts[current.id]?.window?.attachedSheet != nil { return }
@@ -219,6 +219,7 @@ final class WorkspaceWindowHosting: NSObject {
             switch item {
             case .browser: openNewBrowserTab(in: state)
             case .chatGPT: state.openChatGPTWorkspace()
+            case .addChatGPTAccount: state.addChatGPTBrowserAccount()
             case .agent, .window: state.presentNewAgent()
             }
         }

@@ -21,6 +21,17 @@ int main(int argc, char** argv) {
         check("https://accounts.google.com/", nil);
 #else
         check(kStart, @"chatgpt.com");
+        if (!isAuthorization("https://auth.openai.com/oauth/authorize?state=test") ||
+            !isBrowserReturn("https://chatgpt.com/api/auth/callback/openai?state=test")) ++failed;
+        for (auto url : {"https://auth.openai.com/oauth/authorize",
+                         "https://auth.openai.com/oauth/authorize/evil?state=test",
+                         "https://chatgpt.com/api/auth/callback/openai",
+                         "https://user@chatgpt.com/api/auth/callback/openai?state=test",
+                         "https://chatgpt.com:444/api/auth/callback/openai?state=test",
+                         "https://chatgpt.com.evil.example/api/auth/callback/openai?state=test",
+                         "https://chatgpt.com/api/auth/callback/openai?state=test#bad"}) {
+            if (isAuthorization(url) || isBrowserReturn(url)) ++failed;
+        }
         check("https://CHATGPT.com:443/c/example", @"chatgpt.com");
         check("https://auth.openai.com/auth_challenge/passkey?auth_page=fake#foo", @"auth.openai.com");
         check("https://accounts.google.com/signin?continue=private", @"accounts.google.com");

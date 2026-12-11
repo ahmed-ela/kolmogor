@@ -4,7 +4,7 @@ import Security
 import SwiftUI
 
 /// WebKit runs WebAuthn in the requesting origin. The host only asks for browser permission.
-/// Never proxy credentials, challenges, or OAuth continuations through the agent or another browser.
+/// Never relay WebAuthn challenges, passkeys or site cookies to another renderer or an agent.
 @MainActor
 enum BrowserPasskeys {
     static let entitlement = "com.apple.developer.web-browser.public-key-credential"
@@ -126,6 +126,7 @@ enum PasskeySignIn: Equatable {
 
 struct BrowserPasskeyNotice: View {
     let destination: PasskeySignIn
+    let canVerifyHere: Bool
     let openChatGPT: () -> Void
     @State private var access = BrowserPasskeys.access
     @State private var requesting = false
@@ -169,7 +170,7 @@ struct BrowserPasskeyNotice: View {
     private var heading: String {
         #if KOLMOGOR_CHATGPT_BROWSER
         if destination == .chatGPT && access == .missingEntitlement {
-            return "Open ChatGPT in your workspace."
+            return canVerifyHere ? "Sign in to ChatGPT in regular tabs" : "Need a phone passkey for ChatGPT?"
         }
         #endif
         return access.description
@@ -178,7 +179,10 @@ struct BrowserPasskeyNotice: View {
     private var explanation: String {
         #if KOLMOGOR_CHATGPT_BROWSER
         if destination == .chatGPT {
-            return "The ChatGPT tab uses your existing phone sign-in. If needed, you can sign in there with a passkey. Your other browser tabs and agent accounts stay separate."
+            if canVerifyHere {
+                return "For a phone passkey, start here and then choose Continue with Google below. After verification, ChatGPT signs in to your regular browser profile. Authorized browser tools can use this profile."
+            }
+            return "Choose another method on this page, or start a fresh Google sign-in in a regular tab to use a phone passkey."
         }
         #endif
         return "To stay here, choose another sign-in method on the page. Opening \(destination.name) elsewhere starts a separate session and won’t sign you in here."
@@ -187,7 +191,7 @@ struct BrowserPasskeyNotice: View {
     @ViewBuilder private var actions: some View {
         #if KOLMOGOR_CHATGPT_BROWSER
         if destination == .chatGPT {
-            Button("Open ChatGPT tab", action: openChatGPT)
+            Button(canVerifyHere ? "Use phone passkey" : "Add account in regular tabs…", action: openChatGPT)
         }
         #elseif KOLMOGOR_PHONE_PASSKEYS
         if destination == .chatGPT {
