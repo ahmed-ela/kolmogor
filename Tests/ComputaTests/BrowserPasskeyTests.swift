@@ -9,6 +9,24 @@ final class BrowserPasskeyTests: XCTestCase {
         "https://auth.openai.com/oauth/authorize?client_id=app_X8zY6vW2pQ9tR3dE7nK1jL5gH&audience=https%3A%2F%2Fapi.openai.com%2Fv1&connection=google-oauth2&response_type=code&redirect_uri=https%3A%2F%2Fchatgpt.com%2Fapi%2Fauth%2Fcallback%2Fopenai&state=" + nonce + "&code_challenge=" + String(repeating: "b", count: 43) + "&code_challenge_method=S256"
     }
 
+    func testAccountGuideRecognizesOnlyTheAddAccountLanding() {
+        let landing = "https://chatgpt.com/?account_switch=True&account_switch_login=add_account"
+        XCTAssertTrue(ChatGPTBrowserSignIn.isAccountSwitchLanding(URL(string: landing)))
+        XCTAssertTrue(ChatGPTBrowserSignIn.isAccountSwitchLanding(
+            URL(string: "https://chatgpt.com/?account_switch_login=add_account&account_switch=True")))
+        XCTAssertFalse(ChatGPTBrowserSignIn.isLogin(URL(string: landing)))
+        XCTAssertFalse(ChatGPTBrowserSignIn.isAccountSwitchLanding(ChatGPTBrowserSignIn.addAccount))
+        for invalid in ["https://chatgpt.com/", landing + "&next=elsewhere", landing + "#fragment",
+                        landing + "&account_switch=True", landing.replacingOccurrences(of: "True", with: "False"),
+                        landing.replacingOccurrences(of: "https:", with: "http:"),
+                        landing.replacingOccurrences(of: "chatgpt.com", with: "user@chatgpt.com"),
+                        landing.replacingOccurrences(of: "chatgpt.com", with: "chatgpt.com.example"),
+                        landing.replacingOccurrences(of: "chatgpt.com", with: "chatgpt.com:8443"),
+                        landing.replacingOccurrences(of: "/?", with: "/c/123?")] {
+            XCTAssertFalse(ChatGPTBrowserSignIn.isAccountSwitchLanding(URL(string: invalid)))
+        }
+    }
+
     func testBrowserSignInAcceptsOnlyOneReturnToOriginalDocument() throws {
         let tab = UUID(), doc = UUID(), generation = UUID(), start = ContinuousClock.now
         let source = ChatGPTBrowserSignIn.addAccount
@@ -84,6 +102,11 @@ final class BrowserPasskeyTests: XCTestCase {
         let web = try XCTUnwrap(session.webView(for: regular.id))
         web.stopLoading()
         XCTAssertFalse(regular.isChatGPTWorkspace)
+        XCTAssertTrue(regular.addingChatGPTAccount)
+        XCTAssertFalse(separate.addingChatGPTAccount)
+        XCTAssertFalse(try XCTUnwrap(session.humanTab(id: firstID)).addingChatGPTAccount)
+        session.dismissChatGPTAccountGuide(regular)
+        XCTAssertFalse(regular.addingChatGPTAccount)
         XCTAssertNotEqual(regular.id, firstID)
         XCTAssertTrue(web.configuration.websiteDataStore === store)
         XCTAssertTrue(session.webView(for: firstID) === first)

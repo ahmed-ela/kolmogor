@@ -10,6 +10,7 @@ final class EmbeddedBrowserTab: Identifiable {
     // The privileged sidebar receives this display handle, never a browser-tool target ID.
     let workspaceID: UUID
     fileprivate var isDormant = false
+    fileprivate(set) var addingChatGPTAccount = false
     fileprivate(set) var phoneSignInArmed = false
     fileprivate(set) var phoneSignInMessage: String?
     #if KOLMOGOR_CHATGPT_BROWSER
@@ -581,6 +582,20 @@ final class EmbeddedBrowserSession {
         return true
     }
 
+    /// Transient help for a human-initiated account addition. It confers no
+    /// authority to start verification, and never survives a workspace restore.
+    func beginChatGPTAccountGuide(workspaceID: UUID) {
+        guard persistent, let id = selectedTabID, let entry = entries[id],
+              entry.tab.workspaceID == workspaceID, entry.isDesktopHumanRecoverySource,
+              !entry.tab.isPopup, entry.pendingConversationURL == ChatGPTBrowserSignIn.addAccount
+        else { return }
+        entry.tab.addingChatGPTAccount = true
+    }
+
+    func dismissChatGPTAccountGuide(_ tab: EmbeddedBrowserTab) {
+        tab.addingChatGPTAccount = false
+    }
+
     func canStartPhoneSignIn(_ tab: EmbeddedBrowserTab) -> Bool {
         eligibleForPhoneSignIn(tab) && !tab.isLoading && entries[tab.id]?.view.isLoading == false
     }
@@ -589,6 +604,7 @@ final class EmbeddedBrowserSession {
     func armPhoneSignIn(_ tab: EmbeddedBrowserTab) -> Bool {
         guard canStartPhoneSignIn(tab), !tab.phoneSignInArmed, let entry = entries[tab.id] else { return false }
         for other in tabs where other.phoneSignInArmed { cancelPhoneSignIn(other) }
+        tab.addingChatGPTAccount = false
         tab.phoneSignInArmed = true
         tab.phoneSignInMessage = nil
         entry.phoneSignInSource = tab.documentID
@@ -5061,6 +5077,10 @@ final class EmbeddedBrowserSession {
         entry.tab.title = nextTitle
         // Includes history.pushState/fragment navigation. This is intentionally conservative;
         // a document identity is not proof that arbitrary DOM content has remained unchanged.
+        if entry.tab.addingChatGPTAccount, committedNavigation,
+           !ChatGPTBrowserSignIn.isLogin(view.url), !ChatGPTBrowserSignIn.isAccountSwitchLanding(view.url) {
+            entry.tab.addingChatGPTAccount = false
+        }
         // Keep the one-use address out of the tab model and workspace snapshot.
         if ChatGPTBrowserSignIn.isCallback(view.url) {
             entry.tab.url = nil

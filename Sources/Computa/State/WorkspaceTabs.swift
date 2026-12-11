@@ -956,7 +956,8 @@ extension AppState {
     /// manufacture an account switch by editing site storage.
     func addChatGPTBrowserAccount() {
         guard !workspaceTabs.isAPIProvidersPresented, browserSession.workspaceProfileID != nil else { return }
-        if newWorkspaceBrowserTab(url: ChatGPTBrowserSignIn.addAccount) != nil {
+        if let workspaceID = newWorkspaceBrowserTab(url: ChatGPTBrowserSignIn.addAccount) {
+            browserSession.beginChatGPTAccountGuide(workspaceID: workspaceID)
             workspaceTabs.requestedBrowserAddress = nil
         }
     }
