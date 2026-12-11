@@ -1,0 +1,12 @@
+Kolmogor phone passkey transport
+
+webauthn-authenticator-rs 0.6.3, by the Webauthn RS project.
+https://crates.io/crates/webauthn-authenticator-rs/0.6.3
+The upstream transport and changes to its files are available under the
+Mozilla Public License 2.0 at https://mozilla.org/MPL/2.0/.
+
+This directory contains the original source archive (transport.crate),
+the changes (transport.patch), the offline test (hybrid-test.rs) and
+prepare.py. Copy the files to a writable directory and run python3 prepare.py
+to reconstruct the exact modified transport source. The offline test
+feature is excluded from the distributed executable.

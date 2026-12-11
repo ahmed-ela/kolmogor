@@ -11,6 +11,7 @@ final class EmbeddedBrowserTab: Identifiable {
     let workspaceID: UUID
     fileprivate var isDormant = false
     fileprivate(set) var addingChatGPTAccount = false
+    fileprivate(set) var phonePasskey: PhonePasskeyRequest?
     fileprivate(set) var phoneSignInArmed = false
     fileprivate(set) var phoneSignInMessage: String?
     #if KOLMOGOR_CHATGPT_BROWSER
@@ -569,6 +570,53 @@ final class EmbeddedBrowserSession {
     }
 
     private(set) var tabs: [EmbeddedBrowserTab] = []
+
+    private func permitsPasskey(_ entry: Entry) -> Bool {
+        let tab = entry.tab, view = entry.view
+        return persistent && !isShutdown && selectedTabID == tab.id && entries[tab.id] === entry
+            && entry.isHumanPresented && entry.isRegularBrowserTab && !entry.isToolOwned
+            && !entry.usesIsolatedChatGPTProfile && !tab.isBorrowedForRendering && !entry.everInspected
+            && !entry.recoveryToolUsed && entry.automatedNavigation == nil && !entry.suppressesHumanCookiePolicy
+            && entry.toolPopupContext == nil && !tab.phoneSignInArmed
+            && !entry.awaitingChatGPTReturn && tab.setupProvider == nil && tab.cliSignInRoute == nil
+            && entry.recoveryCommittedGeneration == tab.documentGeneration && tab.url == view.url
+            && view.configuration.websiteDataStore === websiteDataStore && websiteDataStore?.isPersistent == true
+            && view.window?.isVisible == true && !view.isHiddenOrHasHiddenAncestor
+            && view.serverTrust != nil && view.hasOnlySecureContent && tab.error == nil
+    }
+
+    fileprivate func receivedPasskey(_ message: WKScriptMessage, reply: @escaping PhonePasskey.Reply) {
+        let frame = message.frameInfo, site = frame.securityOrigin
+        guard let helper = PhonePasskey.helper, let view = message.webView, frame.webView === view,
+              let entry = entries.values.first(where: { $0.view === view }), permitsPasskey(entry),
+              let origin = PhonePasskey.origin(url: view.url, mainFrame: frame.isMainFrame,
+                                               scheme: site.protocol, host: site.host, port: site.port),
+              let parsed = PhonePasskey.Message(body: message.body, origin: origin) else {
+            reply(["name":"NotAllowedError"], nil)
+            return
+        }
+        let tab = entry.tab
+        if parsed.operation == "abort" {
+            if tab.phonePasskey?.id == parsed.id { tab.phonePasskey?.cancel("AbortError") }
+            reply([:], nil)
+            return
+        }
+        guard tab.phonePasskey == nil, entry.phonePolicy?.allows(parsed.operation) == true,
+              entry.phoneQuota.admit() else { reply(["name":"NotAllowedError"], nil); return }
+        let generation = tab.documentGeneration, document = entry.humanCommittedDocumentID
+        let request = PhonePasskeyRequest(message: parsed, origin: origin, current: { [weak self, weak entry] in
+            guard let self, let entry else { return false }
+            return self.permitsPasskey(entry) && entry.tab.documentGeneration == generation
+                && PhonePasskey.origin(url: entry.view.url, mainFrame: true, scheme: site.protocol,
+                                       host: site.host, port: site.port) == origin
+                && entry.humanCommittedDocumentID == document && entry.tab.phonePasskey?.id == parsed.id
+        }, clear: { [weak tab] in
+            if tab?.phonePasskey?.id == parsed.id { tab?.phonePasskey = nil }
+        }, reply: reply)
+        tab.phonePasskey = request
+        request.start(parsed, helper: helper)
+    }
+
     /// Only an explicit command in a settled, selected regular browser tab can
     /// opt in. The normal browser profile keeps all ChatGPT account switching.
     private func eligibleForPhoneSignIn(_ tab: EmbeddedBrowserTab) -> Bool {
@@ -597,7 +645,7 @@ final class EmbeddedBrowserSession {
     }
 
     func canStartPhoneSignIn(_ tab: EmbeddedBrowserTab) -> Bool {
-        eligibleForPhoneSignIn(tab) && !tab.isLoading && entries[tab.id]?.view.isLoading == false
+        tab.phonePasskey == nil && eligibleForPhoneSignIn(tab) && !tab.isLoading && entries[tab.id]?.view.isLoading == false
     }
 
     @discardableResult
@@ -693,6 +741,9 @@ final class EmbeddedBrowserSession {
     /// The human browser never exposes an inference page, including a retained
     /// session whose website cleanup could not be confirmed.
     func passkeySignIn(for tab: EmbeddedBrowserTab) -> PasskeySignIn? {
+        // The generic path reacts to a real WebAuthn request. Keep the previous
+        // provider-specific path for an explicitly initiated account addition.
+        if PhonePasskey.helper != nil && !tab.addingChatGPTAccount && tab.setupProvider == nil { return nil }
         guard !tab.isLoading, !tab.isBorrowedForRendering, tab.cliSignInRoute == nil,
               tab.siteConnection == .secure, let url = tab.url, let entry = entries[tab.id],
               entry.tab === tab, !entry.isModelOwned, !entry.isToolOwned, entry.view.url == url else { return nil }
@@ -1051,7 +1102,7 @@ final class EmbeddedBrowserSession {
         var openedPopup = false
         var everInspected = false
         let defaultSchedulingPolicy: WKPreferences.InactiveSchedulingPolicy
-        var isRestorable: Bool { isAvailableToBrowserTools && !isToolOwned && !tab.isPopup }
+        var isRestorable: Bool { ordinaryBrowsing && !isToolOwned && !tab.isPopup }
         /// Active/transient pop-ups (blank, uncommitted, OAuth/sign-in routes, or dedicated
         /// provider sign-in children) consume a pop-up slot to prevent floods. Once a human
         /// child tab commits a standalone non-sign-in http(s) document (e.g. a Google Doc,
@@ -1071,7 +1122,8 @@ final class EmbeddedBrowserSession {
         }
         var isRegularBrowserTab: Bool { !isModelOwned && tab.kimiProfileID == nil }
         var isDesktopHumanRecoverySource: Bool { isRegularBrowserTab && !isToolOwned && !tab.requestsMobileSite }
-        var isAvailableToBrowserTools: Bool {
+        var isAvailableToBrowserTools: Bool { ordinaryBrowsing && tab.phonePasskey == nil }
+        private var ordinaryBrowsing: Bool {
             isRegularBrowserTab && tab.setupProvider == nil && tab.cliSignInRoute == nil
                 && !tab.phoneSignInArmed && !awaitingChatGPTReturn && !ChatGPTBrowserSignIn.isCallback(view.url)
         }
@@ -1082,7 +1134,7 @@ final class EmbeddedBrowserSession {
         /// Never apply human cookie-blocking rules to model inference tabs, tool tabs,
         /// dedicated provider sign-in flows, or Kimi profile tabs.
         var appliesHumanCookiePolicy: Bool {
-            isAvailableToBrowserTools && !isToolOwned && !suppressesHumanCookiePolicy
+            ordinaryBrowsing && !isToolOwned && !suppressesHumanCookiePolicy
         }
         var pageFit: EmbeddedBrowserPageFit = .manual
         var isHumanPresented: Bool {
@@ -1120,6 +1172,8 @@ final class EmbeddedBrowserSession {
         var successfulResponse: URL?
         var failedResponse = false
         var automatedNavigation: WKNavigation?
+        var phonePolicy: PhonePasskey.Policy?
+        var phoneQuota = PhonePasskey.Quota()
         var lastRecordedHistoryURL: URL?
         var navigation: WKNavigation?
         var convertedNavigationToDownload = false
@@ -1824,6 +1878,9 @@ final class EmbeddedBrowserSession {
         let ownsLoginMonitor = !modelOwned && !toolOwned && popupOpenerTabID == nil
         if !modelOwned && !toolOwned { EmbeddedBrowserFindHighlight.prepare(configuration.userContentController) }
         if ownsLoginMonitor {
+            if persistent && !suppressHumanCookiePolicy && !usesIsolatedChatGPTProfile && kimiProfileID == nil && PhonePasskey.helper != nil {
+                PhonePasskey.install(on: configuration.userContentController, handler: EmbeddedPhonePasskeyHandler(self))
+            }
             configuration.userContentController.addUserScript(WKUserScript(
                 source: BrowserLoginControls.loginMonitorScript,
                 injectionTime: .atDocumentEnd,
@@ -1959,6 +2016,7 @@ final class EmbeddedBrowserSession {
 
     private func updateSelection(to id: UUID, notifyWorkspace: Bool = true) {
         let previous = selectedTabID
+        if let previous, previous != id { entries[previous]?.tab.phonePasskey?.cancel() }
         if let previous, previous != id, let tab = entries[previous]?.tab, tab.phoneSignInArmed {
             cancelPhoneSignIn(tab, message: "Phone sign-in stopped when you switched tabs. Reload to try again.")
         }
@@ -2024,6 +2082,7 @@ final class EmbeddedBrowserSession {
             return
         }
         guard let entry = entries[id] else { return }
+        entry.tab.phonePasskey?.cancel()
         cancelPhoneSignIn(entry.tab)
         // Freeze and sync evidence while this exact page, generation and its
         // delegates still exist. Failure to save never changes cleanup authority.
@@ -2055,6 +2114,8 @@ final class EmbeddedBrowserSession {
         entry.navigationChanges.close()
         cancelModelClocks(entry)
         if entry.ownsLoginMonitor {
+            entry.view.configuration.userContentController.removeScriptMessageHandler(
+                forName: PhonePasskeyScript.handler, contentWorld: .page)
             entry.view.configuration.userContentController.removeScriptMessageHandler(
                 forName: BrowserLoginControls.loginMonitorHandlerName,
                 contentWorld: .defaultClient
@@ -3698,6 +3759,7 @@ final class EmbeddedBrowserSession {
 
     func detachPresentedTab(_ id: UUID, from host: NSView) {
         guard let entry = entries[id], entry.presentationHost === host else { return }
+        entry.tab.phonePasskey?.cancel()
         if !entry.toolRenderLeases.isEmpty { rememberPresentedFrame(entry, host: host) }
         entry.pageFit.cancelMeasurement()
         entry.presentationHost = nil
@@ -4954,6 +5016,7 @@ final class EmbeddedBrowserSession {
     fileprivate func recordMainResponse(_ response: URLResponse, view: WKWebView, tabID: UUID) {
         guard let entry = entries[tabID], entry.view === view, let http = response as? HTTPURLResponse else { return }
         if (200...299).contains(http.statusCode), http.statusCode != 204, http.statusCode != 205 {
+            entry.phonePolicy = PhonePasskey.Policy(response: http)
             entry.successfulResponse = http.url
         } else {
             entry.failedResponse = true
@@ -4985,8 +5048,10 @@ final class EmbeddedBrowserSession {
     }
 
     private func prepareNavigation(_ entry: Entry, replacesDocument: Bool = false, claudeInitialStart: Bool = false) {
+        entry.tab.phonePasskey?.cancel()
         if entry.tab.phoneSignInArmed { cancelPhoneSignIn(entry.tab) }
         entry.tab.phoneSignInMessage = nil
+        entry.phonePolicy = nil
         entry.successfulResponse = nil
         entry.failedResponse = false
         if !claudeInitialStart {
@@ -5637,6 +5702,7 @@ final class EmbeddedBrowserSession {
 
     fileprivate func committed(_ view: WKWebView, navigation: WKNavigation?, tabID: UUID) {
         guard let entry = entries[tabID], entry.view === view, entry.navigation === navigation else { return }
+        entry.tab.phonePasskey?.cancel()
         entry.convertedNavigationToDownload = false
         if entry.isModelOwned, navigation != nil {
             entry.modelCommittedGeneration = entry.tab.documentGeneration
@@ -5681,6 +5747,7 @@ final class EmbeddedBrowserSession {
 
     fileprivate func terminated(_ view: WKWebView, tabID: UUID) {
         guard let entry = entries[tabID], entry.view === view else { return }
+        entry.tab.phonePasskey?.cancel()
         entry.discardDocumentFit()
         revokeResponseCompletion(entry)
         removeGroqStatus(entry)
@@ -5967,6 +6034,17 @@ private final class EmbeddedModelWebView: WKWebView {
         // Let WebKit paste into the focused document/frame. Don't read, convert or
         // rewrite the system clipboard, or send its contents through JavaScript.
         return tryToPerform(paste, with: self)
+    }
+}
+
+@MainActor
+private final class EmbeddedPhonePasskeyHandler: NSObject, WKScriptMessageHandlerWithReply {
+    private weak var session: EmbeddedBrowserSession?
+    init(_ session: EmbeddedBrowserSession) { self.session = session }
+    func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage,
+                               replyHandler: @escaping @MainActor @Sendable (Any?, String?) -> Void) {
+        guard let session else { replyHandler(["name":"AbortError"], nil); return }
+        session.receivedPasskey(message, reply: replyHandler)
     }
 }
 

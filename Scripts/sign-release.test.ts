@@ -127,6 +127,19 @@ test("rechecks copied resources before applying a signature", async () => {
   expect(f.calls.some(call => call.includes("--sign"))).toBe(false);
 });
 
+test("signs phone passkeys before the app without inheriting app or renderer grants", async () => {
+  const f = await fixture();
+  const phone = "Contents/Helpers/kolmogor-phone-passkeys";
+  await mkdir(join(f.app, "Contents/Helpers"));
+  await writeFile(join(f.app, phone), "fixture");
+  await signRelease(f.options, f.run);
+  const signs = f.calls.filter(call => call.includes("--sign"));
+  expect(signs.map(call => call.at(-1))).toEqual([join(f.output, f.runtime), join(f.output, phone), f.output]);
+  expect(signs[1]).toContain("com.ahmedelamin.LocalCodex.PhonePasskeys");
+  expect(signs[1]).not.toContain("--entitlements");
+  expect(signs[1]).toContain("runtime");
+});
+
 test('timestamps and signs each updater helper before its enclosing framework and app', async () => {
   const f = await fixture();
   const framework = 'Contents/Frameworks/Sparkle.framework';

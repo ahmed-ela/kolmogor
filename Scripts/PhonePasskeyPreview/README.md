@@ -2,6 +2,10 @@
 
 ## Regular browser tabs
 
+For general website passkeys see the [phone authenticator](../../Runtime/PhonePasskeys/README.md). That path uses each site’s ordinary WebAuthn request in WebKit. The separate provider-specific flow below is available for explicit ChatGPT account additions.
+
+## Adding another ChatGPT account
+
 Choose **File → Add ChatGPT Account to Browser…** or **Add account to regular tabs…** in the separate ChatGPT tab. If ChatGPT opens an existing account, open the profile menu, select your name and choose **Add account**. On ChatGPT’s login page, choose **Use phone passkey** in the browser toolbar, then **Continue with Google** on the page. Choose the intended Google account and complete any required verification. Stay on this tab until ChatGPT finishes. A fresh regular tab opened at chatgpt.com should show the active account. ChatGPT controls how many accounts you can add and may ask you to sign in again.
 
 The WebKit tab initiates ChatGPT’s account-add flow. A temporary Chromium view handles Google and OpenAI verification using the existing phone profile. The site’s one-time redirect returns to the originating tab. Only WebKit redeems the response using its original PKCE verifier. The native host checks the source, destination, state, tab, document, and expiry. It does not export browser cookies, passwords or passkeys. Browser tools cannot access the verification view or the tab during the handoff. Regular browser access resumes after the return. This does not authorize a CLI or connect a new provider account in Settings.
