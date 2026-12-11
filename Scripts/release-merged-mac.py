@@ -110,9 +110,11 @@ def build_jobs():
     return str(max(4, min(8, (os.cpu_count() or 8) - 2)))
 
 
-def verify_native_regressions(scratch):
-    run("swift", "test", "--jobs", "4", "--scratch-path", scratch,
-        "--filter", "RemoteAgentSyncTests|CrossProviderModelSwitchTests|BrowserPasskeyTests|"
+def verify_native_regressions(scratch, offline_phone):
+    if not offline_phone.is_file():
+        raise RuntimeError("Missing offline authenticator for the passkey regression tests")
+    run("/usr/bin/env", f"KOLMOGOR_TEST_OFFLINE_PHONE={offline_phone.resolve()}", "swift", "test", "--jobs", "4", "--scratch-path", scratch,
+        "--filter", "RemoteAgentSyncTests|CrossProviderModelSwitchTests|BrowserPasskeyTests|PhonePasskeyTests|"
                     "ChromeProfileLibraryTests.testAddress|EmbeddedBrowserInitialRequestTests.testAddressVisit|"
                     "EmbeddedBrowserPaneStateTests.testAddressPreferenceFields|"
                     "EmbeddedBrowserPaneStateTests.testAddressSuggestionEnter|"
@@ -124,6 +126,12 @@ def verify_native_regressions(scratch):
         "ComputaTests.ChromeProfileLibraryTests/testAddressChoicesUpgradeAndPromoteBeyondTenThousandCandidates",
         "ComputaTests.EmbeddedBrowserPaneStateTests/testAddressPreferenceFieldsAndLiveUpgradeOffscreen",
         "ComputaTests.EmbeddedBrowserInitialRequestTests/testAddressVisitRequiresSuccessfulHumanNavigationAndCannotLeakToReplacement",
+        "ComputaTests.PhonePasskeyTests/testRegularTabsOnTwoSitesKeepTheirOwnSessions",
+        "ComputaTests.PhonePasskeyTests/testOriginRequiresTheSameHTTPSMainFrameAndPort",
+        "ComputaTests.PhonePasskeyTests/testPolicyAndPromptLimits",
+        "ComputaTests.PhonePasskeyTests/testWebKitThroughOfflinePhoneWithSignatureVerification",
+        "ComputaTests.PhonePasskeyTests/testAbortAndNonPasskeyRequests",
+        "ComputaTests.PhonePasskeyTests/testCancellationIsSingleUseAndStaleResultsNeverReturn",
         "ComputaTests.BrowserPasskeyTests/testChecksGrantBeforeTouchingBrowserCredentialManager",
         "ComputaTests.BrowserPasskeyTests/testBrowserSignInAcceptsOnlyOneReturnToOriginalDocument",
         "ComputaTests.BrowserPasskeyTests/testBrowserSignInRejectsForeignProvidersAndMissingPKCE",
@@ -141,12 +149,25 @@ def verify_native_regressions(scratch):
         raise RuntimeError("Missing required native regression tests: " + ", ".join(sorted(missing)))
 
 
+def phone_passkeys(state):
+    root = Path("Runtime/PhonePasskeys")
+    target = state / "phone-passkey-target"
+    run(sys.executable, root / "prepare.py")
+    args = ["--locked", "--manifest-path", root / "Cargo.toml", "--target-dir", target,
+            "--jobs", build_jobs(), "-p", "kolmogor-phone-passkeys"]
+    env = dict(os.environ, MACOSX_DEPLOYMENT_TARGET="14.0")
+    subprocess.run(["cargo", "test", *args], env=env, check=True)
+    subprocess.run(["cargo", "build", "--release", *args], env=env, check=True)
+    return target / "release/kolmogor-phone-passkeys"
+
+
 def package(state, tag, job):
     stage = job / "staging"
     if stage.exists():
         shutil.rmtree(stage)
     stage.mkdir()
     prepare_runtime(state)
+    phone = phone_passkeys(state)
     run("cargo", "test", "--locked", "--target-dir", state / "contracts-target",
         "-p", "computa-contracts", "--bin", "browser-tool-catalog")
     run(sys.executable, "Scripts/merge-release-worker.test.py")
@@ -159,11 +180,12 @@ def package(state, tag, job):
         "Website/download-worker.test.ts")
     run("bun", "install", "--frozen-lockfile", cwd="WebUI")
     run("bun", "run", "test", cwd="WebUI")
-    verify_native_regressions(state / "swift-sync-tests")
+    verify_native_regressions(state / "swift-sync-tests", state / "phone-passkey-target/debug/examples/offline")
     run("bun", "run", "build", cwd="WebUI")
     run("xcodegen", "generate")
     browser = stage / "browser"
     run("Scripts/PhonePasskeyPreview/build.sh", "--release-components", browser, state / "browser-archives")
+    shutil.copy2(phone, browser / phone.name)
     wrapper = browser / "wrapper/libcef_dll_wrapper/libcef_dll_wrapper.a"
     derived = state / "DerivedData"
     product = derived / "Build/Products/Release/Kolmogor.app"

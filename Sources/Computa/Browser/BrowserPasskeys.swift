@@ -3,7 +3,7 @@ import AuthenticationServices
 import Security
 import SwiftUI
 
-/// WebKit runs WebAuthn in the requesting origin. The host only asks for browser permission.
+/// Use native WebKit credentials when the app is entitled. The phone path uses its own authenticator.
 /// Never relay WebAuthn challenges, passkeys or site cookies to another renderer or an agent.
 @MainActor
 enum BrowserPasskeys {
@@ -61,7 +61,8 @@ enum BrowserPasskeys {
         let current = access
         let alert = NSAlert()
         alert.messageText = "Website passkeys"
-        alert.informativeText = current.description
+        alert.informativeText = PhonePasskey.helper == nil ? current.description :
+            "On compatible websites, choose the passkey option, then Use phone. Scan the QR code with a nearby phone with Bluetooth on. Passkeys stored directly on this Mac require Apple’s browser permission."
         if current == .needsPermission { alert.addButton(withTitle: "Allow Passkeys…") }
         alert.addButton(withTitle: current == .needsPermission ? "Cancel" : "OK")
         if alert.runModal() == .alertFirstButtonReturn && current == .needsPermission {

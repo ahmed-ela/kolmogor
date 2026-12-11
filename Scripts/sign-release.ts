@@ -107,9 +107,13 @@ export async function signRelease(options: SignOptions, run: SignRunner): Promis
   await rejectRetiredBundleResources(output);
   // Sign inside out. Signing changes Mach-O bytes, so refresh the runtime's
   // integrity fields before sealing the outer app. Preserve source provenance.
-  for (const [relative, identifier] of [
-    [runtimePath, `${bundleID}.AgentRuntime`],
-  ]) {
+  const nested = [[runtimePath, `${bundleID}.AgentRuntime`]];
+  const phone = "Contents/Helpers/kolmogor-phone-passkeys";
+  if (await Bun.file(join(output, phone)).exists()) {
+    await regular(join(output, phone));
+    nested.push([phone, `${bundleID}.PhonePasskeys`]);
+  }
+  for (const [relative, identifier] of nested) {
     await run(["/usr/bin/codesign", "--force", "--options", "runtime", "--timestamp", "--identifier", identifier,
       "--sign", identity, join(output, relative)]);
     await run(["/usr/bin/codesign", "--verify", "--strict", "-R", "=anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists", join(output, relative)]);

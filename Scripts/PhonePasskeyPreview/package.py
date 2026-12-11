@@ -60,6 +60,15 @@ def bundle(path, label, identifier, binary, **more):
 if args.release_input:
     contents = app / "Contents"
     resources = contents / "Resources"
+    helpers = contents / "Helpers"
+    helpers.mkdir(exist_ok=True)
+    binary = "kolmogor-phone-passkeys"
+    shutil.copy2(args.work / binary, helpers / binary)
+    sign(helpers / binary)
+    source = resources / "PhonePasskeys"
+    source.mkdir()
+    for item in ("NOTICE", "transport.crate", "transport.patch", "hybrid-test.rs", "prepare.py"):
+        shutil.copy2(repo / "Runtime/PhonePasskeys" / item, source / item)
 else:
     contents = bundle(app, name, bundle_id, products / "Kolmogor",
                       NSPrincipalClass="KPApplication", NSHighResolutionCapable=True,

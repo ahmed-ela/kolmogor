@@ -540,7 +540,9 @@ struct EmbeddedBrowserPane: View {
                 }.font(.callout).padding(10)
                 Divider()
             }
-            if let tab = selectedTab, tab.phoneSignInArmed {
+            if let request = selectedTab?.phonePasskey {
+                PhonePasskeyNotice(request: request).disabled(isInteractionBlocked)
+            } else if let tab = selectedTab, tab.phoneSignInArmed {
                 HStack {
                     Label("Choose Continue with Google below. Keep this tab open until sign-in finishes.", systemImage: "iphone")
                     Spacer()

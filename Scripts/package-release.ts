@@ -169,7 +169,10 @@ export async function inspectApp(context: Context, app: string, channel: Options
   if (updatePublicKey !== undefined && (typeof updatePublicKey !== "string" || !/^[A-Za-z0-9+/]{43}=$/.test(updatePublicKey)
     || info.SUFeedURL !== "https://kolmogor.com/appcast.xml" || info.SUVerifyUpdateBeforeExtraction !== true
     || !regular.has("Contents/Frameworks/Sparkle.framework/Versions/B/Sparkle"))) throw new Error("Incomplete Sparkle configuration");
-  for (const binaryPath of [mainExecutable, join(runtimePath, "codex-app-server")]) {
+  const binaries = [mainExecutable, join(runtimePath, "codex-app-server")];
+  const phone = "Contents/Helpers/kolmogor-phone-passkeys";
+  if (regular.has(phone)) binaries.push(join(app, phone));
+  for (const binaryPath of binaries) {
     const architectures = (await checked(context, ["/usr/bin/lipo", "-archs", binaryPath])).split(/\s+/);
     if (!architectures.includes("arm64")) throw new Error("All release executables must include arm64");
     // The app may be universal, while the packaged MLX/runtime target is

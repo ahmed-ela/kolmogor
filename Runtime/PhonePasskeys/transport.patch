@@ -1,0 +1,21 @@
+--- a/src/ctap2/ctap20.rs
++++ b/src/ctap2/ctap20.rs
+@@ -78,2 +78,10 @@
+         &self.info
++    }
++
++    /// Preserve user handles, credential IDs and resident-key options in the browser adapter.
++    pub async fn exchange_passkey(&mut self, command: &[u8]) -> Result<Vec<u8>, WebauthnCError> {
++        if !matches!(command.first(), Some(1 | 2)) {
++            return Err(WebauthnCError::NotSupported);
++        }
++        self.token.transmit_raw(command, self.ui_callback).await
+     }
+--- a/src/cable/tunnel.rs
++++ b/src/cable/tunnel.rs
+@@ -363,2 +363,5 @@
+         // TODO: protocol version
++        if !(2..=65538).contains(&len) {
++            return Err(WebauthnCError::Cbor);
++        }
+         Ok(Some(CableFrame::from_bytes(1, &resp[..len])))
