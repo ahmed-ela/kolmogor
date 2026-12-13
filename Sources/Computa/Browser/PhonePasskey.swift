@@ -23,6 +23,11 @@ enum PhonePasskey {
     }()
 
     static func install(on controller: WKUserContentController, handler: WKScriptMessageHandlerWithReply) {
+        controller.addScriptMessageHandler(handler, contentWorld: PhonePasskeyScript.activationWorld,
+                                           name: PhonePasskeyScript.activationHandler)
+        controller.addUserScript(WKUserScript(source: PhonePasskeyScript.activationSource,
+                                               injectionTime: .atDocumentStart, forMainFrameOnly: true,
+                                               in: PhonePasskeyScript.activationWorld))
         controller.addScriptMessageHandler(handler, contentWorld: .page, name: PhonePasskeyScript.handler)
         controller.addUserScript(WKUserScript(source: PhonePasskeyScript.source, injectionTime: .atDocumentStart,
                                                forMainFrameOnly: true, in: .page))
@@ -62,6 +67,24 @@ enum PhonePasskey {
         }
     }
 
+    /// Sites often fetch a challenge after the click. Allow one foreground sign-in
+    /// in that document, never registration or a subsequent automatic retry.
+    struct Activation {
+        private var click: (document: UUID, origin: String, time: ContinuousClock.Instant)?
+
+        mutating func record(document: UUID, origin: String, now: ContinuousClock.Instant = .now) {
+            click = (document, origin, now)
+        }
+
+        mutating func consume(for message: Message, document: UUID, origin: String,
+                              foreground: Bool, now: ContinuousClock.Instant = .now) -> Bool {
+            defer { click = nil }
+            guard foreground, message.operation == "get", let click,
+                  click.document == document, click.origin == origin else { return false }
+            return now >= click.time && now - click.time < .seconds(3)
+        }
+    }
+
     struct Quota {
         private var starts: [ContinuousClock.Instant] = []
         mutating func admit(now: ContinuousClock.Instant = .now) -> Bool {
@@ -98,12 +121,18 @@ enum PhonePasskey {
 /// State belongs only to the presenting tab. Neither QR material nor credential responses
 /// are sent to the sidebar, saved in browser history, or evaluated as JavaScript.
 @MainActor @Observable
-final class PhonePasskeyRequest {
+final class PhonePasskeyRequest: Identifiable {
     enum Phase { case checking, ready, connecting, scan(NSImage), verifying }
     private(set) var phase = Phase.checking
     private(set) var relyingParty = ""
+    private(set) var presentsSheet = false
+    var canStart: Bool { if case .ready = phase { true } else { false } }
+    var site: String { String(origin.dropFirst("https://".count)) }
+    var showDomain: Bool { !relyingParty.isEmpty && site != relyingParty }
+    // A site-supplied message ID can be reused. Presentation needs its own identity.
+    nonisolated let id = UUID()
     let origin: String
-    let id: UUID
+    let messageID: UUID
     let creating: Bool
     @ObservationIgnored private var reply: PhonePasskey.Reply?
     @ObservationIgnored private let current: @MainActor () -> Bool
@@ -113,11 +142,12 @@ final class PhonePasskeyRequest {
     @ObservationIgnored private var observer: Task<Void, Never>?
     @ObservationIgnored private var timeout: Task<Void, Never>?
 
-    init(message: PhonePasskey.Message, origin: String, current: @escaping @MainActor () -> Bool,
+    init(message: PhonePasskey.Message, origin: String, direct: Bool = false, current: @escaping @MainActor () -> Bool,
          clear: @escaping @MainActor () -> Void, reply: @escaping PhonePasskey.Reply) {
         self.origin = origin
-        self.id = message.id
+        self.messageID = message.id
         self.creating = message.operation == "create"
+        self.presentsSheet = direct && !creating
         self.current = current
         self.clear = clear
         self.reply = reply
@@ -157,8 +187,13 @@ final class PhonePasskeyRequest {
         }
     }
 
+    func showSheet() {
+        guard canStart, reply != nil, current() else { return }
+        presentsSheet = true
+    }
+
     func approve() {
-        guard case .ready = phase, let writer, current() else { cancel(); return }
+        guard presentsSheet, case .ready = phase, let writer, current() else { cancel(); return }
         phase = .connecting
         do { try writer.write(contentsOf: Data("continue\n".utf8)) } catch { cancel() }
     }
@@ -195,6 +230,7 @@ final class PhonePasskeyRequest {
         try? writer?.close()
         if let process, process.isRunning { process.terminate() }
         process = nil
+        presentsSheet = false
         phase = .checking
         clear()
         callback(result, nil)
@@ -215,37 +251,127 @@ final class PhonePasskeyRequest {
     }
 }
 
-struct PhonePasskeyNotice: View {
+/// A request that didn't follow a user action stays quiet until explicitly opened.
+struct PhonePasskeyOffer: View {
     let request: PhonePasskeyRequest
+
     var body: some View {
-        HStack(alignment: .center, spacing: 14) {
-            if case .scan(let code) = request.phase {
-                Image(nsImage: code).interpolation(.none).resizable().frame(width: 196, height: 196)
-                    .accessibilityLabel("Passkey QR code").privacySensitive()
-            }
-            VStack(alignment: .leading, spacing: 4) {
-                Label(request.creating ? "Save a passkey on your phone" : "Sign in with a phone passkey",
-                      systemImage: "person.badge.key").fontWeight(.medium)
-                Text(verbatim: request.origin).fixedSize(horizontal: false, vertical: true)
-                if !request.relyingParty.isEmpty && request.origin != "https://" + request.relyingParty {
-                    Text("Passkey for \(request.relyingParty)")
-                }
-                Group {
-                    switch request.phase {
-                    case .checking: Text("Checking website…")
-                    case .ready: Text("Keep Bluetooth on and use a nearby phone. Your passkey stays on your device.")
-                    case .connecting: Text("Connecting…")
-                    case .scan: Text("Scan with your phone’s camera and approve the request on your phone. Keep this code private.")
-                    case .verifying: Text("Confirm on your phone…")
-                    }
-                }.foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            }
-            Spacer()
-            Button("Cancel") { request.cancel() }
-            if case .ready = request.phase {
-                Button("Use phone") { if NSApp.isActive { request.approve() } }.buttonStyle(.borderedProminent)
-            }
-        }.font(.callout).padding(12)
+        HStack(spacing: 10) {
+            Image(systemName: "person.badge.key").foregroundStyle(.secondary)
+            Text(request.creating ? "Save a passkey" : "Sign in with a passkey").fontWeight(.medium)
+            Text(verbatim: request.site).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+            Spacer(minLength: 0)
+            Button("Show QR code") { request.showSheet() }
+                .accessibilityIdentifier("phone-passkey-show-qr")
+            Button { request.cancel() } label: { Image(systemName: "xmark") }
+                .buttonStyle(.plain).accessibilityLabel("Cancel passkey request")
+        }
+        .font(.callout)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
         Divider()
     }
 }
+
+struct PhonePasskeySheet: View {
+    let request: PhonePasskeyRequest
+
+    var body: some View {
+        PhonePasskeyContent(site: request.site, domain: request.showDomain ? request.relyingParty : nil,
+                            creating: request.creating, phase: request.phase) {
+            request.cancel()
+        }
+        // Only the visible, native sheet may initiate Bluetooth. A background window
+        // or an unrelated approval prompt must never start an exchange on its own.
+        .task { startIfActive() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            startIfActive()
+        }
+        .onDisappear { request.cancel() }
+    }
+
+    private func startIfActive() {
+        if NSApp.isActive, request.presentsSheet, request.canStart { request.approve() }
+    }
+}
+
+struct PhonePasskeyContent: View {
+    let site: String
+    let domain: String?
+    let creating: Bool
+    let phase: PhonePasskeyRequest.Phase
+    let cancel: () -> Void
+
+    private var instruction: LocalizedStringKey {
+        switch phase {
+        case .verifying: "Confirm the request on your phone."
+        default: "Scan with your phone’s camera.\nKeep Bluetooth on for both devices."
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Text(creating ? "Save a passkey" : "Sign in with a passkey")
+                .font(.title2.weight(.semibold))
+            VStack(spacing: 3) {
+                Text(verbatim: site).font(.body.weight(.medium)).textSelection(.enabled)
+                if let domain {
+                    Text("Passkey for \(domain)").font(.callout).foregroundStyle(.secondary)
+                }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.top, 6)
+            ZStack {
+                switch phase {
+                case .scan(let code):
+                    Image(nsImage: code)
+                        .interpolation(.none).resizable().scaledToFit()
+                        .padding(6)
+                        .background(.white, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .strokeBorder(.black.opacity(0.08), lineWidth: 1)
+                        }
+                        .accessibilityLabel("Passkey QR code")
+                        .accessibilityIdentifier("phone-passkey-qr")
+                        .privacySensitive()
+                case .verifying:
+                    Image(systemName: "iphone.badge.checkmark")
+                        .font(.system(size: 64, weight: .light))
+                        .foregroundStyle(.tint)
+                        .accessibilityHidden(true)
+                case .checking, .ready, .connecting:
+                    ProgressView().controlSize(.regular).accessibilityLabel("Preparing QR code")
+                }
+            }
+            .frame(width: 232, height: 232)
+            .padding(.vertical, 18)
+            Text(instruction)
+                .foregroundStyle(.secondary)
+                .lineSpacing(2)
+                .lineLimit(2, reservesSpace: true)
+                .fixedSize(horizontal: false, vertical: true)
+            Button("Cancel", action: cancel)
+                .keyboardShortcut(.cancelAction)
+                .controlSize(.large)
+                .accessibilityIdentifier("phone-passkey-cancel")
+                .padding(.top, 20)
+        }
+        .multilineTextAlignment(.center)
+        .frame(width: 312)
+        .padding(.horizontal, 24)
+        .padding(.top, 28)
+        .padding(.bottom, 22)
+        .accessibilityIdentifier("phone-passkey-sheet")
+    }
+}
+
+#if DEBUG
+#Preview("Scan a passkey") {
+    PhonePasskeyContent(site: "www.example.org", domain: "example.org", creating: false,
+                        phase: .scan(PhonePasskeyRequest.qr("FIDO:/" + String(repeating: "4", count: 176))!)) {}
+}
+#Preview("Waiting for phone") {
+    PhonePasskeyContent(site: "example.org", domain: nil, creating: false, phase: .verifying) {}
+}
+#endif

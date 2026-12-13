@@ -62,7 +62,7 @@ enum BrowserPasskeys {
         let alert = NSAlert()
         alert.messageText = "Website passkeys"
         alert.informativeText = PhonePasskey.helper == nil ? current.description :
-            "On compatible websites, choose the passkey option, then Use phone. Scan the QR code with a nearby phone with Bluetooth on. Passkeys stored directly on this Mac require Apple’s browser permission."
+            "Choose the website’s passkey option. Scan the QR code with your phone and approve there. If the site starts sign-in automatically, select Show QR code. Keep Bluetooth on for both devices."
         if current == .needsPermission { alert.addButton(withTitle: "Allow Passkeys…") }
         alert.addButton(withTitle: current == .needsPermission ? "Cancel" : "OK")
         if alert.runModal() == .alertFirstButtonReturn && current == .needsPermission {

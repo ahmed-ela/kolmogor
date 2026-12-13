@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 import WebKit
 import XCTest
 @testable import Computa
@@ -7,6 +8,8 @@ import XCTest
 final class PhonePasskeyTests: XCTestCase {
     private final class Fixture: NSObject, WKScriptMessageHandlerWithReply {
         var requests: [PhonePasskey.Message] = []
+        var activations = 0
+        var activationsWhenRequested: [Int] = []
         var helper: URL?
         var active: PhonePasskeyRequest?
         var approvals = 0
@@ -14,6 +17,12 @@ final class PhonePasskeyTests: XCTestCase {
         var suspendNext = false
         func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage,
                                    replyHandler: @escaping @MainActor @Sendable (Any?, String?) -> Void) {
+            if message.name == PhonePasskeyScript.activationHandler {
+                XCTAssertTrue(message.world === PhonePasskeyScript.activationWorld)
+                activations += 1
+                replyHandler([:], nil)
+                return
+            }
             let site = message.frameInfo.securityOrigin
             guard let origin = PhonePasskey.origin(url: message.webView?.url, mainFrame: message.frameInfo.isMainFrame,
                                                     scheme: site.protocol, host: site.host, port: site.port),
@@ -21,6 +30,7 @@ final class PhonePasskeyTests: XCTestCase {
                 replyHandler(["name":"SecurityError"],nil)
                 return
             }
+            activationsWhenRequested.append(activations)
             requests.append(parsed)
             if parsed.operation == "abort" {
                 pending?(["name":"AbortError"],nil)
@@ -39,6 +49,7 @@ final class PhonePasskeyTests: XCTestCase {
                         guard let request else { return }
                         if case .ready = request.phase {
                             self?.approvals += 1
+                            request.showSheet()
                             request.approve()
                             return
                         }
@@ -61,6 +72,152 @@ final class PhonePasskeyTests: XCTestCase {
             replyHandler(["credential":["type":"public-key","id":"AQI","rawId":"AQI",
                                         "clientExtensionResults":[:],"response":response,
                                         "authenticatorAttachment":"cross-platform"]],nil)
+        }
+    }
+
+    private func message(_ operation: String = "get") throws -> PhonePasskey.Message {
+        let body = #"{"id":"91466726-1B62-4437-AE66-4A9DBE778A25","operation":"\#(operation)","publicKey":{}}"#
+        return try XCTUnwrap(PhonePasskey.Message(body: body, origin: "https://www.example.org"))
+    }
+
+    func testDirectScanRequiresOneRecentForegroundActivationInTheSameDocument() throws {
+        let now = ContinuousClock.now, document = UUID(), origin = "https://www.example.org"
+        var activation = PhonePasskey.Activation()
+        let get = try message(), create = try message("create")
+        func click() { activation.record(document: document, origin: origin, now: now) }
+        func scan(_ request: PhonePasskey.Message, current: UUID? = nil, site: String? = nil,
+                  active: Bool = true, seconds: Int = 1) -> Bool {
+            activation.consume(for: request, document: current ?? document, origin: site ?? origin,
+                               foreground: active, now: now.advanced(by: .seconds(seconds)))
+        }
+        XCTAssertFalse(scan(get))
+        click()
+        XCTAssertTrue(scan(get))
+        XCTAssertFalse(scan(get))
+        click()
+        XCTAssertFalse(scan(get, seconds: 3))
+        click()
+        XCTAssertFalse(scan(get, current: UUID()))
+        click()
+        XCTAssertFalse(scan(get, site: "https://login.example.org"))
+        click()
+        XCTAssertFalse(scan(get, active: false))
+        XCTAssertFalse(scan(get))
+        click()
+        XCTAssertFalse(scan(create))
+        XCTAssertFalse(scan(get))
+    }
+
+    func testPasskeySheetTracksOneRequestAndClearsOnCancel() throws {
+        let origin = "https://www.example.org"
+        var replies = 0
+        func make(_ direct: Bool, operation: String = "get") throws -> PhonePasskeyRequest {
+            let request = PhonePasskeyRequest(message: try message(operation), origin: origin,
+                                              direct: direct, current: { true }, clear: {}) { _,_ in replies += 1 }
+            request.receive(Data(#"{"kind":"ready","rp":"example.org","create":\#(operation == "create")}"#.utf8))
+            return request
+        }
+        let direct = try make(true), automatic = try make(false), registration = try make(true, operation: "create")
+        XCTAssertTrue(direct.canStart && direct.presentsSheet)
+        XCTAssertTrue(direct.showDomain)
+        XCTAssertEqual(direct.site, "www.example.org")
+        XCTAssertFalse(automatic.presentsSheet)
+        XCTAssertFalse(registration.presentsSheet)
+        XCTAssertNotEqual(automatic.id, direct.id)
+        automatic.showSheet()
+        XCTAssertTrue(automatic.presentsSheet)
+        direct.cancel()
+        direct.cancel()
+        direct.showSheet()
+        XCTAssertFalse(direct.presentsSheet)
+        XCTAssertEqual(replies, 1)
+        automatic.cancel()
+        registration.cancel()
+        XCTAssertEqual(replies, 3)
+    }
+
+    func testWebKitButtonClickReachesIsolatedActivationBeforeGet() async throws {
+        let session = EmbeddedBrowserSession(persistent: false, defaults: isolatedTestPreferences())
+        defer { session.shutdown() }
+        let fixture = Fixture()
+        let view = try await page(session, host: "example.org", fixture: fixture)
+        // Deliver events solely to this WebKit view. Never post a system click.
+        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 420, height: 320),
+                            styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.isReleasedWhenClosed = false
+        panel.contentView = view
+        defer { panel.close() }
+        // A test host has no onscreen windows. Simulate only visibility in the isolated
+        // world. WebKit still supplies both the trusted event and transient activation.
+        _ = try await view.callAsyncJavaScript(
+            "Object.defineProperty(document, 'hidden', {value:false});",
+            arguments: [:], in: nil, contentWorld: PhonePasskeyScript.activationWorld)
+        _ = try await view.callAsyncJavaScript(#"""
+        const button = document.createElement('button');
+        button.style = "position: fixed; inset: 0";
+        button.innerHTML = "<span>Sign in with a passkey</span>";
+        button.onclick = () => navigator.credentials.get({publicKey: {
+            rpId: location.hostname, challenge: new Uint8Array(32)
+        }});
+        document.body.append(button);
+        return button.offsetHeight;
+        """#, arguments: [:], in: nil, contentWorld: .page)
+        for type: NSEvent.EventType in [.leftMouseDown, .leftMouseUp] {
+            let event = try XCTUnwrap(NSEvent.mouseEvent(with: type, location: NSPoint(x: 210, y: 160),
+                modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber,
+                context: nil, eventNumber: 0, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0))
+            if type == .leftMouseDown { view.mouseDown(with: event) } else { view.mouseUp(with: event) }
+        }
+        for _ in 0..<150 {
+            if !fixture.requests.isEmpty { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(fixture.requests.map(\.operation), ["get"])
+        XCTAssertEqual(fixture.activationsWhenRequested, [1])
+    }
+
+    func testPageCannotForgePasskeyActivation() async throws {
+        let session = EmbeddedBrowserSession(persistent: false, defaults: isolatedTestPreferences())
+        defer { session.shutdown() }
+        let fixture = Fixture()
+        let view = try await page(session, host: "example.org", fixture: fixture)
+        let isolated = try await view.callAsyncJavaScript(
+            "return !!window.webkit.messageHandlers.kolmogorPasskeyActivation", arguments: [:],
+            in: nil, contentWorld: PhonePasskeyScript.activationWorld)
+        XCTAssertEqual(isolated as? Bool, true)
+        _ = try await view.callAsyncJavaScript(
+            "Object.defineProperty(document, 'hidden', {value:false});",
+            arguments: [:], in: nil, contentWorld: PhonePasskeyScript.activationWorld)
+        let result = try await view.callAsyncJavaScript(#"""
+        const button = document.createElement("button");
+        document.body.append(button);
+        button.click();
+        button.dispatchEvent(new KeyboardEvent("keydown", {key:"Enter",bubbles:true}));
+        return !window.webkit.messageHandlers.kolmogorPasskeyActivation;
+        """#, arguments: [:], in: nil, contentWorld: .page)
+        XCTAssertEqual(result as? Bool, true)
+        XCTAssertEqual(fixture.activations, 0)
+        XCTAssertNil(PhonePasskey.Message(body: #"{"id":"91466726-1B62-4437-AE66-4A9DBE778A25","operation":"get","direct":true}"#,
+                                         origin: "https://example.org"))
+    }
+
+    func testScanSheetRendersReadableDisposableCodeInBothAppearances() throws {
+        let sample = "FIDO:/" + String(repeating: "4281003988", count: 19)
+        let code = try XCTUnwrap(PhonePasskeyRequest.qr(sample))
+        for scheme in [ColorScheme.light, .dark] {
+            let card = PhonePasskeyContent(site: "www.example.org", domain: "example.org", creating: false,
+                                          phase: .scan(code), cancel: {})
+                .background(scheme == .dark ? Color(white: 0.16) : Color(white: 0.98))
+                .environment(\.colorScheme, scheme)
+            let renderer = ImageRenderer(content: card)
+            renderer.scale = 2
+            let image = try XCTUnwrap(renderer.cgImage)
+            XCTAssertEqual(image.width, 720)
+            XCTAssertLessThan(image.height, 1040)
+            let detector = try XCTUnwrap(CIDetector(ofType: CIDetectorTypeQRCode, context: nil,
+                                                    options: [CIDetectorAccuracy: CIDetectorAccuracyHigh]))
+            let strings = detector.features(in: CIImage(cgImage: image)).compactMap { ($0 as? CIQRCodeFeature)?.messageString }
+            XCTAssertEqual(strings, [sample])
         }
     }
 

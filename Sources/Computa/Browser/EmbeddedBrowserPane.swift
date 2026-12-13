@@ -271,6 +271,15 @@ struct EmbeddedBrowserPane: View {
         return session.humanTabs.first { $0.id == (workspacePageID ?? session.selectedTabID) }
     }
 
+    private var passkeySheet: Binding<PhonePasskeyRequest?> {
+        let presented = selectedTab?.phonePasskey.flatMap { request in
+            !isInteractionBlocked && request.presentsSheet && !request.relyingParty.isEmpty ? request : nil
+        }
+        return Binding(get: { presented }, set: { value in
+            if value == nil { presented?.cancel() }
+        })
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             if reservesWindowTitlebar {
@@ -315,6 +324,9 @@ struct EmbeddedBrowserPane: View {
             }
         }
         .accessibilityIdentifier("embedded-browser-pane")
+        .sheet(item: passkeySheet) { request in
+            PhonePasskeySheet(request: request)
+        }
         .focusedSceneValue(\.browserZoomTabID, selectedTab?.isChatGPTWorkspace == true ? nil : selectedTab?.id)
         .focusedSceneValue(\.focusBrowserAddress, focusAddressFromCommand)
         .onAppear { synchronizeAddress() }
@@ -374,6 +386,7 @@ struct EmbeddedBrowserPane: View {
         }
         .onChange(of: isInteractionBlocked) { _, blocked in
             if blocked {
+                selectedTab?.phonePasskey?.cancel()
                 blurAddress()
                 closeTabSearch(focusPage: false)
             }
@@ -541,7 +554,9 @@ struct EmbeddedBrowserPane: View {
                 Divider()
             }
             if let request = selectedTab?.phonePasskey {
-                PhonePasskeyNotice(request: request).disabled(isInteractionBlocked)
+                if request.canStart && !request.presentsSheet {
+                    PhonePasskeyOffer(request: request).disabled(isInteractionBlocked)
+                }
             } else if let tab = selectedTab, tab.phoneSignInArmed {
                 HStack {
                     Label("Choose Continue with Google below. Keep this tab open until sign-in finishes.", systemImage: "iphone")

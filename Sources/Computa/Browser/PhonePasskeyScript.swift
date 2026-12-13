@@ -4,6 +4,27 @@ import WebKit
 /// The browser derives the origin from WKFrameInfo and checks the active document again at return.
 enum PhonePasskeyScript {
     static let handler = "kolmogorPhonePasskey"
+    // The page can forge every field of the public request, including a gesture flag.
+    // Keep this channel in a separate WebKit world. Never transmit text or key values.
+    @MainActor static let activationWorld = WKContentWorld.world(name: "kolmogor.passkey-activation")
+    static let activationHandler = "kolmogorPasskeyActivation"
+    static let activationSource = #"""
+    (() => {
+      if (window !== window.top || location.protocol !== 'https:' || !isSecureContext) return;
+      const channel = window.webkit.messageHandlers.kolmogorPasskeyActivation;
+      const record = event => {
+        if (!event.isTrusted || !navigator.userActivation?.isActive || document.hidden) return;
+        if (event.type === 'keydown' && (event.repeat || !['Enter', ' '].includes(event.key))) return;
+        if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+        if (!event.composedPath().some(node => node instanceof Element &&
+          node.matches('button, a[href], [role="button"], input[type="button"], input[type="submit"]'))) return;
+        channel.postMessage(true).catch(() => {});
+      };
+      window.addEventListener('click', record, true);
+      window.addEventListener('keydown', record, true);
+    })();
+    """#
+
     static let source = #"""
     (() => {
       'use strict';
