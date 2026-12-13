@@ -590,28 +590,42 @@ final class EmbeddedBrowserSession {
         guard let helper = PhonePasskey.helper, let view = message.webView, frame.webView === view,
               let entry = entries.values.first(where: { $0.view === view }), permitsPasskey(entry),
               let origin = PhonePasskey.origin(url: view.url, mainFrame: frame.isMainFrame,
-                                               scheme: site.protocol, host: site.host, port: site.port),
-              let parsed = PhonePasskey.Message(body: message.body, origin: origin) else {
+                                               scheme: site.protocol, host: site.host, port: site.port) else {
             reply(["name":"NotAllowedError"], nil)
             return
         }
         let tab = entry.tab
+        let foreground = NSApp.isActive && view.window?.isKeyWindow == true
+        if message.name == PhonePasskeyScript.activationHandler {
+            if message.world === PhonePasskeyScript.activationWorld, foreground,
+               tab.phonePasskey == nil, message.body as? Bool == true {
+                entry.phoneActivation.record(document: entry.humanCommittedDocumentID, origin: origin)
+            }
+            reply([:], nil)
+            return
+        }
+        guard message.name == PhonePasskeyScript.handler,
+              let parsed = PhonePasskey.Message(body: message.body, origin: origin) else {
+            reply(["name":"NotAllowedError"], nil)
+            return
+        }
         if parsed.operation == "abort" {
-            if tab.phonePasskey?.id == parsed.id { tab.phonePasskey?.cancel("AbortError") }
+            if tab.phonePasskey?.messageID == parsed.id { tab.phonePasskey?.cancel("AbortError") }
             reply([:], nil)
             return
         }
         guard tab.phonePasskey == nil, entry.phonePolicy?.allows(parsed.operation) == true,
               entry.phoneQuota.admit() else { reply(["name":"NotAllowedError"], nil); return }
         let generation = tab.documentGeneration, document = entry.humanCommittedDocumentID
-        let request = PhonePasskeyRequest(message: parsed, origin: origin, current: { [weak self, weak entry] in
+        let direct = entry.phoneActivation.consume(for: parsed, document: document, origin: origin, foreground: foreground)
+        let request = PhonePasskeyRequest(message: parsed, origin: origin, direct: direct, current: { [weak self, weak entry] in
             guard let self, let entry else { return false }
             return self.permitsPasskey(entry) && entry.tab.documentGeneration == generation
                 && PhonePasskey.origin(url: entry.view.url, mainFrame: true, scheme: site.protocol,
                                        host: site.host, port: site.port) == origin
-                && entry.humanCommittedDocumentID == document && entry.tab.phonePasskey?.id == parsed.id
+                && entry.humanCommittedDocumentID == document && entry.tab.phonePasskey?.messageID == parsed.id
         }, clear: { [weak tab] in
-            if tab?.phonePasskey?.id == parsed.id { tab?.phonePasskey = nil }
+            if tab?.phonePasskey?.messageID == parsed.id { tab?.phonePasskey = nil }
         }, reply: reply)
         tab.phonePasskey = request
         request.start(parsed, helper: helper)
@@ -1173,6 +1187,7 @@ final class EmbeddedBrowserSession {
         var failedResponse = false
         var automatedNavigation: WKNavigation?
         var phonePolicy: PhonePasskey.Policy?
+        var phoneActivation = PhonePasskey.Activation()
         var phoneQuota = PhonePasskey.Quota()
         var lastRecordedHistoryURL: URL?
         var navigation: WKNavigation?
@@ -2016,7 +2031,10 @@ final class EmbeddedBrowserSession {
 
     private func updateSelection(to id: UUID, notifyWorkspace: Bool = true) {
         let previous = selectedTabID
-        if let previous, previous != id { entries[previous]?.tab.phonePasskey?.cancel() }
+        if let previous, previous != id {
+            entries[previous]?.phoneActivation = .init()
+            entries[previous]?.tab.phonePasskey?.cancel()
+        }
         if let previous, previous != id, let tab = entries[previous]?.tab, tab.phoneSignInArmed {
             cancelPhoneSignIn(tab, message: "Phone sign-in stopped when you switched tabs. Reload to try again.")
         }
@@ -2114,6 +2132,8 @@ final class EmbeddedBrowserSession {
         entry.navigationChanges.close()
         cancelModelClocks(entry)
         if entry.ownsLoginMonitor {
+            entry.view.configuration.userContentController.removeScriptMessageHandler(
+                forName: PhonePasskeyScript.activationHandler, contentWorld: PhonePasskeyScript.activationWorld)
             entry.view.configuration.userContentController.removeScriptMessageHandler(
                 forName: PhonePasskeyScript.handler, contentWorld: .page)
             entry.view.configuration.userContentController.removeScriptMessageHandler(
@@ -3759,6 +3779,7 @@ final class EmbeddedBrowserSession {
 
     func detachPresentedTab(_ id: UUID, from host: NSView) {
         guard let entry = entries[id], entry.presentationHost === host else { return }
+        entry.phoneActivation = .init()
         entry.tab.phonePasskey?.cancel()
         if !entry.toolRenderLeases.isEmpty { rememberPresentedFrame(entry, host: host) }
         entry.pageFit.cancelMeasurement()
@@ -5048,6 +5069,7 @@ final class EmbeddedBrowserSession {
     }
 
     private func prepareNavigation(_ entry: Entry, replacesDocument: Bool = false, claudeInitialStart: Bool = false) {
+        entry.phoneActivation = .init()
         entry.tab.phonePasskey?.cancel()
         if entry.tab.phoneSignInArmed { cancelPhoneSignIn(entry.tab) }
         entry.tab.phoneSignInMessage = nil
