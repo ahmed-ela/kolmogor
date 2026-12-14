@@ -1936,6 +1936,30 @@ final class EmbeddedWebModelTransport: WebModelTransport {
         }
     }
 
+    /// A read-only probe of the unclaimed root. Only an explicit eviction
+    /// signal matters. Ordinary preparation still verifies every adopted page.
+    private func discardUnmarkedChatStandby(_ view: WKWebView, until limit: ContinuousClock.Instant) async -> Bool {
+        guard let source = script(for: .chatgpt) else { return false }
+        let deadline = min(limit, ContinuousClock.now + .milliseconds(500))
+        let result = EmbeddedScriptResult()
+        let bytes = try? await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                result.install(continuation)
+                result.setTimeout(Task {
+                    do { try await Task.sleep(until: deadline) } catch { return }
+                    result.complete(.failure(Failure.pageUnavailable))
+                })
+                guard result.isPending else { return }
+                let input = ["provider": "chatgpt", "action": "discardUnmarkedStandby",
+                             "expectedURL": Provider.chatgpt.startURL.absoluteString]
+                view.callAsyncJavaScript(source, arguments: ["input": input], in: nil, in: world) { reply in
+                    result.complete(reply.map { Data([$0 as? Bool == true ? 1 : 0]) })
+                }
+            }
+        } onCancel: { result.complete(.failure(CancellationError())) }
+        return bytes?.first == 1
+    }
+
     private func revokeClaudeResponseStream(_ session: Session) {
         session.claudeResponseStream?.revoke()
         session.claudeResponseStream = nil
@@ -2446,7 +2470,8 @@ final class EmbeddedWebModelTransport: WebModelTransport {
             // Metadata capture must be installed before the first navigation;
             // its explicitly authorized diagnostic path always stays cold.
             let warmTab = requestMetadata == nil
-                ? try await browser.takePrewarmedChatGPTInferenceTab(until: .now + .seconds(2), admit: admit) : nil
+                ? try await browser.takePrewarmedChatGPTInferenceTab(until: .now + .seconds(2),
+                    discardIfUnmarked: discardUnmarkedChatStandby, admit: admit) : nil
             coldNamedChatRootRead = Self.permitsInitialChatRootRead(choice, warm: warmTab != nil, diagnostics: requestMetadata != nil)
             if let warmTab { preparedTab = warmTab }
             else {

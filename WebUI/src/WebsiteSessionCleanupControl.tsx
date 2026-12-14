@@ -20,7 +20,8 @@ export function WebsiteSessionCleanupControl({ task, blocked = false, post }: {
 }) {
   const inProgress = Boolean(task.websiteSessionCleanupInProgress);
   const outcome = task.websiteSessionCleanupOutcome;
-  if (!task.websiteSessionCleanupAvailable && !inProgress && !outcome) return null;
+  if (!task.websiteSessionCleanupAvailable && !inProgress &&
+      (!outcome || (outcome === 'closed' && task.websiteSessionCleanupReceiptSaved !== false))) return null;
   const action = websiteSessionCleanupAction(task, blocked);
   const message = inProgress ? 'Closing this task’s website session…'
     : outcome && Object.hasOwn(resultMessages, outcome) ? resultMessages[outcome]

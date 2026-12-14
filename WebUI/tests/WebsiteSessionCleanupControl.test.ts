@@ -56,9 +56,15 @@ describe('website cleanup recovery', () => {
     expect(html).not.toContain('<button');
     expect(html).not.toContain('session is closed');
   });
-  test('closed and unconfirmed results have separate fixed messages and persistence caveat', () => {
-    expect(render(task({ websiteSessionCleanupAvailable: false, websiteSessionCleanupOutcome: 'closed' })))
-      .toContain('owned website session is closed');
+  test('successful cleanup is silent once there is nothing to do', () => {
+    const closed = task({ websiteSessionCleanupAvailable: false, websiteSessionCleanupOutcome: 'closed' });
+    expect(render(closed)).toBe('');
+    expect(render({ ...closed, websiteSessionCleanupReceiptSaved: true })).toBe('');
+    expect(render({ ...closed, websiteSessionCleanupReceiptSaved: false })).toContain('receipt could not be saved locally');
+    expect(render({ ...closed, websiteSessionCleanupInProgress: true })).toContain('Closing…');
+    expect(render({ ...closed, websiteSessionCleanupAvailable: true })).toContain('Retry website cleanup');
+  });
+  test('unconfirmed cleanup keeps its warning, retry and persistence caveat', () => {
     const html = render(task({ websiteSessionCleanupOutcome: 'unconfirmed', websiteSessionCleanupReceiptSaved: false }));
     expect(html).toContain('cleanup remains unconfirmed');
     expect(html).toContain('receipt could not be saved locally');

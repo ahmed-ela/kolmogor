@@ -7228,6 +7228,19 @@ async function providerPageAction(input, readLineageFingerprint = null) {
 
 if (window !== window.top || location.origin !== "https://chatgpt.com" || document.URL !== input.expectedURL)
   return { error: "document_changed", detail: "document_url" };
+// This read may evict an unused standby only. It never binds an owner, clicks,
+// or supplies evidence to the next Start. Ambiguous pages keep the normal checks.
+if (input.action === 'discardUnmarkedStandby') {
+  if (document.URL !== 'https://chatgpt.com/' || input.provider !== 'chatgpt' || input.bindOwner || input.ownerToken
+    || globalThis.__computaModelOwner !== undefined || globalThis.__computaChatProductMode
+    || globalThis.__computaChatSubmissionState || globalThis.__computaModelFirstSubmitted
+    || chatGPTMessageRoots('user').length || chatGPTMessageRoots('assistant').length) return false;
+  const mode = chatGPTProductModeState();
+  return !mode.groups.length && !mode.markerCandidateOverflow && mode.markerActiveForms === 1
+    && mode.markedForm.getAttribute('data-chatgpt-composer') !== ''
+    && mode.visible(mode.markedEditor) && mode.visible(mode.markedTrigger)
+    && !mode.markedEditor.textContent.trim();
+}
 if (input.action === 'failedPageDiagnostic' && (input.provider !== 'chatgpt' || input.bindOwner === true
   || typeof input.ownerToken !== 'string' || !/^[a-f0-9-]{36}$/i.test(input.ownerToken)))
   return { error: 'document_changed', detail: 'owner_token' };

@@ -1081,6 +1081,7 @@ final class EmbeddedBrowserSession {
 
     private enum InferencePrewarmUnavailable: String {
         case identity, navigationError = "navigation_error", blankIdle = "blank_idle", unexpectedRoute = "unexpected_route"
+        case unmarkedComposer = "unmarked_composer"
     }
 
     private enum InferenceCookieValidationPhase: String { case claim, resume }
@@ -4618,6 +4619,7 @@ final class EmbeddedBrowserSession {
     /// Claim before awaiting an in-flight seed. No second Start or refill may
     /// adopt that slot; all adapter/product/model proofs are established later.
     func takePrewarmedChatGPTInferenceTab(until deadline: ContinuousClock.Instant,
+                                        discardIfUnmarked: @MainActor (WKWebView, ContinuousClock.Instant) async -> Bool = { _, _ in false },
                                         admit: @MainActor () throws -> Void) async throws -> UUID? {
         try Task.checkCancellation()
         var hit = false
@@ -4650,6 +4652,16 @@ final class EmbeddedBrowserSession {
                     discardInferencePrewarm(warm); return nil
                 }
                 if let failure = inferencePrewarmClaimFailure(warm) { rejectInferencePrewarm(warm, reason: failure); return nil }
+                // Inspect only an unused root, before the final cookie check. A
+                // rejected slot falls through to the sole cold Start, never a Send retry.
+                if let view = warm.view, view.url == URL(string: "https://chatgpt.com/") {
+                    let discard = await discardIfUnmarked(view, waitDeadline)
+                    try Task.checkCancellation()
+                    guard ContinuousClock.now < waitDeadline, inferencePrewarmIsCurrent(warm) else {
+                        discardInferencePrewarm(warm); return nil
+                    }
+                    if discard { rejectInferencePrewarm(warm, reason: .unmarkedComposer); return nil }
+                }
                 guard let source = warm.source, let cookies = warm.sourceCookies else {
                     rejectInferencePrewarm(warm, reason: .identity); return nil
                 }

@@ -12856,6 +12856,71 @@ final class EmbeddedWebModelTransportTests: XCTestCase {
         try await assertHumanTabIntact(fixture)
     }
 
+    func testChatGPTPrewarmedRootReplacesUnmarkedChatBeforeExtraHighFollowUp() async throws {
+        let fixture = try Fixture(page: Self.chatComposerMarkerPage, isolatedInference: true)
+        defer { fixture.shutdown() }
+        let choice = WebsiteModelChoice(provider: "chatgpt", key: "chat/latest/extra-high", label: "Extra High")
+        func completeTurn(_ prompt: String) async throws {
+            let started = try await startChoice(choice, in: fixture)
+            let token = try XCTUnwrap(started["sessionToken"] as? String)
+            let ready = try await waitForState("ready", fixture.transport, token: token)
+            try assertChoiceEvidence(ready, choice: choice)
+            let view = try XCTUnwrap(fixture.isolatedViews.last)
+            _ = try await call(fixture.transport, "webProviderSend", ["sessionToken": token, "prompt": prompt])
+            let done = try await waitForState("complete", fixture.transport, token: token)
+            try assertChoiceEvidence(done, choice: choice)
+            XCTAssertEqual(done["text"] as? String, #"{"type":"message","text":"Fixture reply"}"#)
+            let prompts = try await evaluate(view, "return window.fixturePrompts;") as? [String]
+            XCTAssertEqual(prompts?.count, 1)
+            XCTAssertTrue(try XCTUnwrap(prompts?.first).hasPrefix(prompt + "\n\nComputa session marker: "))
+            _ = try await call(fixture.transport, "webProviderFinish", ["sessionToken": token])
+        }
+
+        try await completeTurn("hi")
+        fixture.browser.setChatGPTInferencePrewarmingEnabled(true, admit: {})
+        let preparedID = await fixture.browser.awaitChatGPTInferencePrewarmForTesting()
+        let warmID = try XCTUnwrap(preparedID)
+        let view = try XCTUnwrap(fixture.browser.webView(for: warmID))
+        try await waitForFixture(view)
+        _ = try await evaluate(view, "document.getElementById('fixture-chat-form').removeAttribute('data-chatgpt-composer'); return true;")
+        try await completeTurn("hello")
+        XCTAssertNil(fixture.browser.webView(for: warmID))
+        XCTAssertEqual(fixture.isolatedViews.count, 3, "One original, one rejected standby and one fully verified replacement")
+        try await assertChoiceLedger(view, insertions: 0, sends: 0, selections: 0)
+        try await assertHumanTabIntact(fixture)
+    }
+
+    func testChatGPTPrewarmedRootReplacementStillNeedsChatProofAndNeverLoops() async throws {
+        let page = Self.chatComposerMarkerPage.replacingOccurrences(
+            of: "markedForm.setAttribute('data-chatgpt-composer', '');",
+            with: "markedForm.setAttribute('data-chatgpt-composer', 'unexpected');")
+        let fixture = try Fixture(page: page, isolatedInference: true)
+        defer { fixture.shutdown() }
+        fixture.browser.setChatGPTInferencePrewarmingEnabled(true, admit: {})
+        let preparedID = await fixture.browser.awaitChatGPTInferencePrewarmForTesting()
+        let warmID = try XCTUnwrap(preparedID)
+        let view = try XCTUnwrap(fixture.browser.webView(for: warmID))
+        try await waitForFixture(view)
+        let started = try await startChoice(Self.fixtureChoice(.chatgpt), in: fixture)
+        let token = try XCTUnwrap(started["sessionToken"] as? String)
+        XCTAssertNil(fixture.browser.webView(for: warmID))
+        let replacement = try XCTUnwrap(fixture.isolatedViews.last)
+        try await waitForFixture(replacement)
+        for _ in 0..<2 {
+            do {
+                _ = try await call(fixture.transport, "webProviderPoll", ["sessionToken": token])
+                XCTFail("An unverified replacement cannot establish Chat mode")
+            } catch {
+                XCTAssertEqual(error as? EmbeddedWebModelTransport.Failure, .productModeUnverified)
+            }
+        }
+        XCTAssertEqual(fixture.isolatedViews.count, 2)
+        for page in fixture.isolatedViews {
+            try await assertChoiceLedger(page, insertions: 0, sends: 0, selections: 0)
+        }
+        _ = try await call(fixture.transport, "webProviderFinish", ["sessionToken": token])
+    }
+
     func testChatGPTPrewarmedRootIsConsumedOnceAndStillRequiresFullTransportProof() async throws {
         let fixture = try Fixture(page: Self.modelChoicePage(.chatgpt), isolatedInference: true)
         defer { fixture.shutdown() }
