@@ -1,6 +1,6 @@
 import { createServer } from 'node:http';
 import { isIP } from 'node:net';
-import { readFileSync } from 'node:fs';
+import { globSync, readFileSync } from 'node:fs';
 import { pipeline } from 'node:stream';
 import { WebSocketServer, createWebSocketStream } from 'ws';
 import { digest, linkMarker, verifiedIdentity, workspaceFor } from './identity.mjs';
@@ -16,6 +16,8 @@ const staticFiles = new Map([
   ['/', ['web/index.html', 'text/html']],
   ['/iphone.css', ['public/iphone.css', 'text/css']],
   ['/iphone-notices.txt', ['public/iphone-notices.txt', 'text/plain']],
+  ['/katex.css', ['public/katex.css', 'text/css']],
+  ['/reply-math.css', ['public/reply-math.css', 'text/css']],
   ['/chat.js', ['public/chat.js', 'text/javascript']],
   ['/dictation-worklet.js', ['web/dictation-worklet.js', 'text/javascript']],
   ['/chat-licenses.txt', ['public/chat-licenses.txt', 'text/plain']],
@@ -25,6 +27,9 @@ const staticFiles = new Map([
   ['/display.js', ['public/display.js', 'text/javascript']],
   ['/viewer-licenses.txt', ['public/viewer-licenses.txt', 'text/plain']],
 ]);
+for (const file of globSync('math/KaTeX_*.woff2', { cwd: new URL('./public/', import.meta.url) })) {
+  staticFiles.set('/' + file, ['public/' + file, 'font/woff2']);
+}
 const providers = new Set(['codex', 'claude', 'antigravity', 'chrome']);
 const minute = 60_000;
 const escapeHTML = value => String(value).replace(/[&<>"']/g,c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -113,7 +118,7 @@ export function accountServer({ origin, accounts, google, broker, admit = () => 
     res.setHeader('Permissions-Policy', 'camera=(), microphone=(self), geolocation=()');
     res.setHeader(
       'Content-Security-Policy',
-      "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; script-src 'self'; worker-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' " +
+      "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; script-src 'self'; worker-src 'self'; font-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' " +
         origin.replace(/^http/, 'ws')
     );
     if (!local) res.setHeader('Strict-Transport-Security', 'max-age=31536000');
@@ -141,7 +146,7 @@ export function accountServer({ origin, accounts, google, broker, admit = () => 
         const phone = path === '/' && /(?:^|\s)KolmogorPhoneUI\/1(?:\s|$)/.test(req.headers['user-agent'] || '');
         if (path === '/') res.setHeader('Vary', 'User-Agent');
         const bytes = readFileSync(new URL(phone ? 'public/iphone.html' : file, import.meta.url));
-        res.writeHead(200, { 'Content-Type': type + '; charset=utf-8' });
+        res.writeHead(200, { 'Content-Type': type.startsWith('text/') ? type + '; charset=utf-8' : type });
         return res.end(bytes);
       }
       const marker = jar.get(prefix + 'connect');

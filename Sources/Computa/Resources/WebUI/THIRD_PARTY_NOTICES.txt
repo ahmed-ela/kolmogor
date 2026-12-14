@@ -3,8 +3,8 @@ Kolmogor Third-Party Notices
 
 The interface uses @octanejs/shadcn (shadcn/ui adapted to Octane),
 @octanejs/radix, @octanejs/lucide, cn, class-variance-authority, clsx,
-Tailwind CSS, Marked (Markdown tokenization), and entities (text reference
-decoding). Their upstream license texts
+Tailwind CSS, Marked (Markdown tokenization), entities (text reference
+decoding), and KaTeX (math typesetting). Their upstream license texts
 are retained under licenses/.
 
 The Bot Sparkle 20 Filled artwork comes from Microsoft’s Fluent UI System Icons.

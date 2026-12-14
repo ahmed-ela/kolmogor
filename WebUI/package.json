@@ -14,6 +14,7 @@
     "@octanejs/lucide": "0.1.49",
     "@octanejs/shadcn": "0.0.44",
     "entities": "8.1.0",
+    "katex": "0.19.1",
     "marked": "18.0.14",
     "octane": "0.4.0"
   },

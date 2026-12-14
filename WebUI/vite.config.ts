@@ -1,10 +1,18 @@
 import { defineConfig } from 'vite';
 import { octane } from 'octane/compiler/vite';
 import tailwindcss from '@tailwindcss/vite';
+import { woff2Styles } from '../deploy/remote-workspace/accounts/web/reply-math.js';
 
 export default defineConfig(({ command }) => ({
   base: './',
   plugins: [
+    {
+      name: 'katex-woff2',
+      enforce: 'pre',
+      transform(code, id) {
+        if (id.endsWith('/katex/dist/katex.css')) return woff2Styles(code);
+      },
+    },
     octane(),
     tailwindcss(),
     {

@@ -1,0 +1,6 @@
+/* Keep wide formulas scrollable within the response on narrow screens. */
+.reply-equation { display: block; max-width: 100%; overflow-x: auto; overflow-wrap: normal; padding: .25em 0; }
+.reply-equation > .katex-display { margin: 0; width: max-content; min-width: 100%; }
+.reply-notation { overflow-wrap: normal; }
+.reply-notation .katex { font-size: 1.12em; }
+.reply-equation .katex { font-size: 1.2em; }
