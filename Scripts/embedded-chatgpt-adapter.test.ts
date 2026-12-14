@@ -389,15 +389,24 @@ class Element {
     return (order.indexOf(this) < order.indexOf(other) ? 4 : 2)
       | (this.contains(other) ? 16 : 0) | (other.contains(this) ? 8 : 0);
   }
-  matches(selector: string) { return selector.split(",").some(part => matches(this, part.trim())); }
+  matches(selector: string) { return selectorParts(selector).some(part => matches(this, part.trim())); }
   closest(selector: string): Element | null {
     for (let node: Element | null = this; node; node = node.parentElement)
-      if (selector.split(",").some(part => matches(node!, part.trim()))) return node;
+      if (selectorParts(selector).some(part => matches(node!, part.trim()))) return node;
     return null;
   }
   descendants(): Element[] { return this.children.flatMap(child => [child, ...child.descendants()]); }
-  querySelectorAll(selector: string) { return this.descendants().filter(node => selector.split(",").some(part => matches(node, part.trim()))); }
+  querySelectorAll(selector: string) {
+    const parts = selectorParts(selector);
+    return this.descendants().filter(node => parts.some(part => matches(node, part.trim())));
+  }
   querySelector(selector: string) { return this.querySelectorAll(selector)[0] ?? null; }
+}
+
+// A comma inside an attribute value (such as the temporary editor name)
+// is part of that value rather than a selector separator.
+function selectorParts(selector: string) {
+  return selector.split(/,(?![^\[\]]*\])/);
 }
 
 function matches(node: Element, selector: string) {
@@ -724,6 +733,24 @@ describe('ChatGPT explicit Chat composer provenance', () => {
     expect(f.picker.trigger.clicks).toBe(0); expect(f.temporary.clicks).toBe(0);
     expect(await f.inspect({ action: 'enableTemporary' })).toMatchObject({ temporary: true,
       productModeEvidence: { source: 'chat_composer_marker', temporaryTransition: 'acknowledged' } });
+    expect(f.temporary.clicks).toBe(1);
+  });
+
+  test('the Chat-marked form can rename its editor only on the owned temporary transition', async () => {
+    const f = markedChatComposerFixture();
+    delete f.composer.values.id;
+    expect((await f.inspect()).composer).toBe(true);
+    const enable = f.temporary.onClick!;
+    f.temporary.onClick = () => {
+      enable();
+      f.composer.values['aria-label'] = 'Ask ChatGPT, Temporary chat';
+      mutation(f, [{ type: 'attributes', target: f.composer, attributeName: 'aria-label', oldValue: 'Ask ChatGPT' }]);
+    };
+    expect(await f.inspect({ action: 'enableTemporary' })).toMatchObject({ temporary: true });
+    expect(await f.inspect()).toMatchObject({ composer: true, temporary: true });
+    f.composer.values['aria-label'] = 'Work with ChatGPT';
+    mutation(f, [{ type: 'attributes', target: f.composer, attributeName: 'aria-label', oldValue: 'Ask ChatGPT, Temporary chat' }]);
+    expect((await f.inspect()).error).toBe('product_mode_unverified');
     expect(f.temporary.clicks).toBe(1);
   });
 
@@ -7858,6 +7885,58 @@ describe("embedded ChatGPT fixed adapter", () => {
       const result = await f.inspect({ action: "sendReady", prompt: expected });
       expect(result).toMatchObject({ error: "prompt_not_inserted", firstDifference, actualScalar, expectedScalar });
       expect(f.composer.innerText).toBe(actual); expect(JSON.stringify(result)).not.toContain("private");
+    }
+  });
+
+  test("ChatGPT finds the renamed temporary editor without a legacy ID and verifies Extra High", async () => {
+    const f = fixture({ normalRoot: true, response: false });
+    delete f.composer.values.id;
+    f.composer.values['aria-label'] = 'Ask ChatGPT';
+    installObservedModelPicker(f, 'chatgpt', Element);
+    expect(await f.inspect()).toMatchObject({ composer: true, temporary: false });
+    const enable = f.temporary.onClick!;
+    f.temporary.onClick = () => {
+      enable();
+      f.composer.values['aria-label'] = 'Ask ChatGPT, Temporary chat';
+    };
+    expect(await f.inspect({ action: 'enableTemporary' })).toMatchObject({ temporary: true });
+    expect(await f.inspect()).toMatchObject({ composer: true, temporary: true });
+    const modelChoice = { key: 'chat/latest/extra-high', label: 'Extra High' };
+    expect((await f.inspect({ action: 'selectModel', modelChoice })).modelEvidence?.selected).toEqual(modelChoice);
+    expect((await f.inspect({ action: 'verifyModel', expectedModelChoice: modelChoice })).modelEvidence?.selected).toEqual(modelChoice);
+    expect(f.temporary.clicks).toBe(1);
+  });
+
+  test("a temporary label alone, Work, or a partial match cannot authorize an editor", async () => {
+    const f = fixture({ normalRoot: true, response: false });
+    delete f.composer.values.id;
+    f.composer.values['aria-label'] = 'Ask ChatGPT, Temporary chat';
+    expect((await f.inspect()).composer).toBe(false);
+    f.composer.values['aria-label'] = 'Ask ChatGPT';
+    await f.inspect({ action: 'enableTemporary' });
+    for (const label of ['Ask ChatGPT, Temporary chat settings', 'Work with ChatGPT', 'Ask ChatGPT, Work']) {
+      f.composer.values['aria-label'] = label;
+      expect((await f.inspect()).composer).toBe(false);
+    }
+    expect(f.composer.events).toEqual([]);
+  });
+
+  test("no ambiguous or unrelated editor can receive a temporary message", async () => {
+    for (const scope of ['duplicate', 'dialog', 'message']) {
+      const f = fixture({ normalRoot: true, response: false });
+      await f.inspect();
+      await f.inspect({ action: 'enableTemporary' });
+      delete f.composer.values.id;
+      f.composer.values['aria-label'] = 'Ask ChatGPT, Temporary chat';
+      if (scope === 'duplicate') f.body.append(new Element('DIV', { ...f.composer.values }));
+      else {
+        const parent = scope === 'message' ? new Element('ARTICLE', { 'data-turn': 'assistant' })
+          : new Element('DIV', { role: 'dialog' });
+        f.body.append(parent);
+        parent.append(f.composer);
+      }
+      expect((await f.inspect()).composer).toBe(false);
+      expect(f.composer.events).toEqual([]);
     }
   });
 
