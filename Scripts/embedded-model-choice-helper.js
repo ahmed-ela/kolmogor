@@ -342,6 +342,23 @@ function websiteChatObservePinnedMutations(records, pin = globalThis.__computaCh
   }
 }
 const websiteChatPickerBoundary = '[data-message-author-role], [data-markdown-text-style], [data-turn], [data-user-message-bubble], [role="tooltip"]';
+// The ChatGPT editor can lose its legacy ID and change its accessible
+// name when entering Temporary chat. The name identifies an editor only;
+// mode and model proof are still required independently before input.
+const websiteChatTemporaryEditorLabel = 'Ask ChatGPT, Temporary chat';
+function websiteChatTemporaryEditorRequested() {
+  const proof = globalThis.__computaChatProductMode;
+  return proof?.temporaryRequested === true && !proof.invalidated
+    && proof.document === document && proof.owner === globalThis.__computaModelOwner;
+}
+function websiteChatEditorSelectors() {
+  const selectors = ['#prompt-textarea[contenteditable="true"]', 'textarea#prompt-textarea',
+    '#prompt-textarea [contenteditable="true"]', '[contenteditable="true"][aria-label="Ask ChatGPT"]',
+    'textarea[data-testid="prompt-textarea"]'];
+  if (websiteChatTemporaryEditorRequested())
+    selectors.push(`[contenteditable="true"][aria-label="${websiteChatTemporaryEditorLabel}"]`);
+  return selectors;
+}
 function websiteChatPickerState() {
   const physical = node => !!node && node.isConnected && node.getClientRects().length > 0
     && getComputedStyle(node).visibility !== 'hidden';
@@ -882,8 +899,7 @@ async function websiteChatObserveSelection(request, expected, freshGuard = null,
         + 'button[aria-label="Stop streaming"],button[aria-label="Stop generating"],button[aria-label="Stop"]')].some(current.visible);
   };
   const insertComposer = (current, facts = null) => {
-    const candidates = [...new Set(document.querySelectorAll('#prompt-textarea[contenteditable="true"], textarea#prompt-textarea, '
-      + '#prompt-textarea [contenteditable="true"], [contenteditable="true"][aria-label="Ask ChatGPT"], textarea[data-testid="prompt-textarea"]'))];
+    const candidates = [...new Set(document.querySelectorAll(websiteChatEditorSelectors().join(', ')))];
     const enabled = candidates.filter(node => current.enabled(node));
     if (facts) {
       // Counts only, from this original candidate read. Three means three or

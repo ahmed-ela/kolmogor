@@ -342,6 +342,23 @@ function websiteChatObservePinnedMutations(records, pin = globalThis.__computaCh
   }
 }
 const websiteChatPickerBoundary = '[data-message-author-role], [data-markdown-text-style], [data-turn], [data-user-message-bubble], [role="tooltip"]';
+// The ChatGPT editor can lose its legacy ID and change its accessible
+// name when entering Temporary chat. The name identifies an editor only;
+// mode and model proof are still required independently before input.
+const websiteChatTemporaryEditorLabel = 'Ask ChatGPT, Temporary chat';
+function websiteChatTemporaryEditorRequested() {
+  const proof = globalThis.__computaChatProductMode;
+  return proof?.temporaryRequested === true && !proof.invalidated
+    && proof.document === document && proof.owner === globalThis.__computaModelOwner;
+}
+function websiteChatEditorSelectors() {
+  const selectors = ['#prompt-textarea[contenteditable="true"]', 'textarea#prompt-textarea',
+    '#prompt-textarea [contenteditable="true"]', '[contenteditable="true"][aria-label="Ask ChatGPT"]',
+    'textarea[data-testid="prompt-textarea"]'];
+  if (websiteChatTemporaryEditorRequested())
+    selectors.push(`[contenteditable="true"][aria-label="${websiteChatTemporaryEditorLabel}"]`);
+  return selectors;
+}
 function websiteChatPickerState() {
   const physical = node => !!node && node.isConnected && node.getClientRects().length > 0
     && getComputedStyle(node).visibility !== 'hidden';
@@ -882,8 +899,7 @@ async function websiteChatObserveSelection(request, expected, freshGuard = null,
         + 'button[aria-label="Stop streaming"],button[aria-label="Stop generating"],button[aria-label="Stop"]')].some(current.visible);
   };
   const insertComposer = (current, facts = null) => {
-    const candidates = [...new Set(document.querySelectorAll('#prompt-textarea[contenteditable="true"], textarea#prompt-textarea, '
-      + '#prompt-textarea [contenteditable="true"], [contenteditable="true"][aria-label="Ask ChatGPT"], textarea[data-testid="prompt-textarea"]'))];
+    const candidates = [...new Set(document.querySelectorAll(websiteChatEditorSelectors().join(', ')))];
     const enabled = candidates.filter(node => current.enabled(node));
     if (facts) {
       // Counts only, from this original candidate read. Three means three or
@@ -4010,8 +4026,7 @@ function chatGPTAwaitFirstInsertEditor(request, observed) {
   const visible = node => !!node && node.isConnected && node.getClientRects().length > 0
     && getComputedStyle(node).visibility !== 'hidden' && !node.closest('[inert], [aria-hidden="true"]');
   const enabled = node => visible(node) && !node.disabled && node.getAttribute('aria-disabled') !== 'true';
-  const composers = () => [...new Set(document.querySelectorAll('#prompt-textarea[contenteditable="true"], textarea#prompt-textarea, '
-    + '#prompt-textarea [contenteditable="true"], [contenteditable="true"][aria-label="Ask ChatGPT"], textarea[data-testid="prompt-textarea"]'))].filter(visible);
+  const composers = () => [...new Set(document.querySelectorAll(websiteChatEditorSelectors().join(', ')))].filter(visible);
   const sends = () => [...new Set(document.querySelectorAll('button[data-testid="send-button"], button[aria-label="Send prompt"], '
     + 'button[aria-label="Send message"], button[aria-label="Send"]'))].filter(visible);
   const composerCandidates = composers(), sendCandidates = sends();
@@ -5135,7 +5150,9 @@ function chatGPTProductModeStateUnprofiled() {
     return null;
   };
   const markerShape = node => formIssue(node) === null;
-  const editorCandidates = markedForm ? [...document.querySelectorAll('[contenteditable="true"][role="textbox"][aria-label="Ask ChatGPT"]')] : [];
+  const chatEditor = '[contenteditable="true"][role="textbox"][aria-label="Ask ChatGPT"]';
+  const editorCandidates = markedForm ? [...document.querySelectorAll(websiteChatTemporaryEditorRequested()
+    ? chatEditor + `, [contenteditable="true"][role="textbox"][aria-label="${websiteChatTemporaryEditorLabel}"]` : chatEditor)] : [];
   const triggerCandidates = markedForm ? [...document.querySelectorAll('button[aria-label="Select ChatGPT model"]')] : [];
   const editors = editorCandidates.length <= 64 ? editorCandidates.filter(node => physical(node) && !node.closest(boundary)) : [];
   const triggers = triggerCandidates.length <= 64 ? triggerCandidates.filter(node => physical(node) && !node.closest(boundary)) : [];
@@ -5427,7 +5444,8 @@ function chatGPTObserveProductMutations(proof, state, records) {
     if (!charge()) return false;
     const editable = node.getAttribute('contenteditable') === 'true', textarea = node.tagName?.toLowerCase() === 'textarea';
     return node.getAttribute('id') === 'prompt-textarea' && (editable || textarea)
-      || editable && (node.parentElement?.closest('#prompt-textarea') || node.getAttribute('aria-label') === 'Ask ChatGPT')
+      || editable && (node.parentElement?.closest('#prompt-textarea') || node.getAttribute('aria-label') === 'Ask ChatGPT'
+        || node.getAttribute('aria-label') === websiteChatTemporaryEditorLabel && websiteChatTemporaryEditorRequested())
       || textarea && node.getAttribute('data-testid') === 'prompt-textarea';
   });
   const composer = proof.source === 'chat_composer_marker' && state.markerRecognized ? state.markedEditor
@@ -5574,7 +5592,12 @@ function chatGPTObserveProductMutations(proof, state, records) {
         invalidate('product_history_ambiguous'); return;
       }
       if (editors.has(node) && ['contenteditable', 'role', 'aria-label'].includes(name)
-        && record.oldValue !== node.getAttribute(name)) { invalidate('product_history_ambiguous'); return; }
+        && record.oldValue !== node.getAttribute(name)) {
+        // Only the active, Chat-marked editor may acquire the temporary name.
+        if (name === 'aria-label' && node === state.markedEditor && websiteChatTemporaryEditorRequested()
+          && record.oldValue === 'Ask ChatGPT' && node.getAttribute(name) === websiteChatTemporaryEditorLabel) continue;
+        invalidate('product_history_ambiguous'); return;
+      }
     }
     if (!state.markerRecognized || !proof.temporaryRequested
       && (!state.markerReady || state.markedForm !== proof.form || state.markedEditor !== proof.editor)) {
@@ -6520,7 +6543,7 @@ function chatGPTFailedPageDiagnostic() {
     .filter((node, _, found) => !found.some(other => other !== node && other.contains(node)));
   const alertNodes = notices('alert'), statusNodes = notices('status');
   const lengths = found => found.slice(0, 8).map(node => Math.min(220_001, (node.textContent || '').length));
-  const composer = nodes('#prompt-textarea[contenteditable="true"], textarea#prompt-textarea, #prompt-textarea [contenteditable="true"], [contenteditable="true"][aria-label="Ask ChatGPT"], textarea[data-testid="prompt-textarea"]').find(visible);
+  const composer = nodes(websiteChatEditorSelectors().join(', ')).find(visible);
   const stop = nodes('button[data-testid="stop-button"], button[aria-label="Stop streaming"], button[aria-label="Stop generating"], button[aria-label="Stop"]').find(visible);
   const retries = nodes('main button').filter(node => visible(node)
     && (node.getAttribute('aria-label') || node.innerText || '').trim() === 'Retry');
@@ -6633,8 +6656,7 @@ function chatGPTFirstChatReadinessResult(observed) {
     return { error: 'not_fresh' };
   const visible = node => !!node && node.isConnected && node.getClientRects().length > 0
     && getComputedStyle(node).visibility !== 'hidden' && !node.closest('[inert], [aria-hidden="true"]');
-  const editors = [...new Set(document.querySelectorAll('#prompt-textarea[contenteditable="true"], textarea#prompt-textarea, '
-    + '#prompt-textarea [contenteditable="true"], [contenteditable="true"][aria-label="Ask ChatGPT"], textarea[data-testid="prompt-textarea"]'))].filter(visible);
+  const editors = [...new Set(document.querySelectorAll(websiteChatEditorSelectors().join(', ')))].filter(visible);
   const composer = saved.composer;
   if (editors.length !== 1 || editors[0] !== composer || composer.disabled || composer.getAttribute('aria-disabled') === 'true')
     return { error: 'composer_unavailable' };
@@ -6767,7 +6789,12 @@ async function providerPageAction(input, readLineageFingerprint = null) {
   const find = selectors => selectors.flatMap(selector => [...document.querySelectorAll(selector)]).find(visible);
   const labelled = (nodes, expression) => [...nodes].filter(visible).find(node => expression.test(
     [node.getAttribute("aria-label"), node.getAttribute("data-testid"), node.getAttribute("title"), node.innerText].filter(Boolean).join(" ").trim()));
-  const composer = provider === "chatgpt" ? find(['#prompt-textarea[contenteditable="true"]', 'textarea#prompt-textarea', '#prompt-textarea [contenteditable="true"]', '[contenteditable="true"][aria-label="Ask ChatGPT"]', 'textarea[data-testid="prompt-textarea"]'])
+  const chatEditor = () => {
+    const editors = [...document.querySelectorAll(websiteChatEditorSelectors().join(', '))].filter(visible);
+    if (editors.length !== 1 || editors[0].closest(websiteChatPickerBoundary + ', [role="dialog"], [role="menu"]')) return null;
+    return editors[0];
+  };
+  const composer = provider === "chatgpt" ? chatEditor()
     : provider === "claude" ? find(['[data-testid="chat-input"][contenteditable="true"][role="textbox"]'])
     : find(['rich-textarea [contenteditable="true"]', 'div.ql-editor[contenteditable="true"]']);
   const modernChatGPTAnswers = [...document.querySelectorAll('[data-markdown-text-style="assistant-message"]')].filter(visible);
@@ -6884,7 +6911,7 @@ async function providerPageAction(input, readLineageFingerprint = null) {
     // this document and cannot authorize mode changes, insertion or Send.
     let untouchedInitialRoot;
     if (input.checkUntouchedChatRoot === true) {
-      const editors = document.querySelectorAll('#prompt-textarea[contenteditable="true"],textarea#prompt-textarea,#prompt-textarea [contenteditable="true"],[contenteditable="true"][aria-label="Ask ChatGPT"],textarea[data-testid="prompt-textarea"]');
+      const editors = document.querySelectorAll(websiteChatEditorSelectors().join(', '));
       const matches = editors.length <= 8 ? Array.from(editors).filter(visible) : [];
       const p = composer?.childNodes.length === 1 ? composer.firstChild : null;
       const br = p?.childNodes.length === 1 ? p.firstChild : null;
@@ -6934,8 +6961,7 @@ async function providerPageAction(input, readLineageFingerprint = null) {
     const focusPin = focusFirstInstantInInsert ? globalThis.__computaChatPresetPin : null;
     const focusSelection = focusPin?.selection, focusAttempt = globalThis.__computaModelSelection;
     const focusFamily = focusSelection?.family?.key;
-    const currentEditors = () => [...new Set(document.querySelectorAll('#prompt-textarea[contenteditable="true"], textarea#prompt-textarea, '
-      + '#prompt-textarea [contenteditable="true"], [contenteditable="true"][aria-label="Ask ChatGPT"], textarea[data-testid="prompt-textarea"]'))].filter(visible);
+    const currentEditors = () => [...new Set(document.querySelectorAll(websiteChatEditorSelectors().join(', ')))].filter(visible);
     if (focusFirstInstantInInsert && (!chatGPTFreshInstantInsert(input) || !focusPin || !focusAttempt?.completed
       || currentEditors().length !== 1 || currentEditors()[0] !== composer))
       return { error: 'not_fresh' };
@@ -8503,8 +8529,7 @@ function chatGPTPreparedEditorReadinessResult(observed) {
       && getComputedStyle(node).visibility !== 'hidden' && !node.closest('[inert], [aria-hidden="true"]');
     const enabled = node => visible(node) && !node.disabled && node.getAttribute('aria-disabled') !== 'true';
     const nodes = selectors => [...new Set(selectors.flatMap(selector => [...document.querySelectorAll(selector)]))].filter(visible);
-    const editors = nodes(['#prompt-textarea[contenteditable="true"]', 'textarea#prompt-textarea',
-      '#prompt-textarea [contenteditable="true"]', '[contenteditable="true"][aria-label="Ask ChatGPT"]', 'textarea[data-testid="prompt-textarea"]']);
+    const editors = nodes(websiteChatEditorSelectors());
     const sends = nodes(['button[data-testid="send-button"]', 'button[aria-label="Send prompt"]',
       'button[aria-label="Send message"]', 'button[aria-label="Send"]']);
     const stops = nodes(['button[data-testid="stop-button"]', 'button[aria-label="Stop streaming"]',
