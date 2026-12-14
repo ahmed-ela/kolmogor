@@ -1,5 +1,6 @@
 import { build } from 'esbuild';
 import { readFile, writeFile } from 'node:fs/promises';
+import { woff2Styles } from './web/reply-math.js';
 
 await build({
   entryPoints: ['web/display.js'],
@@ -18,7 +19,22 @@ await build({
   outfile: 'public/chat.js',
   banner: { js: '/*! Markdown renderer and dependencies: /chat-licenses.txt */' },
 });
-const markdownLicenses = ['markdown-it/LICENSE', 'entities/LICENSE', 'linkify-it/LICENSE', 'mdurl/LICENSE',
+// Only WOFF2 is needed on supported browsers. Keep the fonts same-origin.
+await build({
+  entryPoints: ['node_modules/katex/dist/katex.css', 'web/reply-math.css'],
+  bundle: true, minify: true, outdir: 'public', entryNames: '[name]',
+  loader: { '.woff2': 'file' }, assetNames: 'math/[name]',
+  plugins: [{
+    name: 'katex-woff2',
+    setup(builder) {
+      builder.onLoad({ filter: /\/katex\/dist\/katex\.css$/ }, async ({ path }) => ({
+        loader: 'css', resolveDir: path.slice(0, path.lastIndexOf('/')),
+        contents: woff2Styles(await readFile(path, 'utf8')),
+      }));
+    },
+  }],
+});
+const markdownLicenses = ['katex/LICENSE', 'markdown-it/LICENSE', 'entities/LICENSE', 'linkify-it/LICENSE', 'mdurl/LICENSE',
   'punycode.js/LICENSE-MIT.txt', 'uc.micro/LICENSE.txt'];
 await writeFile('public/chat-licenses.txt', (await Promise.all(markdownLicenses.map(async file =>
   file + '\n' + await readFile('node_modules/' + file, 'utf8')))).join('\n\n'));

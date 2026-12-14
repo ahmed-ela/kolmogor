@@ -1,0 +1,1 @@
+Check inline and displayed equations in existing and new replies, including fractions, square roots and wide formulas. Verify that prices and code stay as written.

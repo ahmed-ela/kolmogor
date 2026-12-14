@@ -1,10 +1,38 @@
 import { cloneElement, createElement, isValidElement, type ElementDescriptor, type OctaneNode } from 'octane';
-import { Lexer, type MarkedToken, type Token, type Tokens } from 'marked';
+import { Marked, type MarkedToken, type Token, type Tokens } from 'marked';
 import { decodeHTMLStrict } from 'entities/decode';
+import katex from 'katex';
+import { matchDisplay, matchMath, typesetMath, type ReplyMath } from '../../deploy/remote-workspace/accounts/web/reply-math.js';
 import { chatPngBudget } from './chatPngPreview';
 
 const element = (tag: string, children: OctaneNode, props: Record<string, unknown> = {}) =>
   createElement(tag, { ...props, children });
+
+const markdown = new Marked({
+  gfm: true, breaks: false,
+  extensions: [{
+    name: 'replyDisplay', level: 'block',
+    start(src) {
+      const i = src.search(/\n {0,3}(?:\$\$|\\\[)/);
+      return i < 0 ? -1 : i + 1;
+    },
+    tokenizer(src) {
+      const indent = /^ {0,3}/.exec(src)![0].length;
+      const math = matchDisplay(src, indent);
+      if (!math) return;
+      const length = indent + math.raw.length;
+      const suffix = /^[ \t]*\n?/.exec(src.slice(length))![0];
+      return { type: 'replyMath', raw: src.slice(0, length + suffix.length), math };
+    },
+  }, {
+    name: 'replyMath', level: 'inline',
+    start: src => src.search(/\$|\\[([]/),
+    tokenizer(src) {
+      const math = matchMath(src);
+      if (math) return { type: 'replyMath', raw: math.raw, math };
+    },
+  }],
+});
 
 function safeLink(href: string): string | null {
   try {
@@ -124,7 +152,15 @@ function renderTokens(tokens: Token[], preview: Preview): OctaneNode[] {
 }
 
 function renderToken(token: Token, preview: Preview): OctaneNode {
-    // Only built-in lexer tokens are used; no extensions or HTML renderer run.
+    if (token.type === 'replyMath') {
+      const math: ReplyMath = token.math;
+      const html = typesetMath(math, katex);
+      if (!html) return token.raw;
+      return createElement('span', {
+        className: math.display ? 'reply-equation' : 'reply-notation',
+        dangerouslySetInnerHTML: { __html: html },
+      });
+    }
     const node = token as MarkedToken;
     switch (node.type) {
       case 'space':
@@ -194,7 +230,7 @@ export function markdownContent(text: string, preview: Preview): OctaneNode {
   // Parsing the complete body removes presentation-only blank-line tokens. Raw
   // runtime/state/inspector text is never rewritten, and code whitespace survives.
   try {
-    return renderTokens(Lexer.lex(text, { gfm: true, breaks: false }), preview);
+    return renderTokens(markdown.lexer(text), preview);
   } catch {
     return element('p', text, { className: 'response-plain-text' });
   }
