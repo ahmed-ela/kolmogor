@@ -691,6 +691,33 @@ describe('ChatGPT composer account choices', () => {
 });
 
 describe('ChatGPT explicit Chat composer provenance', () => {
+  test('standby inspection can only discard an unused empty unmarked home without taking ownership', async () => {
+    const probe = { action: 'discardUnmarkedStandby', ownerToken: undefined, bindOwner: false };
+    type F = ReturnType<typeof markedChatComposerFixture>;
+    const cases: [string, (f: F) => void][] = [
+      ['empty', () => {}],
+      ['healthy', f => { f.form.values['data-chatgpt-composer'] = ''; }],
+      ['history', f => { f.appendUser('existing turn'); }],
+      ['reply', f => { f.messages.append(new Element('ARTICLE', { 'data-turn': 'assistant' })); }],
+      ['draft', f => { f.composer.append(new Element('P', {}, 'pending draft')); }],
+      ['thread', f => { f.document.URL = 'https://chatgpt.com/c/test'; }],
+      ['owner', f => { f.world.__computaModelOwner = 'other'; }],
+      ['picker outside', f => { f.body.append(f.picker.trigger); }],
+      ['mode controls', f => { f.modeGroup.connected = true; f.body.append(f.modeGroup); }],
+      ['ambiguous', f => { f.body.append(new Element('FORM', { ...f.form.values })); }],
+    ];
+    for (const [kind, change] of cases) {
+      const f = markedChatComposerFixture();
+      delete f.form.values['data-chatgpt-composer'];
+      change(f);
+      const before = { ...f.world };
+      expect(await f.rawRun(probe), kind).toBe(kind === 'empty');
+      expect(f.world).toEqual(before);
+      expect(f.composer.events).toEqual([]);
+      expect(f.picker.trigger.clicks + f.temporary.clicks + f.chatMode.clicks).toBe(0);
+    }
+  });
+
   test('initial missing Chat proof reports only the form and exact control predicates that decided it', async () => {
     type F = ReturnType<typeof markedChatComposerFixture>;
     const cases: [Partial<Record<'form' | 'editor' | 'picker', string>>, (f: F) => void][] = [
