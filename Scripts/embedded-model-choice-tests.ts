@@ -270,6 +270,54 @@ export function defineWebsiteModelChoiceTests(provider: 'chatgpt' | 'gemini' | '
       expect(selecting.picker.powerItem.events.filter((event: any) => event.key?.startsWith('Arrow'))).toHaveLength(0);
     });
 
+    if (provider === 'chatgpt') test('disabled pre-menu placeholder waits without claiming a model, then proves Extra High', async () => {
+      for (const action of ['discoverModels', 'selectModel']) {
+        const { f, picker } = setup();
+        const { trigger } = picker, original = { ...trigger.values };
+        trigger.values = { 'aria-label': 'Select ChatGPT model', disabled: '' };
+        trigger.disabled = true;
+        const input = action === 'selectModel' ? { modelChoice: choice('Extra High') } : {};
+        for (let read = 0; read < 2; read++) {
+          const pending = await f.run(action, input);
+          expect(pending.pending).toBe(true);
+          expect(pending.modelEvidence).toBeUndefined();
+          expect(f.world.__computaModelSelection).toBeUndefined();
+          expect(f.world.__computaModelDiscovery).toBeUndefined();
+          expect(trigger.clicks).toBe(0);
+          expect(f.composer.events).toHaveLength(0);
+        }
+        trigger.values = original;
+        trigger.disabled = false;
+        const result = await advance(f, action, input);
+        expect(result.error).toBeUndefined();
+        if (action === 'selectModel') expect(result.modelEvidence.selected).toEqual(choice('Extra High'));
+        else expect(result.modelChoices).toContainEqual(choice('Extra High'));
+      }
+    });
+
+    if (provider === 'chatgpt') test('pre-menu wait rejects a live, ambiguous or claimed control without input', async () => {
+      for (const variant of ['enabled', 'duplicate', 'dialog', 'popup', 'controls', 'expanded', 'open', 'label', 'attempt', 'prior']) {
+        const { f, picker } = setup();
+        const { trigger } = picker;
+        trigger.values = { 'aria-label': 'Select ChatGPT model' };
+        trigger.disabled = variant !== 'enabled';
+        if (variant === 'duplicate') f.body.append(new Node('BUTTON', { ...trigger.values }));
+        if (variant === 'dialog') f.body.append(new Node('DIV', { role: 'dialog' }));
+        if (variant === 'popup') trigger.values['aria-haspopup'] = 'listbox';
+        if (variant === 'controls') trigger.values['aria-controls'] = 'foreign';
+        if (variant === 'expanded') trigger.values['aria-expanded'] = 'true';
+        if (variant === 'open') trigger.values['data-state'] = 'open';
+        if (variant === 'label') trigger.values['aria-label'] += ' other';
+        if (variant === 'attempt') f.world.__computaModelSelection = { started: true };
+        if (variant === 'prior') f.world.__computaChatPresetPin = { owner: 'previous' };
+        const result = await f.run('selectModel', { modelChoice: choice('Extra High') });
+        expect(result.pending).not.toBe(true);
+        expect(result.error).toBeTruthy();
+        expect(trigger.clicks).toBe(0);
+        expect(f.composer.events).toHaveLength(0);
+      }
+    });
+
     if (provider === 'chatgpt') test('discovery waits for a fresh disabled closed trigger without claiming or clicking it', async () => {
       const { f, picker } = setup();
       picker.trigger.values['aria-disabled'] = 'true';

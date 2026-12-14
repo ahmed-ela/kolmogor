@@ -5237,6 +5237,48 @@ final class EmbeddedWebModelTransportTests: XCTestCase {
         try await assertHumanTabIntact(fixture)
     }
 
+    func testChatGPTExtraHighWaitsForModelMenuAfterTemporaryEditorRename() async throws {
+        let page = Self.page.replacingOccurrences(of: "<div id=\"prompt-textarea\">", with: "<div>")
+            .replacingOccurrences(of: "window.fixtureTemporaryModeClicks++;", with: """
+            window.fixtureTemporaryModeClicks++;
+            document.getElementById('fixture-editor').setAttribute('aria-label', 'Ask ChatGPT, Temporary chat');
+            const realPicker = document.getElementById('fixture-model-trigger');
+            const shell = document.createElement('button');
+            shell.setAttribute('aria-label','Select ChatGPT model');
+            shell.disabled = true;
+            shell.textContent = 'ChatGPT';
+            realPicker.replaceWith(shell);
+            window.hydratePicker = () => shell.replaceWith(realPicker);
+            """)
+        let fixture = try Fixture(page: Self.modelChoicePage(.chatgpt, basePage: page))
+        defer { fixture.shutdown() }
+        let choice = WebsiteModelChoice(provider: "chatgpt", key: "chat/latest/extra-high", label: "Extra High")
+        let start = try await startChoice(choice, in: fixture)
+        let token = try XCTUnwrap(start["sessionToken"] as? String)
+        let view = try XCTUnwrap(fixture.browser.webView(for: XCTUnwrap(fixture.createdTabs.last)))
+        try await waitForFixture(view)
+        for _ in 0..<6 {
+            let snapshot = try await call(fixture.transport, "webProviderPoll", ["sessionToken": token])
+            XCTAssertEqual(snapshot["state"] as? String, "loading")
+            XCTAssertNil(snapshot["modelEvidence"])
+        }
+        let before = try await evaluate(view, """
+            const counts = {temporary: window.fixtureTemporaryModeClicks, inputs: window.fixtureInputCount,
+                sends: window.fixturePrompts.length};
+            window.hydratePicker(); return counts;
+            """) as? [String: Int]
+        XCTAssertEqual(before, ["temporary": 1, "inputs": 0, "sends": 0])
+        let ready = try await waitForState("ready", fixture.transport, token: token)
+        try assertChoiceEvidence(ready, choice: choice)
+        _ = try await call(fixture.transport, "webProviderSend", ["sessionToken": token, "prompt": "hi"])
+        let complete = try await waitForState("complete", fixture.transport, token: token)
+        try assertChoiceEvidence(complete, choice: choice)
+        let sends = try await evaluate(view, "return window.fixturePrompts.length;") as? Int
+        XCTAssertEqual(sends, 1)
+        _ = try await call(fixture.transport, "webProviderFinish", ["sessionToken": token])
+        try await assertHumanTabIntact(fixture)
+    }
+
     func testChatGPTUnifiedComposerMarkerProvesChatBeforeOneTemporarySubmissionAndCompletion() async throws {
         let fixture = try Fixture(page: Self.chatComposerMarkerPage)
         defer { fixture.shutdown() }

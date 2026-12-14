@@ -1644,6 +1644,18 @@ async function websiteChatPickerAction(request, fresh, freshGuard) {
   const current = websiteChatPickerState();
   if (!current.trigger && current.triggerCount === 0 && current.triggerCandidates.length === 0)
     return { pending: true, modelDiagnostic: websiteModelDiagnostic(current) };
+  // Temporary chat can mount a disabled placeholder before the actual
+  // menu button exists. As with a missing picker, wait on native DOM
+  // changes within the original deadline. Never use the stub as proof or
+  // claim an attempt until the real control can be checked from scratch.
+  const placeholder = current.triggerCandidates.length === 1 ? current.triggerCandidates[0] : null;
+  if (current.triggerCount === 0 && placeholder?.tagName === 'BUTTON'
+    && placeholder.disabled === true && current.visible(placeholder)
+    && placeholder.getAttribute('aria-label') === 'Select ChatGPT model'
+    && ['aria-haspopup', 'aria-expanded', 'aria-controls', 'data-state', 'role'].every(name => placeholder.getAttribute(name) === null)
+    && current.physicalMenus.length === 0 && !globalThis.__computaChatPresetPin
+    && !previous && freshGuard() === true)
+    return { pending: true, modelDiagnostic: websiteModelDiagnostic(current) };
   // A fresh discovery page can expose its closed model trigger before it
   // enables it. Let the native preparation deadline and DOM wakeups bound this
   // read-only wait; do not spend a selection attempt or click a disabled row.
