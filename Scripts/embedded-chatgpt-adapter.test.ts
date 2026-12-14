@@ -5401,6 +5401,52 @@ describe('ChatGPT optimistic submission body deferral', () => {
     expect(result.submissionProof).toEqual({ sequence: 1, fingerprint: record.fingerprint });
     expect(result.modelEvidence.selected).toEqual(choice); expect(x.send.clicks).toBe(1);
   });
+  test('the Temporary thread editor cannot establish a toggle, stand in for a native pin, or publish an optimistic echo', async () => {
+    for (const change of ['none', 'ack', 'pin', 'owner', 'query', 'duplicate', 'body']) {
+      const x = await chatTurnFixture(choice), record = await x.dispatch('Only the submitted bytes can become a reply');
+      const o = optimistic(x, record); o.root.children.shift(); o.svg.connected = false;
+      const form = new Element('FORM', { 'data-chatgpt-composer': '', 'data-thread-find-composer': 'true',
+        'data-composer-placement': 'thread' });
+      x.f.temporary.connected = false;
+      x.f.composer.values = { contenteditable: 'true', role: 'textbox', 'aria-label': 'Ask ChatGPT, Temporary chat' };
+      form.append(x.f.composer, x.picker!.trigger); x.f.body.append(form);
+      if (change === 'ack') (x.f.world.__computaChatProductMode as any).temporaryAcknowledged = false;
+      if (change === 'pin') x.proofs[0].fingerprint = '0'.repeat(64);
+      if (change === 'owner') (x.f.world.__computaChatSubmissionState as any).owner = 'foreign';
+      if (change === 'query') x.f.document.URL = 'https://chatgpt.com/';
+      if (change === 'duplicate') x.f.body.append(new Element('DIV', { ...x.f.composer.values }));
+      if (change === 'body') o.body.text = 'A different conversation';
+      const result = await x.observe(record);
+      if (change === 'none') expect(result.error).toBe('submission_observation_pending');
+      else expect(['conversation_changed', 'product_mode_unverified', 'temporary_mode_unverified']).toContain(result.error);
+      expect(result.submissionProof).toBeUndefined(); expect(result.text).toBeUndefined();
+      expect(x.f.world.__computaModelFirstProof).toBeUndefined(); expect(x.send.clicks).toBe(1);
+    }
+  });
+  test('a quiet clipped preview signals one fresh read and never replays a Send or acts on a stale owner', async () => {
+    for (const change of ['none', 'owner', 'revoked', 'pending', 'bound', 'document']) {
+      const x = await chatTurnFixture(choice), record = await x.dispatch('Owned ' + 'A'.repeat(11_000));
+      const o = optimistic(x, record), wrapper = new Element('DIV');
+      const body = new Element('DIV', { class: 'whitespace-pre-wrap' }, record.outbound.slice(0, 10_240));
+      const more = new Element('BUTTON', { 'aria-label': 'Show more' });
+      o.root.children.pop(); o.body.connected = false; wrapper.append(body, more); o.root.append(wrapper);
+      const timers = x.f.scheduledDelays.length;
+      for (let read = 0; read < 2; read++)
+        expect((await x.observe(record)).error).toBe('submission_observation_pending');
+      expect(x.f.scheduledDelays.slice(timers)).toEqual([1800]);
+      const state: any = x.f.world.__computaChatSubmissionState;
+      if (change === 'owner') x.f.world.__computaModelOwner = 'another-owner';
+      if (change === 'revoked') state.revoked = true;
+      if (change === 'pending') state.pending = null;
+      if (change === 'bound') state.pending.phase = 'verified';
+      if (change === 'document') state.document = {};
+      const previous = x.f.posted.length;
+      x.f.advanceTime(1801); x.f.flush(); x.f.flush();
+      expect(x.f.posted.slice(previous)).toEqual(change === 'none' ? [{ ownerToken: state.owner, kind: 'dom_changed' }] : []);
+      expect(more.clicks).toBe(0); expect(x.send.clicks).toBe(1);
+      expect(x.f.world.__computaModelFirstProof).toBeUndefined();
+    }
+  });
   test('first optimistic full echo stays negative without hashing or pinning and normal DIV binds once', async () => {
     const x = await chatTurnFixture(choice), record = await x.dispatch('Owned optimistic first ' + 'A'.repeat(11_000));
     const o = optimistic(x, record); x.answer('Final');
@@ -6958,6 +7004,12 @@ describe('ChatGPT response load failure', () => {
 });
 
 describe('normal ChatGPT product provenance', () => {
+  // These focused scans execute only a slice of the page adapter. Include
+  // the same selector definitions that the full WebKit invocation uses.
+  const initialEditors = source.slice(source.indexOf('const websiteChatTemporaryEditorLabel ='),
+    source.indexOf('function websiteChatPickerState()'));
+  const threadEditors = source.slice(source.indexOf('const chatGPTThreadLabel ='),
+    source.indexOf('function chatGPTTemporaryThreadEditor('));
   test('recognized disabled Chat controls wait without proof or clicks until both actually enable', async () => {
     const f = fixture({ response: false, normalRoot: true }); f.chatMode.disabled = true; f.workMode.disabled = true;
     const pending = await f.inspect();
@@ -7027,7 +7079,7 @@ describe('normal ChatGPT product provenance', () => {
     const start = source.indexOf('function chatGPTProductModeState()');
     const end = source.indexOf('function chatGPTProductModeDiagnostic', start);
     expect(start).toBeGreaterThan(0); expect(end).toBeGreaterThan(start);
-    const run = new Function('document', 'getComputedStyle', 'websiteModelNormalize', disabledWorkDiagnostic + source.slice(start, end)
+    const run = new Function('document', 'getComputedStyle', 'websiteModelNormalize', disabledWorkDiagnostic + initialEditors + threadEditors + source.slice(start, end)
       + 'return chatGPTProductModeState();');
     const read = (f: ReturnType<typeof fixture>) => run(f.document, (node: Element) => ({ visibility: node.cssVisibility }),
       (value: unknown) => typeof value === 'string' ? value.normalize('NFC').replace(/\s+/g, ' ').trim() : '');
@@ -7062,7 +7114,7 @@ describe('normal ChatGPT product provenance', () => {
     const start = source.indexOf('function chatGPTRenderedTemporary()');
     const end = source.indexOf('// Product mode is independent', start);
     expect(start).toBeGreaterThan(0); expect(end).toBeGreaterThan(start);
-    const run = new Function('document', 'getComputedStyle', source.slice(start, end) + 'return chatGPTRenderedTemporary();');
+    const run = new Function('document', 'getComputedStyle', initialEditors + source.slice(start, end) + 'return chatGPTRenderedTemporary();');
     for (const condition of ['off', 'hidden', 'aria_hidden', 'inert', 'save_aria', 'save_text', 'save_hidden', 'save_wrong_route']) {
       const f = fixture({ response: false });
       const unrelated = new Element('BUTTON', { 'aria-label': 'Unrelated action' }, 'Unrelated action'); f.body.append(unrelated);
@@ -7085,7 +7137,7 @@ describe('normal ChatGPT product provenance', () => {
 
   describe('temporary outlined user body physical witness', () => {
     const start = source.indexOf('function chatGPTTemporaryOutlineForRoot(root, body) {');
-    const end = source.indexOf('// This fallback observes', start);
+    const end = source.indexOf('const chatGPTThreadLabel =', start);
     const read = new Function('root', 'body', 'getComputedStyle', disabledWorkDiagnostic + source.slice(start, end)
       + 'return chatGPTTemporaryOutlineForRoot(root, body);');
     function outlined(shape: 'div' | 'span' = 'span') {
@@ -7914,7 +7966,7 @@ describe("embedded ChatGPT fixed adapter", () => {
     expect((await f.inspect()).composer).toBe(false);
     f.composer.values['aria-label'] = 'Ask ChatGPT';
     await f.inspect({ action: 'enableTemporary' });
-    for (const label of ['Ask ChatGPT, Temporary chat settings', 'Work with ChatGPT', 'Ask ChatGPT, Work']) {
+    for (const label of ['Temporary chat', 'Ask ChatGPT, Temporary chat settings', 'Work with ChatGPT', 'Ask ChatGPT, Work']) {
       f.composer.values['aria-label'] = label;
       expect((await f.inspect()).composer).toBe(false);
     }

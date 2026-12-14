@@ -4175,7 +4175,27 @@ websiteModelFinalGuard = async function(provider, request, observed, currentTemp
   if (editorFailure) return editorFailure;
   const finalGuardStarted = chatGPTPreparationNow();
   let result;
-  try { result = await websiteModelFullFinalGuard(provider, request, observed, currentTemporary); }
+  try {
+    result = await websiteModelFullFinalGuard(provider, request, observed, currentTemporary);
+    if (result.error === 'temporary_mode_unverified' && request.action === 'submit'
+      && observed.submitted === true && provider === 'chatgpt' && request.submissionSequence === 1
+      && request.expectedModelChoice != null && currentTemporary === chatGPTTemporaryVerified
+      && chatGPTTemporaryOutlineVerified('waiting')) {
+      // Between the optimistic echo and the thread mount the placeholder
+      // has no visible outline. Wait once for paint, then re-read both
+      // proofs. Never re-enter the page action or treat a timer as evidence.
+      const pending = globalThis.__computaChatSubmissionState.pending;
+      const deadline = Date.now() + 1500;
+      for (let i = 0; i < 30 && Date.now() < deadline; i++) {
+        await new Promise(resolve => setTimeout(resolve, 50));
+        if (globalThis.__computaChatSubmissionState?.pending !== pending
+          || !chatGPTTemporaryOutlineVerified('waiting')) break;
+        if (!chatGPTRenderedTemporary() || !chatGPTTemporaryVerified()) continue;
+        result = await websiteModelFullFinalGuard(provider, request, { ...observed, temporary: true }, currentTemporary);
+        break;
+      }
+    }
+  }
   finally { chatGPTPreparationRecord('finalGuardMs', finalGuardStarted); }
   if (result.error) return result;
   if (result.modelVerificationPending === true) {
@@ -4878,7 +4898,7 @@ function chatGPTOptimisticSubmissionPending(state, record, roots, root, body, re
     || !chatGPTSubmissionPins(record) || roots.length !== record.sequence || roots[record.sequence - 1] !== root
     || !root?.isConnected || !body.isConnected || chatGPTUserBody(root) !== body
     || root.getAttribute('data-user-message-bubble') !== 'true' || !body.classList.contains('whitespace-pre-wrap')
-    || !chatGPTTemporaryOutlineForRoot(root, body)
+    || !chatGPTTemporaryUserWitness(root, body)
     || typeof rendered !== 'string' || !rendered || (rendered !== record.canonical
       && (rendered.length >= record.canonical.length || !record.canonical.startsWith(rendered) || rendered.includes(markerLine)))
     || (record.sequence === 1
@@ -4890,7 +4910,20 @@ function chatGPTOptimisticSubmissionPending(state, record, roots, root, body, re
         || globalThis.__computaModelLastSubmissionCount !== record.sequence - 1))
     return chatGPTSubmissionFailure(state, 'observe_optimistic', record);
   if (transientClip) {
-    record.firstClipDeadline ??= Date.now() + 1800;
+    if (record.firstClipDeadline == null) {
+      // A quiet page may never mutate again. Wake the existing observer once
+      // when deferral ends. Only a fresh, guarded inspection can expand or bind.
+      const grace = 1800;
+      record.firstClipDeadline = Date.now() + grace;
+      setTimeout(() => {
+        if (window !== window.top || location.origin !== 'https://chatgpt.com'
+          || state !== globalThis.__computaChatSubmissionState || state.revoked || state.document !== document
+          || state.owner !== globalThis.__computaModelOwner || state.pending !== record
+          || record.phase !== 'send_claimed' || record.expansionAttempted) return;
+        try { window.webkit?.messageHandlers?.computaChatGPTSignal?.postMessage({ ownerToken: state.owner, kind: 'dom_changed' }); }
+        catch { /* A closed page has no listener. */ }
+      }, grace);
+    }
     if (Date.now() >= record.firstClipDeadline) return null;
   }
   return { error: 'submission_observation_pending', detail: 'optimistic_user_body',
@@ -4999,25 +5032,26 @@ function chatGPTTemporaryOutlineForRoot(root, body) {
   try { return chatGPTTemporaryOutlineForRootUnprofiled(root, body); }
   finally { chatGPTSyncWorkEnd(9, started); }
 }
+function chatGPTTemporaryPhysical(node, decoration = null) {
+  if (!node?.isConnected || node.nodeType !== 1 || node.getClientRects().length === 0) return false;
+  const rect = node.getBoundingClientRect();
+  if (![rect.width, rect.height].every(value => Number.isFinite(value) && value > 0 && value <= 10_000_000)) return false;
+  let current = node, depth = 0;
+  for (; current && depth < 64; current = current.parentElement, depth++) {
+    const style = getComputedStyle(current), opacity = Number(style.opacity);
+    if (current.hasAttribute('inert') || current !== decoration && current.getAttribute('aria-hidden') === 'true'
+      || style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse'
+      || !Number.isFinite(opacity) || opacity <= 0) return false;
+  }
+  return current == null;
+}
 function chatGPTTemporaryOutlineForRootUnprofiled(root, body) {
   try {
     const svgNamespace = 'http://www.w3.org/2000/svg';
     const excluded = '[data-message-author-role="assistant"], [data-markdown-text-style="assistant-message"], '
       + '[data-turn="assistant"], [role="tooltip"], pre, code, button, a, form, input, textarea, '
       + '[role="button"], [role="link"], [role="menu"], [role="dialog"], [contenteditable="true"], [contenteditable=""]';
-    const physical = (node, decoration = null) => {
-      if (!node?.isConnected || node.nodeType !== 1 || node.getClientRects().length === 0) return false;
-      const rect = node.getBoundingClientRect();
-      if (![rect.width, rect.height].every(value => Number.isFinite(value) && value > 0 && value <= 10_000_000)) return false;
-      let current = node, depth = 0;
-      for (; current && depth < 64; current = current.parentElement, depth++) {
-        const style = getComputedStyle(current), opacity = Number(style.opacity);
-        if (current.hasAttribute('inert') || current !== decoration && current.getAttribute('aria-hidden') === 'true'
-          || style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse'
-          || !Number.isFinite(opacity) || opacity <= 0) return false;
-      }
-      return current == null;
-    };
+    const physical = chatGPTTemporaryPhysical;
     if (!root || !body || root === body || root.tagName !== 'DIV'
       || root.getAttribute('data-user-message-bubble') !== 'true' || !root.contains(body)
       || root.closest(excluded) || body.closest(excluded) || !physical(root) || !physical(body)) return false;
@@ -5054,9 +5088,56 @@ function chatGPTTemporaryOutlineForRootUnprofiled(root, body) {
     return style.stroke !== 'none' && Number(style.strokeOpacity) > 0 && Number.parseFloat(style.strokeWidth) > 0;
   } catch { return false; }
 }
+// The mounted thread uses a shorter accessible name. This selector is
+// unavailable on a fresh page, before the toggle or before the first Send.
+const chatGPTThreadLabel = 'Temporary chat';
+const chatGPTThreadEditor = 'form[data-chatgpt-composer=""][data-thread-find-composer="true"][data-composer-placement="thread"] '
+  + `[contenteditable="true"][role="textbox"][aria-label="${chatGPTThreadLabel}"]`;
+function chatGPTThreadRequested() {
+  const state = globalThis.__computaChatSubmissionState;
+  return websiteChatTemporaryEditorRequested() && globalThis.__computaChatProductMode.temporaryAcknowledged === true
+    && globalThis.__computaModelFirstSubmitted === true && !!state && !state.revoked && state.document === document
+    && state.owner === globalThis.__computaModelOwner && state.firstMarker === globalThis.__computaModelFirstMarker;
+}
+const chatGPTInitialEditorSelectors = websiteChatEditorSelectors;
+websiteChatEditorSelectors = function() {
+  const selectors = chatGPTInitialEditorSelectors();
+  if (chatGPTThreadRequested()) selectors.push(chatGPTThreadEditor);
+  return selectors;
+};
+// The temporary composer can survive a change to the user bubble decoration.
+// Only the exact Chat thread form, paired with a physical user bubble and
+// the already verified submission below, can corroborate a previous toggle.
+// Never use this to enter Temporary chat or to authorize input on a fresh page.
+function chatGPTTemporaryThreadEditor(root, body, waiting = false) {
+  if (root?.tagName !== 'DIV' || root.getAttribute('data-user-message-bubble') !== 'true'
+    || root === body || !root.contains(body) || !body.classList.contains('whitespace-pre-wrap')
+    || body.closest('[data-message-author-role="assistant"], [data-turn="assistant"], [data-markdown-text-style="assistant-message"], '
+      + '[role="tooltip"], [role="button"], [role="dialog"], [role="menu"], button, a, form, pre, code, [contenteditable="true"]')
+    || (!waiting && (!chatGPTTemporaryPhysical(root) || !chatGPTTemporaryPhysical(body)))) return false;
+  const mode = chatGPTProductModeState(), editor = mode.markedEditor;
+  if (!mode.markerRecognized || mode.contradictory || mode.markerCandidateOverflow
+    || (!waiting && mode.markedForm.getAttribute('data-composer-placement') !== 'thread')
+    || !(editor.getAttribute('aria-label') === websiteChatTemporaryEditorLabel
+      || chatGPTThreadRequested() && editor.matches(chatGPTThreadEditor))
+    || editor.closest('[role="menu"], [role="dialog"], nav, aside, button, a, pre, code')
+    || !chatGPTTemporaryPhysical(editor)) return false;
+  // During generation the site can fade out the model button. A rendered
+  // Save control corroborates this thread independently. The model guard
+  // still checks the actual selected family and power before release.
+  if (!waiting && !chatGPTTemporaryPhysical(mode.markedTrigger)
+    && ![...document.querySelectorAll('button[aria-label="Save chat"]')].some(node =>
+      mode.outside(node) && chatGPTTemporaryPhysical(node))) return false;
+  const editors = [...document.querySelectorAll(websiteChatEditorSelectors().join(', '))].filter(mode.physical);
+  return editors.length === 1 && editors[0] === editor
+    && ![...document.querySelectorAll('button[aria-label="Turn on temporary chat"], button[aria-label="Temporary chat"]')].some(mode.physical);
+}
+function chatGPTTemporaryUserWitness(root, body) {
+  return chatGPTTemporaryOutlineForRoot(root, body) || chatGPTTemporaryThreadEditor(root, body);
+}
 // This fallback observes an existing acknowledged Temporary session only. It
 // never latches product provenance, binds a body, or calls proof/context getters.
-function chatGPTTemporaryOutlineVerified() {
+function chatGPTTemporaryOutlineVerified(purpose = 'verify') {
   try {
     const product = globalThis.__computaChatProductMode, state = globalThis.__computaChatSubmissionState;
     const url = new URL(document.URL), marker = input.expectedFirstUserMarker;
@@ -5105,7 +5186,10 @@ function chatGPTTemporaryOutlineVerified() {
         || rendered !== canonical || !record || record.phase !== 'verified' || record.document !== document
         || record.owner !== state.owner || !chatGPTSubmissionPins(record) || !chatGPTSubmissionBodyIntact(record, roots)) return false;
     }
-    return chatGPTTemporaryOutlineForRoot(root, body);
+    if (purpose === 'waiting') return input.action === 'submit' && state.pending?.phase === 'send_claimed'
+      && state.pending.sequence === 1 && input.submissionMarker === state.pending.marker
+      && !body.closest('[hidden], [inert], [aria-hidden="true"]') && chatGPTTemporaryThreadEditor(root, body, true);
+    return chatGPTTemporaryUserWitness(root, body);
   } catch { return false; }
 }
 // Product mode is independent of the family picker: normal Chat and Work can
@@ -5163,8 +5247,11 @@ function chatGPTProductModeStateUnprofiled() {
   };
   const markerShape = node => formIssue(node) === null;
   const chatEditor = '[contenteditable="true"][role="textbox"][aria-label="Ask ChatGPT"]';
-  const editorCandidates = markedForm ? [...document.querySelectorAll(websiteChatTemporaryEditorRequested()
-    ? chatEditor + `, [contenteditable="true"][role="textbox"][aria-label="${websiteChatTemporaryEditorLabel}"]` : chatEditor)] : [];
+  const editorSelectors = [chatEditor];
+  if (websiteChatTemporaryEditorRequested())
+    editorSelectors.push(`[contenteditable="true"][role="textbox"][aria-label="${websiteChatTemporaryEditorLabel}"]`);
+  if (chatGPTThreadRequested()) editorSelectors.push(chatGPTThreadEditor);
+  const editorCandidates = markedForm ? [...document.querySelectorAll(editorSelectors.join(', '))] : [];
   const triggerCandidates = markedForm ? [...document.querySelectorAll('button[aria-label="Select ChatGPT model"]')] : [];
   const editors = editorCandidates.length <= 64 ? editorCandidates.filter(node => physical(node) && !node.closest(boundary)) : [];
   const triggers = triggerCandidates.length <= 64 ? triggerCandidates.filter(node => physical(node) && !node.closest(boundary)) : [];
@@ -5457,7 +5544,8 @@ function chatGPTObserveProductMutations(proof, state, records) {
     const editable = node.getAttribute('contenteditable') === 'true', textarea = node.tagName?.toLowerCase() === 'textarea';
     return node.getAttribute('id') === 'prompt-textarea' && (editable || textarea)
       || editable && (node.parentElement?.closest('#prompt-textarea') || node.getAttribute('aria-label') === 'Ask ChatGPT'
-        || node.getAttribute('aria-label') === websiteChatTemporaryEditorLabel && websiteChatTemporaryEditorRequested())
+        || node.getAttribute('aria-label') === websiteChatTemporaryEditorLabel && websiteChatTemporaryEditorRequested()
+        || node.getAttribute('aria-label') === chatGPTThreadLabel && chatGPTThreadRequested() && node.matches(chatGPTThreadEditor))
       || textarea && node.getAttribute('data-testid') === 'prompt-textarea';
   });
   const composer = proof.source === 'chat_composer_marker' && state.markerRecognized ? state.markedEditor
@@ -5608,6 +5696,8 @@ function chatGPTObserveProductMutations(proof, state, records) {
         // Only the active, Chat-marked editor may acquire the temporary name.
         if (name === 'aria-label' && node === state.markedEditor && websiteChatTemporaryEditorRequested()
           && record.oldValue === 'Ask ChatGPT' && node.getAttribute(name) === websiteChatTemporaryEditorLabel) continue;
+        if (name === 'aria-label' && node === state.markedEditor && chatGPTThreadRequested()
+          && record.oldValue === websiteChatTemporaryEditorLabel && node.matches(chatGPTThreadEditor)) continue;
         invalidate('product_history_ambiguous'); return;
       }
     }

@@ -7706,6 +7706,90 @@ final class EmbeddedWebModelTransportTests: XCTestCase {
         try await assertHumanTabIntact(fixture)
     }
 
+    func testChatGPTTemporaryThreadEditorRechecksOwnedLongMessageAfterSend() async throws {
+        let page = Self.temporaryThreadEditorPage(onSend: """
+            form.setAttribute('data-composer-placement','home');
+            user.style.opacity = '0';
+            setTimeout(() => {
+                form.setAttribute('data-composer-placement','thread');
+                composer.setAttribute('aria-label','Temporary chat');
+                user.style.opacity = '1';
+            }, 150);
+            """)
+        let fixture = try Fixture(page: page)
+        defer { fixture.shutdown() }
+        let choice = WebsiteModelChoice(provider: "chatgpt", key: "chat/latest/extra-high", label: "Extra High")
+        let started = try await startChoice(choice, in: fixture)
+        let token = try XCTUnwrap(started["sessionToken"] as? String)
+        let view = try XCTUnwrap(fixture.browser.webView(for: XCTUnwrap(fixture.createdTabs.last)))
+        let ready = try await waitForState("ready", fixture.transport, token: token)
+        try assertChoiceEvidence(ready, choice: choice)
+        let prompt = String(repeating: "A long request from the local WebKit test.\n", count: 980)
+        let sent = try await call(fixture.transport, "webProviderSend", ["sessionToken": token, "prompt": prompt])
+        let context = try XCTUnwrap(sent["pendingSubmissionContext"] as? [String: Any])
+        XCTAssertEqual(context["firstUserFingerprint"] as? String, "")
+        XCTAssertEqual(context["submittedPromptFingerprint"] as? String, "")
+        // Commit the conversation route as the site replaces the initial preview.
+        _ = try await evaluate(view, "history.pushState({}, '', '/c/thread-editor?temporary-chat=true'); return true;")
+        let complete = try await waitForState("complete", fixture.transport, token: token)
+        try assertChoiceEvidence(complete, choice: choice)
+        let proof = try XCTUnwrap(complete["modelProofContext"] as? [String: Any])
+        XCTAssertEqual((proof["firstUserFingerprint"] as? String)?.count, 64)
+        let expanded = try await evaluate(view, """
+            return window.fixtureExpansionClicks === 1 && window.fixturePrompts.length === 1
+              && document.querySelector('[data-user-message-bubble="true"] .whitespace-pre-wrap').innerText === window.fixturePrompts[0]
+              && document.querySelector('form[data-composer-placement="thread"] [aria-label="Temporary chat"]') != null
+              && !document.querySelector('[aria-label="Turn off temporary chat"], [aria-label="Save chat"], svg');
+            """)
+        XCTAssertEqual(expanded as? Bool, true)
+        let finished = try await call(fixture.transport, "webProviderFinish", ["sessionToken": token])
+        XCTAssertEqual(finished["cleanup"] as? String, "not_created")
+        try await assertHumanTabIntact(fixture)
+    }
+
+    func testChatGPTTemporaryThreadEditorRejectsAmbiguousOrUnownedStates() async throws {
+        for mutation in [
+            "composer.setAttribute('aria-label','Temporary chat'); form.setAttribute('data-composer-placement','home');",
+            "composer.setAttribute('aria-label','Temporary chat settings');",
+            "composer.setAttribute('aria-label','Temporary chat'); form.append(composer.cloneNode(true));",
+            "user.style.opacity = '0';",
+            "composer.setAttribute('aria-label', 'Ask ChatGPT');",
+            "composer.setAttribute('aria-hidden', 'true');",
+            "form.style.opacity = '0';",
+            "form.removeAttribute('data-chatgpt-composer');",
+            "form.setAttribute('data-composer-placement','home');",
+            "form.after(form.cloneNode(true));",
+            "form.after(composer.cloneNode(true));",
+            "const conflicting = document.createElement('button'); conflicting.setAttribute('aria-label','Turn on temporary chat'); form.append(conflicting);",
+            "userBody.textContent = 'Unrelated content';",
+            "user.hidden = true;",
+            "history.replaceState({}, '', '/?temporary-chat=true&temporary-chat=false');"
+        ] {
+            let fixture = try Fixture(page: Self.temporaryThreadEditorPage(onSend: mutation))
+            defer { fixture.shutdown() }
+            let start = try await startChoice(Self.fixtureChoice(.chatgpt), in: fixture)
+            let token = try XCTUnwrap(start["sessionToken"] as? String)
+            let view = try XCTUnwrap(fixture.browser.webView(for: XCTUnwrap(fixture.createdTabs.last)))
+            _ = try await waitForState("ready", fixture.transport, token: token)
+            do {
+                _ = try await call(fixture.transport, "webProviderSend", ["sessionToken": token,
+                    "prompt": String(repeating: "Test the exact submitted message.\n", count: 400)])
+                XCTFail("An ambiguous thread must not acknowledge Send: \(mutation)")
+            } catch let error as EmbeddedWebModelTransport.Failure {
+                switch error {
+                case .temporaryUnverified, .productModeUnverified, .ownershipFailure(_), .modelUnverified: break
+                case .documentChanged where mutation.contains("history.replaceState"): break
+                default: XCTFail("Unexpected rejection for \(mutation): \(error)")
+                }
+            }
+            let sends = try await evaluate(view, "return window.fixturePrompts.length;")
+            XCTAssertEqual(sends as? Int, 1, mutation)
+            let expansions = try await evaluate(view, "return window.fixtureExpansionClicks;")
+            XCTAssertEqual(expansions as? Int, 0, mutation)
+            try await assertHumanTabIntact(fixture, retaining: fixture.createdTabs.last)
+        }
+    }
+
     func testTemporaryUserOutlineSurvivesFirstExpansionAndRetainedSecondSend() async throws {
         let fixture = try Fixture(page: Self.temporaryOutlineFirstUserPage())
         defer { fixture.transport.setBeforePageResultValidationForTesting(nil); fixture.shutdown() }
@@ -24660,6 +24744,29 @@ final class EmbeddedWebModelTransportTests: XCTestCase {
               durable.append(outline.cloneNode(true), content); user.replaceWith(durable);
             }, {once:true});
             """)
+    }
+
+    private static func temporaryThreadEditorPage(onSend: String = "") -> String {
+        temporaryOutlineFirstUserPage(variant: "url_only")
+            .replacingOccurrences(of: "window.fixtureTemporaryModeClicks++;", with: """
+                window.fixtureTemporaryModeClicks++;
+                const editor = document.getElementById('fixture-editor');
+                editor.setAttribute('role', 'textbox');
+                editor.setAttribute('aria-label', 'Ask ChatGPT, Temporary chat');
+                const form = document.createElement('form');
+                form.setAttribute('data-chatgpt-composer','');
+                form.setAttribute('data-thread-find-composer','true');
+                form.setAttribute('data-composer-placement','home');
+                const wrapper = editor.parentElement; wrapper.removeAttribute('id'); wrapper.before(form);
+                form.append(document.getElementById('fixture-model-trigger'), wrapper, document.querySelector('[data-testid="send-button"]'));
+                form.querySelectorAll('button').forEach(button => button.type = 'button');
+                """)
+            .replacingOccurrences(of: "if (variant === 'url_only') outline.remove();", with: """
+                outline.remove();
+                const form = composer.closest('form');
+                form.setAttribute('data-composer-placement','thread');
+                \(onSend)
+                """)
     }
 
     private static func temporaryOutlineFirstUserPage(variant: String = "valid") -> String {
