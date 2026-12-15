@@ -45,6 +45,12 @@ gets a sidebar tab when you send its first message.
 On a webpage, **Tab** moves forward through links, buttons and form fields in the
 page’s focus order. **Shift-Tab** moves backward. Use **⌘L** to select the address.
 
+Kolmogor underlines misspellings by default in the chat composer and in web editors
+that allow spelling checks. Right-click a word for suggestions. To change this
+setting, right-click in a text field and choose **Spelling and Grammar → Check
+Spelling While Typing**. Kolmogor remembers your choice across launches.
+The address bar is excluded. Automatic correction stays off on macOS 27.
+
 Click **New tab** in the sidebar to choose a destination. **Browser** is first.
 Press **↓** to select **Agent**, **↑** to return to **Browser**, or **Esc** to
 dismiss the chooser. **Return** opens the selected destination. Text submitted
