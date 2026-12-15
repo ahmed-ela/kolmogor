@@ -219,9 +219,20 @@ Browser tools also reject popups from a human document after attempting input on
 
 Human browser tabs support web downloads (`http`, `https`, and page-initiated `blob:`/`data:` exports) with modern browser security controls: private staging before finalization, fail-closed macOS Gatekeeper quarantine (`com.apple.quarantine`) and `kMDItemWhereFroms` metadata, execute-bit stripping, filename sanitization (path traversal, dotfiles, control/BiDi spoofing characters), atomic non-overwriting symlink-safe placement in `~/Downloads`, HTTPS→HTTP redirect blocking, per-origin rapid multi-download throttling, and explicit Keep/Discard confirmation for dangerous file types, executable binaries, and insecure mixed-content downloads. Downloaded files are never auto-opened. Inference tabs, background browser-tool tabs, borrowed tabs, tool-touched documents, and dedicated sign-in tabs cannot perform downloads.
 
-Native file-picker dialogs, camera/microphone requests, external-app schemes and
-JavaScript modal dialogs are declined. An agent can hand one approved workspace document
-to a supported upload control without opening a native picker; see [built-in browser tools](BUILT-IN-BROWSER-TOOLS.md).
+When you choose an attachment in a visible browser tab, Kolmogor opens a macOS file
+picker on that window. Check the site named in the sheet before selecting Upload.
+An embedded uploader may belong to a different site. The page can read your selection
+immediately, including the contents of a folder if you choose Upload Folder.
+Cancel, switch tabs, close the page or navigate away to discard a pending selection.
+
+Background tabs, model pages, dedicated sign-in flows and tabs in use by browser
+tools cannot open the picker. After a tool interacts with a page, reload it before
+choosing files yourself. [Agent document uploads](BUILT-IN-BROWSER-TOOLS.md)
+continue to require their own approval. The picker adds no page scripts or browser
+tools. WebKit supplies the multiple-selection and folder flags. File format checks
+remain with the website.
+
+Camera and microphone requests, external-app schemes and JavaScript modal dialogs are declined.
 Google can independently reject embedded
 browser OAuth; pop-up support alone does not establish sign-in compatibility.
 Website models accept text/Accessibility observations;

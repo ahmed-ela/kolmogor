@@ -843,7 +843,7 @@ final class EmbeddedBrowserSessionTests: XCTestCase {
         XCTAssertEqual(session.selectedTabID, firstID)
         XCTAssertEqual(session.documentGeneration(for: firstID), generation)
         XCTAssertNil(first.url)
-        XCTAssertTrue(first.configuration.userContentController.userScripts.isEmpty)
+        try assertHumanBrowserScripts(first)
         try session.setWebInspectorEnabled(false, for: firstID)
         XCTAssertFalse(first.isInspectable)
         XCTAssertFalse(try XCTUnwrap(session.humanTab(id: firstID)).isWebInspectorEnabled)
@@ -966,7 +966,7 @@ final class EmbeddedBrowserSessionTests: XCTestCase {
         XCTAssertTrue(first.configuration.websiteDataStore === second.configuration.websiteDataStore)
         XCTAssertFalse(first.configuration.websiteDataStore === other.configuration.websiteDataStore)
         XCTAssertFalse(first.configuration.userContentController === second.configuration.userContentController)
-        XCTAssertTrue(first.configuration.userContentController.userScripts.isEmpty)
+        try assertHumanBrowserScripts(first)
         XCTAssertNil(first.configuration.urlSchemeHandler(forURLScheme: "localcodex-app"))
         XCTAssertTrue(first.configuration.preferences.javaScriptCanOpenWindowsAutomatically)
         XCTAssertNotNil(first.navigationDelegate)
@@ -1010,9 +1010,9 @@ final class EmbeddedBrowserSessionTests: XCTestCase {
         XCTAssertEqual(scripts.count, 1)
         XCTAssertTrue(try XCTUnwrap(scripts.first).source.contains(EmbeddedBrowserSession.responseCompletionName))
         XCTAssertTrue(try XCTUnwrap(scripts.first).isForMainFrameOnly)
-        for view in [human, tool, laterHuman] {
-            XCTAssertTrue(view.configuration.userContentController.userScripts.isEmpty)
-        }
+        try assertHumanBrowserScripts(human)
+        try assertHumanBrowserScripts(laterHuman)
+        XCTAssertTrue(tool.configuration.userContentController.userScripts.isEmpty)
     }
 
     func testRendererStartupDiagnosticRejectsInvalidArmsAndUnavailableSource() throws {
