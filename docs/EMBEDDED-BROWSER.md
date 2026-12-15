@@ -233,6 +233,19 @@ Browser tools also reject popups from a human document after attempting input on
 
 Human browser tabs support web downloads (`http`, `https`, and page-initiated `blob:`/`data:` exports) with modern browser security controls: private staging before finalization, fail-closed macOS Gatekeeper quarantine (`com.apple.quarantine`) and `kMDItemWhereFroms` metadata, execute-bit stripping, filename sanitization (path traversal, dotfiles, control/BiDi spoofing characters), atomic non-overwriting symlink-safe placement in `~/Downloads`, HTTPS→HTTP redirect blocking, per-origin rapid multi-download throttling, and explicit Keep/Discard confirmation for dangerous file types, executable binaries, and insecure mixed-content downloads. Downloaded files are never auto-opened. Inference tabs, background browser-tool tabs, borrowed tabs, tool-touched documents, and dedicated sign-in tabs cannot perform downloads.
 
+The **Save PDF** arrow on WebKit’s floating PDF toolbar saves the displayed
+document to Downloads, including PDFs in a frame. Kolmogor uses the bytes WebKit
+provides, so saving works after the source goes offline and never repeats a form
+submission. The file follows the same download checks as an attachment.
+
+The direct-distribution Mac app receives this action through WebKit’s private
+`_webView:saveDataToFile:suggestedFilename:mimeType:originatingURL:` delegate
+callback. The public `WKDownload` callbacks do not fire for this button. Keep
+the adapter limited to PDFs in interactive human tabs. The Mac release tests
+click the native button with the test server stopped and compare both pages
+and the saved bytes with the original. If WebKit changes its toolbar or delegate,
+check the actual control and callback before updating the tests.
+
 When you choose an attachment in a visible browser tab, Kolmogor opens a macOS file
 picker on that window. Check the site named in the sheet before selecting Upload.
 An embedded uploader may belong to a different site. The page can read your selection

@@ -5297,9 +5297,9 @@ final class EmbeddedBrowserSession {
 
     fileprivate func owns(_ view: WKWebView, tabID: UUID) -> Bool { entries[tabID]?.view === view }
 
-    // A sheet temporarily removes key status from its parent. Check key
-    // status on presentation, and recheck the owner and document on return.
-    fileprivate func filePickerDocument(view: WKWebView, tabID: UUID) -> UUID? {
+    // Both PDF saves and file uploads require an interactive, user-controlled document.
+    // The file picker checks key status separately because its sheet takes focus.
+    fileprivate func interactiveFileDocument(view: WKWebView, tabID: UUID) -> UUID? {
         guard !isShutdown, selectedTabID == tabID, let entry = entries[tabID], entry.view === view,
               entry.isHumanPresented, entry.ordinaryBrowsing, entry.tab.phonePasskey == nil,
               entry.toolPopupContext == nil, entry.automatedNavigation == nil,
@@ -6510,6 +6510,18 @@ private final class EmbeddedBrowserDelegate: NSObject, WKNavigationDelegate, WKU
         session.admitDownload(download, from: webView, tabID: tabID)
     }
 
+    // WebKit's PDF toolbar delivers the displayed bytes via this optional macOS
+    // WKUIDelegate SPI, outside WKDownload. Never replay an authenticated URL or POST.
+    @objc(_webView:saveDataToFile:suggestedFilename:mimeType:originatingURL:)
+    func webView(_ webView: WKWebView, saveDataToFile data: Data?, suggestedFilename: String?,
+                 mimeType: String?, originatingURL: URL?) {
+        guard let session, session.canPerformDownload(view: webView, tabID: tabID),
+              session.interactiveFileDocument(view: webView, tabID: tabID) != nil,
+              let pageURL = webView.url, mimeType?.lowercased() == "application/pdf" else { return }
+        session.downloads.saveDisplayedPDF(data, suggestedFilename: suggestedFilename,
+                                           originatingURL: originatingURL, pageURL: pageURL)
+    }
+
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
                  for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
         session?.createPopup(from: webView, tabID: tabID, configuration: configuration,
@@ -6529,7 +6541,7 @@ private final class EmbeddedBrowserDelegate: NSObject, WKNavigationDelegate, WKU
                  initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping @MainActor @Sendable ([URL]?) -> Void) {
         let site = frame.securityOrigin
         guard let session, frame.webView === webView, let window = webView.window,
-              let document = session.filePickerDocument(view: webView, tabID: tabID),
+              let document = session.interactiveFileDocument(view: webView, tabID: tabID),
               let origin = BrowserFilePicker.origin(scheme: site.protocol, host: site.host, port: site.port) else {
             completionHandler(nil)
             return
@@ -6538,7 +6550,7 @@ private final class EmbeddedBrowserDelegate: NSObject, WKNavigationDelegate, WKU
                           directories: parameters.allowsDirectories, present: session.presentFilePicker,
                           stillCurrent: { [weak self, weak webView, weak window] in
             guard let self, let webView, let window, webView.window === window else { return false }
-            return self.session?.filePickerDocument(view: webView, tabID: self.tabID) == document
+            return self.session?.interactiveFileDocument(view: webView, tabID: self.tabID) == document
         }, reply: completionHandler)
     }
 

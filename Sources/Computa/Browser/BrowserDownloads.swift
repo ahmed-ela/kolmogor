@@ -562,22 +562,15 @@ final class BrowserDownloadManager: NSObject, WKDownloadDelegate {
 
     private struct ActiveTransfer {
         let item: BrowserDownloadItem
-        let download: WKDownload
+        let cancel: @MainActor () -> Void
         let startedSecure: Bool
         let onTerminal: (@MainActor () -> Void)?
         var progressObservations: [NSKeyValueObservation] = []
     }
 
     private struct HeldTransfer {
-        let download: WKDownload
-        let originKey: String
         let host: String
-        let pageURL: URL?
-        let response: URLResponse
-        let suggestedFilename: String
-        let startedSecure: Bool
-        let onTerminal: (@MainActor () -> Void)?
-        let completionHandler: @MainActor @Sendable (URL?) -> Void
+        let decide: @MainActor (Bool) -> Void
     }
 
     static let maxConcurrentDownloads = 6
@@ -676,70 +669,97 @@ final class BrowserDownloadManager: NSObject, WKDownloadDelegate {
         guard !isShutdown else { completionHandler(nil); meta.onTerminal?(); return }
 
         let responseURL = response.url ?? download.originalRequest?.url
-        if let responseURL {
-            do {
-                try EmbeddedBrowserURLPolicy.validateDownload(responseURL, from: meta.pageURL)
-            } catch {
-                recordFailure(
-                    filename: BrowserDownloadPolicy.sanitizeFilename(suggestedFilename, mimeType: response.mimeType),
-                    downloadURL: responseURL, pageURL: meta.pageURL,
-                    message: error.localizedDescription
-                )
+        let filename = BrowserDownloadPolicy.sanitizeFilename(suggestedFilename, mimeType: response.mimeType)
+        admit(filename: filename, url: responseURL, pageURL: meta.pageURL) { [weak self] allowed in
+            guard allowed, let self, let item = self.prepareItem(
+                filename: filename, url: responseURL, pageURL: meta.pageURL, mimeType: response.mimeType,
+                size: response.expectedContentLength
+            ) else {
                 completionHandler(nil)
                 meta.onTerminal?()
+                return
+            }
+            self.beginStagedDownload(download: download, item: item, startedSecure: meta.startedSecure,
+                                     onTerminal: meta.onTerminal, completionHandler: completionHandler)
+        }
+    }
+
+    /// The PDF viewer supplies its live document, including any edited form fields.
+    func saveDisplayedPDF(_ data: Data?, suggestedFilename: String?, originatingURL: URL?, pageURL: URL) {
+        guard !isShutdown else { return }
+        let filename = BrowserDownloadPolicy.sanitizeFilename(suggestedFilename, mimeType: "application/pdf")
+        guard let data, data.prefix(1024).range(of: Data("%PDF-".utf8)) != nil,
+              filename.lowercased().hasSuffix(".pdf"), let originatingURL else {
+            recordFailure(filename: filename, downloadURL: originatingURL, pageURL: pageURL,
+                          message: "The PDF viewer could not provide a complete document.")
+            return
+        }
+        admit(filename: filename, url: originatingURL, pageURL: pageURL) { [weak self] allowed in
+            guard allowed, let self, let item = self.prepareItem(
+                filename: filename, url: originatingURL, pageURL: pageURL,
+                mimeType: "application/pdf", size: Int64(data.count)
+            ), let stagedURL = item.stagedFileURL else { return }
+
+            let key = ObjectIdentifier(item)
+            let task = Task { [weak self] in
+                do {
+                    try await Self.writePDF(data, to: stagedURL)
+                } catch {
+                    guard let self, self.activeTransfers.removeValue(forKey: key) != nil else { return }
+                    self.cleanupStaging(for: item)
+                    item.state = .failed("The PDF could not be saved to temporary storage.")
+                    self.presentationNonce &+= 1
+                    return
+                }
+                self?.finishTransfer(key)
+            }
+            self.activeTransfers[key] = ActiveTransfer(
+                item: item, cancel: { task.cancel() }, startedSecure: false, onTerminal: nil
+            )
+            self.insertItem(item)
+            self.presentationNonce &+= 1
+        }
+    }
+
+    @concurrent private static func writePDF(_ data: Data, to url: URL) async throws {
+        try Task.checkCancellation()
+        try data.write(to: url, options: .withoutOverwriting)
+    }
+
+    // Both toolbar saves and network transfers must pass the same origin policy before staging.
+    private func admit(filename: String, url: URL?, pageURL: URL?, decide: @escaping @MainActor (Bool) -> Void) {
+        if let url {
+            do {
+                try EmbeddedBrowserURLPolicy.validateDownload(url, from: pageURL)
+            } catch {
+                recordFailure(filename: filename, downloadURL: url, pageURL: pageURL, message: error.localizedDescription)
+                decide(false)
                 return
             }
         }
 
-        // Enforce per-origin rapid automatic download throttling (Chrome/Safari pattern).
-        let originKey = BrowserDownloadPolicy.originKey(for: meta.pageURL)
-            ?? BrowserDownloadPolicy.originKey(for: responseURL)
+        let originKey = BrowserDownloadPolicy.originKey(for: pageURL) ?? BrowserDownloadPolicy.originKey(for: url)
         if let originKey {
+            let host = BrowserDownloadPolicy.displayHost(for: url, pageURL: pageURL)
             if blockedOrigins.contains(originKey) {
-                recordFailure(
-                    filename: BrowserDownloadPolicy.sanitizeFilename(suggestedFilename, mimeType: response.mimeType),
-                    downloadURL: responseURL, pageURL: meta.pageURL,
-                    message: "Automatic downloads from \(BrowserDownloadPolicy.displayHost(for: responseURL, pageURL: meta.pageURL)) are blocked."
-                )
-                completionHandler(nil)
-                meta.onTerminal?()
+                recordFailure(filename: filename, downloadURL: url, pageURL: pageURL,
+                              message: "Automatic downloads from \(host) are blocked.")
+                decide(false)
                 return
             }
             if !allowedOrigins.contains(originKey), shouldThrottleOrigin(originKey, now: Date()) {
-                let existing = heldTransfers[originKey] ?? []
-                guard existing.count < Self.maxHeldDownloadsPerOrigin else {
-                    completionHandler(nil)
-                    meta.onTerminal?()
+                guard (heldTransfers[originKey]?.count ?? 0) < Self.maxHeldDownloadsPerOrigin else {
+                    decide(false)
                     return
                 }
-                let host = BrowserDownloadPolicy.displayHost(for: responseURL, pageURL: meta.pageURL)
-                heldTransfers[originKey, default: []].append(HeldTransfer(
-                    download: download,
-                    originKey: originKey,
-                    host: host,
-                    pageURL: meta.pageURL,
-                    response: response,
-                    suggestedFilename: suggestedFilename,
-                    startedSecure: meta.startedSecure,
-                    onTerminal: meta.onTerminal,
-                    completionHandler: completionHandler
-                ))
+                heldTransfers[originKey, default: []].append(HeldTransfer(host: host, decide: decide))
                 updateMultiDownloadPrompts()
                 presentationNonce &+= 1
                 return
             }
             originLastDownloadAt[originKey] = Date()
         }
-
-        beginStagedDownload(
-            download: download,
-            response: response,
-            suggestedFilename: suggestedFilename,
-            pageURL: meta.pageURL,
-            startedSecure: meta.startedSecure,
-            onTerminal: meta.onTerminal,
-            completionHandler: completionHandler
-        )
+        decide(true)
     }
 
     func download(
@@ -778,7 +798,10 @@ final class BrowserDownloadManager: NSObject, WKDownloadDelegate {
     }
 
     func downloadDidFinish(_ download: WKDownload) {
-        let key = ObjectIdentifier(download)
+        finishTransfer(ObjectIdentifier(download))
+    }
+
+    private func finishTransfer(_ key: ObjectIdentifier) {
         guard let transfer = activeTransfers.removeValue(forKey: key) else { return }
         transfer.progressObservations.forEach { $0.invalidate() }
         defer { transfer.onTerminal?() }
@@ -861,7 +884,7 @@ final class BrowserDownloadManager: NSObject, WKDownloadDelegate {
         activeTransfers.removeValue(forKey: key)
         transfer.progressObservations.forEach { $0.invalidate() }
         transfer.item.state = .cancelled
-        transfer.download.cancel { _ in }
+        transfer.cancel()
         cleanupStaging(for: transfer.item)
         transfer.onTerminal?()
     }
@@ -884,17 +907,7 @@ final class BrowserDownloadManager: NSObject, WKDownloadDelegate {
         allowedOrigins.insert(originKey)
         let held = heldTransfers.removeValue(forKey: originKey) ?? []
         updateMultiDownloadPrompts()
-        for entry in held {
-            beginStagedDownload(
-                download: entry.download,
-                response: entry.response,
-                suggestedFilename: entry.suggestedFilename,
-                pageURL: entry.pageURL,
-                startedSecure: entry.startedSecure,
-                onTerminal: entry.onTerminal,
-                completionHandler: entry.completionHandler
-            )
-        }
+        for entry in held { entry.decide(true) }
     }
 
     func blockOriginDownloads(_ originKey: String) {
@@ -902,10 +915,7 @@ final class BrowserDownloadManager: NSObject, WKDownloadDelegate {
         blockedOrigins.insert(originKey)
         let held = heldTransfers.removeValue(forKey: originKey) ?? []
         updateMultiDownloadPrompts()
-        for entry in held {
-            entry.completionHandler(nil)
-            entry.onTerminal?()
-        }
+        for entry in held { entry.decide(false) }
     }
 
     func revealInFinder(_ id: UUID) {
@@ -943,14 +953,14 @@ final class BrowserDownloadManager: NSObject, WKDownloadDelegate {
         isShutdown = true
         for (_, transfer) in activeTransfers {
             transfer.progressObservations.forEach { $0.invalidate() }
-            transfer.download.cancel { _ in }
+            transfer.cancel()
             cleanupStaging(for: transfer.item)
             if transfer.item.isActive { transfer.item.state = .cancelled }
         }
         activeTransfers.removeAll()
         pendingMetadata.removeAll()
         for (_, heldList) in heldTransfers {
-            for entry in heldList { entry.completionHandler(nil) }
+            for entry in heldList { entry.decide(false) }
         }
         heldTransfers.removeAll()
         multiDownloadPrompts.removeAll()
@@ -975,27 +985,17 @@ final class BrowserDownloadManager: NSObject, WKDownloadDelegate {
         return false
     }
 
-    private func beginStagedDownload(
-        download: WKDownload,
-        response: URLResponse,
-        suggestedFilename: String,
-        pageURL: URL?,
-        startedSecure: Bool,
-        onTerminal: (@MainActor () -> Void)?,
-        completionHandler: @escaping @MainActor @Sendable (URL?) -> Void
-    ) {
-        let responseURL = response.url ?? download.originalRequest?.url
-        let sanitized = BrowserDownloadPolicy.sanitizeFilename(suggestedFilename, mimeType: response.mimeType)
+    private func prepareItem(filename: String, url: URL?, pageURL: URL?,
+                             mimeType: String?, size: Int64) -> BrowserDownloadItem? {
+        guard !isShutdown else { return nil }
         guard activeTransfers.count < Self.maxConcurrentDownloads else {
             recordFailure(
-                filename: sanitized,
-                downloadURL: responseURL,
+                filename: filename,
+                downloadURL: url,
                 pageURL: pageURL,
                 message: "Too many downloads are already in progress."
             )
-            completionHandler(nil)
-            onTerminal?()
-            return
+            return nil
         }
 
         let itemID = UUID()
@@ -1008,32 +1008,38 @@ final class BrowserDownloadManager: NSObject, WKDownloadDelegate {
             )
         } catch {
             recordFailure(
-                filename: sanitized,
-                downloadURL: responseURL,
+                filename: filename,
+                downloadURL: url,
                 pageURL: pageURL,
                 message: "Could not prepare temporary download storage."
             )
-            completionHandler(nil)
-            onTerminal?()
-            return
+            return nil
         }
 
         // WKDownload requires a non-existent file inside an existing writable directory.
         let stagedFile = stagingDir.appendingPathComponent("payload.download", isDirectory: false)
-        let expected = response.expectedContentLength > 0 ? response.expectedContentLength : nil
+        let expected = size > 0 ? size : nil
         let item = BrowserDownloadItem(
             id: itemID,
-            filename: sanitized,
-            sourceHost: BrowserDownloadPolicy.displayHost(for: responseURL, pageURL: pageURL),
-            downloadURL: responseURL,
+            filename: filename,
+            sourceHost: BrowserDownloadPolicy.displayHost(for: url, pageURL: pageURL),
+            downloadURL: url,
             pageURL: pageURL,
-            mimeType: response.mimeType,
+            mimeType: mimeType,
             state: .downloading(receivedBytes: 0, expectedBytes: expected)
         )
         item.totalBytes = expected
         item.stagedFileURL = stagedFile
         item.stagingDirectoryURL = stagingDir
 
+        return item
+    }
+
+    private func beginStagedDownload(
+        download: WKDownload, item: BrowserDownloadItem, startedSecure: Bool,
+        onTerminal: (@MainActor () -> Void)?,
+        completionHandler: @escaping @MainActor @Sendable (URL?) -> Void
+    ) {
         let progress = download.progress
         let completedObs = progress.observe(\.completedUnitCount, options: [.new]) { [weak item] prog, _ in
             let completed = prog.completedUnitCount
@@ -1058,14 +1064,14 @@ final class BrowserDownloadManager: NSObject, WKDownloadDelegate {
         let key = ObjectIdentifier(download)
         activeTransfers[key] = ActiveTransfer(
             item: item,
-            download: download,
+            cancel: { download.cancel { _ in } },
             startedSecure: startedSecure,
             onTerminal: onTerminal,
             progressObservations: [completedObs, totalObs]
         )
         insertItem(item)
         presentationNonce &+= 1
-        completionHandler(stagedFile)
+        completionHandler(item.stagedFileURL)
     }
 
     private func finalizeItem(_ item: BrowserDownloadItem) {
