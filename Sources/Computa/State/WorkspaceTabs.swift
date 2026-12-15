@@ -224,8 +224,16 @@ final class WorkspaceTabs {
     var expandedBrowserRailCollapsed: Bool? {
         didSet { if oldValue != expandedBrowserRailCollapsed { onChange?() } }
     }
-    var isBrowserExpanded: Bool { expandedBrowserRailCollapsed != nil }
-    var effectiveSidebarCollapsed: Bool { expandedBrowserRailCollapsed ?? isSidebarCollapsed }
+    // Window tiling affects presentation only. An explicit expansion still wins
+    // when the window widens, and only that choice belongs in saved layouts.
+    var usesCompactPanes = false
+    var compactBrowserRailCollapsed = true
+    var isBrowserExpanded: Bool {
+        expandedBrowserRailCollapsed != nil || (usesCompactPanes && browserSidePaneOpen && !showsPrimaryBrowser)
+    }
+    var effectiveSidebarCollapsed: Bool {
+        expandedBrowserRailCollapsed ?? (isBrowserExpanded ? compactBrowserRailCollapsed : isSidebarCollapsed)
+    }
     var presentsBrowserSidePane: Bool { isBrowserExpanded || browserSidePaneOpen }
     var presentedSheet: SheetDestination?
     var isAPIProvidersPresented = false
@@ -1004,7 +1012,7 @@ extension AppState {
                     }
                 }
                 isBrowserPresented = true
-                if !alreadySplit { tabs.requestedBalancedSplit = page.workspaceID }
+                if !alreadySplit && !tabs.usesCompactPanes { tabs.requestedBalancedSplit = page.workspaceID }
                 saveWorkspace()
             } else { selectWorkspaceTab(.browser(page.workspaceID), focusPage: false) }
             return page.workspaceID
@@ -1090,7 +1098,16 @@ extension AppState {
     func toggleBrowserExpansion() {
         guard workspaceLayout.allowsBrowserSidePane, !workspaceTabs.isClosed, presentedSheet == nil,
               !workspaceTabs.isAPIProvidersPresented, !approvalGateBlocksInteraction else { return }
-        workspaceTabs.expandedBrowserRailCollapsed = workspaceTabs.isBrowserExpanded ? nil : true
+        if workspaceTabs.isBrowserExpanded {
+            revealChatPane()
+        } else {
+            workspaceTabs.expandedBrowserRailCollapsed = true
+        }
+    }
+
+    func revealChatPane() {
+        if workspaceTabs.usesCompactPanes { isBrowserPresented = false }
+        else { workspaceTabs.expandedBrowserRailCollapsed = nil }
     }
 
     /// Change the panes, not the selected chat or page. In particular, don't
@@ -1100,9 +1117,9 @@ extension AppState {
         guard !isShuttingDown, !tabs.isClosed, tabs.presentedSheet == nil,
               !tabs.isAPIProvidersPresented, !approvalGateBlocksInteraction else { return }
         if tabs.isBrowserExpanded || primaryBrowserID != nil {
-            tabs.expandedBrowserRailCollapsed = nil
+            revealChatPane()
             tabs.browserIsPrimary = false
-            if displayedBrowserTab != nil && workspaceLayout.allowsBrowserSidePane { isBrowserPresented = true }
+            if !tabs.usesCompactPanes && displayedBrowserTab != nil && workspaceLayout.allowsBrowserSidePane { isBrowserPresented = true }
             if tabs.presentedTaskID == nil && savedChatSelection == nil {
                 if let agent = openWorkspaceTabs.first(where: { $0.kind == .agent }) {
                     selectTask(agent.id)
@@ -1111,6 +1128,8 @@ extension AppState {
                 }
             }
             isTaskSidebarCollapsed = false
+        } else if tabs.usesCompactPanes {
+            isBrowserPresented = true
         } else if workspaceLayout.allowsBrowserSidePane || displayedBrowserTab != nil {
             // Keep the chat mounted behind the icon rail, including its editor.
             tabs.expandedBrowserRailCollapsed = true

@@ -568,6 +568,51 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
     }
 
     @MainActor
+    func testCompactPaneSwitchesKeepThePageAndRespectExplicitExpansion() throws {
+        let session = EmbeddedBrowserSession(persistent: false)
+        defer { session.shutdown() }
+        let task = AgentTask(title: "Chat", summary: "", status: .draft, workspace: "", model: "local")
+        let state = AppState(tasks: [task], preferences: isolatedTestPreferences(), browserSession: session)
+        state.selectTask(task.id)
+        let page = try session.createTab()
+        let tabs = state.workspaceTabs
+        state.isTaskSidebarCollapsed = false
+        state.isBrowserPresented = true
+        tabs.usesCompactPanes = true
+        XCTAssertTrue(WebUISnapshot(state: state).isBrowserExpanded)
+        XCTAssertTrue(state.isTaskSidebarCollapsed)
+        state.isTaskSidebarCollapsed = false
+        XCTAssertNil(tabs.expandedBrowserRailCollapsed)
+        XCTAssertFalse(state.isTaskSidebarCollapsed)
+        tabs.usesCompactPanes = false
+        XCTAssertFalse(tabs.isBrowserExpanded)
+        XCTAssertTrue(state.shouldPresentBrowserPane)
+
+        tabs.usesCompactPanes = true
+        state.selectSidebarChat(task.id)
+        XCTAssertFalse(state.shouldPresentBrowserPane)
+        XCTAssertEqual(state.selectedTaskID, task.id)
+        state.toggleWorkspaceBrowser()
+        XCTAssertTrue(tabs.isBrowserExpanded)
+        state.toggleBrowserExpansion()
+        XCTAssertFalse(state.shouldPresentBrowserPane)
+        state.toggleBrowserExpansion()
+        tabs.usesCompactPanes = false
+        XCTAssertTrue(tabs.isBrowserExpanded, "An explicit expansion must survive widening")
+        tabs.usesCompactPanes = true
+        let draft = state.presentNewAgent()
+        state.composerText = "Keep this draft"
+        XCTAssertFalse(state.shouldPresentBrowserPane)
+        state.toggleAgentPane()
+        XCTAssertTrue(tabs.isBrowserExpanded)
+        state.toggleAgentPane()
+        XCTAssertFalse(state.shouldPresentBrowserPane)
+        XCTAssertEqual(tabs.presentedTaskID, draft.id)
+        XCTAssertEqual(state.composerText, "Keep this draft")
+        XCTAssertEqual(state.displayedBrowserTab?.id, page)
+    }
+
+    @MainActor
     func testBrowserExpansionSwitchesPagesWithoutReplacingTheChatSelection() throws {
         let session = EmbeddedBrowserSession(persistent: false)
         defer { session.shutdown() }
@@ -5105,14 +5150,22 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
         let chat = try XCTUnwrap(nativeViews(in: host).compactMap { $0 as? WKWebView }.first {
             $0.configuration.urlSchemeHandler(forURLScheme: WebUIResourceLocator.scheme) != nil
         })
+        for _ in 0..<10 where chat.bounds.width > SidebarRailGeometry.agents.width + 1 { await settleLayout(host) }
         let a = chat.convert(chat.bounds, to: host), b = page.convert(page.bounds, to: host)
         XCTAssertTrue(chat.window === w)
         XCTAssertTrue(page.window === w, "The outgoing split item must not steal the newly selected page")
-        XCTAssertEqual(a.height, 380, accuracy: 30)
-        XCTAssertGreaterThan(b.height, 260)
-        XCTAssertLessThanOrEqual(a.intersection(b).height, 1)
+        XCTAssertTrue(other.isBrowserExpanded)
+        XCTAssertFalse(primary.isBrowserExpanded)
+        XCTAssertNil(other.expandedBrowserRailCollapsed)
+        XCTAssertNil(other.requestedBalancedSplit)
+        XCTAssertEqual(a.width, SidebarRailGeometry.agents.width, accuracy: 1)
+        XCTAssertGreaterThan(b.height, host.bounds.height * 0.85)
+        XCTAssertLessThanOrEqual(a.maxX, b.minX + 1)
         XCTAssertEqual(other.presentedTaskID, draft.id)
         XCTAssertEqual(other.visibleOrder.count, 3)
+        w.setContentSize(.init(width: 1100, height: 760))
+        await settleLayout(host)
+        XCTAssertFalse(other.isBrowserExpanded)
         state.workspaceWindows.withWindow(other) { state.toggleBrowserExpansion() }
         await settleLayout(host)
         for width in [720, 1100] {
@@ -5163,19 +5216,28 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
             t.value = 'unsent tiling fixture'; t.dispatchEvent(new Event('input', {bubbles:true})); return true })()
             """)
         XCTAssertTrue(ready)
-        for width in [720, 504, 1280] {
+        let fullHeight = page.bounds.height
+        XCTAssertGreaterThan(fullHeight, host.bounds.height * 0.85)
+        for width in [960, 656, 480, 961, 1280] {
             w.setContentSize(.init(width: CGFloat(width), height: 760))
             await settleLayout(host)
+            if width < 961 {
+                for _ in 0..<10 where chat.bounds.width > SidebarRailGeometry.agents.width + 1 { await settleLayout(host) }
+            }
             let a = chat.convert(chat.bounds, to: host), b = page.convert(page.bounds, to: host)
             XCTAssertTrue(chat.window === w && page.window === w)
             XCTAssertTrue(session.webView(for: id) === page)
-            XCTAssertGreaterThan(min(a.height, b.height), 100)
-            if width < 960 {
-                XCTAssertEqual(a.width, CGFloat(width), accuracy: 1)
+            XCTAssertEqual(b.height, fullHeight, accuracy: 1, "The browser should keep its height at width \(width)")
+            XCTAssertLessThanOrEqual(a.maxX, b.minX + 1)
+            XCTAssertTrue(state.workspaceTabs.browserSidePaneOpen)
+            XCTAssertNil(state.workspaceTabs.expandedBrowserRailCollapsed, "Tiling must not persist an explicit expansion")
+            if width < 961 {
+                XCTAssertTrue(state.workspaceTabs.isBrowserExpanded)
+                XCTAssertEqual(a.width, SidebarRailGeometry.agents.width, accuracy: 1)
                 XCTAssertGreaterThan(b.width, CGFloat(width) * 0.8)
-                XCTAssertLessThanOrEqual(a.intersection(b).height, 1)
             } else {
-                XCTAssertLessThanOrEqual(a.maxX, b.minX + 1)
+                XCTAssertFalse(state.workspaceTabs.isBrowserExpanded)
+                XCTAssertGreaterThan(a.width, 450)
                 XCTAssertGreaterThan(b.width, 350)
             }
             XCTAssertEqual(state.workspaceTabs.presentedTaskID, draft.id)
@@ -6728,12 +6790,82 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
     }
 
     @MainActor
+    func testTabAndShiftTabTraverseWebPageBeforeAddressBar() async throws {
+        let prefs = isolatedTestPreferences()
+        let session = EmbeddedBrowserSession(persistent: false, defaults: prefs)
+        defer { session.shutdown() }
+        let tab = try session.createTab()
+        let page = try XCTUnwrap(session.webView(for: tab))
+        let host = NSHostingView(rootView: EmbeddedBrowserPane(session: session, onCloseTab: { _ in }, onClose: {}))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 656, height: 821),
+                              styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer { window.close() }
+        page.loadHTMLString("""
+            <!doctype html>
+            <input id="start">
+            <a id="link" href="#content">Read</a>
+            <button disabled>Skip disabled</button>
+            <button id="skip" tabindex="-1">Skip opt-out</button>
+            <button id="action">Next</button>
+            <input id="end">
+            """, baseURL: URL(string: "https://example.test/"))
+        let loaded = await waitForScriptBool(on: page, script: "!!document.getElementById('end')")
+        XCTAssertTrue(loaded)
+        await settleLayout(host)
+        XCTAssertTrue(window.makeFirstResponder(page))
+        try await page.evaluateJavaScript("document.getElementById('start').focus()")
+        let address = try XCTUnwrap(nativeViews(in: host).compactMap { $0 as? NSTextField }.first {
+            $0.identifier?.rawValue == "browser-address"
+        })
+        func pressTab(backwards: Bool = false) throws {
+            let chars = backwards ? "\u{19}" : "\t"
+            for type: NSEvent.EventType in [.keyDown, .keyUp] {
+                let event = try XCTUnwrap(NSEvent.keyEvent(with: type, location: .zero,
+                    modifierFlags: backwards ? [.shift] : [], timestamp: ProcessInfo.processInfo.systemUptime,
+                    windowNumber: window.windowNumber, context: nil, characters: chars,
+                    charactersIgnoringModifiers: chars, isARepeat: false, keyCode: 48))
+                window.sendEvent(event)
+            }
+        }
+
+        func assertFocus(_ id: String, line: UInt = #line) async {
+            let focused = await waitForScriptBool(on: page, script: "document.activeElement.id === '\(id)'")
+            XCTAssertTrue(focused, "Expected page focus on \(id)", line: line)
+            XCTAssertNil(address.currentEditor(), line: line)
+        }
+
+        // Two quick presses previously skipped both the link and button and selected the URL.
+        try pressTab()
+        try pressTab()
+        await assertFocus("action")
+        try pressTab()
+        await assertFocus("end")
+        try pressTab(backwards: true)
+        await assertFocus("action")
+        try pressTab(backwards: true)
+        await assertFocus("link")
+        try pressTab(backwards: true)
+        await assertFocus("start")
+        try pressTab()
+        await assertFocus("link")
+    }
+
+    @MainActor
     func testSidePaneBrowserAddressSelectsAllOnClickAndStartsTyping() async throws {
         let session = EmbeddedBrowserSession(persistent: false)
         defer { session.shutdown() }
-        let url = try XCTUnwrap(URL(string: "https://example.com/search?q=kolmogor+browser+address+bar+select+all+test"))
+        // Measure the address after the page commits and its site button has appeared.
+        let site = try InitialRequestHTTPFixture(finalStatus: 200, finalHTML: "<title>Address selection</title>")
+        defer { site.stop() }
+        let base = try await site.start()
+        let url = try XCTUnwrap(URL(string: "human/final#kolmogor-browser-address-bar-select-all-test", relativeTo: base)?.absoluteURL)
         let tabID = try session.createTab(url: url)
         let web = try XCTUnwrap(session.webView(for: tabID))
+        let loaded = await waitForScriptBool(on: web, script: "document.title === 'Address selection' && document.readyState === 'complete'")
+        XCTAssertTrue(loaded)
+        XCTAssertNotNil(session.siteDocument(tabID: tabID))
         let hosting = NSHostingView(rootView: EmbeddedBrowserPane(session: session, onCloseTab: { _ in }, onClose: {})
             .environment(\.colorScheme, .light))
         hosting.frame = NSRect(x: 0, y: 0, width: 480, height: 520)

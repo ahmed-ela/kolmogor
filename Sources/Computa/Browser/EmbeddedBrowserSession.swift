@@ -1901,7 +1901,11 @@ final class EmbeddedBrowserSession {
         // and popup tabs. Keep WebKit's own platform/engine user-agent prefix.
         configuration.applicationNameForUserAgent = EmbeddedBrowserIdentity.currentApplicationName
         let ownsLoginMonitor = !modelOwned && !toolOwned && popupOpenerTabID == nil
-        if !modelOwned && !toolOwned { EmbeddedBrowserFindHighlight.prepare(configuration.userContentController) }
+        if !modelOwned && !toolOwned {
+            // Let WebKit traverse page links and controls before focus leaves for the toolbar.
+            configuration.preferences.tabFocusesLinks = true
+            EmbeddedBrowserFindHighlight.prepare(configuration.userContentController)
+        }
         if ownsLoginMonitor {
             if persistent && !suppressHumanCookiePolicy && !usesIsolatedChatGPTProfile && kimiProfileID == nil && PhonePasskey.helper != nil {
                 PhonePasskey.install(on: configuration.userContentController, handler: EmbeddedPhonePasskeyHandler(self))
