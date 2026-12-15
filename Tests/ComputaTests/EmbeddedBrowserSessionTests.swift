@@ -955,6 +955,21 @@ final class EmbeddedBrowserSessionTests: XCTestCase {
         XCTAssertFalse(session.tabs[0].canGoForward)
     }
 
+    func testPageTabNavigationIsEnabledForHumanViewsOnly() throws {
+        let session = EmbeddedBrowserSession(persistent: false)
+        defer { session.shutdown() }
+        for mobile in [false, true] {
+            let id = try session.createTab(requestsMobileSite: mobile)
+            XCTAssertTrue(try XCTUnwrap(session.webView(for: id)).configuration.preferences.tabFocusesLinks)
+        }
+        let model = try session.createUnloadedModelTabForTesting()
+        let tool = try session.createToolTab(url: XCTUnwrap(URL(string: "about:blank")))
+        let defaultPreference = WKWebViewConfiguration().preferences.tabFocusesLinks
+        for id in [model, tool] {
+            XCTAssertEqual(try XCTUnwrap(session.webView(for: id)).configuration.preferences.tabFocusesLinks, defaultPreference)
+        }
+    }
+
     func testViewsHaveSeparateConfigurationWithoutPrivilegedScriptsOrDefaultProfile() throws {
         let session = EmbeddedBrowserSession(persistent: false)
         let otherSession = EmbeddedBrowserSession(persistent: false)
@@ -1154,6 +1169,7 @@ final class EmbeddedBrowserSessionTests: XCTestCase {
         XCTAssertEqual(session.selectedTabID, childTab.id)
         XCTAssertTrue(child.configuration.websiteDataStore === opener.configuration.websiteDataStore)
         XCTAssertTrue(child.configuration.preferences.javaScriptCanOpenWindowsAutomatically)
+        XCTAssertTrue(child.configuration.preferences.tabFocusesLinks)
         try assertHumanBrowserScripts(child, opener: opener)
         XCTAssertNil(child.configuration.urlSchemeHandler(forURLScheme: "localcodex-app"))
         let childReady = try await script(child, "return !!document.getElementById('popup-ready') && !!window.opener;")
@@ -1549,7 +1565,7 @@ final class EmbeddedBrowserSessionTests: XCTestCase {
         session.closeTab(tabs[0].id)
         session.selectTab(tabs[3].id)
         XCTAssertTrue(session.humanTab(id: tabs[3].id) === tabs[3])
-        XCTAssertNotNil(session.webView(for: tabs[3].id))
+        XCTAssertTrue(try XCTUnwrap(session.webView(for: tabs[3].id)).configuration.preferences.tabFocusesLinks)
         XCTAssertEqual(session.workspaceBrowserTabs.map(\.workspaceID), Array(pages.dropFirst().map(\.id)))
     }
 

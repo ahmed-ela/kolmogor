@@ -42,6 +42,9 @@ Type a URL or a Google search and press **Return**. **⇧⌘N** opens an agent c
 window. **⌘N** opens a new window with the cursor in its agent composer. An agent
 gets a sidebar tab when you send its first message.
 
+On a webpage, **Tab** moves forward through links, buttons and form fields in the
+page’s focus order. **Shift-Tab** moves backward. Use **⌘L** to select the address.
+
 Click **New tab** in the sidebar to choose a destination. **Browser** is first.
 Press **↓** to select **Agent**, **↑** to return to **Browser**, or **Esc** to
 dismiss the chooser. **Return** opens the selected destination. Text submitted
