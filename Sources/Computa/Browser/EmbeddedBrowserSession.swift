@@ -1009,6 +1009,7 @@ final class EmbeddedBrowserSession {
     #if DEBUG
     @ObservationIgnored private var geminiResponseObserverForTesting: (@MainActor (String) -> Void)?
     #endif
+    @ObservationIgnored fileprivate let revalidation = EmbeddedBrowserRevalidation()
     @ObservationIgnored private var cacheIdentity: EmbeddedBrowserCacheIdentity?
     @ObservationIgnored private let persistent: Bool
     @ObservationIgnored private let profileID: UUID?
@@ -1112,6 +1113,7 @@ final class EmbeddedBrowserSession {
         var restoreURL: URL?
         // Only the initial GET of a standalone, read-only resource can be replayed.
         var initialReadOnlyRequest: URL?
+        var mainRequestIsGET = false
         var readOnlyGET: URL?
         var readOnlyResponse: URL?
         var openedPopup = false
@@ -5048,9 +5050,20 @@ final class EmbeddedBrowserSession {
             entry.popupPinNavigation.request(request)
             updatePopupAddress(nil, for: entry)
         }
+        entry.mainRequestIsGET = request.httpMethod == "GET"
         entry.readOnlyGET = request.httpMethod == "GET" && request.url == entry.initialReadOnlyRequest ? request.url : nil
         entry.initialReadOnlyRequest = nil
         entry.readOnlyResponse = nil
+    }
+
+    fileprivate func revalidationSite(_ response: URLResponse, view: WKWebView, tabID: UUID) -> BrowserSiteDocument? {
+        guard persistent, !isShutdown, let entry = entries[tabID], entry.view === view,
+              entry.isRestorable, entry.mainRequestIsGET, !entry.suppressesHumanCookiePolicy,
+              entry.toolRenderLeases.isEmpty, entry.automatedNavigation == nil, entry.tab.phonePasskey == nil,
+              view.configuration.websiteDataStore === websiteDataStore,
+              let http = response as? HTTPURLResponse, EmbeddedBrowserRevalidation.applies(to: http),
+              let url = http.url, !EmbeddedBrowserURLPolicy.isSignInAddress(url) else { return nil }
+        return BrowserSiteDocument(tabID: tabID, documentID: entry.tab.documentID, url: url)
     }
 
     fileprivate func recordMainResponse(_ response: URLResponse, view: WKWebView, tabID: UUID) {
@@ -6405,7 +6418,22 @@ private final class EmbeddedBrowserDelegate: NSObject, WKNavigationDelegate, WKU
             session?.recordMainResponse(navigationResponse.response, view: webView, tabID: tabID)
             session?.recordGeminiRecoveryHTTPFailure(navigationResponse.response, isMainFrame: true,
                                                      view: webView, tabID: tabID)
-            admitChatGPT(url, view: webView) { decisionHandler($0 ? .allow : .cancel) }
+            guard let session, let site = session.revalidationSite(navigationResponse.response, view: webView, tabID: tabID) else {
+                admitChatGPT(url, view: webView) { decisionHandler($0 ? .allow : .cancel) }
+                return
+            }
+            cancelCacheAdmission()
+            let id = UUID()
+            let task = Task { @MainActor [weak self, weak webView] in
+                guard let self, let webView, !Task.isCancelled else { decisionHandler(.cancel); return }
+                await session.revalidation.prepare(site, in: webView.configuration.websiteDataStore,
+                                                   until: .now + .seconds(1))
+                guard !Task.isCancelled, self.cacheAdmission?.id == id,
+                      session.owns(webView, tabID: self.tabID) else { decisionHandler(.cancel); return }
+                self.cacheAdmission = nil
+                self.admitChatGPT(url, view: webView) { decisionHandler($0 ? .allow : .cancel) }
+            }
+            cacheAdmission = (id, task)
         } else { decisionHandler(.allow) }
     }
 

@@ -112,6 +112,16 @@ and revokes inspection when a tool takes control of the tab.
   navigation history. Selecting that tab reloads it in place. Editable websites,
   pop-ups, inspected pages and active tool sessions retain their documents.
   Critical pressure also clears WebKit’s in-memory resource cache.
+- On macOS WebKit `22625.1.22.11.4`, a reload followed by opening a new tab
+  can leave revalidated scripts, styles and images empty. For regular persistent
+  tabs, `EmbeddedBrowserRevalidation` checks the main HTML GET response for a
+  validator and immediate revalidation before WebKit loads the subresources.
+  On first use per host in a session, it refreshes the matching WebKit site
+  group's HTTP caches. Later loads refresh only the memory cache, so the disk
+  cache can still satisfy conditional requests. The wait is bounded to one
+  second. There is no navigation replay or change to cookies, saved site data
+  or service worker caches. Run `swift test --filter EmbeddedBrowserIdentityTests`
+  when qualifying another WebKit build. The loopback tests run on every engine.
 - `EmbeddedBrowserPane` presents only human tabs from its injected session: tab strip, address field,
   history/reload/stop controls and errors. Only a human new-tab action focuses
   the address field.
