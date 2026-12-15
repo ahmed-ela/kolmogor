@@ -120,6 +120,11 @@ final class EmbeddedBrowserSession {
     private(set) var pendingLoginSave: PendingLoginSave?
     @ObservationIgnored var savedLoginsVaultOverrideForTesting: BrowserSavedLogins?
     let downloads: BrowserDownloadManager
+    #if DEBUG
+    @ObservationIgnored var presentFilePicker: BrowserFilePicker.Present = BrowserFilePicker.present
+    #else
+    let presentFilePicker: BrowserFilePicker.Present = BrowserFilePicker.present
+    #endif
     @ObservationIgnored private var pendingHumanFocusTabID: UUID?
     @ObservationIgnored private var dismissedAutofillDocuments: [UUID: UUID] = [:]
     @ObservationIgnored private var rememberedLoginUsernames: [UUID: (origin: String, username: String)] = [:]
@@ -574,7 +579,7 @@ final class EmbeddedBrowserSession {
     private func permitsPasskey(_ entry: Entry) -> Bool {
         let tab = entry.tab, view = entry.view
         return persistent && !isShutdown && selectedTabID == tab.id && entries[tab.id] === entry
-            && entry.isHumanPresented && entry.isRegularBrowserTab && !entry.isToolOwned
+            && entry.isHumanPresented && !entry.delegate.filePicker.isPresenting && entry.isRegularBrowserTab && !entry.isToolOwned
             && !entry.usesIsolatedChatGPTProfile && !tab.isBorrowedForRendering && !entry.everInspected
             && !entry.recoveryToolUsed && entry.automatedNavigation == nil && !entry.suppressesHumanCookiePolicy
             && entry.toolPopupContext == nil && !tab.phoneSignInArmed
@@ -1139,8 +1144,10 @@ final class EmbeddedBrowserSession {
         }
         var isRegularBrowserTab: Bool { !isModelOwned && tab.kimiProfileID == nil }
         var isDesktopHumanRecoverySource: Bool { isRegularBrowserTab && !isToolOwned && !tab.requestsMobileSite }
-        var isAvailableToBrowserTools: Bool { ordinaryBrowsing && tab.phonePasskey == nil }
-        private var ordinaryBrowsing: Bool {
+        var isAvailableToBrowserTools: Bool {
+            ordinaryBrowsing && tab.phonePasskey == nil && !delegate.filePicker.isPresenting
+        }
+        var ordinaryBrowsing: Bool {
             isRegularBrowserTab && tab.setupProvider == nil && tab.cliSignInRoute == nil
                 && !tab.phoneSignInArmed && !awaitingChatGPTReturn && !ChatGPTBrowserSignIn.isCallback(view.url)
         }
@@ -2035,6 +2042,7 @@ final class EmbeddedBrowserSession {
     private func updateSelection(to id: UUID, notifyWorkspace: Bool = true) {
         let previous = selectedTabID
         if let previous, previous != id {
+            entries[previous]?.delegate.filePicker.cancel()
             entries[previous]?.phoneActivation = .init()
             entries[previous]?.tab.phonePasskey?.cancel()
         }
@@ -2322,6 +2330,7 @@ final class EmbeddedBrowserSession {
         guard let entry = entries[tabID] else { return }
         entry.addressLoad = nil
         entry.pendingCacheAdmission = nil
+        entry.delegate.filePicker.cancel()
         entry.delegate.cancelCacheAdmission()
         revokeResponseCompletion(entry)
         removeGroqStatus(entry)
@@ -3747,7 +3756,10 @@ final class EmbeddedBrowserSession {
         try wakeTabIfNeeded(id)
         let entry = try entry(id)
         guard !entry.isModelOwned else { throw Failure.modelTabPrivate }
-        if entry.presentationHost !== host { entry.pageFit.cancelMeasurement() }
+        if entry.presentationHost !== host {
+            entry.delegate.filePicker.cancel()
+            entry.pageFit.cancelMeasurement()
+        }
         entry.presentationHost = host
         applyMemoryPolicy(to: entry)
         if !entry.toolRenderLeases.isEmpty {
@@ -3782,6 +3794,7 @@ final class EmbeddedBrowserSession {
 
     func detachPresentedTab(_ id: UUID, from host: NSView) {
         guard let entry = entries[id], entry.presentationHost === host else { return }
+        entry.delegate.filePicker.cancel()
         entry.phoneActivation = .init()
         entry.tab.phonePasskey?.cancel()
         if !entry.toolRenderLeases.isEmpty { rememberPresentedFrame(entry, host: host) }
@@ -5101,6 +5114,7 @@ final class EmbeddedBrowserSession {
     }
 
     private func prepareNavigation(_ entry: Entry, replacesDocument: Bool = false, claudeInitialStart: Bool = false) {
+        entry.delegate.filePicker.cancel()
         entry.phoneActivation = .init()
         entry.tab.phonePasskey?.cancel()
         if entry.tab.phoneSignInArmed { cancelPhoneSignIn(entry.tab) }
@@ -5278,6 +5292,19 @@ final class EmbeddedBrowserSession {
     }
 
     fileprivate func owns(_ view: WKWebView, tabID: UUID) -> Bool { entries[tabID]?.view === view }
+
+    // A sheet temporarily removes key status from its parent. Check key
+    // status on presentation, and recheck the owner and document on return.
+    fileprivate func filePickerDocument(view: WKWebView, tabID: UUID) -> UUID? {
+        guard !isShutdown, selectedTabID == tabID, let entry = entries[tabID], entry.view === view,
+              entry.isHumanPresented, entry.ordinaryBrowsing, entry.tab.phonePasskey == nil,
+              entry.toolPopupContext == nil, entry.automatedNavigation == nil,
+              entry.recoveryCommittedGeneration == entry.tab.documentGeneration,
+              let url = view.url, EmbeddedBrowserURLPolicy.acceptsExternalWebURL(url),
+              view.window?.isVisible == true, !view.isHiddenOrHasHiddenAncestor,
+              (entry.presentationHost as? EmbeddedBrowserPageContainer)?.interactionBlocked != true else { return nil }
+        return entry.humanCommittedDocumentID
+    }
 
     /// Only interactive human tabs (not inference tabs, background browser-tool tabs,
     /// tool-leased tabs, tool-touched documents, or dedicated sign-in tabs) may download.
@@ -5801,6 +5828,7 @@ final class EmbeddedBrowserSession {
 
     fileprivate func terminated(_ view: WKWebView, tabID: UUID) {
         guard let entry = entries[tabID], entry.view === view else { return }
+        entry.delegate.filePicker.cancel()
         entry.tab.phonePasskey?.cancel()
         entry.discardDocumentFit()
         revokeResponseCompletion(entry)
@@ -6260,9 +6288,15 @@ private final class EmbeddedBrowserDelegate: NSObject, WKNavigationDelegate, WKU
     private weak var session: EmbeddedBrowserSession?
     private let tabID: UUID
     private var cacheAdmission: (id: UUID, task: Task<Void, Never>)?
+    let filePicker = BrowserFilePicker()
 
     init(session: EmbeddedBrowserSession, tabID: UUID) { self.session = session; self.tabID = tabID }
-    func invalidate() { cancelCacheAdmission(); session = nil }
+
+    func invalidate() {
+        cancelCacheAdmission()
+        session = nil
+        filePicker.cancel()
+    }
 
     func cancelCacheAdmission() {
         cacheAdmission?.task.cancel()
@@ -6489,8 +6523,19 @@ private final class EmbeddedBrowserDelegate: NSObject, WKNavigationDelegate, WKU
 
     func webView(_ webView: WKWebView, runOpenPanelWith parameters: WKOpenPanelParameters,
                  initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping @MainActor @Sendable ([URL]?) -> Void) {
-        deny("This browser does not open native file pickers. No file was shared through this dialog.", view: webView)
-        completionHandler(nil)
+        let site = frame.securityOrigin
+        guard let session, frame.webView === webView, let window = webView.window,
+              let document = session.filePickerDocument(view: webView, tabID: tabID),
+              let origin = BrowserFilePicker.origin(scheme: site.protocol, host: site.host, port: site.port) else {
+            completionHandler(nil)
+            return
+        }
+        filePicker.choose(in: window, origin: origin, multiple: parameters.allowsMultipleSelection,
+                          directories: parameters.allowsDirectories, present: session.presentFilePicker,
+                          stillCurrent: { [weak self, weak webView, weak window] in
+            guard let self, let webView, let window, webView.window === window else { return false }
+            return self.session?.filePickerDocument(view: webView, tabID: self.tabID) == document
+        }, reply: completionHandler)
     }
 
     func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String,

@@ -2224,7 +2224,7 @@ final class EmbeddedBrowserPageContainer: NSView {
     private weak var session: EmbeddedBrowserSession?
     private var mountedTabID: UUID?
     private weak var mountedWebView: WKWebView?
-    private var interactionBlocked = false
+    private(set) var interactionBlocked = false
     private var suppressesAutoFocus = false
     private var leadingClipOverflow: CGFloat = 0
     private var pinnedLeadingRailWidth: CGFloat?
