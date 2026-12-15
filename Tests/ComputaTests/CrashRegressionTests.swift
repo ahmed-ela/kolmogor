@@ -119,6 +119,23 @@ final class CrashRegressionTests: XCTestCase {
         XCTAssertTrue(UpdatePresentationPolicy.usesMenuDriver(on: .init(majorVersion: 27, minorVersion: 0, patchVersion: 0)))
     }
 
+    func testWebSpellingDefaultsOnAndPreservesExplicitChoices() throws {
+        let key = "WebContinuousSpellCheckingEnabled"
+        let suite = "Computa.Spelling.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        ComputaLaunchMode.applyPlatformWorkarounds(defaults: defaults)
+        XCTAssertEqual(defaults.volatileDomain(forName: UserDefaults.registrationDomain)[key] as? Bool, true)
+        XCTAssertNil(defaults.persistentDomain(forName: suite)?[key])
+
+        for choice in [false, true] {
+            defaults.set(choice, forKey: key)
+            ComputaLaunchMode.applyPlatformWorkarounds(defaults: defaults)
+            XCTAssertEqual(defaults.object(forKey: key) as? Bool, choice)
+        }
+    }
+
     func testPlatformWorkaroundsDisableWebAutomaticCorrectionOnMacOS27Only() {
         let suite27 = "Computa.CrashRegression.macOS27.\(UUID().uuidString)"
         let defaults27 = UserDefaults(suiteName: suite27)!

@@ -24,6 +24,10 @@ enum ComputaLaunchMode: Equatable {
         osVersion: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion,
         defaults: UserDefaults = .standard
     ) {
+        // WebKit reads this at first use. A registered default lets the user's
+        // “Check Spelling While Typing” menu choice win on subsequent launches.
+        defaults.register(defaults: ["WebContinuousSpellCheckingEnabled": true])
+
         // macOS 27 ViewBridge can raise an uncaught NSInternalInconsistencyException in
         // -[NSRemoteView containingWindowWillOrderOnScreen:] when WebKit presents AppKit's
         // floating NSCorrectionPanel. Disabling automatic correction bubbles prevents the
