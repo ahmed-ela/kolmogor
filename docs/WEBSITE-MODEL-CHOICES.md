@@ -33,8 +33,15 @@ The task and Settings pickers hide **Website default** for all providers and hid
 
 Chat power and family are separate evidence dimensions. Native inspection saw power values 1–5 while the associated DOM slider used 0–4. The slider had no direct label; its owning Power menuitem belonged to the exact popup referenced by the expanded Select ChatGPT model button. Family radios appeared in that same popup. The fixed adapter must establish these structural relationships rather than identify an arbitrary slider by position or a numeric value alone. Claude and Gemini effort settings remain outside their family-choice contract; see [Claude's settings](https://support.claude.com/en/articles/8664678-change-the-model-effort-and-thinking-settings) and [Gemini's model and feature availability](https://support.google.com/gemini/answer/16275805?hl=en).
 
-The closed **Select ChatGPT model** button shows the selected power: Instant,
-Medium, High, Extra High or Pro. Opening that picker changes its caption to
+On a fresh page the **Select ChatGPT model** button can initially show a
+family name such as **GPT-6.3 Astra**. During discovery or the first selection,
+that exact caption format permits opening the picker for inspection. The
+associated Power panel must show a current effort. The adapter still verifies
+the checked numbered family and the requested effort independently. A family
+caption alone cannot confirm a selection or authorize sending a message.
+
+The closed button normally shows Instant, Medium, High, Extra High or Pro.
+Opening that picker changes its caption to
 **Thinking effort**, so the open caption cannot establish the power. A read
 starts with a fresh canonical closed label, observes the checked highest plain
 GPT family in the active associated popup, closes its owned popup, and requires

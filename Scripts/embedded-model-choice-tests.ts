@@ -802,6 +802,42 @@ export function defineWebsiteModelChoiceTests(provider: 'chatgpt' | 'gemini' | '
       expect(opus.clicks).toBe(0); expect(f.send.clicks).toBe(0);
     });
 
+    if (provider === 'chatgpt') test('initial Astra caption only opens inspection and cannot prove a family or effort', async () => {
+      for (const action of ['selectModel', 'discoverModels']) {
+        const { f, picker } = setup(false, { versionedHeader: true });
+        picker.primary.text = 'GPT-6.3 Astra';
+        const alias = new Node('DIV', {role:'menuitemradio', 'aria-checked':'true'}, 'Latest');
+        for (const node of picker.familyOptions) node.values['aria-checked'] = 'false';
+        picker.familyOptions.push(alias);
+        const result = await advance(f, action, action === 'selectModel' ? { modelChoice: choice('Extra High') } : {});
+        expect(result.error).toBeUndefined();
+        expect(result.modelEvidence.chatSelection.family.key).toBe('GPT-6.2');
+        expect(result.modelEvidence.chatSelection.power.key).toBe(action === 'selectModel' ? 'extra-high' : 'medium');
+        expect(alias.clicks).toBe(0);
+        expect(picker.familyOptions[0].clicks).toBe(1);
+        if (action === 'selectModel') {
+          picker.primary.text = 'GPT-6.3 Astra';
+          const clicks = picker.trigger.clicks;
+          expect((await f.run('verifyModel', { expectedModelChoice: choice('Extra High') })).error).toBeDefined();
+          expect(picker.trigger.clicks).toBe(clicks);
+        }
+        expect(f.composer.textContent).toBe('');
+      }
+    });
+
+    if (provider === 'chatgpt') test('initial Astra caption requires a live Power panel and an exact version', async () => {
+      for (const label of ['GPT-6.3 Astra', 'GPT-6.03 Astra', 'GPT-6.3 Astra Work', 'GPT-6.3 Astra Pro']) {
+        const { f, picker } = setup();
+        picker.showFamily(); picker.close(); picker.primary.text = label;
+        const result = await advance(f, 'selectModel', { modelChoice: choice('Extra High') });
+        expect(result.error).toBe('model_unverified');
+        if (label !== 'GPT-6.3 Astra') expect(picker.trigger.clicks).toBe(0);
+        expect(picker.slider.events).toHaveLength(0);
+        expect(picker.familyOptions.every(node => !node.clicks)).toBe(true);
+        expect(f.composer.textContent).toBe('');
+      }
+    });
+
     if (provider === 'chatgpt') test('a versioned caption is checked against the independently observed family and power', async () => {
       const { f, picker } = setup(false, { versionedHeader: true });
       const result = await advance(f, 'selectModel', { modelChoice: choice('Medium') });

@@ -1485,7 +1485,19 @@ async function websiteChatObserveSelection(request, expected, freshGuard = null,
       headerReadiness.outcome = 'recognized';
       readStage = 'initial_header_hydrated';
     }
-    if (!initial.closedPresentation || !initial.headerPower && !initial.headerPresentation) return failure('model_unverified');
+    // A fresh Chat page may show a family instead of the current effort.
+    // This caption only allows inspection. Require an associated Power
+    // panel below, then independently verify both effort and checked family.
+    const label = initial.trigger?.innerText;
+    const familyOnly = mutable && context?.scope === 'post_selection'
+      && (request.action === 'selectModel' && globalThis.__computaModelSelection === attempt
+        || request.action === 'discoverModels' && globalThis.__computaModelDiscovery === attempt)
+      && !globalThis.__computaChatPresetPin && !primaryOpened && !secondaryOpened && !closeAttempted && !observedProof
+      && attempt?.started === true && attempt.completed === false && attempt.powerEvents === 0 && attempt.familyClicked === false
+      && typeof label === 'string' && label.length <= 128 && label.endsWith(' Astra')
+      && websiteChatFamilyVersion(label.slice(0, -6)) !== null && freshGuard() === true;
+    if (!initial.closedPresentation || !initial.headerPower && !initial.headerPresentation && !familyOnly)
+      return failure('model_unverified');
     const genericHeader = !initial.headerPower;
     const headerIndex = initial.headerPower ? websiteChatPowers.findIndex(power => power.key === initial.headerPower.key) : null;
     const expectedIndex = expected ? websiteChatPowers.findIndex(power => 'chat/latest/' + power.key === expected.key) : null;
