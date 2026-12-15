@@ -31,9 +31,14 @@ On relaunch, each window remembers whether its browser was expanded or split.
 Leaving expanded mode returns to that window’s previous layout.
 
 Press **⌘T** to open a browser tab in the current window, with its address selected.
-An expanded browser stays expanded. From chat, the browser opens alongside it. The panes start evenly split;
-opening further tabs keeps your divider position. Narrow windows stack the chat above the page. Type a URL or a
-Google search and press **Return**. **⇧⌘N** opens an agent composer in the current
+An expanded browser stays expanded. In a wide window, the browser opens next to chat
+with an even split. Opening more tabs keeps the divider in place. Below 961 points,
+the page gets the full height and the chat sidebar shrinks to its icon rail. Widen the window
+to restore the split. If you used **Expand browser**, the page stays expanded at any width.
+Choose a chat to give it the window, or use **⌘⇧B** to switch between chat and the page
+in a narrow window. Your tabs and unsent draft stay open.
+
+Type a URL or a Google search and press **Return**. **⇧⌘N** opens an agent composer in the current
 window. **⌘N** opens a new window with the cursor in its agent composer. An agent
 gets a sidebar tab when you send its first message.
 

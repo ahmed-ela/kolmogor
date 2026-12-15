@@ -568,6 +568,51 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
     }
 
     @MainActor
+    func testCompactPaneSwitchesKeepThePageAndRespectExplicitExpansion() throws {
+        let session = EmbeddedBrowserSession(persistent: false)
+        defer { session.shutdown() }
+        let task = AgentTask(title: "Chat", summary: "", status: .draft, workspace: "", model: "local")
+        let state = AppState(tasks: [task], preferences: isolatedTestPreferences(), browserSession: session)
+        state.selectTask(task.id)
+        let page = try session.createTab()
+        let tabs = state.workspaceTabs
+        state.isTaskSidebarCollapsed = false
+        state.isBrowserPresented = true
+        tabs.usesCompactPanes = true
+        XCTAssertTrue(WebUISnapshot(state: state).isBrowserExpanded)
+        XCTAssertTrue(state.isTaskSidebarCollapsed)
+        state.isTaskSidebarCollapsed = false
+        XCTAssertNil(tabs.expandedBrowserRailCollapsed)
+        XCTAssertFalse(state.isTaskSidebarCollapsed)
+        tabs.usesCompactPanes = false
+        XCTAssertFalse(tabs.isBrowserExpanded)
+        XCTAssertTrue(state.shouldPresentBrowserPane)
+
+        tabs.usesCompactPanes = true
+        state.selectSidebarChat(task.id)
+        XCTAssertFalse(state.shouldPresentBrowserPane)
+        XCTAssertEqual(state.selectedTaskID, task.id)
+        state.toggleWorkspaceBrowser()
+        XCTAssertTrue(tabs.isBrowserExpanded)
+        state.toggleBrowserExpansion()
+        XCTAssertFalse(state.shouldPresentBrowserPane)
+        state.toggleBrowserExpansion()
+        tabs.usesCompactPanes = false
+        XCTAssertTrue(tabs.isBrowserExpanded, "An explicit expansion must survive widening")
+        tabs.usesCompactPanes = true
+        let draft = state.presentNewAgent()
+        state.composerText = "Keep this draft"
+        XCTAssertFalse(state.shouldPresentBrowserPane)
+        state.toggleAgentPane()
+        XCTAssertTrue(tabs.isBrowserExpanded)
+        state.toggleAgentPane()
+        XCTAssertFalse(state.shouldPresentBrowserPane)
+        XCTAssertEqual(tabs.presentedTaskID, draft.id)
+        XCTAssertEqual(state.composerText, "Keep this draft")
+        XCTAssertEqual(state.displayedBrowserTab?.id, page)
+    }
+
+    @MainActor
     func testBrowserExpansionSwitchesPagesWithoutReplacingTheChatSelection() throws {
         let session = EmbeddedBrowserSession(persistent: false)
         defer { session.shutdown() }
@@ -5105,14 +5150,22 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
         let chat = try XCTUnwrap(nativeViews(in: host).compactMap { $0 as? WKWebView }.first {
             $0.configuration.urlSchemeHandler(forURLScheme: WebUIResourceLocator.scheme) != nil
         })
+        for _ in 0..<10 where chat.bounds.width > SidebarRailGeometry.agents.width + 1 { await settleLayout(host) }
         let a = chat.convert(chat.bounds, to: host), b = page.convert(page.bounds, to: host)
         XCTAssertTrue(chat.window === w)
         XCTAssertTrue(page.window === w, "The outgoing split item must not steal the newly selected page")
-        XCTAssertEqual(a.height, 380, accuracy: 30)
-        XCTAssertGreaterThan(b.height, 260)
-        XCTAssertLessThanOrEqual(a.intersection(b).height, 1)
+        XCTAssertTrue(other.isBrowserExpanded)
+        XCTAssertFalse(primary.isBrowserExpanded)
+        XCTAssertNil(other.expandedBrowserRailCollapsed)
+        XCTAssertNil(other.requestedBalancedSplit)
+        XCTAssertEqual(a.width, SidebarRailGeometry.agents.width, accuracy: 1)
+        XCTAssertGreaterThan(b.height, host.bounds.height * 0.85)
+        XCTAssertLessThanOrEqual(a.maxX, b.minX + 1)
         XCTAssertEqual(other.presentedTaskID, draft.id)
         XCTAssertEqual(other.visibleOrder.count, 3)
+        w.setContentSize(.init(width: 1100, height: 760))
+        await settleLayout(host)
+        XCTAssertFalse(other.isBrowserExpanded)
         state.workspaceWindows.withWindow(other) { state.toggleBrowserExpansion() }
         await settleLayout(host)
         for width in [720, 1100] {
@@ -5163,19 +5216,28 @@ final class EmbeddedBrowserPaneStateTests: XCTestCase {
             t.value = 'unsent tiling fixture'; t.dispatchEvent(new Event('input', {bubbles:true})); return true })()
             """)
         XCTAssertTrue(ready)
-        for width in [720, 504, 1280] {
+        let fullHeight = page.bounds.height
+        XCTAssertGreaterThan(fullHeight, host.bounds.height * 0.85)
+        for width in [960, 656, 480, 961, 1280] {
             w.setContentSize(.init(width: CGFloat(width), height: 760))
             await settleLayout(host)
+            if width < 961 {
+                for _ in 0..<10 where chat.bounds.width > SidebarRailGeometry.agents.width + 1 { await settleLayout(host) }
+            }
             let a = chat.convert(chat.bounds, to: host), b = page.convert(page.bounds, to: host)
             XCTAssertTrue(chat.window === w && page.window === w)
             XCTAssertTrue(session.webView(for: id) === page)
-            XCTAssertGreaterThan(min(a.height, b.height), 100)
-            if width < 960 {
-                XCTAssertEqual(a.width, CGFloat(width), accuracy: 1)
+            XCTAssertEqual(b.height, fullHeight, accuracy: 1, "The browser should keep its height at width \(width)")
+            XCTAssertLessThanOrEqual(a.maxX, b.minX + 1)
+            XCTAssertTrue(state.workspaceTabs.browserSidePaneOpen)
+            XCTAssertNil(state.workspaceTabs.expandedBrowserRailCollapsed, "Tiling must not persist an explicit expansion")
+            if width < 961 {
+                XCTAssertTrue(state.workspaceTabs.isBrowserExpanded)
+                XCTAssertEqual(a.width, SidebarRailGeometry.agents.width, accuracy: 1)
                 XCTAssertGreaterThan(b.width, CGFloat(width) * 0.8)
-                XCTAssertLessThanOrEqual(a.intersection(b).height, 1)
             } else {
-                XCTAssertLessThanOrEqual(a.maxX, b.minX + 1)
+                XCTAssertFalse(state.workspaceTabs.isBrowserExpanded)
+                XCTAssertGreaterThan(a.width, 450)
                 XCTAssertGreaterThan(b.width, 350)
             }
             XCTAssertEqual(state.workspaceTabs.presentedTaskID, draft.id)

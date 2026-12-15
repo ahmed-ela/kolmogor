@@ -240,7 +240,8 @@ final class AppState {
         get { workspaceTabs.effectiveSidebarCollapsed }
         set {
             if workspaceTabs.isBrowserExpanded {
-                workspaceTabs.expandedBrowserRailCollapsed = newValue
+                if workspaceTabs.expandedBrowserRailCollapsed != nil { workspaceTabs.expandedBrowserRailCollapsed = newValue }
+                else { workspaceTabs.compactBrowserRailCollapsed = newValue }
                 return
             }
             workspaceTabs.isSidebarCollapsed = newValue
@@ -1726,7 +1727,8 @@ final class AppState {
     }
 
     func updateSelectedConversation(_ id: AgentTask.ID?, acknowledging: Bool) {
-        workspaceTabs.expandedBrowserRailCollapsed = nil
+        if acknowledging { revealChatPane() }
+        else { workspaceTabs.expandedBrowserRailCollapsed = nil }
         workspaceTabs.showsNewAgent = false
         savedChatSelection = nil
         taskSelectionRevision &+= 1
@@ -1896,7 +1898,7 @@ final class AppState {
 
     @discardableResult
     func presentNewAgent() -> AgentTask {
-        workspaceTabs.expandedBrowserRailCollapsed = nil
+        revealChatPane()
         let draft = workspaceTabs.newAgentDraft ?? .init(task: AgentTask(
             title: "Untitled task", summary: "A new local task", status: .draft,
             workspace: "No workspace selected", model: defaultModel, thinkingEffort: defaultThinkingEffort
