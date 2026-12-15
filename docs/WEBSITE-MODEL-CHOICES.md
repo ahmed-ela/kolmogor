@@ -35,10 +35,12 @@ Chat power and family are separate evidence dimensions. Native inspection saw po
 
 On a fresh page the **Select ChatGPT model** button can initially show a
 family name such as **GPT-6.3 Astra**. During discovery or the first selection,
-that exact caption format permits opening the picker for inspection. The
-associated Power panel must show a current effort. The adapter still verifies
-the checked numbered family and the requested effort independently. A family
-caption alone cannot confirm a selection or authorize sending a message.
+that exact caption format permits opening the picker for inspection. If it
+opens directly to a model list with no checked radio and no Power control,
+the adapter can choose the highest eligible numbered GPT family once. It
+then requires the associated Power panel, sets the requested effort and
+reopens the model list to verify the checked family. A missing slider,
+a different family or an unconfirmed effort stops the request before input.
 
 The closed button normally shows Instant, Medium, High, Extra High or Pro.
 Opening that picker changes its caption to
