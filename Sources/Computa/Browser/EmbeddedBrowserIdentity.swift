@@ -127,3 +127,54 @@ final class EmbeddedBrowserCacheIdentity {
         changes.close()
     }
 }
+
+/// On the affected WebKit build, revalidating subresources in a running page
+/// can leave the next web process with empty JS, CSS and images after a 304.
+/// Keep the network cache in charge of validation. Retire the in-process
+/// copies before subresources start and repair pre-existing disk entries once.
+@MainActor
+final class EmbeddedBrowserRevalidation {
+    private static let engine = EmbeddedBrowserIdentity.Product(bundle: Bundle(for: WKWebView.self))?.build
+    private var repairedHosts: Set<String> = []
+
+    static func applies(to response: HTTPURLResponse, engineBuild: String? = engine) -> Bool {
+        guard engineBuild == "22625.1.22.11.4",
+              response.statusCode == 200, response.mimeType == "text/html",
+              response.value(forHTTPHeaderField: "ETag") != nil || response.value(forHTTPHeaderField: "Last-Modified") != nil,
+              let control = response.value(forHTTPHeaderField: "Cache-Control") else { return false }
+        let directives = Set(control.lowercased().split(separator: ",").map {
+            $0.trimmingCharacters(in: .whitespaces)
+        })
+        guard directives.isDisjoint(with: ["immutable", "no-store"]) else { return false }
+        return directives.contains("no-cache") || directives.contains { directive in
+            let pair = directive.split(separator: "=", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
+            return pair.count == 2 && pair[0] == "max-age" && (pair[1] == "0" || pair[1] == "\"0\"")
+        }
+    }
+
+    func prepare(_ site: BrowserSiteDocument, in store: WKWebsiteDataStore, until deadline: ContinuousClock.Instant) async {
+        guard !Task.isCancelled, ContinuousClock.now < deadline else { return }
+        let repair = !repairedHosts.contains(site.host)
+        let types = repair ? EmbeddedBrowserCacheIdentity.cacheDataTypes : [WKWebsiteDataTypeMemoryCache]
+        // WebKit callbacks have no cancellation API. Bound the policy wait and
+        // never start a removal after stop, replacement, teardown or timeout.
+        let done = EmbeddedModelChangeChannel(ownerToken: site.tabID.uuidString)
+        guard let revision = try? done.currentRevision() else { return }
+        let work = Task { @MainActor in
+            defer { done.signal() }
+            let records = await store.dataRecords(ofTypes: types).filter { site.includesDataGroup($0.displayName) }
+            guard !Task.isCancelled, ContinuousClock.now < deadline else { return }
+            if !records.isEmpty { await store.removeData(ofTypes: types, for: records) }
+            if repair, !Task.isCancelled {
+                if repairedHosts.count >= 512 { repairedHosts.removeAll() }
+                repairedHosts.insert(site.host)
+            }
+        }
+        await withTaskCancellationHandler {
+            defer { work.cancel() }
+            _ = try? await done.wait(after: revision, until: deadline)
+        } onCancel: {
+            work.cancel()
+        }
+    }
+}

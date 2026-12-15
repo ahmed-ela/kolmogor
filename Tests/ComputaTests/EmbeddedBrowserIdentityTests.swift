@@ -4,8 +4,8 @@ import XCTest
 import Network
 @testable import Computa
 
-/// Human web views install a find signal and, for a normal tab, a login
-/// monitor. A WebKit popup can inherit the opener's content controller.
+/// Human web views install a find signal. Normal tabs also get the login
+/// monitor and cookie banner script. Popups may inherit the opener's controller.
 /// Reject any extra scripts; model observers must never leak into these views.
 @MainActor
 func assertHumanBrowserScripts(_ view: WKWebView, opener: WKWebView? = nil,
@@ -14,13 +14,16 @@ func assertHumanBrowserScripts(_ view: WKWebView, opener: WKWebView? = nil,
     let reference = WKUserContentController()
     EmbeddedBrowserFindHighlight.prepare(reference)
     let find = try XCTUnwrap(reference.userScripts.first, file: file, line: line)
-    let loginExpected = opener.map { controller === $0.configuration.userContentController } ?? true
+    let inheritsNormalScripts = opener.map { controller === $0.configuration.userContentController } ?? true
     let scripts = controller.userScripts
-    XCTAssertEqual(scripts.count, loginExpected ? 2 : 1, file: file, line: line)
+    XCTAssertEqual(scripts.count, inheritsNormalScripts ? 3 : 1, file: file, line: line)
+    let banner = BrowserCookieConsentBlocker.scriptSource(optOutHosts: [])
+    XCTAssertEqual(scripts.filter { $0.source == banner && !$0.isForMainFrameOnly &&
+        $0.injectionTime == .atDocumentStart }.count, inheritsNormalScripts ? 1 : 0, file: file, line: line)
     XCTAssertEqual(scripts.filter { $0.source == find.source && !$0.isForMainFrameOnly &&
         $0.injectionTime == .atDocumentStart }.count, 1, file: file, line: line)
     XCTAssertEqual(scripts.filter { $0.source == BrowserLoginControls.loginMonitorScript && $0.isForMainFrameOnly &&
-        $0.injectionTime == .atDocumentEnd }.count, loginExpected ? 1 : 0, file: file, line: line)
+        $0.injectionTime == .atDocumentEnd }.count, inheritsNormalScripts ? 1 : 0, file: file, line: line)
 }
 
 final class EmbeddedBrowserIdentityTests: XCTestCase {
@@ -365,6 +368,145 @@ final class EmbeddedBrowserIdentityTests: XCTestCase {
     }
 
     @MainActor
+    func testRevalidationIsLimitedToAffectedHTMLResponsesAndEngine() throws {
+        let url = try XCTUnwrap(URL(string: "https://example.test/"))
+        func matches(_ control: String, status: Int = 200, mime: String = "text/html", validator: Bool = true,
+                     build: String = "22625.1.22.11.4") throws -> Bool {
+            var headers = ["Cache-Control": control, "Content-Type": mime]
+            if validator { headers["ETag"] = #""example""# }
+            let http = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers))
+            return EmbeddedBrowserRevalidation.applies(to: http, engineBuild: build)
+        }
+        XCTAssertTrue(try matches("public, max-age=0, must-revalidate"))
+        XCTAssertTrue(try matches("No-Cache"))
+        XCTAssertTrue(try matches(#"max-AGE = "0""#))
+        for control in ["private, no-cache, no-store", "public, max-age=31536000, immutable",
+                        "max-age=0, immutable", "s-maxage=0", "max-age=60, must-revalidate", "max-age=0x"] {
+            XCTAssertFalse(try matches(control), control)
+        }
+        XCTAssertFalse(try matches("max-age=0", status: 404))
+        XCTAssertFalse(try matches("no-cache", mime: "image/svg+xml"))
+        XCTAssertFalse(try matches("no-cache", validator: false))
+        XCTAssertFalse(try matches("no-cache", build: "22625.1.22.11.5"))
+    }
+
+    @MainActor
+    func testRevalidatedAssetsSurviveReloadAndNewTab() async throws {
+        try await checkRevalidatedAssets(seedOldCache: false)
+    }
+
+    @MainActor
+    func testRevalidationRepairsAnExistingProfileWithoutIdentityMigration() async throws {
+        try await checkRevalidatedAssets(seedOldCache: true)
+    }
+
+    @MainActor
+    private func checkRevalidatedAssets(seedOldCache: Bool) async throws {
+        let server = try IdentityHTTPFixture()
+        let origin = try await server.start()
+        defer { server.stop() }
+        let url = origin.appendingPathComponent("revalidate/page")
+        let profile = ownedPersistentProfile(), defaults = isolatedTestPreferences()
+        func verify(_ view: WKWebView, previousCount: Int, step: String, seedStorage: Bool) async throws {
+            let deadline = ContinuousClock.now + .seconds(6)
+            while ContinuousClock.now < deadline,
+                  view.isLoading || view.url != url || server.count(path: url.path) == previousCount {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertEqual(server.count(path: url.path), previousCount + 1, "No hidden requests on \(step)")
+            let evidence = try await view.evaluateJavaScript("""
+                [document.body.dataset.ready === "yes", getComputedStyle(document.body).paddingLeft === "42px",
+                 document.images[0]?.naturalWidth === 32, document.cookie.includes('fixture=kept'),
+                 localStorage.getItem("fixture") === "kept"]
+                """)
+            let flags = try XCTUnwrap(evidence as? [Bool])
+            XCTAssertEqual(Array(flags.prefix(3)), [true, true, true], "Script, style and image after \(step)")
+            if seedStorage {
+                _ = try await view.evaluateJavaScript("document.cookie='fixture=kept; path=/'; localStorage.setItem('fixture','kept'); true")
+            } else {
+                XCTAssertEqual(Array(flags.suffix(2)), [true, true], "Cookies and local storage after \(step)")
+            }
+        }
+        if seedOldCache {
+            // Reproduce a previous version's cache with a real, unmodified WKWebView.
+            // Keep the UA identical so the global identity migration cannot mask a failure.
+            defaults.set(EmbeddedBrowserIdentity.currentCacheIdentity, forKey: EmbeddedBrowserCacheIdentity.defaultsKey(profileID: profile))
+            let config = WKWebViewConfiguration()
+            config.websiteDataStore = WKWebsiteDataStore(forIdentifier: profile)
+            config.applicationNameForUserAgent = EmbeddedBrowserIdentity.currentApplicationName
+            let seed = WKWebView(frame: .zero, configuration: config)
+            seed.load(URLRequest(url: url))
+            try await verify(seed, previousCount: 0, step: "seed", seedStorage: true)
+            for count in 1...3 {
+                seed.reload()
+                try await verify(seed, previousCount: count, step: "seed reload", seedStorage: false)
+            }
+            XCTAssertGreaterThan(server.conditionalCount, 0)
+            // The network process writes asynchronously. Require a disk entry
+            // before testing migration of a previous session's on-disk state.
+            let deadline = ContinuousClock.now + .seconds(6)
+            var persisted = false
+            repeat {
+                try await Task.sleep(for: .milliseconds(75))
+                let records = await config.websiteDataStore.dataRecords(ofTypes: [WKWebsiteDataTypeDiskCache])
+                persisted = records.contains { $0.displayName == url.host }
+            } while !persisted && ContinuousClock.now < deadline
+            XCTAssertTrue(persisted)
+        }
+        let session = try makePersistentBrowserTestSession(profileID: profile, defaults: defaults)
+        defer { session.shutdown() }
+        var tab = try session.createTab()
+        let initialConditionals = server.conditionalCount
+        for step in ["initial", "reload", "revisit", "reload", "new", "reload", "new"] {
+            let previousCount = server.count(path: url.path)
+            switch step {
+            case "new": tab = try session.createTab(url: url)
+            case "reload": session.reload(tabID: tab)
+            default: try session.navigate(tabID: tab, to: url)
+            }
+            let view = try XCTUnwrap(session.webView(for: tab))
+            try await verify(view, previousCount: previousCount, step: step, seedStorage: step == "initial" && !seedOldCache)
+        }
+        XCTAssertGreaterThan(server.conditionalCount, initialConditionals, "Exercise real conditional requests")
+    }
+
+    @MainActor
+    func testRevalidationKeepsOtherSitesAndReusesFreshDiskEntries() async throws {
+        let server = try IdentityHTTPFixture()
+        let origin = try await server.start()
+        defer { server.stop() }
+        let session = try makePersistentBrowserTestSession(profileID: ownedPersistentProfile(), defaults: isolatedTestPreferences())
+        defer { session.shutdown() }
+        var other = try XCTUnwrap(URLComponents(url: origin, resolvingAgainstBaseURL: false))
+        other.host = "localhost"
+        let unrelated = try XCTUnwrap(other.url).appendingPathComponent("unrelated")
+        let sameSite = origin.appendingPathComponent("still-fresh")
+        let page = origin.appendingPathComponent("revalidate/page")
+        func loadFresh(_ url: URL) async throws {
+            let id = try session.createTab(url: url)
+            let evidence = try await fixtureEvidence(XCTUnwrap(session.webView(for: id)), url: url)
+            XCTAssertEqual(evidence["count"] as? Int, 1)
+            XCTAssertEqual(server.count(path: url.path), 1, "Unexpected eviction of \(url.path)")
+        }
+        func openPage() async throws {
+            let id = try session.createTab(url: page)
+            let view = try XCTUnwrap(session.webView(for: id))
+            let deadline = ContinuousClock.now + .seconds(6)
+            while ContinuousClock.now < deadline, view.isLoading || view.url != page {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertEqual(view.url, page)
+            XCTAssertFalse(view.isLoading)
+        }
+        try await loadFresh(unrelated)
+        try await openPage()
+        try await loadFresh(sameSite)
+        try await openPage()
+        try await loadFresh(unrelated)
+        try await loadFresh(sameSite)
+    }
+
+    @MainActor
     private func fixtureEvidence(_ view: WKWebView, url: URL) async throws -> [String: Any] {
         let deadline = ContinuousClock.now + .seconds(10)
         while ContinuousClock.now < deadline {
@@ -416,6 +558,8 @@ private final class IdentityHTTPFixture: @unchecked Sendable {
     private let lock = NSLock()
     private var sockets: [NWConnection] = []
     private var counts: [String: Int] = [:]
+    private var conditionalAssets = 0
+    var conditionalCount: Int { lock.lock(); defer { lock.unlock() }; return conditionalAssets }
     private var recordedMethods: [String] = []
     var methods: [String] { lock.lock(); defer { lock.unlock() }; return recordedMethods }
     func count(path: String) -> Int { lock.lock(); defer { lock.unlock() }; return counts[path, default: 0] }
@@ -450,6 +594,30 @@ private final class IdentityHTTPFixture: @unchecked Sendable {
             let count = self.counts[path, default: 0]
             self.recordedMethods.append(parts.first ?? "")
             self.lock.unlock()
+            if path.hasPrefix("/revalidate/") {
+                let (mime, text): (String, String)
+                switch path {
+                case "/revalidate/page":
+                    (mime, text) = ("text/html", """
+                        <!doctype html><link rel="stylesheet" href="style.css">
+                        <script type="module" src="app.js"></script><body><img src="logo.svg"></body>
+                        """)
+                case "/revalidate/style.css": (mime, text) = ("text/css", "body { padding-left: 42px; }")
+                case "/revalidate/app.js": (mime, text) = ("text/javascript", "document.body.dataset.ready = 'yes'")
+                default: (mime, text) = ("image/svg+xml", #"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><circle r="12"/></svg>"#)
+                }
+                let etag = "W/\"\(path)\""
+                let unchanged = header("if-none-match") == etag
+                if unchanged && path != "/revalidate/page" {
+                    self.lock.lock(); self.conditionalAssets += 1; self.lock.unlock()
+                }
+                let status = unchanged ? "304 Not Modified" : "200 OK"
+                let cache = "Cache-Control: public, max-age=0, must-revalidate\r\nETag: \(etag)\r\n"
+                var output = Data("HTTP/1.1 \(status)\r\n\(cache)Content-Type: \(mime)\r\nContent-Length: \(text.utf8.count)\r\nConnection: close\r\n\r\n".utf8)
+                if !unchanged { output.append(Data(text.utf8)) }
+                connection.send(content: output, completion: .contentProcessed { _ in connection.cancel() })
+                return
+            }
             let value: [String: Any] = ["count": count, "path": path, "ua": header("user-agent"), "cookie": header("cookie")]
             let json = String(decoding: try! JSONSerialization.data(withJSONObject: value, options: [.sortedKeys]), as: UTF8.self)
                 .replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;")
