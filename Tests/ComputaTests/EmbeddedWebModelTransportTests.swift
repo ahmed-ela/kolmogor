@@ -12956,11 +12956,17 @@ final class EmbeddedWebModelTransportTests: XCTestCase {
     }
 
     func testChatGPTExtraHighTwoTurnsWithFullPriorHistoryAcrossStandbyReplacement() async throws {
-        let page = Self.chatComposerMarkerPage.replacingOccurrences(
-            of: "textContent = open ? 'Thinking effort'",
-            with: "textContent = !window.fixtureModelTriggerClicks ? 'GPT-6.3 Astra' : open ? 'Thinking effort'"
-        )
-        XCTAssertNotEqual(page, Self.chatComposerMarkerPage)
+        // The first opening has unchecked model radios and no Power panel.
+        // Picking the plain family exposes the normal effort picker.
+        let page = Self.chatComposerMarkerPage
+            .replacingOccurrences(of: "textContent = open ? 'Thinking effort'",
+                                  with: "textContent = !window.fixtureModelSelectionClicks ? 'GPT-6.3 Astra' : open ? 'Thinking effort'")
+            .replacingOccurrences(of: "window.fixtureModelRememberedView = 'power'; window.fixtureModelOpenViews",
+                                  with: "window.fixtureModelRememberedView = 'family'; window.fixtureModelOpenViews")
+            .replacingOccurrences(of: "window.fixtureModelSelectionClicks++;",
+                                  with: "window.fixtureModelSelectionClicks++; window.fixtureShowPowerView();")
+            .replacingOccurrences(of: "window.fixtureModelSelect('GPT-5.6 Sol');",
+                                  with: "window.fixtureModelSelect('GPT-6.3 Astra');")
         let fixture = try Fixture(page: page, isolatedInference: true)
         defer { fixture.shutdown() }
         let choice = WebsiteModelChoice(provider: "chatgpt", key: "chat/latest/extra-high", label: "Extra High")
@@ -12986,6 +12992,10 @@ final class EmbeddedWebModelTransportTests: XCTestCase {
             let issues = await server.fixtureFinish(taskID: label)
             XCTAssertTrue(issues.isEmpty)
             let view = try XCTUnwrap(fixture.isolatedViews.last)
+            let selections = try await evaluate(view, "return window.fixtureModelSelectionClicks;") as? Int
+            XCTAssertEqual(selections, 1)
+            let opened = try await evaluate(view, "return window.fixtureModelOpenViews;") as? [String]
+            XCTAssertEqual(opened?.prefix(2).map { $0 }, ["family", "power"])
             let prompts = try await evaluate(view, "return window.fixturePrompts;") as? [String]
             XCTAssertEqual(prompts?.count, 1)
             let sent = try XCTUnwrap(prompts?.first)

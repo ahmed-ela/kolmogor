@@ -1504,9 +1504,32 @@ async function websiteChatObserveSelection(request, expected, freshGuard = null,
     if (expectedIndex !== null && (expectedIndex < 0 || expectedIndex > 4)) return failure('model_unverified');
     if (!mutable && headerIndex !== null && expectedIndex !== null && headerIndex !== expectedIndex) return failure('model_mismatch');
     if (!mutable && expectedIndex !== null) headerExpected = websiteChatPowers[expectedIndex];
+    const selectNewestFamily = familyState => {
+      const candidates = familyState.familyControls.filter(control => control.choice?.key === familyState.newest.key);
+      if (candidates.length !== 1 || attempt.familyClicked || !familyState.enabled(trigger)) throw failure('model_unverified');
+      attempt.familyClicked = true;
+      attempt.selectionTrigger = trigger;
+      candidates[0].node.click();
+    };
     let powerState = await openPicker();
-    // The generic label authorizes inspection only, never a requested/default
-    // power. A remembered Family panel without fresh Power remains unverified.
+    // When Astra is the initial model the associated menu can start on
+    // an unchecked list of families. Pick the same eligible numbered row
+    // as the Power-first flow, once. Never click an access or Latest row.
+    if (familyOnly && powerState.mode === 'family' && trigger.innerText === label
+      && powerState.newest && powerState.familyControls.every(({ node }) => node.getAttribute('aria-checked') === 'false')
+      && !powerState.semanticSlider && !powerState.secondary && Date.now() < until && freshGuard() === true) {
+      verifiedFamily = powerState.newest.key;
+      selectNewestFamily(powerState);
+      powerState = await wait(() => {
+        const current = websiteChatPickerState();
+        return current.mode === 'power' || current.powerUnavailable || pickerClosed(current);
+      });
+      if (pickerClosed(powerState)) {
+        acknowledgeFamilyClose(powerState);
+        powerState = await openPicker();
+      }
+    }
+    // A remembered Family panel without fresh Power remains unverified.
     if (genericHeader && powerState.mode !== 'power') return failure('model_unverified');
     const startingPower = headerIndex ?? powerState.powerIndex;
     const desiredPower = expectedIndex ?? startingPower;
@@ -1523,11 +1546,7 @@ async function websiteChatObserveSelection(request, expected, freshGuard = null,
     let familyState = await familyView();
     if (!familyState.newest) return failure('model_unverified');
     if (mutable && familyState.checkedFamily?.key !== familyState.newest.key) {
-      const candidates = familyState.familyControls.filter(control => control.choice?.key === familyState.newest.key);
-      if (candidates.length !== 1 || attempt.familyClicked || !familyState.enabled(trigger)) return failure('model_unverified');
-      attempt.familyClicked = true;
-      attempt.selectionTrigger = trigger;
-      candidates[0].node.click();
+      selectNewestFamily(familyState);
       await wait(() => {
         const now = websiteChatPickerState();
         return now.mode !== 'family' || now.checkedFamily?.key === now.newest?.key;
@@ -1538,7 +1557,8 @@ async function websiteChatObserveSelection(request, expected, freshGuard = null,
       if (familyState.semanticSlider && familyState.semanticSlider.getAttribute('aria-valuenow') !== String(desiredPower))
         return failure('model_mismatch');
     }
-    if (!familyState.checkedFamily || familyState.checkedFamily.key !== familyState.newest.key) return failure('model_mismatch');
+    if (!familyState.checkedFamily || familyState.checkedFamily.key !== familyState.newest.key
+      || verifiedFamily && familyState.checkedFamily.key !== verifiedFamily) return failure('model_mismatch');
     const family = familyState.checkedFamily, offered = familyState.offered;
     verifiedFamily = family.key;
     const portalPath = websiteChatPopupPath(familyState.topMenu);

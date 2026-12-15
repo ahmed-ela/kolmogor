@@ -838,6 +838,61 @@ export function defineWebsiteModelChoiceTests(provider: 'chatgpt' | 'gemini' | '
       }
     });
 
+    if (provider === 'chatgpt') {
+      const familyFirst = (stayOpen: boolean) => {
+        const { f, picker } = setup(false, { versionedHeader: true, parentReturnAfterSelection: stayOpen });
+        const alias = new Node('DIV', {role:'menuitemradio','aria-checked':'false'}, 'Latest');
+        for (const node of picker.familyOptions) node.values['aria-checked'] = 'false';
+        picker.familyOptions.push(alias);
+        const open = picker.trigger.onClick;
+        picker.trigger.onClick = () => {
+          if (!picker.familyOptions[0].clicks) {
+            picker.showFamily();
+            picker.powerView.values.hidden = '';
+            picker.primary.text = 'GPT-6.3 Astra';
+          } else open();
+        };
+        picker.primary.text = 'GPT-6.3 Astra';
+        const select = picker.familyOptions[0].onClick;
+        picker.familyOptions[0].onClick = () => {
+          delete picker.powerView.values.hidden;
+          select();
+          if (!stayOpen) { picker.showPower(); picker.close(); }
+        };
+        return { f, picker, alias };
+      };
+      test('family first picker selects one plain model then proves effort and family again', async () => {
+        for (const stayOpen of [true, false]) for (const action of ['selectModel', 'discoverModels']) {
+          const { f, picker, alias } = familyFirst(stayOpen);
+          const result = await advance(f, action, action === 'selectModel' ? { modelChoice: choice('Extra High') } : {});
+          expect(result.error).toBeUndefined();
+          expect(result.modelEvidence.chatSelection.family.key).toBe('GPT-6.2');
+          expect(result.modelEvidence.chatSelection.power.key).toBe(action === 'selectModel' ? 'extra-high' : 'medium');
+          expect(picker.familyOptions[0].clicks).toBe(1);
+          expect(alias.clicks).toBe(0);
+          expect(picker.secondary.clicks).toBe(1);
+          expect(f.composer.textContent).toBe('');
+        }
+      });
+      test('family first picker cannot retry a drifted choice or infer power from a family', async () => {
+        for (const change of ['alias', 'drift', 'disabled', 'lostPower', 'unknown']) {
+          const { f, picker, alias } = familyFirst(true);
+          const newest = picker.familyOptions[0];
+          if (change === 'alias') alias.values['aria-checked'] = 'true';
+          if (change === 'disabled') picker.slider.values['aria-disabled'] = 'true';
+          if (change === 'unknown') picker.primary.text = 'Other model';
+          if (change === 'drift') picker.secondary.onClick = () => { picker.selected('GPT-5.5'); picker.showFamily(); };
+          if (change === 'lostPower') newest.onClick = () => { picker.selected('GPT-6.2'); picker.close(); };
+          const result = await advance(f, 'selectModel', { modelChoice: choice('Extra High') });
+          expect(result.error).toBeDefined();
+          expect(result.modelEvidence).toBeUndefined();
+          expect(newest.clicks).toBe(['alias','unknown'].includes(change) ? 0 : 1);
+          expect(picker.familyOptions.slice(1).every(node => !node.clicks)).toBe(true);
+          expect(f.composer.textContent).toBe('');
+        }
+      });
+    }
+
     if (provider === 'chatgpt') test('a versioned caption is checked against the independently observed family and power', async () => {
       const { f, picker } = setup(false, { versionedHeader: true });
       const result = await advance(f, 'selectModel', { modelChoice: choice('Medium') });
