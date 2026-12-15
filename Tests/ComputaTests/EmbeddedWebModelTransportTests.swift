@@ -12956,7 +12956,12 @@ final class EmbeddedWebModelTransportTests: XCTestCase {
     }
 
     func testChatGPTExtraHighTwoTurnsWithFullPriorHistoryAcrossStandbyReplacement() async throws {
-        let fixture = try Fixture(page: Self.chatComposerMarkerPage, isolatedInference: true)
+        let page = Self.chatComposerMarkerPage.replacingOccurrences(
+            of: "textContent = open ? 'Thinking effort'",
+            with: "textContent = !window.fixtureModelTriggerClicks ? 'GPT-6.3 Astra' : open ? 'Thinking effort'"
+        )
+        XCTAssertNotEqual(page, Self.chatComposerMarkerPage)
+        let fixture = try Fixture(page: page, isolatedInference: true)
         defer { fixture.shutdown() }
         let choice = WebsiteModelChoice(provider: "chatgpt", key: "chat/latest/extra-high", label: "Extra High")
         let server = try await makePrecreationFixtureServer()
