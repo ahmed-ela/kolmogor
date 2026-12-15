@@ -4722,6 +4722,11 @@ final class EmbeddedBrowserSession {
         chatGPTInferencePrewarmingEnabled && inferencePrewarmIdentityIsCurrent(warm)
     }
 
+    // A plain root may inherit the Work composer without exposing a mode switch.
+    // Ask the site to open Chat in the private view. This fixed link contains
+    // no prompt and confers no product, model or temporary-session proof.
+    static let chatGPTInferenceEntryURL = URL(string: "https://chatgpt.com/?model=auto&disable_auto_send=1")!
+
     /// Retention alone may use this identity check while adoption is paused.
     /// Every actual claim still requires inferencePrewarmIsCurrent above.
     private func inferencePrewarmIdentityIsCurrent(_ warm: InferencePrewarm) -> Bool {
@@ -4735,7 +4740,8 @@ final class EmbeddedBrowserSession {
               entry.requestMetadataDiagnostic == nil, entry.inspectorDiagnostic == nil, entry.tab.error == nil,
               entry.ownedTemporaryChatGPTRoutes.isEmpty, entry.modelFailedGeneration != entry.tab.documentGeneration else { return false }
         let root = URL(string: "https://chatgpt.com/")!
-        return view.url == root || view.url == nil && entry.pendingConversationURL == root
+        return view.url == root || view.url == Self.chatGPTInferenceEntryURL
+            || view.url == nil && entry.pendingConversationURL == Self.chatGPTInferenceEntryURL
     }
 
     /// An issued load request is not readiness. Only the real root or an
@@ -4747,7 +4753,8 @@ final class EmbeddedBrowserSession {
         guard inferencePrewarmIsCurrent(warm) else { return .identity }
         let root = URL(string: "https://chatgpt.com/")!
         if view.url == root { return nil }
-        if view.url == nil, entry.pendingConversationURL == root, entry.navigation != nil, view.isLoading { return nil }
+        if view.url == nil, entry.pendingConversationURL == Self.chatGPTInferenceEntryURL,
+           entry.navigation != nil, view.isLoading { return nil }
         return view.url == nil ? .blankIdle : .unexpectedRoute
     }
 
@@ -4834,7 +4841,7 @@ final class EmbeddedBrowserSession {
             entry.inferenceCookieSummary = summary
             if let sourceSelection, let cookies = seed.verifiedSourceCookies { sourceSelection(source, cookies) }
             if let requestMetadata { _ = installModelRequestMetadata(requestMetadata, tabID: id) }
-            try navigate(tabID: id, to: URL(string: "https://chatgpt.com/")!)
+            try navigate(tabID: id, to: Self.chatGPTInferenceEntryURL)
             return id
         } catch { closeTab(id); requestMetadata?.revoke(); throw error }
     }

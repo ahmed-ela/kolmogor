@@ -3046,6 +3046,8 @@ final class EmbeddedWebModelTransport: WebModelTransport {
         }
         else if let requestMetadata, provider == .chatgpt, !isDiscovery, !isRecoveryProbe {
             id = try browser.createModelTab(url: provider.startURL(choice: choice), requestMetadata: requestMetadata)
+        } else if provider == .chatgpt, isDiscovery {
+            id = try createTab(EmbeddedBrowserSession.chatGPTInferenceEntryURL)
         } else { id = try createTab(provider.startURL(choice: choice)) }
         guard let view = browser.webView(for: id), let generation = browser.documentGeneration(for: id) else { throw Failure.staleSession }
         let session = Session(provider: provider, tabID: id, view: view, documentGeneration: generation,
@@ -5194,6 +5196,15 @@ final class EmbeddedWebModelTransport: WebModelTransport {
         }
         if try await prepareGrokFreshStart(session) { return try snapshot(session) }
         try rejectWebsiteBlocker(session, action: "inspect", phase: "before")
+        // The site consumes the model link via history.replaceState. WebKit
+        // can finish loading before that, with no adapter observer installed.
+        // Wait only on this exact empty entry within the original start budget.
+        if session.state == "loading", session.provider == .chatgpt, !session.providerAdapterEverDispatched,
+           session.view.url == EmbeddedBrowserSession.chatGPTInferenceEntryURL {
+            guard ContinuousClock.now - session.created < preparationTimeout else { throw preparationFailure(session) }
+            session.initialReadRetry = .now + .milliseconds(250)
+            return try snapshot(session)
+        }
         if session.state == "loading", session.view.isLoading {
             session.initialReadRetry = nil
             guard ContinuousClock.now - session.created < preparationTimeout else { throw preparationFailure(session) }

@@ -1211,7 +1211,7 @@ final class ChatGPTInferenceCookieStoreTests: XCTestCase {
         browser.setChatGPTInferencePrewarmingEnabled(true, admit: {})
         let prepared = await browser.awaitChatGPTInferencePrewarmForTesting()
         let id = try XCTUnwrap(prepared), view = try XCTUnwrap(browser.webView(for: id))
-        let root = URL(string: "https://chatgpt.com/")!
+        let root = EmbeddedBrowserSession.chatGPTInferenceEntryURL
         var crossed = false
         browser.afterChatGPTNavigationGateForTesting = {
             browser.afterChatGPTNavigationGateForTesting = nil
@@ -1433,7 +1433,9 @@ private final class CookieSeedNoNavigationView: WKWebView {
     override var isLoading: Bool { reportedLoading ?? super.isLoading }
     override func load(_ request: URLRequest) -> WKNavigation? {
         loadCount += 1
-        requestedURL = request.url
+        // Represent a settled page unless the test models a pending load.
+        requestedURL = request.url == EmbeddedBrowserSession.chatGPTInferenceEntryURL
+            ? URL(string: "https://chatgpt.com/") : request.url
         onLoad?()
         if usesLocalNavigation {
             // A real local navigation supplies identity without contacting a
