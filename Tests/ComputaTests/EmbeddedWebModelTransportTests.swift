@@ -12921,6 +12921,84 @@ final class EmbeddedWebModelTransportTests: XCTestCase {
         _ = try await call(fixture.transport, "webProviderFinish", ["sessionToken": token])
     }
 
+    func testChatGPTDiscoveryUsesChatEntryWithoutSubmitting() async throws {
+        let fixture = try Fixture(page: Self.modelChoicePage(.chatgpt), isolatedInference: true)
+        defer { fixture.shutdown() }
+        let choices = try await fixture.transport.discoverModels(provider: "chatgpt")
+        XCTAssertTrue(choices.contains { $0.key == "chat/latest/extra-high" })
+        let view = try XCTUnwrap(fixture.isolatedViews.first)
+        XCTAssertEqual(view.initialRequest?.url?.absoluteString, "https://chatgpt.com/?model=auto&disable_auto_send=1")
+        try await assertChoiceLedger(view, insertions: 0, sends: 0, selections: 1)
+        try await assertHumanTabIntact(fixture)
+    }
+
+    func testChatGPTEntryWaitsForSiteToConsumeLinkBeforeActing() async throws {
+        let fixture = try Fixture(page: Self.chatComposerMarkerPage, isolatedInference: true)
+        defer { fixture.shutdown() }
+        fixture.holdChatEntry = true
+        let choice = WebsiteModelChoice(provider: "chatgpt", key: "chat/latest/extra-high", label: "Extra High")
+        let started = try await startChoice(choice, in: fixture)
+        let token = try XCTUnwrap(started["sessionToken"] as? String)
+        let view = try XCTUnwrap(fixture.isolatedViews.first)
+        try await waitForFixture(view)
+        XCTAssertEqual(view.url?.absoluteString, "https://chatgpt.com/?model=auto&disable_auto_send=1")
+        for _ in 0..<2 {
+            let result = try await call(fixture.transport, "webProviderPoll", ["sessionToken": token])
+            XCTAssertEqual(result["state"] as? String, "loading")
+        }
+        try await assertChoiceLedger(view, insertions: 0, sends: 0, selections: 0)
+        _ = try await evaluate(view, "history.replaceState(null, '', '/'); return true;")
+        let ready = try await waitForState("ready", fixture.transport, token: token)
+        try assertChoiceEvidence(ready, choice: choice)
+        try await assertChoiceLedger(view, insertions: 0, sends: 0, selections: 1)
+        _ = try await call(fixture.transport, "webProviderFinish", ["sessionToken": token])
+        try await assertHumanTabIntact(fixture)
+    }
+
+    func testChatGPTExtraHighTwoTurnsWithFullPriorHistoryAcrossStandbyReplacement() async throws {
+        let fixture = try Fixture(page: Self.chatComposerMarkerPage, isolatedInference: true)
+        defer { fixture.shutdown() }
+        let choice = WebsiteModelChoice(provider: "chatgpt", key: "chat/latest/extra-high", label: "Extra High")
+        let server = try await makePrecreationFixtureServer()
+        await server.configureEmbeddedTransport(fixture.transport)
+        let label = "extra-high-standby"
+        var input: [[String: Any]] = [["role": "user", "content": "Remember the words cedar sunrise."]]
+        for index in 0...1 {
+            if index == 1 {
+                fixture.browser.setChatGPTInferencePrewarmingEnabled(true, admit: {})
+                let warm = await fixture.browser.awaitChatGPTInferencePrewarmForTesting()
+                let standby = try XCTUnwrap(fixture.browser.webView(for: XCTUnwrap(warm)))
+                try await waitForFixture(standby)
+                _ = try await evaluate(standby, "document.getElementById('fixture-chat-form').removeAttribute('data-chatgpt-composer');return true;")
+                input.append(["role": "user", "content": "What were the two words?"])
+            }
+            let wire = try JSONSerialization.data(withJSONObject: ["model": choice.modelID, "input": input, "stream": false, "tools": []])
+            let reply = try await server.fixtureInfer(wire, taskID: label, threadID: "same-thread", turnID: "turn-\(index)", preparationID: UUID())
+            let json = try XCTUnwrap(JSONSerialization.jsonObject(with: reply) as? [String: Any])
+            let output = try XCTUnwrap(json["output"] as? [[String: Any]])
+            let body = try XCTUnwrap(output.first?["content"] as? [[String: Any]])
+            XCTAssertEqual(body.first?["text"] as? String, "Fixture reply")
+            let issues = await server.fixtureFinish(taskID: label)
+            XCTAssertTrue(issues.isEmpty)
+            let view = try XCTUnwrap(fixture.isolatedViews.last)
+            let prompts = try await evaluate(view, "return window.fixturePrompts;") as? [String]
+            XCTAssertEqual(prompts?.count, 1)
+            let sent = try XCTUnwrap(prompts?.first)
+            let encoded = try WebsiteRequestFixture.json(in: sent)
+            let parsed = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+            XCTAssertEqual(parsed["input"] as? NSArray, input as NSArray)
+            input += output
+        }
+        XCTAssertEqual(fixture.isolatedViews.count, 3)
+        for view in fixture.isolatedViews {
+            XCTAssertEqual(view.requestLoadCount, 1)
+            XCTAssertEqual(view.initialRequest?.httpMethod, "GET")
+            XCTAssertEqual(view.initialRequest?.url?.absoluteString, "https://chatgpt.com/?model=auto&disable_auto_send=1")
+        }
+        try await assertChoiceLedger(fixture.isolatedViews[1], insertions: 0, sends: 0, selections: 0)
+        try await assertHumanTabIntact(fixture)
+    }
+
     func testChatGPTPrewarmedRootIsConsumedOnceAndStillRequiresFullTransportProof() async throws {
         let fixture = try Fixture(page: Self.modelChoicePage(.chatgpt), isolatedInference: true)
         defer { fixture.shutdown() }
@@ -25620,6 +25698,8 @@ final class EmbeddedWebModelTransportTests: XCTestCase {
     private final class PrewarmFixtureWebView: WKWebView {
         let fixtureHTML: String
         private(set) var requestLoadCount = 0
+        private(set) var initialRequest: URLRequest?
+        var holdChatEntry = false
 
         init(configuration: WKWebViewConfiguration, fixtureHTML: String) {
             self.fixtureHTML = fixtureHTML
@@ -25630,7 +25710,10 @@ final class EmbeddedWebModelTransportTests: XCTestCase {
 
         override func load(_ request: URLRequest) -> WKNavigation? {
             requestLoadCount += 1
-            return super.loadHTMLString(fixtureHTML, baseURL: request.url)
+            if initialRequest == nil { initialRequest = request }
+            let consume = request.url == EmbeddedBrowserSession.chatGPTInferenceEntryURL && !holdChatEntry
+            let url = consume ? URL(string: "https://chatgpt.com/") : request.url
+            return super.loadHTMLString(fixtureHTML, baseURL: url)
         }
     }
 
@@ -25643,6 +25726,7 @@ final class EmbeddedWebModelTransportTests: XCTestCase {
         let humanView: WKWebView
         var createdTabs: [UUID] = []
         var isolatedViews: [PrewarmFixtureWebView] = []
+        var holdChatEntry = false
         var page: String
         var initialURL: URL?
         private(set) var transport: EmbeddedWebModelTransport!
@@ -25672,6 +25756,7 @@ final class EmbeddedWebModelTransportTests: XCTestCase {
             if isolatedInference {
                 browser.setModelViewFactoryForTesting { [unowned self] configuration in
                     let view = PrewarmFixtureWebView(configuration: configuration, fixtureHTML: self.page)
+                    view.holdChatEntry = self.holdChatEntry
                     self.isolatedViews.append(view)
                     return view
                 }
@@ -25693,7 +25778,8 @@ final class EmbeddedWebModelTransportTests: XCTestCase {
                     // page must reveal its actual selected family in the picker.
                     html = EmbeddedWebModelTransportTests.modelChoicePage(.gemini, genericHeader: true, basePage: self.page)
                 } else { html = self.page }
-                view.loadHTMLString(html, baseURL: self.initialURL ?? url)
+                let settled = url == EmbeddedBrowserSession.chatGPTInferenceEntryURL ? URL(string: "https://chatgpt.com/")! : url
+                view.loadHTMLString(html, baseURL: self.initialURL ?? settled)
                 self.createdTabs.append(id)
                 return id
             })
