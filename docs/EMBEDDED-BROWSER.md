@@ -131,9 +131,15 @@ and revokes inspection when a tool takes control of the tab.
   tabs, `EmbeddedBrowserRevalidation` checks the main HTML GET response for a
   validator and immediate revalidation before WebKit loads the subresources.
   On first use per host in a session, it refreshes the matching WebKit site
-  group's HTTP caches. Later loads refresh only the memory cache, so the disk
-  cache can still satisfy conditional requests. The wait is bounded to one
-  second. There is no navigation replay or change to cookies, saved site data
+  group's HTTP caches. Later loads normally refresh only the memory cache.
+  A module worker can also revalidate repeatedly within one page and leave an
+  empty script on disk. An isolated resource timing observer flags a same-origin
+  worker script with a positive transfer size and zero decoded bytes. This is
+  a risk signal, since valid revalidations can report the same sizes. Only a
+  boolean leaves the observer. The next qualifying navigation refreshes the
+  site group's HTTP caches again, allowing for a delayed WebKit disk write.
+  The wait is capped at 1.6 seconds for this repair and one second otherwise.
+  There is no navigation replay or change to cookies, saved site data
   or service worker caches. Run `swift test --filter EmbeddedBrowserIdentityTests`
   when qualifying another WebKit build. The loopback tests run on every engine.
 - `EmbeddedBrowserPane` presents only human tabs from its injected session: tab strip, address field,

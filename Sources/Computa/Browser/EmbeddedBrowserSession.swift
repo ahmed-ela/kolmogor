@@ -1119,6 +1119,7 @@ final class EmbeddedBrowserSession {
         // Only the initial GET of a standalone, read-only resource can be replayed.
         var initialReadOnlyRequest: URL?
         var mainRequestIsGET = false
+        var observeScriptCache = false
         var readOnlyGET: URL?
         var readOnlyResponse: URL?
         var openedPopup = false
@@ -1907,6 +1908,7 @@ final class EmbeddedBrowserSession {
             EmbeddedBrowserFindHighlight.prepare(configuration.userContentController)
         }
         if ownsLoginMonitor {
+            if persistent { revalidation.install(on: configuration.userContentController) }
             if persistent && !suppressHumanCookiePolicy && !usesIsolatedChatGPTProfile && kimiProfileID == nil && PhonePasskey.helper != nil {
                 PhonePasskey.install(on: configuration.userContentController, handler: EmbeddedPhonePasskeyHandler(self))
             }
@@ -2147,6 +2149,7 @@ final class EmbeddedBrowserSession {
         entry.navigationChanges.close()
         cancelModelClocks(entry)
         if entry.ownsLoginMonitor {
+            revalidation.uninstall(from: entry.view.configuration.userContentController)
             entry.view.configuration.userContentController.removeScriptMessageHandler(
                 forName: PhonePasskeyScript.activationHandler, contentWorld: PhonePasskeyScript.activationWorld)
             entry.view.configuration.userContentController.removeScriptMessageHandler(
@@ -5080,6 +5083,7 @@ final class EmbeddedBrowserSession {
               view.configuration.websiteDataStore === websiteDataStore,
               let http = response as? HTTPURLResponse, EmbeddedBrowserRevalidation.applies(to: http),
               let url = http.url, !EmbeddedBrowserURLPolicy.isSignInAddress(url) else { return nil }
+        entry.observeScriptCache = true
         return BrowserSiteDocument(tabID: tabID, documentID: entry.tab.documentID, url: url)
     }
 
@@ -5125,6 +5129,7 @@ final class EmbeddedBrowserSession {
         entry.tab.phoneSignInMessage = nil
         entry.phonePolicy = nil
         entry.successfulResponse = nil
+        entry.observeScriptCache = false
         entry.failedResponse = false
         if !claudeInitialStart {
             entry.addressLoad = nil
@@ -5787,6 +5792,7 @@ final class EmbeddedBrowserSession {
 
     fileprivate func committed(_ view: WKWebView, navigation: WKNavigation?, tabID: UUID) {
         guard let entry = entries[tabID], entry.view === view, entry.navigation === navigation else { return }
+        if entry.observeScriptCache { revalidation.observeScripts(in: view) }
         entry.tab.phonePasskey?.cancel()
         entry.convertedNavigationToDownload = false
         if entry.isModelOwned, navigation != nil {
@@ -6464,8 +6470,7 @@ private final class EmbeddedBrowserDelegate: NSObject, WKNavigationDelegate, WKU
             let id = UUID()
             let task = Task { @MainActor [weak self, weak webView] in
                 guard let self, let webView, !Task.isCancelled else { decisionHandler(.cancel); return }
-                await session.revalidation.prepare(site, in: webView.configuration.websiteDataStore,
-                                                   until: .now + .seconds(1))
+                await session.revalidation.prepare(site, in: webView.configuration.websiteDataStore)
                 guard !Task.isCancelled, self.cacheAdmission?.id == id,
                       session.owns(webView, tabID: self.tabID) else { decisionHandler(.cancel); return }
                 self.cacheAdmission = nil
