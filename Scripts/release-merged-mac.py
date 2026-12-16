@@ -115,6 +115,7 @@ def verify_native_regressions(scratch, offline_phone):
         raise RuntimeError("Missing offline authenticator for the passkey regression tests")
     run("/usr/bin/env", f"KOLMOGOR_TEST_OFFLINE_PHONE={offline_phone.resolve()}", "swift", "test", "--jobs", "4", "--scratch-path", scratch,
         "--filter", "RemoteAgentSyncTests|CrossProviderModelSwitchTests|BrowserPasskeyTests|PhonePasskeyTests|"
+                    "BrowserDownloadsTests|"
                     "CrashRegressionTests.testWebSpellingDefaultsOnAndPreservesExplicitChoices|"
                     "CrashRegressionTests.testPlatformWorkaroundsDisableWebAutomaticCorrectionOnMacOS27Only|"
                     "ChromeProfileLibraryTests.testAddress|EmbeddedBrowserInitialRequestTests.testAddressVisit|"
@@ -123,6 +124,9 @@ def verify_native_regressions(scratch, offline_phone):
                     "EmbeddedBrowserPaneStateTests.testExternalWebLinksOpenInSelectedHumanTabsOnly")
     # SwiftPM exits successfully for an empty filter. Require these regressions to exist in the tested binary.
     required = {
+        "ComputaTests.BrowserDownloadsTests/testInlinePDFToolbarSavesDisplayedDocument",
+        "ComputaTests.BrowserDownloadsTests/testInlinePDFToolbarInFrame",
+        "ComputaTests.BrowserDownloadsTests/testDisplayedPDFUsesSharedDownloadPolicyAndCleansUpOnCancel",
         "ComputaTests.CrashRegressionTests/testWebSpellingDefaultsOnAndPreservesExplicitChoices",
         "ComputaTests.CrashRegressionTests/testPlatformWorkaroundsDisableWebAutomaticCorrectionOnMacOS27Only",
         "ComputaTests.ChromeProfileLibraryTests/testAddressChoicesUseTwoCompletedPicksAndExpireIndependentlyOfFrequency",

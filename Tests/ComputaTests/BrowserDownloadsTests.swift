@@ -1,9 +1,19 @@
+import AppKit
 import Darwin
 import Foundation
 import Network
+import PDFKit
 import WebKit
 import XCTest
 @testable import Computa
+
+// WebKit creates PDF controls only for a visible document. Keep the fixture offscreen.
+private final class PDFTestPanel: NSPanel {
+    override var isKeyWindow: Bool { true }
+    override var isMainWindow: Bool { true }
+    override var occlusionState: NSWindow.OcclusionState { [.visible] }
+    override var isVisible: Bool { true }
+}
 
 @MainActor
 final class BrowserDownloadsTests: XCTestCase {
@@ -154,6 +164,138 @@ final class BrowserDownloadsTests: XCTestCase {
             getxattr(path, "com.apple.metadata:kMDItemWhereFroms", nil, 0, 0, XATTR_NOFOLLOW)
         }
         XCTAssertGreaterThan(whereFromSize, 0)
+    }
+
+    private func makePDF() throws -> Data {
+        let pdf = NSMutableData()
+        var box = CGRect(x: 0, y: 0, width: 540, height: 700)
+        let consumer = try XCTUnwrap(CGDataConsumer(data: pdf))
+        let context = try XCTUnwrap(CGContext(consumer: consumer, mediaBox: &box, nil))
+        for index in 1...2 {
+            context.beginPDFPage(nil)
+            context.textPosition = CGPoint(x: 55, y: 550)
+            let line = NSAttributedString(string: "Kolmogor PDF check, page \(index)", attributes: [.font: NSFont.systemFont(ofSize: 21)])
+            CTLineDraw(CTLineCreateWithAttributedString(line), context)
+            context.endPDFPage()
+        }
+        context.closePDF()
+        return pdf as Data
+    }
+
+    func testInlinePDFToolbarSavesDisplayedDocument() async throws {
+        try await checkPDFToolbar(inFrame: false)
+    }
+
+    func testInlinePDFToolbarInFrame() async throws {
+        try await checkPDFToolbar(inFrame: true)
+    }
+
+    private func checkPDFToolbar(inFrame: Bool) async throws {
+        let pdf = try makePDF()
+        let server = try DownloadFixtureHTTPServer(inlinePDF: pdf)
+        let base = try await server.start()
+        let source = base.appendingPathComponent("content.pdf")
+        let url = inFrame ? base.appendingPathComponent("viewer") : source
+        defer { server.stop() }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let dest = root.appendingPathComponent("Downloads", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let session = EmbeddedBrowserSession(
+            persistent: false, defaults: isolatedTestPreferences(),
+            downloadDestinationDirectory: { dest }, downloadStagingDirectory: root.appendingPathComponent("Staging")
+        )
+        defer { session.shutdown() }
+        let tab = try session.createTab()
+        let view = try XCTUnwrap(session.webView(for: tab))
+        let panel = PDFTestPanel(contentRect: NSRect(x: 0, y: 0, width: 900, height: 600),
+                                 styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false)
+        panel.isReleasedWhenClosed = false
+        defer { panel.close() }
+        let host = EmbeddedBrowserPageContainer()
+        panel.contentView = host
+        host.update(session: session, tabID: tab, webView: view, interactionBlocked: false, suppressesAutoFocus: true)
+        try session.navigate(tabID: tab, to: url)
+        func saveButton(in view: NSView) -> NSButton? {
+            if let button = view as? NSButton, button.action == NSSelectorFromString("saveAction") { return button }
+            for child in view.subviews {
+                if let button = saveButton(in: child) { return button }
+            }
+            return nil
+        }
+        try await waitUntil("WebKit shows its PDF toolbar") {
+            view.url == url && !view.isLoading && saveButton(in: view) != nil
+        }
+        let button = try XCTUnwrap(saveButton(in: view))
+        XCTAssertTrue(button.isEnabled)
+        // No second request can succeed. A toolbar save must use the displayed bytes.
+        server.stop()
+        button.performClick(nil)
+        try await waitUntil("Toolbar save completes") { session.downloads.items.first?.isTerminal == true }
+        let item = try XCTUnwrap(session.downloads.items.first)
+        guard case .completed(let output) = item.state else { return XCTFail("Save failed: \(item.state)") }
+        XCTAssertEqual(session.downloads.items.count, 1)
+        XCTAssertGreaterThan(session.downloads.presentationNonce, 0)
+        XCTAssertEqual(item.downloadURL, source)
+        XCTAssertEqual(item.pageURL, url)
+        XCTAssertEqual(output.lastPathComponent, "research.pdf")
+        XCTAssertEqual(try Data(contentsOf: output), pdf)
+        XCTAssertTrue(BrowserDownloadFileSecurity.hasQuarantineAttribute(at: output))
+        let document = try XCTUnwrap(PDFDocument(url: output))
+        XCTAssertEqual(document.pageCount, 2)
+        XCTAssertTrue(document.page(at: 1)?.string?.contains("page 2") == true)
+        XCTAssertEqual(view.url, url)
+
+        // A tool mutation disqualifies the same document, including the native toolbar.
+        let generation = try XCTUnwrap(session.documentGeneration(for: tab))
+        _ = try session.prepareToolMutation(tabID: tab, generation: generation)
+        let nonce = session.downloads.presentationNonce
+        button.performClick(nil)
+        try await Task.sleep(for: .milliseconds(250))
+        XCTAssertEqual(session.downloads.presentationNonce, nonce)
+        XCTAssertTrue(session.downloads.multiDownloadPrompts.isEmpty)
+        XCTAssertEqual(session.downloads.items.count, 1)
+    }
+
+    func testDisplayedPDFUsesSharedDownloadPolicyAndCleansUpOnCancel() async throws {
+        let pdf = try makePDF()
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let dest = root.appendingPathComponent("Downloads", isDirectory: true)
+        let staging = root.appendingPathComponent("Staging", isDirectory: true)
+        let manager = BrowserDownloadManager(destinationDirectory: { dest }, stagingRootDirectory: staging, notifyDock: false)
+        defer { manager.shutdown() }
+        let source = try XCTUnwrap(URL(string: "https://files.example.com/content"))
+        let origin = try XCTUnwrap(BrowserDownloadPolicy.originKey(for: source))
+        func save() {
+            manager.saveDisplayedPDF(pdf, suggestedFilename: "../.research.pdf", originatingURL: source, pageURL: source)
+        }
+        save()
+        let cancelled = try XCTUnwrap(manager.items.first)
+        manager.cancelDownload(cancelled.id)
+        XCTAssertEqual(cancelled.state, .cancelled)
+        XCTAssertEqual(manager.activeCount, 0)
+        save()
+        XCTAssertEqual(manager.multiDownloadPrompts.first?.pendingCount, 1)
+        manager.allowOriginDownloads(origin)
+        try await waitUntil("Held PDF completes") { manager.items.first?.state == .completed(dest.appendingPathComponent("research.pdf")) }
+        save()
+        try await waitUntil("Duplicate PDF completes") { manager.items.first?.state == .completed(dest.appendingPathComponent("research (1).pdf")) }
+        XCTAssertEqual(try Data(contentsOf: dest.appendingPathComponent("research.pdf")), pdf)
+        XCTAssertEqual(try Data(contentsOf: dest.appendingPathComponent("research (1).pdf")), pdf)
+
+        manager.blockOriginDownloads(origin)
+        save()
+        guard case .failed = manager.items.first?.state else { return XCTFail("Blocked origin saved a PDF") }
+        manager.allowOriginDownloads(origin)
+        manager.saveDisplayedPDF(Data("not a document".utf8), suggestedFilename: "broken.pdf", originatingURL: source, pageURL: source)
+        guard case .failed = manager.items.first?.state else { return XCTFail("Missing PDF payload was accepted") }
+        manager.saveDisplayedPDF(pdf, suggestedFilename: "invalid.pdf", originatingURL: URL(fileURLWithPath: "/tmp"), pageURL: source)
+        guard case .failed = manager.items.first?.state else { return XCTFail("Invalid source was accepted") }
+        save()
+        manager.shutdown()
+        XCTAssertEqual(manager.items.first?.state, .cancelled)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: dest.path).sorted(), ["research (1).pdf", "research.pdf"])
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: staging.path).isEmpty)
     }
 
     func testRealWebKitHTTPBlobDangerousPopupAndMultiDownloadSecurityFlow() async throws {
@@ -342,7 +484,10 @@ private final class DownloadFixtureHTTPServer: @unchecked Sendable {
     private let listener: NWListener
     private let queue = DispatchQueue(label: "BrowserDownloadsTests.HTTP")
 
-    init() throws {
+    private let inlinePDF: Data
+
+    init(inlinePDF: Data = Data()) throws {
+        self.inlinePDF = inlinePDF
         listener = try NWListener(using: .tcp, on: .any)
         listener.newConnectionHandler = { [weak self] connection in
             self?.handle(connection)
@@ -373,6 +518,7 @@ private final class DownloadFixtureHTTPServer: @unchecked Sendable {
     }
 
     private func handle(_ connection: NWConnection) {
+        let inlinePDF = self.inlinePDF
         connection.start(queue: queue)
         connection.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { data, _, _, _ in
             guard let data, let text = String(data: data, encoding: .utf8) else {
@@ -383,6 +529,13 @@ private final class DownloadFixtureHTTPServer: @unchecked Sendable {
             let path = firstLine.components(separatedBy: " ").dropFirst().first ?? "/"
             let response: String
             switch path {
+            case "/viewer":
+                let body = #"<iframe src="/content.pdf" width="820" height="540"></iframe>"#
+                response = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
+            case "/content.pdf":
+                let header = "HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\nContent-Disposition: inline; filename=\"research.pdf\"\r\nContent-Length: \(inlinePDF.count)\r\nConnection: close\r\n\r\n"
+                connection.send(content: Data(header.utf8) + inlinePDF, completion: .contentProcessed { _ in connection.cancel() })
+                return
             case "/safe.pdf":
                 let body = "%PDF-1.7 SAFE_REPORT"
                 response = "HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename=\"quarterly-report.pdf\"\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
