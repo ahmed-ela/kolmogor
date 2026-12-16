@@ -471,6 +471,48 @@ final class EmbeddedBrowserIdentityTests: XCTestCase {
     }
 
     @MainActor
+    func testRevalidationRepairsRepeatedModuleWorkersOnReloadAndNewTab() async throws {
+        let server = try IdentityHTTPFixture()
+        let origin = try await server.start()
+        defer { server.stop() }
+        let session = try makePersistentBrowserTestSession(profileID: ownedPersistentProfile(), defaults: isolatedTestPreferences())
+        defer { session.shutdown() }
+        let url = origin.appendingPathComponent("revalidate/reader")
+        var tab = try session.createTab()
+        for step in ["initial", "new", "reload", "reload", "new"] {
+            let count = server.count(path: url.path)
+            switch step {
+            case "new": tab = try session.createTab(url: url)
+            case "reload": session.reload(tabID: tab)
+            default: try session.navigate(tabID: tab, to: url)
+            }
+            let view = try XCTUnwrap(session.webView(for: tab))
+            let deadline = ContinuousClock.now + .seconds(6)
+            while ContinuousClock.now < deadline,
+                  view.isLoading || view.url != url || server.count(path: url.path) == count {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertEqual(server.count(path: url.path), count + 1, "No navigation replay")
+            // Each new document in a reader can start and then retire its own PDF worker.
+            let result = try await view.callAsyncJavaScript("""
+                const replies = [];
+                for (let i = 0; i < 3; i++) {
+                    replies.push(await new Promise(resolve => {
+                        const worker = new Worker("reader.mjs", {type: "module"});
+                        function finish(value) { clearTimeout(timer); worker.terminate(); resolve(value); }
+                        const timer = setTimeout(() => finish("empty"), 3000);
+                        worker.onmessage = event => finish(event.data);
+                        worker.onerror = () => finish("error");
+                    }));
+                }
+                return replies;
+                """, arguments: [:], contentWorld: .page)
+            XCTAssertEqual(result as? [String], ["ready", "ready", "ready"], step)
+        }
+        XCTAssertGreaterThan(server.conditionalCount, 0, "Exercise real worker revalidation")
+    }
+
+    @MainActor
     func testRevalidationKeepsOtherSitesAndReusesFreshDiskEntries() async throws {
         let server = try IdentityHTTPFixture()
         let origin = try await server.start()
@@ -597,6 +639,9 @@ private final class IdentityHTTPFixture: @unchecked Sendable {
             if path.hasPrefix("/revalidate/") {
                 let (mime, text): (String, String)
                 switch path {
+                case "/revalidate/reader": (mime, text) = ("text/html", "<!doctype html><body>reader</body>")
+                case "/revalidate/reader.mjs":
+                    (mime, text) = ("text/javascript", "postMessage('ready'); export {};" + String(repeating: " ", count: 65536))
                 case "/revalidate/page":
                     (mime, text) = ("text/html", """
                         <!doctype html><link rel="stylesheet" href="style.css">
@@ -606,9 +651,9 @@ private final class IdentityHTTPFixture: @unchecked Sendable {
                 case "/revalidate/app.js": (mime, text) = ("text/javascript", "document.body.dataset.ready = 'yes'")
                 default: (mime, text) = ("image/svg+xml", #"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><circle r="12"/></svg>"#)
                 }
-                let etag = "W/\"\(path)\""
+                let etag = (path.hasSuffix(".mjs") ? "" : "W/") + "\"\(path)\""
                 let unchanged = header("if-none-match") == etag
-                if unchanged && path != "/revalidate/page" {
+                if unchanged && mime != "text/html" {
                     self.lock.lock(); self.conditionalAssets += 1; self.lock.unlock()
                 }
                 let status = unchanged ? "304 Not Modified" : "200 OK"
